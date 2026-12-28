@@ -67,6 +67,8 @@ pub enum Command {
     Indices(Option<(u64, u32, u32)>),
     /// The first slot, and address and stride of each.
     Vertices(u32, Vec<(u64, u32)>),
+    /// The first buffer that gets vertices. Of each: address, size, and where the number of bytes is.
+    Streams(u32, Vec<[u64; 3]>),
     Targets(Vec<Option<Arc<Descriptor>>>, Option<Arc<Descriptor>>),
     Clear { target: Arc<Descriptor>, color: [f32; 4], depth: Option<f32>, stencil: Option<u8> },
     ClearAccess { view: Arc<Descriptor>, values: [u32; 4], is_float: bool },
@@ -321,10 +323,9 @@ unsafe extern "win64" fn IASetVertexBuffers(this: L, start: u32, count: u32, vie
     };
     this.note(Command::Vertices(start, views));
 }
-unsafe extern "win64" fn SOSetTargets(_this: L, count: u32, _start: u32, views: *const [u64; 3]) {
-    if !views.is_null() && numbers(views, count).iter().any(|v| v[0] != 0) {
-        once("writing vertices to buffers is not supported".into());
-    }
+unsafe extern "win64" fn SOSetTargets(this: L, start: u32, count: u32, views: *const [u64; 3]) {
+    let views = if views.is_null() { vec![[0; 3]; count as usize] } else { numbers(views, count) };
+    this.note(Command::Streams(start, views));
 }
 unsafe extern "win64" fn SetPredication(_this: L, buffer: usize, _offset: u64, _operation: u32) {
     if buffer != 0 {

@@ -56,6 +56,8 @@ type Targets = [Option<Target>; TARGETS + 1];
 struct Set {
     pipeline: Option<Ref<Pipeline>>,
     heaps: Vec<Ref<DescriptorHeap>>,
+    /// Buffers that get vertices: address, size, and the address of the number of bytes in it.
+    streams: [[u64; 3]; 4],
     roots: [Root; 2],
     topology: u32,
     viewports: Vec<[f32; 6]>,
@@ -74,6 +76,7 @@ impl Default for Set {
         Set {
             pipeline: None,
             heaps: Vec::new(),
+            streams: [[0; 3]; 4],
             roots: Default::default(),
             topology: 0,
             viewports: Vec::new(),
@@ -284,11 +287,11 @@ impl Player {
                 if *count == 0 || *instances == 0 {
                     return;
                 }
-                if self.has_patches() {
-                    self.draw_patches(Vertices {
-                        count: *count, instances: *instances, first: *first, base: 0, first_instance: *first_instance,
-                        is_indexed: false,
-                    });
+                let vertices = Vertices {
+                    count: *count, instances: *instances, first: *first, base: 0, first_instance: *first_instance,
+                    is_indexed: false,
+                };
+                if !self.goes_on(vertices) {
                     return;
                 }
                 let Some((e, primitive)) = self.prepare() else { return };
@@ -300,11 +303,11 @@ impl Player {
                 if *count == 0 || *instances == 0 {
                     return;
                 }
-                if self.has_patches() {
-                    self.draw_patches(Vertices {
-                        count: *count, instances: *instances, first: *first, base: *base, first_instance: *first_instance,
-                        is_indexed: true,
-                    });
+                let vertices = Vertices {
+                    count: *count, instances: *instances, first: *first, base: *base, first_instance: *first_instance,
+                    is_indexed: true,
+                };
+                if !self.goes_on(vertices) {
                     return;
                 }
                 let Some((e, primitive)) = self.prepare() else { return };
@@ -390,6 +393,9 @@ impl Player {
                 for (slot, (address, stride)) in s.vertices.iter_mut().skip(*start as usize).zip(views) {
                     *slot = find(*address).map(|place| (place, *stride));
                 }
+            }),
+            Command::Streams(start, views) => self.change(|s| {
+                s.streams.iter_mut().skip(*start as usize).zip(views).for_each(|(slot, view)| *slot = *view);
             }),
             Command::Targets(colors, depth) => self.change(|s| {
                 s.targets = [None; TARGETS + 1];
@@ -512,6 +518,25 @@ kernel void add(device ulong& to [[buffer(0)]], const device ulong& from [[buffe
 kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffer(1)]], const device uint& count [[buffer(2)]],
                   constant uint& stride [[buffer(3)]], uint i [[thread_position_in_grid]]) {
     to[i] = i / stride < count ? from[i] : 0u;
+}
+// Writes captured vertices to a buffer of the program, as separate points, lines or triangles.
+struct Stream {
+    uint from_stride, to_stride, vertices, primitives, corners, is_strip, room;
+};
+kernel void stream(device uint* to [[buffer(0)]], const device uint* from [[buffer(1)]], const device uint* words [[buffer(2)]],
+                   const device uint& used [[buffer(3)]], constant Stream& s [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint vertex_ = i / s.to_stride, word = words[i % s.to_stride], n = vertex_ / s.corners, corner = vertex_ % s.corners;
+    // Whole primitives only.
+    if (word == ~0u || used / 4u + (n + 1u) * s.corners * s.to_stride > s.room) return;
+    uint instance = n / s.primitives, primitive = n % s.primitives;
+    // Every second triangle of a strip has two corners the other way round.
+    if (s.is_strip && s.corners == 3u && (primitive & 1u) && corner) corner = 3u - corner;
+    uint source = instance * s.vertices + (s.is_strip ? primitive + corner : primitive * s.corners + corner);
+    to[used / 4u + i] = from[source * s.from_stride + word];
+}
+kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(1)]]) {
+    // Bytes of a primitive, primitives, and the size of the buffer.
+    used += min(s.y, used < s.z ? (s.z - used) / s.x : 0u) * s.x;
 }
 ";
         self.helpers.entry(name).or_insert_with(|| compute_pipeline(SOURCE, name)).clone()
@@ -822,8 +847,10 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
         Some(id)
     }
 
-    fn has_patches(&self) -> bool {
-        matches!(self.set.pipeline.as_ref().map(|p| &p.work), Some(Work::Graphics(g)) if g.tessellation.is_some())
+    /// Whether the vertex shader has to run as a compute shader.
+    fn captures(&self) -> bool {
+        let work = self.set.pipeline.as_ref().map(|p| &p.work);
+        matches!(work, Some(Work::Graphics(g)) if g.tessellation.is_some() || g.streams.is_some())
     }
     /// Gets everything ready. Returns the encoder and the MTLPrimitiveType.
     fn prepare(&mut self) -> Option<(Id, usize)> {
@@ -1029,8 +1056,8 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
     // --- Indirect commands ---
 
     fn indirect(&mut self, signature: &Signature, most: u32, arguments: &(Arc<Body>, u64), count: Option<&(Arc<Body>, u64)>) {
-        if signature.kind != Indirect::Dispatch && self.has_patches() {
-            return once("indirect drawing with tessellation is not supported".into());
+        if signature.kind != Indirect::Dispatch && self.captures() {
+            return once("indirect drawing with tessellation, or that writes vertices, is not supported".into());
         }
         let Some((mut buffer, start)) = arguments.0.buffer() else { return };
         let mut at = start + arguments.1 as usize;

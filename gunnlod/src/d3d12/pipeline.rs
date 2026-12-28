@@ -71,19 +71,59 @@ impl Part {
 }
 /// The stages before the domain shader, which run as compute shaders.
 pub struct Tessellation {
-    /// The vertex shader.
-    pub capture: Part,
+    pub capture: Capture,
     /// Runs once for each point of a patch.
     pub hull: Part,
     /// Runs once for each patch.
     pub constants: Part,
     pub patch: Patch,
-    /// Pipelines for the vertex shader, one for each way to read vertices.
-    captures: Mutex<HashMap<([u32; VERTEX_BUFFERS], Option<usize>), Option<Obj>>>,
 }
-impl Tessellation {
+/// Buffers that get the vertices.
+pub struct Streams {
+    pub capture: Capture,
+    /// For each buffer: the place in a captured vertex of each number, or `GAP`.
+    pub words: [Vec<u32>; 4],
+    /// Whether the vertices are drawn too.
+    pub draws: bool,
+}
+impl Streams {
+    pub const GAP: u32 = u32::MAX;
+    unsafe fn read(d: &StreamDesc, vertex: Arc<Code>) -> Result<Streams, String> {
+        const NOT_DRAWN: u32 = u32::MAX;
+        let mut words: [Vec<u32>; 4] = Default::default();
+        for i in 0..d.count as usize {
+            let e = &*d.entries.add(i);
+            let (first, count) = (u32::from(e.first), u32::from(e.count));
+            let buffer = words.get_mut(e.buffer as usize).filter(|_| e.stream == 0 && first + count <= 4);
+            let buffer = buffer.ok_or("the program describes its output badly")?;
+            if e.name.is_null() {
+                buffer.extend((0..count).map(|_| Streams::GAP));
+                continue;
+            }
+            let name = std::ffi::CStr::from_ptr(e.name).to_string_lossy();
+            let (place, _) = vertex.place(&name, e.index)
+                .ok_or_else(|| format!("{name}{} is not an output of a vertex shader of model 6", e.index))?;
+            buffer.extend((first..first + count).map(|n| place + n));
+        }
+        let strides = if d.strides.is_null() { &[] } else { std::slice::from_raw_parts(d.strides, d.stride_count.min(4) as usize) };
+        for (buffer, stride) in words.iter_mut().zip(strides).filter(|(b, _)| !b.is_empty()) {
+            buffer.resize(buffer.len().max(*stride as usize / 4), Streams::GAP);
+        }
+        Ok(Streams { capture: Capture::new(vertex), words, draws: d.stream != NOT_DRAWN })
+    }
+}
+/// A vertex shader that writes to memory.
+pub struct Capture {
+    pub part: Part,
+    /// One pipeline for each way to read vertices.
+    states: Mutex<HashMap<([u32; VERTEX_BUFFERS], Option<usize>), Option<Obj>>>,
+}
+impl Capture {
+    fn new(vertex: Arc<Code>) -> Capture {
+        Capture { part: Part::new(vertex, Role::Capture, root::VERTEX), states: Mutex::default() }
+    }
     /// `indices` is a MTLIndexType.
-    pub fn capture_state(
+    pub fn state(
         &self, compiled: &Compiled, attributes: &[Attribute], strides: [u32; VERTEX_BUFFERS], indices: Option<usize>,
     ) -> Option<Obj> {
         let make = || {
@@ -95,7 +135,7 @@ impl Tessellation {
             let device = metal::device().ok_or("no graphics card")?;
             let input = metal::new(c"MTLStageInputOutputDescriptor");
             let column = if indices.is_some() { COLUMN_INDEXED } else { COLUMN };
-            describe_vertices(input.0, &self.capture.code, attributes, &strides, [FOR_ALL, column, ROW])?;
+            describe_vertices(input.0, &self.part.code, attributes, &strides, [FOR_ALL, column, ROW])?;
             if let Some(kind) = indices {
                 let binding = compiled.bindings.iter().find(|b| b.kind == Kind::Memory(Memory::Indices));
                 let index = binding.ok_or("the shader has no indices")?.index;
@@ -111,14 +151,15 @@ impl Tessellation {
                 d.0 => Id, 0 => usize, null => Id, &mut problem => *mut Id; Id))
                 .ok_or_else(|| format!("Metal cannot make a pipeline for vertices: {}", metal::error(problem)))
         };
-        let mut captures = self.captures.lock().unwrap();
-        captures.entry((strides, indices)).or_insert_with(|| make().map_err(once).ok()).clone()
+        let mut states = self.states.lock().unwrap();
+        states.entry((strides, indices)).or_insert_with(|| make().map_err(once).ok()).clone()
     }
 }
 pub struct Graphics {
     /// The domain shader, if there is tessellation.
     pub vertex: Part,
     pub tessellation: Option<Tessellation>,
+    pub streams: Option<Streams>,
     pub pixel: Option<Part>,
     geometry: Option<Arc<Code>>,
     pub attributes: Arc<Vec<Attribute>>,
@@ -227,17 +268,34 @@ struct Elements {
     first: *const InputElement,
     count: u32,
 }
+/// D3D12_SO_DECLARATION_ENTRY
+#[repr(C)]
+struct StreamEntry {
+    stream: u32,
+    name: *const std::ffi::c_char,
+    index: u32,
+    first: u8,
+    count: u8,
+    buffer: u8,
+}
+/// D3D12_STREAM_OUTPUT_DESC
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StreamDesc {
+    entries: *const StreamEntry,
+    count: u32,
+    strides: *const u32,
+    stride_count: u32,
+    /// The one that is drawn.
+    stream: u32,
+}
 /// D3D12_GRAPHICS_PIPELINE_STATE_DESC
 #[repr(C)]
 pub struct GraphicsDesc {
     root: This<RootSignature>,
     /// Vertex, pixel, domain, hull and geometry shader.
     shaders: [Bytes; 5],
-    stream_entries: usize,
-    stream_count: u32,
-    stream_strides: usize,
-    stream_stride_count: u32,
-    stream: u32,
+    streams: StreamDesc,
     blend: BlendDesc<TargetBlend>,
     sample_mask: u32,
     raster: RasterDesc12,
@@ -289,9 +347,6 @@ unsafe fn root_of(device: &Ref<Device>, named: This<RootSignature>, shaders: &[B
 unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc) -> Result<Ref<Pipeline>, Hresult> {
     let root = root_of(device, d.root, &d.shaders)?;
     let [vertex, pixel, domain, hull, geometry] = d.shaders;
-    if d.stream_count != 0 {
-        once("writing vertices to buffers is not supported".into());
-    }
     let vertex = vertex.code(device, Stage::Vertex)?;
     let pixel = if pixel.len == 0 { None } else { Some(pixel.code(device, Stage::Pixel)?) };
     let geometry = if geometry.len == 0 { None } else { Some(geometry.code(device, Stage::Geometry)?) };
@@ -320,18 +375,25 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc) -> Result<Ref<Pipelin
             return Err(E_NOTIMPL);
         };
         tessellation = vertex.replace(domain).map(|vertex| Tessellation {
-            capture: Part::new(vertex, Role::Capture, root::VERTEX),
+            capture: Capture::new(vertex),
             hull: Part::new(hull.clone(), Role::Usual, root::HULL),
             constants: Part::new(hull, Role::Patch, root::HULL),
             patch,
-            captures: Mutex::default(),
         });
+    }
+    let mut streams = None;
+    if d.streams.count != 0 {
+        // Only vertex shaders can write to buffers so far.
+        let writer = vertex.clone().filter(|_| tessellation.is_none() && geometry.is_none());
+        let read = writer.ok_or("tessellation and geometry shaders cannot write to buffers yet".into());
+        streams = read.and_then(|v| Streams::read(&d.streams, v)).map_err(|e| once(format!("vertices are not written: {e}"))).ok();
     }
     let visibility = if tessellation.is_some() { root::DOMAIN } else { root::VERTEX };
     let colors = if dual_source { Role::DualSource } else { Role::Usual };
     let work = Graphics {
         vertex: Part::new(vertex.ok_or(E_INVALIDARG)?, Role::Usual, visibility),
         tessellation,
+        streams,
         pixel: pixel.map(|p| Part::new(p, colors, root::PIXEL)),
         geometry,
         attributes: Arc::new(attributes),
@@ -457,7 +519,7 @@ unsafe fn from_stream(device: &Ref<Device>, stream: &Stream) -> Result<Ref<Pipel
             0 => d.root = (p as *const This<RootSignature>).read(),
             1..=5 => d.shaders[kind as usize - 1] = *(p as *const Bytes),
             6 => compute_shader = *(p as *const Bytes),
-            7 => d.stream_count = *(p as *const u32).add(2),
+            7 => d.streams = *(p as *const StreamDesc),
             8 => d.blend = *(p as *const BlendDesc<TargetBlend>),
             9 => d.sample_mask = number,
             0xa | 0x1b => {

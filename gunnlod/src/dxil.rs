@@ -258,6 +258,16 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
     Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, module })
 }
 
+impl Shader {
+    /// Where an output is when the shader writes to memory, and how many numbers it has.
+    pub fn place(&self, name: &str, index: u32) -> Option<(u32, u32)> {
+        self.signature[1].iter().filter(|p| p.name.eq_ignore_ascii_case(name)).find_map(|p| {
+            let row = p.indices.iter().position(|i| *i == index)? as u32;
+            Some(((p.register + row) * 4 + p.first_column, p.columns as u32))
+        })
+    }
+}
+
 // --- Writing ---
 
 /// A resource, as an instruction names it.

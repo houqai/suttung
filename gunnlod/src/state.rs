@@ -135,6 +135,13 @@ impl Class for Shader {
     }
 }
 impl Code {
+    /// Where an output is when the shader writes to memory, and how many numbers it has.
+    pub fn place(&self, name: &str, index: u32) -> Option<(u32, u32)> {
+        match self.parsed.as_ref()? {
+            Program::Tokens(_) => None,
+            Program::Bitcode(shader) => shader.place(name, index),
+        }
+    }
     /// How a hull shader divides surfaces.
     pub fn patch(&self) -> Option<dxil::Patch> {
         self.parsed.as_ref()?.patch().copied()

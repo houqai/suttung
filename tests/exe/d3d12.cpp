@@ -890,6 +890,47 @@ static void tessellation(const std::string &version) {
     CHECK(is(6, 2, 0.8125, 0.3125, 1) && is(0, 7, 0.0625, 0.9375, 1));
 }
 
+/// Vertices that go to buffers.
+static void stream_output(const std::string &version) {
+    float places[4][3] = {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}, {10, 11, 12}};
+    Resource vertices = upload(places, sizeof(places));
+    RootSignature signature = root({numbers(3, 2)});
+    D3D12_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT};
+    std::string vs = file("vs_patch" + version);
+    // One buffer gets a part of the color with a gap before, the other one the height of the position.
+    D3D12_SO_DECLARATION_ENTRY entries[] = {{0, nullptr, 0, 0, 1, 0}, {0, "COLOR", 0, 0, 2, 0}, {0, "SV_Position", 0, 1, 1, 1}};
+    UINT strides[] = {16, 4};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}};
+    d.StreamOutput = {entries, 3, strides, 2, D3D12_SO_NO_RASTERIZED_STREAM};
+    d.SampleMask = ~0u, d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.InputLayout = {&element, 1}, d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, d.SampleDesc.Count = 1;
+    Pipeline pipeline;
+    CHECK(device->CreateGraphicsPipelineState(&d, OUT(pipeline)) == S_OK);
+    // The first buffer has room for 3 triangles, and the numbers of bytes are after the second one.
+    Resource colors = storage(3 * 3 * 16 + 20), heights = storage(256);
+    run([&](auto *list) {
+        list->SetGraphicsRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        D3D12_VERTEX_BUFFER_VIEW vb = {vertices->GetGPUVirtualAddress(), sizeof(places), 12};
+        list->IASetVertexBuffers(0, 1, &vb);
+        UINT64 at = heights->GetGPUVirtualAddress();
+        D3D12_STREAM_OUTPUT_BUFFER_VIEW views[] = {{colors->GetGPUVirtualAddress(), 3 * 3 * 16 + 20, at + 200}, {at, 192, at + 204}};
+        list->SOSetTargets(0, 2, views);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        list->DrawInstanced(4, 1, 0, 0);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 2, 1, 0);
+    });
+    auto c = read(colors), h = read(heights);
+    float numbers_[9][2] = {{0, 0}, {1, 0}, {2, 0}, {1, 0}, {3, 0}, {2, 0}, {0, 0}, {1, 0}, {2, 0}};
+    for (int i = 0; i < 9; i++) {
+        CHECK(c[i * 4] == 0 && c[i * 4 + 1] == bits(numbers_[i][0]) && c[i * 4 + 2] == bits(numbers_[i][1]) && c[i * 4 + 3] == 0);
+    }
+    CHECK(c[37] == 0 && h[50] == 3 * 3 * 16); // no part of a triangle
+    float wanted[12] = {2, 5, 8, 5, 11, 8, 5, 8, 11, 6, 9, 12};
+    CHECK(!memcmp(h.data(), wanted, sizeof(wanted)) && h[12] == 0 && h[51] == 48);
+}
+
 /// One queue waits for another one, which waits for the program.
 static void queues() {
     D3D12_COMMAND_QUEUE_DESC d = {D3D12_COMMAND_LIST_TYPE_COPY};
@@ -975,7 +1016,9 @@ int main(int argc, char **argv) {
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);
     if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) model_6(""), model_6("_66");
     else puts("no shader model 6 before macOS 15");
-    if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) newer(), tessellation(""), tessellation("_66");
+    if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) {
+        newer(), tessellation(""), tessellation("_66"), stream_output(""), stream_output("_66");
+    }
     queues();
     swap_chain();
     visible->Release();
