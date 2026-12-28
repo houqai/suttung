@@ -1,7 +1,7 @@
 //! Smaller system DLLs: shell32, advapi32, version, setupapi, imm32 and comctl32.
 //!
-//! The registry is empty, no devices are listed, and there are no input methods. Programs
-//! have to cope with that on Windows too, so they get the ordinary errors.
+//! No devices are listed, and there are no input methods. Programs have to cope with that on
+//! Windows too, so they get the ordinary errors.
 #![allow(non_snake_case)]
 use crate::kernel32::{fail, str_w, windows_path, Bool};
 use crate::modules::{api, Handle};
@@ -9,6 +9,7 @@ use crate::{cocoa, ole32, sys};
 use std::path::PathBuf;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
 const E_FAIL: u32 = 0x8000_4005;
@@ -16,7 +17,6 @@ const E_INVALIDARG: u32 = 0x8007_0057;
 
 api! {
     SHGetFolderPathW SHGetFolderPathA ShellExecuteW CommandLineToArgvW DragAcceptFiles DragQueryFileW DragFinish
-    RegOpenKeyExA RegOpenKeyExW RegQueryValueExA RegQueryValueExW RegCloseKey
     GetFileVersionInfoA GetFileVersionInfoW GetFileVersionInfoSizeA GetFileVersionInfoSizeW VerQueryValueA VerQueryValueW
     SetupDiGetClassDevsA SetupDiGetClassDevsW SetupDiEnumDeviceInfo SetupDiEnumDeviceInterfaces
     SetupDiGetDeviceInterfaceDetailA SetupDiGetDeviceInterfaceDetailW SetupDiGetDeviceRegistryPropertyA
@@ -25,8 +25,6 @@ api! {
     ImmSetCompositionWindow ImmSetCandidateWindow ImmGetCandidateListW ImmNotifyIME ImmGetIMEFileNameA
     InitCommonControls InitCommonControlsEx TaskDialogIndirect
     SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
-    RegCreateKeyExA RegCreateKeyExW RegSetValueExA RegSetValueExW RegGetValueA RegGetValueW RegDeleteKeyA RegDeleteKeyW
-    RegDeleteValueW RegEnumKeyA RegEnumKeyExW RegEnumValueW RegQueryInfoKeyW
     GetUserNameA GetUserNameW OpenProcessToken OpenThreadToken LookupPrivilegeValueA LookupPrivilegeValueW
     AdjustTokenPrivileges AllocateLocallyUniqueId RegisterEventSourceW DeregisterEventSource ReportEventW
     EventRegister EventUnregister EventWriteTransfer
@@ -181,64 +179,6 @@ unsafe extern "win64" fn DragQueryFileW(_drop: Handle, _index: u32, _out: *mut u
 unsafe extern "win64" fn DragFinish(_drop: Handle) {}
 
 // --- advapi32 ---
-
-unsafe extern "win64" fn RegOpenKeyExA(_key: Handle, _path: usize, _options: u32, _access: u32, out: *mut Handle) -> u32 {
-    if !out.is_null() {
-        *out = 0;
-    }
-    ERROR_FILE_NOT_FOUND
-}
-unsafe extern "win64" fn RegOpenKeyExW(key: Handle, path: usize, options: u32, access: u32, out: *mut Handle) -> u32 {
-    RegOpenKeyExA(key, path, options, access, out)
-}
-unsafe extern "win64" fn RegQueryValueExA(
-    _key: Handle, _name: usize, _reserved: usize, _kind: usize, _data: usize, _len: usize,
-) -> u32 {
-    ERROR_FILE_NOT_FOUND
-}
-unsafe extern "win64" fn RegQueryValueExW(
-    _key: Handle, _name: usize, _reserved: usize, _kind: usize, _data: usize, _len: usize,
-) -> u32 {
-    ERROR_FILE_NOT_FOUND
-}
-unsafe extern "win64" fn RegCloseKey(_key: Handle) -> u32 {
-    ERROR_INVALID_HANDLE
-}
-
-const ERROR_ACCESS_DENIED: u32 = 5;
-unsafe extern "win64" fn RegCreateKeyExW(
-    _key: Handle, _path: usize, _reserved: u32, _class: usize, _options: u32, _access: u32, _security: usize,
-    out: *mut Handle, _new: usize,
-) -> u32 {
-    if !out.is_null() {
-        *out = 0;
-    }
-    ERROR_ACCESS_DENIED
-}
-unsafe extern "win64" fn RegCreateKeyExA(
-    key: Handle, path: usize, reserved: u32, class: usize, options: u32, access: u32, security: usize,
-    out: *mut Handle, new: usize,
-) -> u32 {
-    RegCreateKeyExW(key, path, reserved, class, options, access, security, out, new)
-}
-unsafe extern "win64" fn RegSetValueExW(_key: Handle, _name: usize, _reserved: u32, _kind: u32, _data: usize, _len: u32) -> u32 {
-    ERROR_ACCESS_DENIED
-}
-unsafe extern "win64" fn RegSetValueExA(_key: Handle, _name: usize, _reserved: u32, _kind: u32, _data: usize, _len: u32) -> u32 {
-    ERROR_ACCESS_DENIED
-}
-/// Functions that need an existing key or value.
-macro_rules! nothing_there {
-    ($($name:ident)*) => {
-        $(unsafe extern "win64" fn $name() -> u32 {
-            ERROR_FILE_NOT_FOUND
-        })*
-    };
-}
-nothing_there! {
-    RegGetValueA RegGetValueW RegDeleteKeyA RegDeleteKeyW RegDeleteValueW RegEnumKeyA RegEnumKeyExW RegEnumValueW
-    RegQueryInfoKeyW
-}
 
 /// The name of the user is private, so programs get a made-up one.
 unsafe extern "win64" fn GetUserNameW(out: *mut u16, len: *mut u32) -> Bool {

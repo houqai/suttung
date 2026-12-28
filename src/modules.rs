@@ -1,5 +1,5 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
-use crate::{exceptions, gdi32, graphics, kernel32, locks, media, net, ole32, shell, small, sync, thread, ucrt, user32, winmm};
+use crate::{exceptions, gdi32, graphics, kernel32, locks, media, net, ole32, registry, shell, small, steam, sync, thread, ucrt, user32, winmm};
 
 pub type Handle = usize;
 
@@ -47,7 +47,7 @@ const fn dll(names: &'static [&'static str], lookup: fn(&str) -> Option<usize>) 
 }
 const KERNEL32: usize = 0;
 const UCRT: usize = 1;
-static BUILTINS: [Builtin; 34] = [
+static BUILTINS: [Builtin; 35] = [
     dll(&["kernel32", "kernelbase", "ntdll", "psapi"], |name| {
         kernel32::lookup(name)
             .or_else(|| sync::lookup(name))
@@ -62,7 +62,7 @@ static BUILTINS: [Builtin; 34] = [
     dll(&["ole32", "combase"], ole32::lookup),
     Builtin { names: &["oleaut32"], lookup: ole32::lookup, ordinals: ole32::OLEAUT32_ORDINALS },
     dll(&["shell32"], shell::lookup),
-    dll(&["advapi32"], shell::lookup),
+    dll(&["advapi32"], |name| shell::lookup(name).or_else(|| registry::lookup(name))),
     dll(&["version"], shell::lookup),
     dll(&["setupapi", "cfgmgr32"], shell::lookup),
     dll(&["imm32"], shell::lookup),
@@ -86,6 +86,7 @@ static BUILTINS: [Builtin; 34] = [
     dll(&["mf"], media::lookup),
     dll(&["mfplay"], media::lookup),
     dll(&["mfreadwrite"], media::lookup),
+    dll(&["steamclient64"], steam::lookup),
     Builtin { names: &["dsound"], lookup: small::lookup, ordinals: small::DSOUND_ORDINALS },
     Builtin {
         names: &["xinput1_4", "xinput1_3", "xinput1_2", "xinput1_1", "xinput9_1_0"],

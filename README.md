@@ -19,6 +19,28 @@ Windows code. Rust needs the target once: `rustup target add x86_64-apple-darwin
 If a program calls a Windows function that does not exist here yet, Suttung prints its name
 and exits with code 127.
 
+### Steam
+
+```sh
+cargo run --release -- steam [numbers or addresses of games in the store]
+```
+
+This starts the Steam of this Mac so that it installs and starts Windows games, with Suttung as a
+compatibility tool, like Proton in Linux. Log in to Steam once and quit it before. All games in
+the library that exist for Windows but not for macOS get the tool, as well as the ones that you
+name. New games get it the next time. Always start Steam this way, not from the Dock, as long as
+such games are installed: otherwise Steam may take them for broken and delete their files.
+
+Steam believes to be in Linux then. So games for macOS cannot be installed or started until
+`steam --remove` takes everything back. That deletes the tool and `steam_dev.cfg`, a file that
+turns this part of Steam on. A copy of the settings from before is in
+`config/config.vdf.before-suttung`. No program of Valve is changed.
+
+Games talk to the running Steam through a bridge in Suttung: the user, ownership, achievements
+and the rest of the Steam API. Their messages go to `~/Library/Logs/Suttung`. The overlay, Steam
+Cloud, lists of game servers and the newer functions for network messages do not work yet, and
+neither do games that need protection against cheating.
+
 ## What works
 
 - Loading PE32+ programs: relocations, imports, thread-local storage.
@@ -62,7 +84,7 @@ and exits with code 127.
   Textures in a heap do not share its memory. The debug layer does not exist.
 - OpenGL, and all other versions of Direct3D.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
-- The registry (it is always empty), services, fibers, and starting other programs.
+- The registry (it only has a few keys about Steam, and cannot be changed), services, fibers, and starting other programs.
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
   cursors with a picture, hooks, dropping files, input methods, and game controllers.
 - Other screen resolutions, and all monitors but the main one. On Retina screens one pixel

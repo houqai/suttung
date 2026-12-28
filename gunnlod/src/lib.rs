@@ -63,7 +63,7 @@ pub fn init(host: Host) {
 }
 
 /// Reports something that is missing, but only the first time.
-fn once(text: String) {
+pub fn once(text: String) {
     static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     if SEEN.lock().unwrap().get_or_insert_default().insert(text.clone()) {
         eprintln!("gunnlod: {text}");

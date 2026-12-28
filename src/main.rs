@@ -14,8 +14,10 @@ mod modules;
 mod net;
 mod ole32;
 mod pe;
+mod registry;
 mod shell;
 mod small;
+mod steam;
 mod sync;
 mod sys;
 mod thread;
@@ -26,6 +28,10 @@ mod winmm;
 
 pub const EXIT_LOADER_ERROR: i32 = 127;
 
+const USAGE: &str = "usage: suttung [--relocate] program.exe [args...]
+       suttung steam [numbers or addresses of games]   starts Steam, which starts Windows games with Suttung
+       suttung steam --remove                          takes this back";
+
 /// Only returns if the program could not be started.
 fn run() -> Result<std::convert::Infallible, String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -34,7 +40,24 @@ fn run() -> Result<std::convert::Infallible, String> {
     if relocate {
         args.remove(0);
     }
-    let path = args.first().ok_or("usage: suttung [--relocate] program.exe [args...]")?;
+    match args.first().map(|a| &a[..]) {
+        Some("steam") => {
+            let is_removal = args.get(1).is_some_and(|a| a == "--remove");
+            if is_removal { steam::setup::remove()? } else { steam::setup::run(&args[1..])? }
+            std::process::exit(0);
+        }
+        // Steam starts games this way, see `steam::setup`.
+        Some("--steam") => {
+            let what = args.get(1).map_or("", |a| a);
+            // Other questions are about paths, and small programs that prepare a game for Windows.
+            if what != "waitforexitandrun" {
+                std::process::exit(0);
+            }
+            args.drain(..2);
+        }
+        _ => {}
+    }
+    let path = args.first().ok_or(USAGE)?;
 
     kernel32::init(&args);
     ucrt::init(&args);
