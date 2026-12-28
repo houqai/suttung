@@ -83,6 +83,8 @@ pub const VERTEX: u32 = 1;
 pub const HULL: u32 = 2;
 pub const DOMAIN: u32 = 3;
 pub const PIXEL: u32 = 5;
+pub const AMPLIFICATION: u32 = 6;
+pub const MESH: u32 = 7;
 
 impl Layout {
     /// `visibility` is that of the stage, or ALL for compute shaders.

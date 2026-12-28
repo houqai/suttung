@@ -127,7 +127,7 @@ impl Class for Shader {
             Stage::Geometry => shader!("ID3D11GeometryShader", ID3D11_GEOMETRY_SHADER),
             Stage::Hull => shader!("ID3D11HullShader", ID3D11_HULL_SHADER),
             Stage::Domain => shader!("ID3D11DomainShader", ID3D11_DOMAIN_SHADER),
-            Stage::Compute => shader!("ID3D11ComputeShader", ID3D11_COMPUTE_SHADER),
+            _ => shader!("ID3D11ComputeShader", ID3D11_COMPUTE_SHADER),
         }
     }
     fn used(&self, yes: bool) {

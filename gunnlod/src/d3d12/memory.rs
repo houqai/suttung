@@ -127,6 +127,12 @@ fn reachable() -> Option<&'static Mutex<(Obj, bool)>> {
     };
     REACHABLE.get_or_init(make).as_ref()
 }
+/// Whether there are mesh shaders. They need model 6, too.
+pub fn has_mesh_shaders() -> bool {
+    const METAL_3: usize = 5001;
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| has_reachable() && metal::device().is_some_and(|d| msg!(d, "supportsFamily:", METAL_3 => usize; bool)))
+}
 /// Whether shaders can choose descriptors themselves.
 pub fn has_reachable() -> bool {
     reachable().is_some()

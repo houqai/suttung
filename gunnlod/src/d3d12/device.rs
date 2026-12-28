@@ -207,7 +207,7 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         (23, _) => if has_reachable() { &[0, 0, 1] } else { &[0, 0, 0] },
         (27, _) => &[0, 0, 0],
         (30, _) => &[0, 0, 0, 0, 0],
-        (32, _) => &[0, 0],
+        (32, _) => if has_mesh_shaders() { &[10, 0] } else { &[0, 0] },
         (36, _) => &[1], // sizes of compressed textures that are no multiple of 4
         (37, _) => &[0, 0, 0, 0, 0, 0],
         (39, _) => &[0, 0],

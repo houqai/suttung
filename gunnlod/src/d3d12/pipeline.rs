@@ -1,4 +1,5 @@
 //! Pipeline states.
+use super::memory::has_mesh_shaders;
 use super::root::{self, new_root_signature, Register, RootSignature, Source};
 use super::*;
 use crate::context::{describe_vertices, new_pipeline, PipelineKey, Recipe, TARGETS, VERTEX_BUFFERS};
@@ -156,9 +157,12 @@ impl Capture {
     }
 }
 pub struct Graphics {
-    /// The domain shader, if there is tessellation.
+    /// The domain shader, if there is tessellation, or a mesh shader.
     pub vertex: Part,
     pub tessellation: Option<Tessellation>,
+    pub is_mesh: bool,
+    /// The one before a mesh shader.
+    pub amplification: Option<Part>,
     pub streams: Option<Streams>,
     pub pixel: Option<Part>,
     geometry: Option<Arc<Code>>,
@@ -227,6 +231,7 @@ impl Graphics {
             blend: self.blend,
             dual_source: self.dual_source,
             patch: self.tessellation.as_ref().map(|t| t.patch),
+            mesh: self.is_mesh.then(|| self.amplification.as_ref().map(|a| a.code.clone())),
         };
         let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
         let pipeline = Arc::new(Later::new(false, make));
@@ -322,6 +327,7 @@ pub struct ComputeDesc {
 }
 
 impl Bytes {
+    const NONE: Bytes = Bytes { data: std::ptr::null(), len: 0 };
     unsafe fn get(&self) -> Option<&'static [u8]> {
         code(self.data, self.len)
     }
@@ -344,10 +350,16 @@ unsafe fn root_of(device: &Ref<Device>, named: This<RootSignature>, shaders: &[B
     named.get().or_else(in_shader).ok_or(E_INVALIDARG)
 }
 
-unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc) -> Result<Ref<Pipeline>, Hresult> {
-    let root = root_of(device, d.root, &d.shaders)?;
+/// An amplification and a mesh shader can take the place of the vertex shader and those after it.
+unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]: [Bytes; 2]) -> Result<Ref<Pipeline>, Hresult> {
     let [vertex, pixel, domain, hull, geometry] = d.shaders;
-    let vertex = vertex.code(device, Stage::Vertex)?;
+    let root = root_of(device, d.root, &[vertex, pixel, domain, hull, geometry, mesh, amplification])?;
+    let is_mesh = mesh.len != 0;
+    if is_mesh && !has_mesh_shaders() {
+        return Err(E_INVALIDARG);
+    }
+    let vertex = if is_mesh { mesh.code(device, Stage::Mesh)? } else { vertex.code(device, Stage::Vertex)? };
+    let amplification = if amplification.len == 0 || !is_mesh { None } else { Some(amplification.code(device, Stage::Amplification)?) };
     let pixel = if pixel.len == 0 { None } else { Some(pixel.code(device, Stage::Pixel)?) };
     let geometry = if geometry.len == 0 { None } else { Some(geometry.code(device, Stage::Geometry)?) };
     let r = &d.raster;
@@ -388,11 +400,17 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc) -> Result<Ref<Pipelin
         let read = writer.ok_or("tessellation and geometry shaders cannot write to buffers yet".into());
         streams = read.and_then(|v| Streams::read(&d.streams, v)).map_err(|e| once(format!("vertices are not written: {e}"))).ok();
     }
-    let visibility = if tessellation.is_some() { root::DOMAIN } else { root::VERTEX };
+    let visibility = match tessellation {
+        Some(_) => root::DOMAIN,
+        None if is_mesh => root::MESH,
+        None => root::VERTEX,
+    };
     let colors = if dual_source { Role::DualSource } else { Role::Usual };
     let work = Graphics {
         vertex: Part::new(vertex.ok_or(E_INVALIDARG)?, Role::Usual, visibility),
         tessellation,
+        is_mesh,
+        amplification: amplification.map(|a| Part::new(a, Role::Usual, root::AMPLIFICATION)),
         streams,
         pixel: pixel.map(|p| Part::new(p, colors, root::PIXEL)),
         geometry,
@@ -442,7 +460,7 @@ pub unsafe extern "win64" fn CreateGraphicsPipelineState(
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    give_pipeline(graphics(&this.object(), &*desc), id, out)
+    give_pipeline(graphics(&this.object(), &*desc, [Bytes::NONE; 2]), id, out)
 }
 unsafe fn compute(device: &Ref<Device>, named: This<RootSignature>, shader: Bytes) -> Result<Ref<Pipeline>, Hresult> {
     let root = root_of(device, named, &[shader])?;
@@ -484,7 +502,8 @@ impl GraphicsDesc {
 /// Each part starts at a multiple of 8, with its kind and then its contents.
 unsafe fn from_stream(device: &Ref<Device>, stream: &Stream) -> Result<Ref<Pipeline>, Hresult> {
     let mut d = GraphicsDesc::new();
-    let mut compute_shader = Bytes { data: std::ptr::null(), len: 0 };
+    let mut compute_shader = Bytes::NONE;
+    let mut meshes = [Bytes::NONE; 2];
     let mut at = 0;
     while at + 8 <= stream.len {
         let start = stream.data.add(at);
@@ -554,15 +573,12 @@ unsafe fn from_stream(device: &Ref<Device>, stream: &Stream) -> Result<Ref<Pipel
             }
             0x10 => d.depth_format = number,
             0x11 => d.samples = *(p as *const [u32; 2]),
-            0x18 | 0x19 if (*(p as *const Bytes)).len != 0 => {
-                once("mesh shaders are not supported".into());
-                return Err(E_INVALIDARG);
-            }
+            0x18 | 0x19 => meshes[kind as usize - 0x18] = *(p as *const Bytes),
             _ => {}
         }
         at = (at + offset + len).next_multiple_of(8);
     }
-    if compute_shader.len != 0 { compute(device, d.root, compute_shader) } else { graphics(device, &d) }
+    if compute_shader.len != 0 { compute(device, d.root, compute_shader) } else { graphics(device, &d, meshes) }
 }
 pub unsafe extern "win64" fn CreatePipelineState(
     this: This<Device>, stream: *const Stream, id: *const Guid, out: *mut usize,

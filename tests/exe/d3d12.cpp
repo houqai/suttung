@@ -890,6 +890,91 @@ static void tessellation(const std::string &version) {
     CHECK(is(6, 2, 0.8125, 0.3125, 1) && is(0, 7, 0.0625, 0.9375, 1));
 }
 
+/// Shaders that make their triangles themselves.
+static void meshes(const std::string &version) {
+    RootSignature signature = root({numbers(3, 2)});
+    D3D12_RT_FORMAT_ARRAY formats = {{DXGI_FORMAT_R32G32B32A32_FLOAT}, 1};
+    Ptr<ID3D12Device2> newer;
+    CHECK(device->QueryInterface(OUT(newer)) == S_OK);
+    auto make = [&](const std::string &as, const char *mesh, const char *pixel, D3D12_CULL_MODE cull) {
+        std::string ms = file(mesh + version), ps = file(pixel + version);
+        struct {
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> root;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> as;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> formats;
+        } parts;
+        parts.root.value = signature, parts.formats.value = formats, parts.raster.value = {D3D12_FILL_MODE_SOLID, cull};
+        parts.as.value = {as.data(), as.size()}, parts.ms.value = {ms.data(), ms.size()}, parts.ps.value = {ps.data(), ps.size()};
+        D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(parts), &parts};
+        Pipeline p;
+        CHECK(newer->CreatePipelineState(&stream, OUT(p)) == S_OK);
+        return p;
+    };
+    Resource target = texture(8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    std::vector<uint32_t> pixels;
+    auto draw = [&](ID3D12PipelineState *pipeline, float first, float second, const std::function<void(ID3D12GraphicsCommandList6 *)> &how) {
+        run([&](auto *list) {
+            D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+            float black[4] = {}, factors[2] = {first, second};
+            list->ClearRenderTargetView(rt, black, 0, nullptr);
+            list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+            list->SetGraphicsRootSignature(signature);
+            list->SetPipelineState(pipeline);
+            list->SetGraphicsRoot32BitConstants(0, 2, factors, 0);
+            D3D12_VIEWPORT viewport = {0, 0, 8, 8, 0, 1};
+            D3D12_RECT rect = {0, 0, 8, 8};
+            list->RSSetViewports(1, &viewport);
+            list->RSSetScissorRects(1, &rect);
+            Ptr<ID3D12GraphicsCommandList6> list6;
+            CHECK(list->QueryInterface(OUT(list6)) == S_OK);
+            how(list6);
+        });
+        pixels = read_texture(target);
+    };
+    auto is = [&](UINT x, UINT y, float r, float g, float b, float a) {
+        const float *p = (float *)&pixels[(y * 8 + x) * 4];
+        auto same = [](float a, float b) { return a - b < 0.001f && b - a < 0.001f; };
+        return same(p[0], r) && same(p[1], g) && same(p[2], b) && same(p[3], a);
+    };
+
+    // The first shader decides how many squares there are. One of their triangles is hidden.
+    Pipeline squares = make(file("as_squares" + version), "ms_squares", "ps_mesh", D3D12_CULL_MODE_BACK);
+    draw(squares, 4, 0, [](auto *list) { list->DispatchMesh(1, 1, 1); });
+    CHECK(is(0, 3, 0.75, 0, 100, 7) && is(1, 2, 0.75, 0, 101, 8));
+    CHECK(is(4, 3, 0.75, 1, 100, 7) && is(5, 2, 0, 0, 0, 0));
+    CHECK(is(4, 7, 0.75, 3, 100, 7) && is(5, 6, 0.75, 3, 101, 8));
+    draw(squares, 2, 0, [](auto *list) { list->DispatchMesh(2, 2, 1); });
+    CHECK(is(0, 3, 2.75, 10, 100, 7) && is(4, 3, 2.75, 11, 100, 7) && is(4, 7, 0, 0, 0, 0));
+    draw(squares, 0, 0, [](auto *list) { list->DispatchMesh(1, 1, 1); });
+    CHECK(is(0, 3, 0, 0, 0, 0));
+
+    // Mesh shaders alone: the first one has a thread for each vertex, the other one has loops.
+    for (const char *name : {"ms_alone", "ms_loops"}) {
+        Pipeline alone = make("", name, "ps_color", D3D12_CULL_MODE_FRONT);
+        draw(alone, 0, 0.5, [](auto *list) { list->DispatchMesh(4, 1, 1); });
+        CHECK(is(0, 3, 0.5, 0, 0.75, 1) && is(1, 2, 0.5, 0, 2.25, 1) && is(5, 6, 0.5, 3, 2.25, 1) && is(2, 3, 0, 0, 0, 0));
+        draw(make("", name, "ps_color", D3D12_CULL_MODE_BACK), 0, 0.5, [](auto *list) { list->DispatchMesh(4, 1, 1); });
+        CHECK(is(0, 3, 0, 0, 0, 0) && is(1, 2, 0, 0, 0, 0));
+    }
+    // Groups without triangles, and numbers of groups from a buffer.
+    Pipeline alone = make("", "ms_alone", "ps_color", D3D12_CULL_MODE_NONE);
+    uint32_t commands[] = {1, 1, 1, 2, 1, 1, 1};
+    Resource source = upload(commands, sizeof(commands));
+    D3D12_INDIRECT_ARGUMENT_DESC argument = {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH};
+    D3D12_COMMAND_SIGNATURE_DESC sd = {12, 1, &argument};
+    Ptr<ID3D12CommandSignature> indirect;
+    CHECK(device->CreateCommandSignature(&sd, nullptr, OUT(indirect)) == S_OK);
+    draw(alone, 0, 0.5, [&](auto *list) { list->ExecuteIndirect(indirect, 2, source, 0, nullptr, 0); });
+    CHECK(is(0, 3, 0.5, 0, 0.75, 1) && is(4, 3, 0.5, 1, 0.75, 1));
+    draw(alone, 0, 0.5, [&](auto *list) { list->ExecuteIndirect(indirect, 2, source, 0, source, 24); });
+    CHECK(is(0, 3, 0.5, 0, 0.75, 1) && is(4, 3, 0, 0, 0, 0));
+}
+
 /// Vertices that go to buffers.
 static void stream_output(const std::string &version) {
     float places[4][3] = {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}, {10, 11, 12}};
@@ -1019,6 +1104,10 @@ int main(int argc, char **argv) {
     if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) {
         newer(), tessellation(""), tessellation("_66"), stream_output(""), stream_output("_66");
     }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7)) == S_OK);
+    if (options7.MeshShaderTier == D3D12_MESH_SHADER_TIER_1) meshes(""), meshes("_66");
+    else puts("no mesh shaders");
     queues();
     swap_chain();
     visible->Release();

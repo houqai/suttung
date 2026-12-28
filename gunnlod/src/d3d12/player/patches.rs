@@ -87,6 +87,9 @@ impl Player {
     pub(super) fn goes_on(&mut self, v: Vertices) -> bool {
         let Some(pipeline) = self.set.pipeline.clone() else { return false };
         let Work::Graphics(graphics) = &pipeline.work else { return false };
+        if graphics.is_mesh {
+            return false; // the program has mixed something up
+        }
         if let Some(t) = &graphics.tessellation {
             self.draw_patches(&pipeline, graphics, t, v);
             return false;

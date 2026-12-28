@@ -4,7 +4,7 @@ mod patches;
 use self::patches::{Handed, Vertices};
 use super::descriptors::{Descriptor, DescriptorHeap, Slot, Target, STEP};
 use super::list::{COMPUTE, *};
-use super::memory::{find, update_reachable, Block, Body, Footprint, Place, Sub};
+use super::memory::{find, has_mesh_shaders, update_reachable, Block, Body, Footprint, Place, Sub};
 use super::pipeline::{Graphics, Part, Pipeline, Work};
 use super::root::{RootSignature, Source};
 use super::*;
@@ -196,9 +196,11 @@ impl Player {
     /// Must be called for each new encoder.
     fn started(&self, e: Id, is_render: bool) {
         const VERTEX: usize = 1;
+        const OBJECT_AND_MESH: usize = 8 | 16;
         let Some(fence) = &self.order else { return };
         if is_render {
-            msg!(e, "waitForFence:beforeStages:", fence.0 => Id, VERTEX => usize; ());
+            let stages = if has_mesh_shaders() { VERTEX | OBJECT_AND_MESH } else { VERTEX };
+            msg!(e, "waitForFence:beforeStages:", fence.0 => Id, stages => usize; ());
         } else {
             msg!(e, "waitForFence:", fence.0 => Id; ());
         }
@@ -325,6 +327,15 @@ impl Player {
                 let Some((e, threads)) = self.prepare_compute() else { return };
                 let groups = Size { width: *x as usize, height: *y as usize, depth: *z as usize };
                 msg!(e, "dispatchThreadgroups:threadsPerThreadgroup:", groups => Size, threads => Size; ());
+            }
+            Command::DispatchMesh([x, y, z]) => {
+                if *x == 0 || *y == 0 || *z == 0 {
+                    return;
+                }
+                let Some((e, [object, mesh])) = self.prepare_mesh() else { return };
+                let groups = Size { width: *x as usize, height: *y as usize, depth: *z as usize };
+                msg!(e, "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+                    groups => Size, object => Size, mesh => Size; ());
             }
             Command::Indirect { signature, most, arguments, count } => self.indirect(signature, *most, arguments, count.as_ref()),
 
@@ -852,11 +863,27 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         let work = self.set.pipeline.as_ref().map(|p| &p.work);
         matches!(work, Some(Work::Graphics(g)) if g.tessellation.is_some() || g.streams.is_some())
     }
+    fn has_mesh(&self) -> bool {
+        matches!(self.set.pipeline.as_ref().map(|p| &p.work), Some(Work::Graphics(g)) if g.is_mesh)
+    }
+    /// Returns the encoder, and the sizes of the groups of the amplification and the mesh shader.
+    fn prepare_mesh(&mut self) -> Option<(Id, [Size; 2])> {
+        let pipeline = self.set.pipeline.clone()?;
+        let Work::Graphics(graphics) = &pipeline.work else { return None };
+        if !graphics.is_mesh {
+            return None;
+        }
+        let (e, _) = self.prepare()?;
+        let size = |[x, y, z]: [u32; 3]| Size { width: x as usize, height: y as usize, depth: z as usize };
+        let first = graphics.amplification.as_ref().map_or(Some([1; 3]), |a| Some(a.compiled()?.threads))?;
+        Some((e, [size(first), size(graphics.vertex.compiled()?.threads)]))
+    }
     /// Gets everything ready. Returns the encoder and the MTLPrimitiveType.
     fn prepare(&mut self) -> Option<(Id, usize)> {
         let pipeline = self.set.pipeline.clone()?;
         let Work::Graphics(graphics) = &pipeline.work else { return None };
         let primitive = match self.set.topology {
+            _ if graphics.is_mesh => 0, // the shader says what it makes
             n @ 1..=5 => n as usize - 1,
             33..=64 if graphics.tessellation.is_some() => 0, // drawing patches does not need it
             other => {
@@ -875,7 +902,8 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
             return Some((e, primitive));
         }
         self.set_pipeline(e, &pipeline, graphics)?;
-        if self.order.is_none() && (graphics.vertex.chooses() || graphics.pixel.as_ref().is_some_and(Part::chooses)) {
+        let others = [&graphics.pixel, &graphics.amplification];
+        if self.order.is_none() && (graphics.vertex.chooses() || others.into_iter().flatten().any(Part::chooses)) {
             self.keep_order()?;
             return self.prepare();
         }
@@ -887,7 +915,10 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         let [red, green, blue, alpha] = set.blend_factor;
         msg!(e, "setBlendColorRed:green:blue:alpha:", red => f32, green => f32, blue => f32, alpha => f32; ());
         set_viewports(e, &set.viewports, Some(&set.scissors), self.pass_size);
-        self.bind(e, VERTEX, GRAPHICS, &pipeline, &graphics.vertex);
+        self.bind(e, if graphics.is_mesh { MESH } else { VERTEX }, GRAPHICS, &pipeline, &graphics.vertex);
+        if let Some(amplification) = &graphics.amplification {
+            self.bind(e, OBJECT, GRAPHICS, &pipeline, amplification);
+        }
         if let Some(pixel) = &graphics.pixel {
             self.bind(e, PIXEL, GRAPHICS, &pipeline, pixel);
         }
@@ -1059,6 +1090,9 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         if signature.kind != Indirect::Dispatch && self.captures() {
             return once("indirect drawing with tessellation, or that writes vertices, is not supported".into());
         }
+        if signature.kind != Indirect::Dispatch && self.has_mesh() != (signature.kind == Indirect::DispatchMesh) {
+            return;
+        }
         let Some((mut buffer, start)) = arguments.0.buffer() else { return };
         let mut at = start + arguments.1 as usize;
         let stride = signature.stride as usize;
@@ -1084,6 +1118,11 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                     let Some((indices, offset, kind)) = self.indices() else { return };
                     msg!(e, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
                         primitive => usize, kind => usize, indices => Id, offset => usize, buffer => Id, at => usize; ());
+                }
+                Indirect::DispatchMesh => {
+                    let Some((e, [object, mesh])) = self.prepare_mesh() else { return };
+                    msg!(e, "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+                        buffer => Id, at => usize, object => Size, mesh => Size; ());
                 }
                 Indirect::Dispatch => {
                     let Some((e, threads)) = self.prepare_compute() else { return };

@@ -11,6 +11,9 @@ pub enum Stage {
     Hull,
     Domain,
     Compute,
+    /// These two exist only from model 6.5 on.
+    Mesh,
+    Amplification,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

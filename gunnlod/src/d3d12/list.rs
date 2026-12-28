@@ -44,6 +44,7 @@ pub enum Command {
     Draw { count: u32, instances: u32, first: u32, first_instance: u32 },
     DrawIndexed { count: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
     Dispatch([u32; 3]),
+    DispatchMesh([u32; 3]),
     Indirect { signature: Ref<Signature>, most: u32, arguments: (Arc<Body>, u64), count: Option<(Arc<Body>, u64)> },
     CopyBytes { to: (Arc<Body>, u64), from: (Arc<Body>, u64), len: u64 },
     CopyTexture { to: Location, corner: [u32; 3], from: Location, region: Option<Region> },
@@ -119,7 +120,7 @@ impl Class for List {
                 "BuildRaytracingAccelerationStructure" "EmitRaytracingAccelerationStructurePostbuildInfo"
                 "CopyRaytracingAccelerationStructure" "SetPipelineState1" "DispatchRays"
                 RSSetShadingRate RSSetShadingRateImage
-                "DispatchMesh"
+                DispatchMesh
                 Barrier
             })
     }
@@ -186,6 +187,9 @@ unsafe extern "win64" fn DrawIndexedInstanced(this: L, count: u32, instances: u3
 }
 unsafe extern "win64" fn Dispatch(this: L, x: u32, y: u32, z: u32) {
     this.note(Command::Dispatch([x, y, z]));
+}
+unsafe extern "win64" fn DispatchMesh(this: L, x: u32, y: u32, z: u32) {
+    this.note(Command::DispatchMesh([x, y, z]));
 }
 unsafe extern "win64" fn ExecuteIndirect(
     this: L, signature: This<Signature>, most: u32, arguments: This<Resource>, offset: u64, count: This<Resource>,
@@ -710,6 +714,7 @@ pub enum Indirect {
     Draw,
     DrawIndexed,
     Dispatch,
+    DispatchMesh,
 }
 pub struct Signature {
     device: Back<Device>,
@@ -754,6 +759,7 @@ pub unsafe extern "win64" fn CreateCommandSignature(
         (1, 0) => Indirect::Draw,
         (1, 1) => Indirect::DrawIndexed,
         (1, 2) => Indirect::Dispatch,
+        (1, 10) => Indirect::DispatchMesh,
         _ => {
             once("indirect commands that also change arguments are not supported".into());
             return E_NOTIMPL;

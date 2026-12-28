@@ -23,6 +23,9 @@ const DXGI_ERROR_WAS_STILL_DRAWING: Hresult = 0x887a_000a;
 pub const STAGES: usize = 6;
 pub const VERTEX: usize = 0;
 pub const PIXEL: usize = 1;
+/// These two exist only in Direct3D 12. Metal calls amplification shaders object shaders.
+pub const MESH: usize = 2;
+pub const OBJECT: usize = 3;
 pub const COMPUTE: usize = 5;
 pub const TARGETS: usize = 8;
 pub const VERTEX_BUFFERS: usize = 32;
@@ -143,28 +146,32 @@ pub struct Recipe {
     pub dual_source: bool,
     /// How the hull shader divides surfaces. The vertex shader is the domain shader then.
     pub patch: Option<crate::dxil::Patch>,
+    /// There is a mesh shader in the place of the vertex shader, and maybe an amplification shader.
+    pub mesh: Option<Option<Arc<Code>>>,
 }
 /// How long the drawing of one frame may wait for pipelines that it could do without.
 pub const PATIENCE: Duration = Duration::from_millis(6);
 /// What has already been told to the current encoder, so that it is not told again.
 pub struct Told {
-    buffers: [[(usize, usize); 31]; 2],
-    textures: [[usize; 128]; 2],
-    samplers: [[usize; 16]; 2],
+    buffers: [[(usize, usize); 31]; 4],
+    textures: [[usize; 128]; 4],
+    samplers: [[usize; 16]; 4],
 }
 impl Default for Told {
     fn default() -> Told {
-        Told { buffers: [[(0, 0); 31]; 2], textures: [[0; 128]; 2], samplers: [[0; 16]; 2] }
+        Told { buffers: [[(0, 0); 31]; 4], textures: [[0; 128]; 4], samplers: [[0; 16]; 4] }
     }
 }
-/// The stage is `VERTEX`, `PIXEL` or `COMPUTE`.
+/// The stage is `VERTEX`, `PIXEL`, `MESH`, `OBJECT` or `COMPUTE`, which has an encoder of its own.
 impl Told {
     pub fn buffer(&mut self, e: Id, stage: usize, index: usize, buffer: Id, offset: usize) {
         let new = (buffer as usize, offset);
-        if std::mem::replace(&mut self.buffers[stage & 1][index], new) == new {
+        if std::mem::replace(&mut self.buffers[stage & 3][index], new) == new {
             return;
         }
         match stage {
+            MESH => msg!(e, "setMeshBuffer:offset:atIndex:", buffer => Id, offset => usize, index => usize; ()),
+            OBJECT => msg!(e, "setObjectBuffer:offset:atIndex:", buffer => Id, offset => usize, index => usize; ()),
             VERTEX => msg!(e, "setVertexBuffer:offset:atIndex:", buffer => Id, offset => usize, index => usize; ()),
             PIXEL => msg!(e, "setFragmentBuffer:offset:atIndex:", buffer => Id, offset => usize, index => usize; ()),
             _ => msg!(e, "setBuffer:offset:atIndex:", buffer => Id, offset => usize, index => usize; ()),
@@ -172,9 +179,11 @@ impl Told {
     }
     /// Copies a few numbers into the commands.
     pub fn numbers(&mut self, e: Id, stage: usize, index: usize, numbers: &[u32]) {
-        self.buffers[stage & 1][index] = (0, 0);
+        self.buffers[stage & 3][index] = (0, 0);
         let (p, len) = (numbers.as_ptr(), numbers.len() * 4);
         match stage {
+            MESH => msg!(e, "setMeshBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
+            OBJECT => msg!(e, "setObjectBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
             VERTEX => msg!(e, "setVertexBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
             PIXEL => msg!(e, "setFragmentBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
             _ => msg!(e, "setBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
@@ -182,21 +191,25 @@ impl Told {
     }
     pub fn texture(&mut self, e: Id, stage: usize, index: usize, texture: Id) {
         // Zero stands for not known, so that a missing texture is always told.
-        let old = std::mem::replace(&mut self.textures[stage & 1][index], texture as usize);
+        let old = std::mem::replace(&mut self.textures[stage & 3][index], texture as usize);
         if old == texture as usize && old != 0 {
             return;
         }
         match stage {
+            MESH => msg!(e, "setMeshTexture:atIndex:", texture => Id, index => usize; ()),
+            OBJECT => msg!(e, "setObjectTexture:atIndex:", texture => Id, index => usize; ()),
             VERTEX => msg!(e, "setVertexTexture:atIndex:", texture => Id, index => usize; ()),
             PIXEL => msg!(e, "setFragmentTexture:atIndex:", texture => Id, index => usize; ()),
             _ => msg!(e, "setTexture:atIndex:", texture => Id, index => usize; ()),
         }
     }
     pub fn sampler(&mut self, e: Id, stage: usize, index: usize, sampler: Id) {
-        if std::mem::replace(&mut self.samplers[stage & 1][index], sampler as usize) == sampler as usize {
+        if std::mem::replace(&mut self.samplers[stage & 3][index], sampler as usize) == sampler as usize {
             return;
         }
         match stage {
+            MESH => msg!(e, "setMeshSamplerState:atIndex:", sampler => Id, index => usize; ()),
+            OBJECT => msg!(e, "setObjectSamplerState:atIndex:", sampler => Id, index => usize; ()),
             VERTEX => msg!(e, "setVertexSamplerState:atIndex:", sampler => Id, index => usize; ()),
             PIXEL => msg!(e, "setFragmentSamplerState:atIndex:", sampler => Id, index => usize; ()),
             _ => msg!(e, "setSamplerState:atIndex:", sampler => Id, index => usize; ()),
@@ -1101,6 +1114,7 @@ impl State {
                 blend: blend.desc,
                 dual_source: blend.dual_source,
                 patch: None,
+                mesh: None,
             };
             let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
             self.pipelines.insert(key.clone(), Later::new(true, make));
@@ -1631,16 +1645,24 @@ pub fn describe_vertices(
     Ok(())
 }
 pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
-    let Recipe { key, vertex, pixel, geometry, attributes, blend, dual_source, patch } = recipe;
+    let Recipe { key, vertex, pixel, geometry, attributes, blend, dual_source, patch, mesh } = recipe;
     let layout = attributes.as_ref();
     let device = metal::device().ok_or("no graphics card")?;
     let broken = || String::from("something is not drawn because of its shader");
-    let d = metal::new(c"MTLRenderPipelineDescriptor");
+    let d = metal::new(if mesh.is_some() { c"MTLMeshRenderPipelineDescriptor" } else { c"MTLRenderPipelineDescriptor" });
     let mut function = Obj::retain(vertex.compiled(Role::Usual).ok_or_else(broken)?.function.0);
     if let Some(geometry) = geometry {
         function = Some(vertex.joined(geometry).map_err(|e| format!("something is not drawn: {e}"))?);
     }
-    msg!(d.0, "setVertexFunction:", function.ok_or_else(broken)?.0 => Id; ());
+    let function = function.ok_or_else(broken)?.0;
+    if let Some(object) = mesh {
+        msg!(d.0, "setMeshFunction:", function => Id; ());
+        if let Some(object) = object {
+            msg!(d.0, "setObjectFunction:", object.compiled(Role::Usual).ok_or_else(broken)?.function.0 => Id; ());
+        }
+    } else {
+        msg!(d.0, "setVertexFunction:", function => Id; ());
+    }
     if let Some(pixel) = pixel {
         let role = if *dual_source { Role::DualSource } else { Role::Usual };
         msg!(d.0, "setFragmentFunction:", pixel.compiled(role).ok_or_else(broken)?.function.0 => Id; ());
@@ -1660,7 +1682,7 @@ pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
         // 1 means counter-clockwise. In a patch, v goes up in Metal and down in Direct3D.
         msg!(d.0, "setTessellationOutputWindingOrder:", (patch.primitive == CLOCKWISE) as usize => usize; ());
         msg!(d.0, "setMaxTessellationFactor:", most_factor(patch) => usize; ());
-    } else {
+    } else if mesh.is_none() {
         // The numbers of Metal: the same for all, for each vertex, and for each instance.
         let v = metal::new(c"MTLVertexDescriptor");
         describe_vertices(v.0, vertex, layout.map_or(&[], |l| l), &key.strides, [0, 1, 2])?;
@@ -1696,9 +1718,14 @@ pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
         }
     }
     msg!(d.0, "setRasterSampleCount:", key.samples as usize => usize; ());
-    msg!(d.0, "setInputPrimitiveTopology:", key.topology => usize; ());
     msg!(d.0, "setAlphaToCoverageEnabled:", blend.alpha_to_coverage != 0 => bool; ());
     let mut problem: Id = std::ptr::null_mut();
-    Obj::owned(msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id))
-        .ok_or_else(|| format!("Metal cannot make a pipeline: {}", metal::error(problem)))
+    let made = if mesh.is_some() {
+        msg!(device, "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
+            d.0 => Id, 0 => usize, std::ptr::null_mut() => Id, &mut problem => *mut Id; Id)
+    } else {
+        msg!(d.0, "setInputPrimitiveTopology:", key.topology => usize; ());
+        msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id)
+    };
+    Obj::owned(made).ok_or_else(|| format!("Metal cannot make a pipeline: {}", metal::error(problem)))
 }

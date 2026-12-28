@@ -123,6 +123,8 @@ mod semantic {
     pub const STENCIL: i64 = 20;
     pub const EDGE_FACTOR: i64 = 25;
     pub const INSIDE_FACTOR: i64 = 26;
+    pub const SHADING_RATE: i64 = 29;
+    pub const CULL_PRIMITIVE: i64 = 30;
 }
 
 pub struct Shader {
@@ -132,11 +134,20 @@ pub struct Shader {
     /// In `Module::functions`.
     main: usize,
     ranges: Vec<Range>,
-    /// Inputs, outputs, and what is the same for a whole patch.
+    /// Inputs, outputs, and what is the same for a whole patch or for a primitive of a mesh.
     signature: [Vec<Parameter>; 3],
     threads: [u32; 3],
     early_tests: bool,
     pub patch: Option<Patch>,
+    mesh: Option<Mesh>,
+}
+/// What a mesh shader makes at most.
+#[derive(Clone, Copy, Debug)]
+struct Mesh {
+    vertices: u32,
+    primitives: u32,
+    /// 2 for lines, 3 for triangles.
+    corners: u32,
 }
 /// How a hull or a domain shader divides surfaces.
 #[derive(Clone, Copy, Debug)]
@@ -166,6 +177,8 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
         Some("gs") => Stage::Geometry,
         Some("hs") => Stage::Hull,
         Some("ds") => Stage::Domain,
+        Some("ms") => Stage::Mesh,
+        Some("as") => Stage::Amplification,
         Some(other) => return Err(format!("shaders of the kind {other} are not supported")),
         None => return Err("the shader does not say what it is".into()),
     };
@@ -225,14 +238,22 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
     let signature = [part(0)?, part(1)?, part(2)?];
     let mut threads = [1; 3];
     let mut early_tests = false;
-    let mut patch = None;
+    let (mut patch, mut mesh) = (None, None);
+    let mut read_threads = |node: Option<usize>| {
+        for (n, i) in threads.iter_mut().zip(module.node(node)) {
+            *n = module.int(*i).unwrap_or(1) as u32;
+        }
+    };
     for pair in module.node(properties).chunks_exact(2) {
         match module.int(pair[0]) {
             Some(0) => early_tests = module.int(pair[1]).unwrap_or(0) & 8 != 0,
-            Some(4) => {
-                for (n, i) in threads.iter_mut().zip(module.node(pair[1])) {
-                    *n = module.int(*i).unwrap_or(1) as u32;
-                }
+            Some(4) => read_threads(pair[1]),
+            // Mesh and amplification shaders.
+            Some(kind @ (9 | 10)) => {
+                let fields = module.node(pair[1]);
+                read_threads(fields.first().copied().flatten());
+                let int = |n: usize| fields.get(n).and_then(|i| module.int(*i)).unwrap_or(0) as u32;
+                mesh = (kind == 9).then(|| Mesh { vertices: int(1).max(1), primitives: int(2).max(1), corners: int(3) + 1 });
             }
             // Domain and number of points.
             Some(2) => {
@@ -255,7 +276,7 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
         }
     }
     let inputs = dxbc::inputs(container).unwrap_or_default();
-    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, module })
+    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, mesh, module })
 }
 
 impl Shader {
@@ -340,6 +361,11 @@ struct Writer<'a> {
     around: Vec<Around>,
     flow: &'a Flow,
     next: usize,
+    /// Whether the outputs of a mesh shader, for vertices and for primitives, need memory that
+    /// all threads share.
+    shares: [bool; 2],
+    /// The type of what an amplification shader hands to mesh shaders.
+    payload: Option<TypeId>,
 }
 
 /// How the blocks of a function belong together.
@@ -492,7 +518,28 @@ impl Writer<'_> {
             let _ = write!(sizes, "[{}]", n.max(1));
             ty = inner;
         }
-        Ok(format!("{} {name}{sizes}", self.scalar(ty)?))
+        Ok(match self.module.types[ty] {
+            Type::Struct(_) => format!("S{ty} {name}{sizes}"),
+            Type::Vector(n, inner) => format!("packed_{}{n} {name}{sizes}", self.scalar(inner)?),
+            _ => format!("{} {name}{sizes}", self.scalar(ty)?),
+        })
+    }
+    /// Adds the definition of a structure in memory, after those of the structures inside of it.
+    fn define(&self, ty: TypeId, done: &mut BTreeSet<TypeId>, text: &mut String) -> Result {
+        match &self.module.types[ty] {
+            Type::Array(_, inner) => self.define(*inner, done, text),
+            Type::Struct(fields) if !done.contains(&ty) => {
+                let mut inside = String::new();
+                for (n, field) in fields.iter().enumerate() {
+                    self.define(*field, done, text)?;
+                    let _ = write!(inside, " {};", self.declared(*field, &format!("f{n}"))?);
+                }
+                done.insert(ty);
+                let _ = writeln!(text, "struct S{ty} {{{inside} }};");
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
     fn type_of(&self, id: ValueId) -> Result<TypeId> {
         Ok(self.module.value(self.function, id)?.ty())
@@ -515,8 +562,10 @@ impl Writer<'_> {
         matches!(self.module.value(self.function, id), Ok(Value::Constant(_, Constant::Undefined)))
     }
     fn literal(&self, ty: TypeId, constant: &Constant) -> Result<String> {
-        let zero = |ty: &Type| matches!(ty, Type::Array(..));
-        if zero(&self.module.types[ty]) {
+        if matches!((&self.module.types[ty], constant), (Type::Struct(_), Constant::Null | Constant::Undefined)) {
+            return Ok("{}".into());
+        }
+        if matches!(self.module.types[ty], Type::Array(..)) {
             let Type::Array(count, inner) = self.module.types[ty] else { unreachable!() };
             let all = match constant {
                 Constant::Null | Constant::Undefined => return Ok("{}".into()),
@@ -585,9 +634,18 @@ impl Writer<'_> {
             return Err("calculating with addresses is not supported".into());
         }
         for i in rest {
-            let Type::Array(_, inner) = self.module.types[ty] else { return Err("structures in memory are not supported".into()) };
-            let _ = write!(text, "[{}]", self.plain(*i)?);
-            ty = inner;
+            ty = match &self.module.types[ty] {
+                Type::Array(_, inner) | Type::Vector(_, inner) => {
+                    let _ = write!(text, "[{}]", self.plain(*i)?);
+                    *inner
+                }
+                Type::Struct(fields) => {
+                    let n = self.number(*i)? as usize;
+                    let _ = write!(text, ".f{n}");
+                    *fields.get(n).ok_or("an unknown part of a structure")?
+                }
+                _ => return Err("an address of something without parts".into()),
+            };
         }
         Ok((text, ty))
     }
@@ -1386,6 +1444,9 @@ impl Writer<'_> {
             78 | 79 | 81 => 6,
             66 | 69 => 8,
             60..=65 | 67 | 73 | 74 | 140 | 224 => 9,
+            168 => 2,
+            169 | 173 => 4,
+            171 | 172 => 5,
             _ => 0,
         };
         if a.len() < least {
@@ -1415,6 +1476,57 @@ impl Writer<'_> {
                 let p = shader.signature[if op == 5 { 1 } else { 2 }].iter().find(|p| p.id == sig).ok_or("an unknown output")?;
                 let text = format!("o{sig}[{}].{} = {}({});", x(self, 1)?, LETTERS[column], p.base.name(), x(self, 3)?);
                 self.line(&text);
+                Ok(())
+            }
+
+            // --- Meshes ---
+
+            168 => {
+                let (vertices, primitives) = (x(self, 0)?, x(self, 1)?);
+                self.line(&format!("vertices = {vertices}; primitives = {primitives}; mesh.set_primitive_count(primitives);"));
+                Ok(())
+            }
+            169 => {
+                let corners = self.shader.mesh.ok_or("only mesh shaders have indices")?.corners;
+                for n in 0..corners {
+                    let text = format!("mesh.set_index({} * {corners}u + {n}u, uchar({}));", x(self, 0)?, x(self, n as usize + 1)?);
+                    self.line(&text);
+                }
+                Ok(())
+            }
+            170 => {
+                let Type::Pointer(ty, _) = self.module.types[self.type_of(id)?] else { return Err("an address was expected".into()) };
+                self.payload = Some(ty);
+                self.written.insert(id, Written::Memory("payload".into(), ty));
+                Ok(())
+            }
+            171 | 172 => {
+                let which = op as usize - 171;
+                let (sig, column) = (self.number(a[0])?, self.number(a[2])? as usize & 3);
+                let shader = self.shader;
+                let p = shader.signature[1 + which].iter().find(|p| p.id == sig).ok_or("an unknown output")?;
+                let (name, index) = (["vertex", "primitive"][which], x(self, 4)?);
+                let owner = if self.shares[which] {
+                    format!("all_{name}[{index}]")
+                } else {
+                    let text = format!(
+                        "if (at_{name} != {index}) {{ if (at_{name} != ~0u) one_{name}.set(mesh, at_{name}); at_{name} = {index}; }}"
+                    );
+                    self.line(&text);
+                    format!("one_{name}")
+                };
+                let value = format!("{owner}.o{sig}[{}].{} = {}({});", x(self, 1)?, LETTERS[column], p.base.name(), x(self, 3)?);
+                self.line(&value);
+                Ok(())
+            }
+            173 => {
+                let (from, ty) = self.memory(a[3])?;
+                let first = self.builtin("in_thread_index", "uint", "thread_index_in_threadgroup");
+                let groups = format!("uint3({}, {}, {})", x(self, 0)?, x(self, 1)?, x(self, 2)?);
+                self.payload = Some(ty);
+                // All threads get here, and one of them speaks for the group.
+                self.line("threadgroup_barrier(mem_flags::mem_threadgroup);");
+                self.line(&format!("if ({first} == 0u) {{ payload = {from}; grid.set_threadgroups_per_grid({groups}); }}"));
                 Ok(())
             }
 
@@ -1796,6 +1908,99 @@ const SLOT: &str = "\
 template <typename T> struct Slot { T value; ulong size; device uint* other; ulong unused; };
 ";
 
+/// The fields of what a stage hands on, and the code that fills them from `o<id>`.
+fn handed_on(parameters: &[Parameter], dual_source: bool) -> (String, String) {
+    let (mut fields, mut finish) = (String::new(), String::new());
+    let mut clip = Vec::new();
+    let mut output = |ty: &str, name: &str, attribute: &str, value: &str| {
+        let _ = writeln!(fields, "    {ty} {name} [[{attribute}]];");
+        let _ = write!(finish, "out.{name} = {value}; ");
+    };
+    for p in parameters {
+        let ty = p.base.name();
+        for (row, index) in p.indices.iter().enumerate() {
+            let value = format!("o{}[{row}]", p.id);
+            match p.system {
+                semantic::POSITION => output("float4", "position", "position, invariant", &value),
+                semantic::TARGET_ARRAY_INDEX => output("uint", "array_index", "render_target_array_index", &format!("{value}.x")),
+                semantic::VIEWPORT_INDEX => output("uint", "viewport", "viewport_array_index", &format!("{value}.x")),
+                semantic::PRIMITIVE_ID => output("uint", "primitive_id", "primitive_id", &format!("{value}.x")),
+                semantic::CULL_PRIMITIVE => output("bool", "culled", "primitive_culled", &format!("{value}.x != 0")),
+                semantic::CLIP_DISTANCE => clip.extend(LETTERS[..p.columns].iter().map(|c| format!("{value}.{c}"))),
+                semantic::CULL_DISTANCE | semantic::SHADING_RATE => {}
+                semantic::TARGET if dual_source && *index > 1 => {}
+                semantic::TARGET => {
+                    let place = if dual_source { format!("color(0), index({index})") } else { format!("color({index})") };
+                    output(&format!("{ty}4"), &format!("color{index}"), &place, &value);
+                }
+                semantic::DEPTH => output("float", "depth", "depth(any)", &format!("{value}.x")),
+                semantic::DEPTH_LESS_EQUAL => output("float", "depth", "depth(less)", &format!("{value}.x")),
+                semantic::DEPTH_GREATER_EQUAL => output("float", "depth", "depth(greater)", &format!("{value}.x")),
+                semantic::COVERAGE => output("uint", "coverage", "sample_mask", &format!("{value}.x")),
+                semantic::STENCIL => output("uint", "stencil", "stencil", &format!("{value}.x")),
+                _ => {
+                    let name = link_text(&p.name, *index);
+                    output(&format!("{ty}4"), &name, &format!("user({name})"), &value);
+                }
+            }
+        }
+    }
+    if !clip.is_empty() {
+        let _ = writeln!(fields, "    float clip [[clip_distance]] [{}];", clip.len());
+        for (n, value) in clip.iter().enumerate() {
+            let _ = write!(finish, "out.clip[{n}] = {value}; ");
+        }
+    }
+    (fields, finish)
+}
+/// Metal takes vertices and primitives of a mesh as a whole, but shaders write them number by
+/// number. A thread can collect them itself if it writes one after the other, which is so if the
+/// code names the index in one way only. Otherwise the whole group collects them in its memory.
+fn shares(module: &Module, function: &Function) -> [bool; 2] {
+    let mut indices: [BTreeSet<ValueId>; 2] = Default::default();
+    for i in function.blocks.iter().flatten() {
+        let Operation::Call(_, arguments) = &i.operation else { continue };
+        let Some(Ok(Value::Constant(_, Constant::Int(op @ (171 | 172))))) = arguments.first().map(|a| module.value(function, *a)) else {
+            continue;
+        };
+        indices[*op as usize - 171].extend(arguments.get(5).copied());
+    }
+    indices.map(|all| all.len() > 1)
+}
+/// The types and the variables for the outputs of a mesh shader, and the code after its last instruction.
+fn mesh_outputs(shader: &Shader, mesh: &Mesh, shares: [bool; 2]) -> (String, String, String) {
+    let (mut types, mut start, mut end) = (String::new(), String::from("    uint vertices = 0u, primitives = 0u;\n"), String::new());
+    let mut methods = String::new();
+    if shares != [false; 2] {
+        end.push_str("threadgroup_barrier(mem_flags::mem_threadgroup); ");
+    }
+    let threads: u32 = shader.threads.iter().product();
+    let most = [mesh.vertices, mesh.primitives];
+    for (n, name) in ["vertex", "primitive"].into_iter().enumerate() {
+        let parameters = &shader.signature[1 + n];
+        if parameters.is_empty() {
+            continue;
+        }
+        let (fields, finish) = handed_on(parameters, false);
+        let arrays: String = parameters.iter().map(|p| format!(" {}4 o{}[{}];", p.base.name(), p.id, p.indices.len().max(1))).collect();
+        let _ = writeln!(types, "struct Out_{name} {{\n{fields}}};");
+        let _ = writeln!(methods, "struct One_{name} {{{arrays} void set(Mesh mesh, uint i) const {{ Out_{name} out; {finish}mesh.set_{name}(i, out); }} }};");
+        let count = ["vertices", "primitives"][n];
+        if shares[n] {
+            let _ = writeln!(start, "    threadgroup One_{name} all_{name}[{}];", most[n]);
+            let _ = write!(end, "for (uint i = in_thread_index; i < {count}; i += {threads}u) {{ One_{name} one = all_{name}[i]; one.set(mesh, i); }} ");
+        } else {
+            let _ = writeln!(start, "    One_{name} one_{name} = {{}}; uint at_{name} = ~0u;");
+            let _ = write!(end, "if (at_{name} != ~0u) one_{name}.set(mesh, at_{name}); ");
+        }
+    }
+    let primitive = if shader.signature[2].is_empty() { "void" } else { "Out_primitive" };
+    let kind = if mesh.corners == 2 { "line" } else { "triangle" };
+    let _ = writeln!(types, "using Mesh = metal::mesh<Out_vertex, {primitive}, {}, {}, metal::topology::{kind}>;", most[0], most[1]);
+    types.push_str(&methods);
+    (types, start, end)
+}
+
 /// Writes the code of a function.
 fn write<'a>(
     shader: &'a Shader, role: Role, function: &'a Function, flow: &'a Flow, epilogue: &str, known: &'a BTreeMap<Key, Use>,
@@ -1818,6 +2023,8 @@ fn write<'a>(
         around: Vec::new(),
         flow,
         next: 0,
+        shares: shares(&shader.module, function),
+        payload: None,
     };
     w.tree(0)?;
     Ok(w)
@@ -1849,13 +2056,6 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
     // --- Outputs ---
 
     let mut start = String::new();
-    let mut fields = String::new();
-    let mut finish = String::new();
-    let mut clip = Vec::new();
-    let mut output = |ty: &str, name: &str, attribute: &str, value: &str| {
-        let _ = writeln!(fields, "    {ty} {name} [[{attribute}]];");
-        let _ = write!(finish, "out.{name} = {value}; ");
-    };
     // Outputs that go to memory, and how many numbers each vertex, point or patch has there.
     let mut stores = String::new();
     let to_memory = role == Role::Capture || shader.stage == Stage::Hull;
@@ -1884,44 +2084,22 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
                 let all = if edges == 4 { 6 } else { 4 };
                 let _ = write!(stores, "factors[in_patch * {all}u + {}u] = half(o{}[{row}].x); ", first + row, p.id);
             }
-            continue;
-        }
-        for (row, index) in p.indices.iter().enumerate() {
-            let value = format!("o{}[{row}]", p.id);
-            match p.system {
-                semantic::POSITION => output("float4", "position", "position, invariant", &value),
-                semantic::TARGET_ARRAY_INDEX => output("uint", "array_index", "render_target_array_index", &format!("{value}.x")),
-                semantic::VIEWPORT_INDEX => output("uint", "viewport", "viewport_array_index", &format!("{value}.x")),
-                semantic::CLIP_DISTANCE => clip.extend(LETTERS[..p.columns].iter().map(|c| format!("{value}.{c}"))),
-                semantic::CULL_DISTANCE => {}
-                semantic::TARGET if dual_source && *index > 1 => {}
-                semantic::TARGET => {
-                    let place = if dual_source { format!("color(0), index({index})") } else { format!("color({index})") };
-                    output(&format!("{ty}4"), &format!("color{index}"), &place, &value);
-                }
-                semantic::DEPTH => output("float", "depth", "depth(any)", &format!("{value}.x")),
-                semantic::DEPTH_LESS_EQUAL => output("float", "depth", "depth(less)", &format!("{value}.x")),
-                semantic::DEPTH_GREATER_EQUAL => output("float", "depth", "depth(greater)", &format!("{value}.x")),
-                semantic::COVERAGE => output("uint", "coverage", "sample_mask", &format!("{value}.x")),
-                semantic::STENCIL => output("uint", "stencil", "stencil", &format!("{value}.x")),
-                _ => {
-                    let name = link_text(&p.name, *index);
-                    output(&format!("{ty}4"), &name, &format!("user({name})"), &value);
-                }
-            }
         }
     }
-    if !clip.is_empty() {
-        let _ = writeln!(fields, "    float clip [[clip_distance]] [{}];", clip.len());
-        for (n, value) in clip.iter().enumerate() {
-            let _ = write!(finish, "out.clip[{n}] = {value}; ");
-        }
-    }
+    let (fields, finish) = if to_memory || shader.mesh.is_some() { Default::default() } else { handed_on(outputs, dual_source) };
     let has_output = !fields.is_empty();
-    let epilogue = match (has_output, to_memory) {
-        (true, _) => format!("{{ Out out; {finish}return out; }}"),
-        (_, true) => format!("{{ {stores}return; }}"),
-        _ => "return;".into(),
+    let mut mesh_types = String::new();
+    let epilogue = if let Some(mesh) = &shader.mesh {
+        let (types, variables, end) = mesh_outputs(shader, mesh, shares(module, function));
+        mesh_types = types;
+        start = variables;
+        format!("{{ {end}return; }}")
+    } else if has_output {
+        format!("{{ Out out; {finish}return out; }}")
+    } else if to_memory {
+        format!("{{ {stores}return; }}")
+    } else {
+        "return;".into()
     };
 
     // --- Code ---
@@ -1934,7 +2112,10 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
         drop(first);
         known = uses;
     }
-    let w = write(shader, role, function, &flow, &epilogue, &known)?;
+    let mut w = write(shader, role, function, &flow, &epilogue, &known)?;
+    if w.shares != [false; 2] {
+        w.builtin("in_thread_index", "uint", "thread_index_in_threadgroup"); // the end of a mesh shader needs it
+    }
 
     // --- Resources ---
 
@@ -2098,17 +2279,36 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
     if has_output {
         let _ = writeln!(globals, "struct Out {{\n{fields}}};");
     }
+    globals.push_str(&mesh_types);
+    let mut defined = BTreeSet::new();
+    if let Some(ty) = w.payload {
+        w.define(ty, &mut defined, &mut globals)?;
+        let constness = if shader.stage == Stage::Mesh { "const " } else { "" };
+        parameters.push(format!("{constness}object_data {}& payload [[payload]]", w.declared(ty, "")?.trim()));
+    }
+    match shader.stage {
+        Stage::Mesh => parameters.push("Mesh mesh".into()),
+        Stage::Amplification => parameters.push("mesh_grid_properties grid".into()),
+        _ => {}
+    }
     const SHARED: u32 = 3;
     for (n, v) in module.variables.iter().enumerate() {
         let name = format!("g{n}");
         if v.space == SHARED {
+            w.define(v.ty, &mut defined, &mut globals)?;
             let _ = writeln!(start, "    threadgroup {};", w.declared(v.ty, &name)?);
             continue;
         }
         // The descriptions of resources are variables too, and nothing uses them.
         let (Some(value), Ok(text)) = (v.value, w.declared(v.ty, &name)) else { continue };
         let Some(Value::Constant(ty, constant)) = module.values.get(value) else { continue };
+        w.define(v.ty, &mut defined, &mut globals)?;
         let _ = writeln!(globals, "constant {text} = {};", w.literal(*ty, constant)?);
+    }
+    for i in function.blocks.iter().flatten() {
+        if let Operation::Allocate(ty) = i.operation {
+            w.define(ty, &mut defined, &mut globals)?;
+        }
     }
     if w.body.contains("leave = ") {
         start.push_str("    uint leave = 0u; bool again = false;\n");
@@ -2122,6 +2322,8 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
         }
         Stage::Vertex => ("vertex".into(), if has_output { "Out" } else { "void" }),
         Stage::Pixel => ("fragment".into(), if has_output { "Out" } else { "void" }),
+        Stage::Mesh => ("[[mesh]]".into(), "void"),
+        Stage::Amplification => ("[[object]]".into(), "void"),
         _ => ("kernel".into(), "void"),
     };
     let early = if shader.early_tests && shader.stage == Stage::Pixel { "[[early_fragment_tests]] " } else { "" };

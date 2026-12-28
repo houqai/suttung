@@ -124,6 +124,61 @@ Corner ds_quad(QuadFactors f, float2 at : SV_DomainLocation, const OutputPatch<C
 }
 float4 ps_color(Corner c) : SV_Target { return float4(c.color, 1); }
 
+// --- Mesh shaders ---
+
+#if __SHADER_TARGET_MINOR >= 5
+struct Payload { uint first; float shade[3]; float3 tint; };
+struct Flat { nointerpolation uint id : ID; uint primitive : SV_PrimitiveID; bool hidden : SV_CullPrimitive; float2 plain : PLAIN; };
+groupshared Payload payload;
+
+// Starts one group for each square, whose number comes from the constants.
+[numthreads(2, 1, 1)]
+void as_squares(uint i : SV_GroupIndex, uint3 group : SV_GroupID) {
+    payload.shade[i] = 0.25 * (i + 1);
+    if (i == 1) payload.first = group.x * 10, payload.tint = float3(group) + 0.125;
+    GroupMemoryBarrierWithGroupSync();
+    DispatchMesh(uint(edge_factor), 1, 1, payload);
+}
+Corner square(uint i, uint which, float shade, uint first) {
+    Corner v;
+    v.position = float4(float2(i & 1, i >> 1) * 0.5 - float2(which & 1 ? 0 : 1, which & 2 ? 1 : 0), 0.5, 1);
+    v.color = float3(shade, first + which, i);
+    return v;
+}
+[outputtopology("triangle")] [numthreads(4, 1, 1)]
+void ms_squares(uint i : SV_GroupThreadID, uint3 group : SV_GroupID, in payload Payload from,
+                out vertices Corner corners[4], out indices uint3 triangles[2], out primitives Flat flats[2]) {
+    SetMeshOutputCounts(4, 2);
+    corners[i] = square(i, group.x, from.shade[1], from.first);
+    if (i < 2) {
+        triangles[i] = i ? uint3(1, 2, 3) : uint3(0, 2, 1);
+        flats[i].id = 100 + i;
+        flats[i].primitive = 7 + i;
+        flats[i].hidden = i == 1 && group.x == 1;
+        flats[i].plain = from.tint.yz * 2;
+    }
+}
+// One thread writes the whole mesh, so that indices have many names.
+[outputtopology("triangle")] [numthreads(2, 1, 1)]
+void ms_loops(uint t : SV_GroupThreadID, uint3 group : SV_GroupID, out vertices Corner corners[4], out indices uint3 triangles[2]) {
+    SetMeshOutputCounts(4, 2);
+    if (t != 0) return;
+    Corner all[4];
+    for (uint i = 0; i < 4; i++) all[i] = square(i, group.x, inside_factor, 0), corners[i].position = all[i].position;
+    for (uint k = 0; k < 4; k++) corners[3 - k].color = all[3 - k].color;
+    triangles[0] = uint3(0, 1, 2), triangles[1] = uint3(1, 3, 2);
+}
+// Without a shader before it.
+[outputtopology("triangle")] [numthreads(4, 1, 1)]
+void ms_alone(uint i : SV_GroupThreadID, uint3 group : SV_GroupID, out vertices Corner corners[4], out indices uint3 triangles[2]) {
+    SetMeshOutputCounts(4, group.y ? 0 : 2);
+    corners[i] = square(i, group.x, inside_factor, 0);
+    if (i < 2) triangles[i] = i ? uint3(1, 3, 2) : uint3(0, 1, 2);
+}
+struct Seen { nointerpolation uint id : ID; uint primitive : SV_PrimitiveID; float2 plain : PLAIN; };
+float4 ps_mesh(Corner c, Seen f) : SV_Target { return float4(c.color.x + f.plain.x, c.color.y, f.id, f.primitive); }
+#endif
+
 // The rest is only given to the compiler of Metal, and not run.
 
 Texture2D<float4> flat_ : register(t0);
