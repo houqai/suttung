@@ -24,7 +24,7 @@ api! {
 }
 
 /// Calls a function of the program with up to four parameters.
-pub(super) fn call_program(f: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
+pub fn call_program(f: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
     // The functions that it calls note their own entry in the same place, see `thread::returns`.
     unsafe {
         let entry: usize;

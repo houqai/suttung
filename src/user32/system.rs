@@ -15,7 +15,7 @@ api! {
     MessageBoxA MessageBoxW MessageBoxExA MessageBoxExW MessageBeep
     LoadIconA LoadIconW LoadImageA LoadImageW DestroyIcon CreateIconIndirect CreateIconFromResourceEx CopyIcon
     DrawIcon DrawIconEx
-    OpenClipboard CloseClipboard EmptyClipboard IsClipboardFormatAvailable GetClipboardData
+    CopyImage CreateIconFromResource DialogBoxIndirectParamA DialogBoxIndirectParamW EndDialog
     CreateCaret DestroyCaret ShowCaret HideCaret SetCaretPos GetCaretPos GetCaretBlinkTime
     GetSystemMenu GetMenu SetMenu DrawMenuBar DeleteMenu RemoveMenu EnableMenuItem DestroyMenu
     SetWindowsHookExA SetWindowsHookExW UnhookWindowsHookEx CallNextHookEx
@@ -317,6 +317,14 @@ unsafe extern "win64" fn CreateIconFromResourceEx(
 ) -> Handle {
     ICON
 }
+unsafe extern "win64" fn CreateIconFromResource(_data: usize, _size: u32, _icon: Bool, _version: u32) -> Handle {
+    ICON
+}
+/// Icons and cursors never change, so a copy is the same one. Bitmaps are not supported.
+unsafe extern "win64" fn CopyImage(image: Handle, kind: u32, _w: i32, _h: i32, _flags: u32) -> Handle {
+    const IMAGE_BITMAP: u32 = 0;
+    if kind == IMAGE_BITMAP { fail(ERROR_NOT_SUPPORTED, 0) } else { image }
+}
 unsafe extern "win64" fn CopyIcon(icon: Handle) -> Handle {
     icon
 }
@@ -332,23 +340,22 @@ unsafe extern "win64" fn DrawIconEx(
     1
 }
 
-// --- Not there yet: the clipboard, carets, menus and hooks ---
+// --- Not there yet: dialogs from templates, carets, menus and hooks ---
 
-unsafe extern "win64" fn OpenClipboard(_hwnd: Hwnd) -> Bool {
+unsafe extern "win64" fn DialogBoxIndirectParamA(
+    _instance: usize, _template: usize, _owner: Hwnd, _procedure: usize, _argument: isize,
+) -> isize {
+    fail(ERROR_NOT_SUPPORTED, -1)
+}
+unsafe extern "win64" fn DialogBoxIndirectParamW(
+    _instance: usize, _template: usize, _owner: Hwnd, _procedure: usize, _argument: isize,
+) -> isize {
+    fail(ERROR_NOT_SUPPORTED, -1)
+}
+unsafe extern "win64" fn EndDialog(_dialog: Hwnd, _result: isize) -> Bool {
     fail(ERROR_NOT_SUPPORTED, 0)
 }
-unsafe extern "win64" fn CloseClipboard() -> Bool {
-    0
-}
-unsafe extern "win64" fn EmptyClipboard() -> Bool {
-    0
-}
-unsafe extern "win64" fn IsClipboardFormatAvailable(_format: u32) -> Bool {
-    0
-}
-unsafe extern "win64" fn GetClipboardData(_format: u32) -> Handle {
-    fail(ERROR_NOT_SUPPORTED, 0)
-}
+
 unsafe extern "win64" fn CreateCaret(_hwnd: Hwnd, _bitmap: Handle, _w: i32, _h: i32) -> Bool {
     1
 }

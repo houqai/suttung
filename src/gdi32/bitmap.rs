@@ -197,7 +197,7 @@ pub struct Bitmap {
     /// Made by CreateBitmap with two colours, which then depend on the device context.
     pub monochrome: bool,
     pub is_section: bool,
-    masks: [u32; 3],
+    pub masks: [u32; 3],
     pub palette: Mutex<Arc<Vec<u32>>>,
 }
 // Programs may write to the pixels at any time from any thread. That is up to them.

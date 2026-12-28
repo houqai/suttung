@@ -3,7 +3,8 @@
 Runs Windows x64 programs on macOS. Written from scratch in Rust, without dependencies.
 
 Early stage: programs built with mingw-w64 work, on the console and with simple windows of
-their own. There is no Direct3D, OpenGL or sound yet, so games do not run.
+their own. SDL2 works with its software renderer. There is no Direct3D or OpenGL yet, so most
+games do not run.
 
 ## Usage
 
@@ -26,13 +27,16 @@ and exits with code 127.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, message boxes.
 - Drawing with GDI: shapes, bitmaps, text, regions.
+- Sound output through `waveOut`, and texts on the clipboard, shared with macOS.
 
 ## What is missing
 
 - `msvcrt.dll` and the Visual C++ runtime. Programs that bring the latter along are untested.
-- The registry, sound, OpenGL, and Direct3D. The last will be a separate part, Gunnlod.
-- Standard controls such as buttons and text fields, menus, dialogs, the clipboard, icons,
-  cursors with a picture, hooks, and game controllers.
+- OpenGL and Direct3D. The latter will be a separate part, Gunnlod.
+- WASAPI, DirectSound and sound recording. COM has no classes at all.
+- The registry (it is always empty), resources, and asynchronous file access.
+- Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
+  cursors with a picture, hooks, dropping files, input methods, and game controllers.
 - Other screen resolutions, and all monitors but the main one. On Retina screens one pixel
   of the program covers several of the screen.
 - Stack overflow ends the program instead of raising an exception.
@@ -47,7 +51,10 @@ cargo test
 ```
 
 The tests build real Windows programs from `tests/exe` and run them. They set `SUTTUNG_HIDDEN`,
-which keeps all windows off the screen.
+which keeps all windows off the screen, mutes the sound and leaves the clipboard alone.
+
+SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.32.10, 291 pass, 8
+are disabled by SDL, and 9 fail: they need WASAPI, DirectSound, DirectInput or a graphics card.
 
 ## Source
 
@@ -61,7 +68,9 @@ which keeps all windows off the screen.
 | `src/ucrt.rs` | The C runtime |
 | `src/user32.rs` | Windows, messages, input |
 | `src/gdi32.rs` | Drawing |
-| `src/cocoa.rs` | The connection to the windows of macOS |
+| `src/winmm.rs` | Sound |
+| `src/ole32.rs`, `src/shell.rs` | COM basics, and small parts of other system DLLs |
+| `src/cocoa.rs` | The connection to the windows and the clipboard of macOS |
 
 ## License
 

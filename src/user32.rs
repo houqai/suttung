@@ -10,10 +10,11 @@
 //! Not supported: menus, dialogs from resources, the standard controls, hooks, and custom
 //! title bars. The title bar of macOS is the only frame that windows have.
 #![allow(non_snake_case)]
+mod clipboard;
 pub mod input;
 pub mod messages;
 mod paint;
-mod procedure;
+pub mod procedure;
 mod system;
 
 use crate::cocoa::{self, Frame, Native};
@@ -113,6 +114,7 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| paint::lookup(name))
         .or_else(|| input::lookup(name))
         .or_else(|| system::lookup(name))
+        .or_else(|| clipboard::lookup(name))
 }
 api! { lookup_windows:
     RegisterClassA RegisterClassW RegisterClassExA RegisterClassExW UnregisterClassA UnregisterClassW

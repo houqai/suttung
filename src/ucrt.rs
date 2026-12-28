@@ -13,7 +13,7 @@ mod locale;
 mod scan;
 mod threads;
 
-use crate::kernel32::{str_a, str_w, unix_path};
+use crate::kernel32::{command_line, str_a, str_w, unix_path};
 use crate::modules::api;
 use format::VaList;
 use scan::{Input, Source};
@@ -42,6 +42,7 @@ pub fn lookup(name: &str) -> Option<usize> {
 }
 
 api! { lookup_here:
+    __p__acmdln __p__wcmdln raise
     __p___argc __p___argv __p___wargv __p__environ __p__commode __p__fmode _errno
     _configure_narrow_argv _configure_wide_argv _initialize_narrow_environment _initialize_wide_environment
     _get_initial_narrow_environment _set_app_type _set_new_mode _set_fmode _configthreadlocale __setusermatherr
@@ -60,7 +61,8 @@ api! { lookup_here:
 
     strlen strcmp strncmp strcpy strncpy strcat strncat strchr strrchr strstr strspn strcspn strpbrk strtok
     _strdup _stricmp _strnicmp memcpy memmove memset memcmp memchr
-    wcslen wcscmp wcscpy wcscat wcschr
+    wcslen wcscmp wcsncmp wcscpy wcscat wcschr wcsstr _wcsicmp _wcsnicmp mbrlen
+    _strlwr _strupr _strrev _itoa _ltoa _ultoa _i64toa _ui64toa lround lroundf isblank
     toupper tolower isalpha isdigit isalnum isspace isupper islower ispunct isprint isxdigit iscntrl isgraph
 
     atoi atol _atoi64 atoll atof strtod strtof strtol strtoul strtoll strtoull _strtoi64 _strtoui64
@@ -169,6 +171,7 @@ forward! {
     isxdigit(ch: c_int) -> c_int;
     iscntrl(ch: c_int) -> c_int;
     isgraph(ch: c_int) -> c_int;
+    isblank(ch: c_int) -> c_int;
 
     atof(s: Str) -> f64;
     sin(x: f64) -> f64;
@@ -330,6 +333,15 @@ unsafe extern "win64" fn __p___argv() -> *const usize {
 unsafe extern "win64" fn __p___wargv() -> *const usize {
     &globals().wargv
 }
+/// The whole command line, for programs that split it themselves.
+unsafe extern "win64" fn __p__acmdln() -> *const usize {
+    static LINE: OnceLock<usize> = OnceLock::new();
+    LINE.get_or_init(|| command_line().0 as usize)
+}
+unsafe extern "win64" fn __p__wcmdln() -> *const usize {
+    static LINE: OnceLock<usize> = OnceLock::new();
+    LINE.get_or_init(|| command_line().1 as usize)
+}
 unsafe extern "win64" fn __p__environ() -> *const usize {
     &globals().environ
 }
@@ -473,14 +485,35 @@ unsafe extern "win64" fn _assert(message: Str, file: Str, line: u32) {
 }
 
 unsafe extern "win64" fn signal(number: c_int, handler: usize) -> usize {
-    static HANDLERS: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
-    match usize::try_from(number).ok().and_then(|n| HANDLERS.get(n)) {
+    match signal_handler(number) {
         Some(slot) => slot.swap(handler, Relaxed),
         None => {
             set_errno(EINVAL);
             usize::MAX // SIG_ERR
         }
     }
+}
+fn signal_handler(number: c_int) -> Option<&'static AtomicUsize> {
+    static HANDLERS: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+    usize::try_from(number).ok().and_then(|n| HANDLERS.get(n))
+}
+/// Calls the handler, which is only good for one time.
+unsafe extern "win64" fn raise(number: c_int) -> c_int {
+    const SIG_DFL: usize = 0;
+    const SIG_IGN: usize = 1;
+    let Some(slot) = signal_handler(number) else {
+        set_errno(EINVAL);
+        return -1;
+    };
+    match slot.load(Relaxed) {
+        SIG_DFL => abort(),
+        SIG_IGN => {}
+        handler => {
+            slot.store(SIG_DFL, Relaxed);
+            crate::user32::procedure::call_program(handler, number as usize, 0, 0, 0);
+        }
+    }
+    0
 }
 
 // --- Heap ---
@@ -1058,6 +1091,126 @@ unsafe extern "win64" fn wcscat(d: *mut u16, s: *const u16) -> *mut u16 {
 unsafe extern "win64" fn wcschr(s: *const u16, ch: u16) -> *const u16 {
     // The terminator can be searched for too.
     (0..=wcslen(s)).map(|i| s.add(i)).find(|p| **p == ch).unwrap_or(std::ptr::null())
+}
+unsafe extern "win64" fn wcsstr(s: *const u16, t: *const u16) -> *const u16 {
+    let text = std::slice::from_raw_parts(s, wcslen(s));
+    let part = std::slice::from_raw_parts(t, wcslen(t));
+    if part.is_empty() {
+        return s;
+    }
+    text.windows(part.len()).position(|w| w == part).map_or(std::ptr::null(), |i| s.add(i))
+}
+/// Compares up to `n` units, each changed by `f` first.
+unsafe fn compare_wide(a: *const u16, b: *const u16, n: usize, f: fn(u16) -> u16) -> c_int {
+    for i in 0..n {
+        let (x, y) = (f(*a.add(i)), f(*b.add(i)));
+        if x != y || x == 0 {
+            return c_int::from(x) - c_int::from(y);
+        }
+    }
+    0
+}
+/// Letters outside of the basic plane keep their case.
+fn lower_wide(unit: u16) -> u16 {
+    let mut lower = char::from_u32(unit.into()).into_iter().flat_map(char::to_lowercase);
+    match (lower.next(), lower.next()) {
+        (Some(c), None) => u16::try_from(u32::from(c)).unwrap_or(unit),
+        _ => unit,
+    }
+}
+unsafe extern "win64" fn wcsncmp(a: *const u16, b: *const u16, n: usize) -> c_int {
+    compare_wide(a, b, n, |u| u)
+}
+unsafe extern "win64" fn _wcsicmp(a: *const u16, b: *const u16) -> c_int {
+    compare_wide(a, b, usize::MAX, lower_wide)
+}
+unsafe extern "win64" fn _wcsnicmp(a: *const u16, b: *const u16, n: usize) -> c_int {
+    compare_wide(a, b, n, lower_wide)
+}
+
+/// The length of the first UTF-8 character. -1 is an error and -2 means that it is cut off.
+unsafe extern "win64" fn mbrlen(s: *const u8, n: usize, _state: usize) -> usize {
+    const INVALID: usize = usize::MAX;
+    const INCOMPLETE: usize = usize::MAX - 1;
+    if s.is_null() {
+        return 0;
+    }
+    for len in 1..=n.min(4) {
+        match std::str::from_utf8(std::slice::from_raw_parts(s, len)) {
+            Ok("\0") => return 0,
+            Ok(_) => return len,
+            Err(e) if e.error_len().is_some() => {
+                set_errno(42); // EILSEQ
+                return INVALID;
+            }
+            Err(_) => {}
+        }
+    }
+    INCOMPLETE
+}
+
+unsafe fn change_bytes(s: *mut u8, f: fn(&mut [u8])) -> *mut u8 {
+    f(std::slice::from_raw_parts_mut(s, CStr::from_ptr(s as Str).count_bytes()));
+    s
+}
+unsafe extern "win64" fn _strlwr(s: *mut u8) -> *mut u8 {
+    change_bytes(s, <[u8]>::make_ascii_lowercase)
+}
+unsafe extern "win64" fn _strupr(s: *mut u8) -> *mut u8 {
+    change_bytes(s, <[u8]>::make_ascii_uppercase)
+}
+unsafe extern "win64" fn _strrev(s: *mut u8) -> *mut u8 {
+    change_bytes(s, <[u8]>::reverse)
+}
+
+/// Writes a number in base 2 to 36.
+unsafe fn write_number(mut value: u64, negative: bool, out: *mut u8, base: c_int) -> *mut u8 {
+    if !(2..=36).contains(&base) {
+        *out = 0;
+        set_errno(EINVAL);
+        return out;
+    }
+    let mut text = Vec::new();
+    loop {
+        text.push(b"0123456789abcdefghijklmnopqrstuvwxyz"[(value % base as u64) as usize]);
+        value /= base as u64;
+        if value == 0 {
+            break;
+        }
+    }
+    if negative {
+        text.push(b'-');
+    }
+    text.reverse();
+    text.push(0);
+    std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+    out
+}
+/// Only decimal numbers have a sign.
+unsafe extern "win64" fn _itoa(value: i32, out: *mut u8, base: c_int) -> *mut u8 {
+    let negative = base == 10 && value < 0;
+    let magnitude = if negative { value.unsigned_abs() } else { value as u32 };
+    write_number(magnitude.into(), negative, out, base)
+}
+unsafe extern "win64" fn _ltoa(value: i32, out: *mut u8, base: c_int) -> *mut u8 {
+    _itoa(value, out, base)
+}
+unsafe extern "win64" fn _ultoa(value: u32, out: *mut u8, base: c_int) -> *mut u8 {
+    write_number(value.into(), false, out, base)
+}
+unsafe extern "win64" fn _i64toa(value: i64, out: *mut u8, base: c_int) -> *mut u8 {
+    let negative = base == 10 && value < 0;
+    write_number(if negative { value.unsigned_abs() } else { value as u64 }, negative, out, base)
+}
+unsafe extern "win64" fn _ui64toa(value: u64, out: *mut u8, base: c_int) -> *mut u8 {
+    write_number(value, false, out, base)
+}
+/// `long` has 32 bits on Windows.
+unsafe extern "win64" fn lround(x: f64) -> i32 {
+    x.round() as i64 as i32
+}
+unsafe extern "win64" fn lroundf(x: f32) -> i32 {
+    x.round() as i64 as i32
 }
 
 // --- Numbers ---

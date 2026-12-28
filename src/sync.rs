@@ -271,7 +271,7 @@ unsafe extern "win64" fn CreateEventA(_security: usize, manual: Bool, set: Bool,
 unsafe extern "win64" fn CreateEventW(_security: usize, manual: Bool, set: Bool, name: *const u16) -> Handle {
     create(name_w(name), Kind::Event { manual: manual != 0, set: set != 0 })
 }
-fn set_event(handle: Handle, value: bool) -> Bool {
+pub fn set_event(handle: Handle, value: bool) -> Bool {
     change(handle, |kind| match kind {
         Kind::Event { set, .. } => {
             *set = value;

@@ -20,7 +20,7 @@ api! {
     PostMessageA PostMessageW PostThreadMessageA PostThreadMessageW PostQuitMessage
     MsgWaitForMultipleObjects MsgWaitForMultipleObjectsEx GetQueueStatus GetInputState
     GetMessageTime GetMessagePos GetMessageExtraInfo SetMessageExtraInfo InSendMessage InSendMessageEx ReplyMessage
-    SetTimer KillTimer RegisterWindowMessageA RegisterWindowMessageW
+    SetTimer KillTimer RegisterWindowMessageA RegisterWindowMessageW RegisterClipboardFormatA RegisterClipboardFormatW
     IsDialogMessageA IsDialogMessageW TranslateAcceleratorA TranslateAcceleratorW
     WaitForInputIdle AttachThreadInput
 }
@@ -243,7 +243,7 @@ unsafe extern "win64" fn ReplyMessage(answer: isize) -> Bool {
 
 // --- Posting ---
 
-pub(super) fn post(hwnd: Hwnd, message: u32, w: usize, l: isize) -> bool {
+pub fn post(hwnd: Hwnd, message: u32, w: usize, l: isize) -> bool {
     let mut state = state();
     let thread = match hwnd {
         0 => thread::current_id(),
@@ -253,6 +253,10 @@ pub(super) fn post(hwnd: Hwnd, message: u32, w: usize, l: isize) -> bool {
         },
     };
     post_to(&mut state, thread, hwnd, message, w, l)
+}
+/// For PostThreadMessage.
+pub fn post_to_thread(thread: u32, message: u32, w: usize, l: isize) -> bool {
+    post_to(&mut state(), thread, 0, message, w, l)
 }
 pub(super) fn post_to(state: &mut State, thread: u32, hwnd: Hwnd, message: u32, w: usize, l: isize) -> bool {
     let at = state.input.cursor;
@@ -298,6 +302,13 @@ fn register_message(name: String) -> u32 {
         names.len() - 1
     });
     (FIRST + index) as u32
+}
+/// Clipboard formats and messages share their numbers.
+unsafe extern "win64" fn RegisterClipboardFormatA(name: *const i8) -> u32 {
+    register_message(str_a(name))
+}
+unsafe extern "win64" fn RegisterClipboardFormatW(name: *const u16) -> u32 {
+    register_message(str_w(name))
 }
 unsafe extern "win64" fn RegisterWindowMessageA(name: *const i8) -> u32 {
     register_message(str_a(name))

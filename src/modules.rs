@@ -1,5 +1,5 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
-use crate::{exceptions, gdi32, kernel32, locks, sync, thread, ucrt, user32};
+use crate::{exceptions, gdi32, kernel32, locks, ole32, shell, sync, thread, ucrt, user32, winmm};
 
 pub type Handle = usize;
 
@@ -42,6 +42,14 @@ pub enum Module {
     User32 = 0x7ff2_0000,
     Gdi32 = 0x7ff3_0000,
     Winmm = 0x7ff4_0000,
+    Ole32 = 0x7ff5_0000,
+    Oleaut32 = 0x7ff6_0000,
+    Shell32 = 0x7ff7_0000,
+    Advapi32 = 0x7ff8_0000,
+    Version = 0x7ff9_0000,
+    Setupapi = 0x7ffa_0000,
+    Imm32 = 0x7ffb_0000,
+    Comctl32 = 0x7ffc_0000,
 }
 
 impl Module {
@@ -59,13 +67,25 @@ impl Module {
             "user32" => Some(Module::User32),
             "gdi32" | "gdi32full" | "msimg32" => Some(Module::Gdi32),
             "winmm" => Some(Module::Winmm),
+            "ole32" | "combase" => Some(Module::Ole32),
+            "oleaut32" => Some(Module::Oleaut32),
+            "shell32" => Some(Module::Shell32),
+            "advapi32" => Some(Module::Advapi32),
+            "version" => Some(Module::Version),
+            "setupapi" => Some(Module::Setupapi),
+            "imm32" => Some(Module::Imm32),
+            "comctl32" => Some(Module::Comctl32),
             _ if dll.starts_with("api-ms-win-core-") => Some(Module::Kernel32),
             _ if dll.starts_with("api-ms-win-crt-") => Some(Module::Ucrt),
             _ => None,
         }
     }
     pub fn by_handle(h: Handle) -> Option<Module> {
-        [Module::Kernel32, Module::Ucrt, Module::User32, Module::Gdi32, Module::Winmm].into_iter().find(|m| *m as Handle == h)
+        use Module::*;
+        const ALL: [Module; 13] = [
+            Kernel32, Ucrt, User32, Gdi32, Winmm, Ole32, Oleaut32, Shell32, Advapi32, Version, Setupapi, Imm32, Comctl32,
+        ];
+        ALL.into_iter().find(|m| *m as Handle == h)
     }
     pub fn file_name(self) -> &'static str {
         match self {
@@ -74,6 +94,14 @@ impl Module {
             Module::User32 => "user32.dll",
             Module::Gdi32 => "gdi32.dll",
             Module::Winmm => "winmm.dll",
+            Module::Ole32 => "ole32.dll",
+            Module::Oleaut32 => "oleaut32.dll",
+            Module::Shell32 => "shell32.dll",
+            Module::Advapi32 => "advapi32.dll",
+            Module::Version => "version.dll",
+            Module::Setupapi => "setupapi.dll",
+            Module::Imm32 => "imm32.dll",
+            Module::Comctl32 => "comctl32.dll",
         }
     }
     pub fn lookup(self, symbol: &str) -> Option<usize> {
@@ -85,7 +113,14 @@ impl Module {
                 .or_else(|| exceptions::lookup(symbol)),
             Module::User32 => user32::lookup(symbol),
             Module::Gdi32 => gdi32::lookup(symbol),
-            Module::Winmm => symbol.starts_with("time").then(|| kernel32::lookup(symbol)).flatten(),
+            Module::Winmm => winmm::lookup(symbol),
+            Module::Ole32 | Module::Oleaut32 => ole32::lookup(symbol),
+            Module::Shell32
+            | Module::Advapi32
+            | Module::Version
+            | Module::Setupapi
+            | Module::Imm32
+            | Module::Comctl32 => shell::lookup(symbol),
             Module::Ucrt => ucrt::lookup(symbol).or_else(|| exceptions::lookup(symbol)),
         }
     }

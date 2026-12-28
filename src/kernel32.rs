@@ -2,6 +2,8 @@
 //!
 //! To add a function, write it as `unsafe extern "win64" fn` and list it in `api!`.
 #![allow(non_snake_case)]
+pub mod system;
+
 use crate::loader::{self, Symbol};
 use crate::modules::{api, Handle};
 use crate::{sync, sys, thread};
@@ -29,7 +31,12 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_INVALID_ADDRESS: u32 = 487;
 const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
 
-api! {
+/// Finds a function in this file or in its second part.
+pub fn lookup(name: &str) -> Option<usize> {
+    lookup_here(name).or_else(|| system::lookup(name))
+}
+
+api! { lookup_here:
     ExitProcess GetLastError SetLastError GetCommandLineA GetCommandLineW
     GetStdHandle CreateFileA CreateFileW ReadFile WriteFile CloseHandle
     DeleteFileA DeleteFileW WriteConsoleA WriteConsoleW
@@ -165,7 +172,10 @@ unsafe extern "win64" fn GetLastError() -> u32 {
 unsafe extern "win64" fn SetLastError(code: u32) {
     LAST_ERROR.set(code)
 }
-unsafe extern "win64" fn GetCommandLineA() -> *const i8 {
+pub fn command_line() -> (*const i8, *const u16) {
+    (process().command_line_a.as_ptr(), process().command_line_w.as_ptr())
+}
+unsafe extern "win64" fn GetCommandLineA()-> *const i8 {
     process().command_line_a.as_ptr()
 }
 unsafe extern "win64" fn GetCommandLineW() -> *const u16 {
@@ -595,10 +605,13 @@ unsafe extern "win64" fn QueryPerformanceFrequency(out: *mut i64) -> Bool {
 }
 
 /// 100 ns units since 1601.
-unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
+fn file_time(time: std::time::SystemTime) -> u64 {
     const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
-    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
-    out.write_unaligned(UNIX_EPOCH + (now.as_nanos() / 100) as u64)
+    let since = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    UNIX_EPOCH + (since.as_nanos() / 100) as u64
+}
+unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
+    out.write_unaligned(file_time(std::time::SystemTime::now()))
 }
 
 // --- Text ---

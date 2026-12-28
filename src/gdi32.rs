@@ -19,6 +19,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
 api! {
+    GetDeviceGammaRamp SetDeviceGammaRamp GetICMProfileA GetICMProfileW
     CreateCompatibleDC CreateDCA CreateDCW DeleteDC SaveDC RestoreDC GetDeviceCaps GdiFlush GetObjectType
     CreateCompatibleBitmap CreateBitmap CreateDIBSection CreateDIBitmap GetDIBits SetDIBits SetDIBColorTable
     GetBitmapBits GetDIBColorTable
@@ -509,6 +510,20 @@ unsafe extern "win64" fn RestoreDC(dc: Handle, which: i32) -> Bool {
         dc.state = dc.saved.pop().unwrap();
         1
     })
+}
+// The colors of the screen are left to macOS, so the ramp is always the straight line.
+unsafe extern "win64" fn GetDeviceGammaRamp(_dc: Handle, out: *mut [[u16; 256]; 3]) -> Bool {
+    *out = [std::array::from_fn(|i| i as u16 * 0x101); 3];
+    1
+}
+unsafe extern "win64" fn SetDeviceGammaRamp(_dc: Handle, _ramp: usize) -> Bool {
+    0
+}
+unsafe extern "win64" fn GetICMProfileA(_dc: Handle, _len: usize, _out: usize) -> Bool {
+    0
+}
+unsafe extern "win64" fn GetICMProfileW(_dc: Handle, _len: usize, _out: usize) -> Bool {
+    0
 }
 unsafe extern "win64" fn GetDeviceCaps(_dc: Handle, what: i32) -> i32 {
     let screen = crate::cocoa::screen();
@@ -1170,9 +1185,23 @@ unsafe extern "win64" fn GetDIBits(
 ) -> i32 {
     let Some(b) = bitmap(handle) else { return fail(ERROR_INVALID_HANDLE, 0) };
     let header = &mut *(info as *mut Header);
+    const BI_BITFIELDS: u32 = 3;
     if header.bpp == 0 {
-        *header = Header { size: header.size, ..Header::of(&b) };
+        let compression = if matches!(b.bpp, 16 | 32) { BI_BITFIELDS } else { 0 };
+        *header = Header { size: header.size, compression, ..Header::of(&b) };
         return b.height;
+    }
+    if header.compression == BI_BITFIELDS {
+        // Tells which bits belong to which color.
+        const MASKS_565: [u32; 3] = [0xf800, 0x07e0, 0x001f];
+        let masks = if b.bpp == header.bpp {
+            b.masks
+        } else if header.bpp == 16 {
+            MASKS_565
+        } else {
+            [0xff0000, 0xff00, 0xff]
+        };
+        (info.add(40) as *mut [u32; 3]).write_unaligned(masks);
     }
     header.image_size = (stride_of(header.width, header.bpp) * header.height.unsigned_abs() as usize) as u32;
     if header.bpp <= 8 {

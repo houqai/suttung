@@ -1,0 +1,216 @@
+//! COM (ole32.dll and oleaut32.dll): memory, identifiers and strings. There are no classes yet.
+#![allow(non_snake_case)]
+use crate::kernel32::{str_w, Bool};
+use crate::modules::api;
+use crate::sys;
+use std::cell::Cell;
+use std::ffi::c_void;
+
+const S_OK: u32 = 0;
+const S_FALSE: u32 = 1;
+const E_POINTER: u32 = 0x8000_4003;
+const E_INVALIDARG: u32 = 0x8007_0057;
+const REGDB_E_CLASSNOTREG: u32 = 0x8004_0154;
+const CO_E_CLASSSTRING: u32 = 0x8004_01f3;
+const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
+
+api! {
+    CoInitialize CoInitializeEx CoUninitialize OleInitialize OleUninitialize CoCreateInstance
+    CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree PropVariantClear
+    CLSIDFromString IIDFromString StringFromGUID2 CoCreateGuid IsEqualGUID
+    SysAllocString SysAllocStringLen SysFreeString SysStringLen SysStringByteLen
+}
+
+type Guid = [u8; 16];
+
+thread_local! {
+    /// How often this thread was initialized, and with which kind of apartment.
+    static APARTMENT: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+unsafe extern "win64" fn CoInitializeEx(_reserved: usize, flags: u32) -> u32 {
+    const APARTMENT_THREADED: u32 = 2;
+    let kind = flags & APARTMENT_THREADED;
+    match APARTMENT.get() {
+        (0, _) => {
+            APARTMENT.set((1, kind));
+            S_OK
+        }
+        (n, old) if old == kind => {
+            APARTMENT.set((n + 1, kind));
+            S_FALSE
+        }
+        _ => RPC_E_CHANGED_MODE,
+    }
+}
+unsafe extern "win64" fn CoInitialize(reserved: usize) -> u32 {
+    CoInitializeEx(reserved, 2)
+}
+unsafe extern "win64" fn OleInitialize(reserved: usize) -> u32 {
+    CoInitializeEx(reserved, 2)
+}
+unsafe extern "win64" fn CoUninitialize() {
+    let (n, kind) = APARTMENT.get();
+    APARTMENT.set((n.saturating_sub(1), kind));
+}
+unsafe extern "win64" fn OleUninitialize() {
+    CoUninitialize()
+}
+unsafe extern "win64" fn CoCreateInstance(
+    _class: *const Guid, _outer: usize, _context: u32, _interface: *const Guid, out: *mut usize,
+) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = 0;
+    REGDB_E_CLASSNOTREG
+}
+
+unsafe extern "win64" fn CoTaskMemAlloc(n: usize) -> *mut c_void {
+    sys::malloc(n.max(1))
+}
+unsafe extern "win64" fn CoTaskMemRealloc(p: *mut c_void, n: usize) -> *mut c_void {
+    extern "C" {
+        fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    }
+    realloc(p, n.max(1))
+}
+unsafe extern "win64" fn CoTaskMemFree(p: *mut c_void) {
+    sys::free(p)
+}
+/// Frees the texts. Other kinds that own something cannot be made without COM classes.
+unsafe extern "win64" fn PropVariantClear(value: *mut [usize; 3]) -> u32 {
+    const VT_BSTR: u16 = 8;
+    const VT_LPSTR: u16 = 30;
+    const VT_LPWSTR: u16 = 31;
+    if value.is_null() {
+        return S_OK;
+    }
+    match (*value)[0] as u16 {
+        VT_BSTR => SysFreeString((*value)[1] as *mut u16),
+        VT_LPSTR | VT_LPWSTR => CoTaskMemFree((*value)[1] as *mut c_void),
+        _ => {}
+    }
+    *value = [0; 3];
+    S_OK
+}
+
+/// Parses `{00112233-4455-6677-8899-aabbccddeeff}`. The first three numbers are little-endian.
+fn parse_guid(text: &str) -> Option<Guid> {
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
+    let shape = inner.bytes().enumerate().all(|(i, c)| match i {
+        8 | 13 | 18 | 23 => c == b'-',
+        _ => c.is_ascii_hexdigit(),
+    });
+    if inner.len() != 36 || !shape {
+        return None;
+    }
+    let digits = inner.replace('-', "");
+    let mut out = [0; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&digits[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    out[..4].reverse();
+    out[4..6].reverse();
+    out[6..8].reverse();
+    Some(out)
+}
+fn format_guid(mut g: Guid) -> String {
+    g[..4].reverse();
+    g[4..6].reverse();
+    g[6..8].reverse();
+    let hex = |r: std::ops::Range<usize>| g[r].iter().map(|b| format!("{b:02X}")).collect::<String>();
+    format!("{{{}-{}-{}-{}-{}}}", hex(0..4), hex(4..6), hex(6..8), hex(8..10), hex(10..16))
+}
+unsafe extern "win64" fn CLSIDFromString(text: *const u16, out: *mut Guid) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    *out = [0; 16];
+    if text.is_null() {
+        return S_OK;
+    }
+    match parse_guid(&str_w(text)) {
+        Some(guid) => {
+            *out = guid;
+            S_OK
+        }
+        None => CO_E_CLASSSTRING,
+    }
+}
+unsafe extern "win64" fn IIDFromString(text: *const u16, out: *mut Guid) -> u32 {
+    CLSIDFromString(text, out)
+}
+/// Returns the length with the NUL, or 0 if there is no room.
+unsafe extern "win64" fn StringFromGUID2(guid: *const Guid, out: *mut u16, room: i32) -> i32 {
+    let text: Vec<u16> = format_guid(*guid).encode_utf16().chain([0]).collect();
+    if room < text.len() as i32 {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+    text.len() as i32
+}
+unsafe extern "win64" fn CoCreateGuid(out: *mut Guid) -> u32 {
+    extern "C" {
+        fn arc4random_buf(p: *mut c_void, n: usize);
+    }
+    arc4random_buf(out as *mut c_void, 16);
+    // Marks it as a random one, version 4.
+    (*out)[7] = (*out)[7] & 0x0f | 0x40;
+    (*out)[8] = (*out)[8] & 0x3f | 0x80;
+    S_OK
+}
+unsafe extern "win64" fn IsEqualGUID(a: *const Guid, b: *const Guid) -> Bool {
+    (*a == *b) as Bool
+}
+
+// --- BSTR: a text with its length in bytes in front of it ---
+
+const HEADER: usize = 16; // keeps the text aligned
+
+unsafe extern "win64" fn SysAllocStringLen(text: *const u16, len: u32) -> *mut u16 {
+    let bytes = len as usize * 2;
+    let p = sys::calloc(1, HEADER + bytes + 2) as *mut u8;
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    let start = p.add(HEADER);
+    *(start as *mut u32).sub(1) = bytes as u32;
+    if !text.is_null() {
+        std::ptr::copy_nonoverlapping(text as *const u8, start, bytes);
+    }
+    start as *mut u16
+}
+unsafe extern "win64" fn SysAllocString(text: *const u16) -> *mut u16 {
+    if text.is_null() {
+        return std::ptr::null_mut();
+    }
+    let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+    SysAllocStringLen(text, len as u32)
+}
+unsafe extern "win64" fn SysFreeString(text: *mut u16) {
+    if !text.is_null() {
+        sys::free((text as *mut u8).sub(HEADER) as *mut c_void);
+    }
+}
+unsafe extern "win64" fn SysStringByteLen(text: *const u16) -> u32 {
+    if text.is_null() { 0 } else { *(text as *const u32).sub(1) }
+}
+unsafe extern "win64" fn SysStringLen(text: *const u16) -> u32 {
+    SysStringByteLen(text) / 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guids() {
+        let text = "{00112233-4455-6677-8899-AABBCCDDEEFF}";
+        let guid = parse_guid(text).unwrap();
+        assert_eq!(guid[..9], [0x33, 0x22, 0x11, 0x00, 0x55, 0x44, 0x77, 0x66, 0x88]);
+        assert_eq!(format_guid(guid), text);
+        assert_eq!(parse_guid("{0011223-34455-6677-8899-AABBCCDDEEFF}"), None);
+        assert_eq!(parse_guid("00112233-4455-6677-8899-AABBCCDDEEFF"), None);
+    }
+}

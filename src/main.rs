@@ -9,12 +9,15 @@ mod kernel32;
 mod loader;
 mod locks;
 mod modules;
+mod ole32;
 mod pe;
+mod shell;
 mod sync;
 mod sys;
 mod thread;
 mod ucrt;
 mod user32;
+mod winmm;
 
 pub const EXIT_LOADER_ERROR: i32 = 127;
 

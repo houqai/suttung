@@ -487,6 +487,49 @@ pub fn message(title: String, text: String, buttons: &[&str], default: usize, cr
         usize::try_from(answer - FIRST_BUTTON).unwrap_or(default)
     })
 }
+
+// --- The clipboard ---
+
+/// Replaces the clipboard of macOS in hidden mode, so that tests leave the real one alone.
+static HIDDEN_CLIPBOARD: Mutex<(isize, Option<String>)> = Mutex::new((1, None));
+
+unsafe fn pasteboard() -> Id {
+    send!(class(c"NSPasteboard"), "generalPasteboard")
+}
+const TEXT_TYPE: &str = "public.utf8-plain-text";
+
+/// Changes whenever any program changes the clipboard.
+pub fn clipboard_count() -> isize {
+    if hidden() {
+        return HIDDEN_CLIPBOARD.lock().unwrap().0;
+    }
+    on_main_sync(|| unsafe { send!(pasteboard(), "changeCount"; isize) })
+}
+pub fn clipboard_text() -> Option<String> {
+    if hidden() {
+        return HIDDEN_CLIPBOARD.lock().unwrap().1.clone();
+    }
+    on_main_sync(|| unsafe {
+        let text = send!(pasteboard(), "stringForType:", string(TEXT_TYPE) => Id);
+        (!text.is_null()).then(|| String::from_utf16_lossy(&units(text)))
+    })
+}
+/// Replaces everything, and returns the new count.
+pub fn set_clipboard_text(text: Option<String>) -> isize {
+    if hidden() {
+        let mut clipboard = HIDDEN_CLIPBOARD.lock().unwrap();
+        *clipboard = (clipboard.0 + 1, text);
+        return clipboard.0;
+    }
+    on_main_sync(|| unsafe {
+        send!(pasteboard(), "clearContents"; isize);
+        if let Some(text) = &text {
+            send!(pasteboard(), "setString:forType:", string(text) => Id, string(TEXT_TYPE) => Id; bool);
+        }
+        send!(pasteboard(), "changeCount"; isize)
+    })
+}
+
 pub fn beep() {
     #[link(name = "AppKit", kind = "framework")]
     extern "C" {
