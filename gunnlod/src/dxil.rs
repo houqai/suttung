@@ -438,6 +438,8 @@ struct Writer<'a> {
     payload: Option<TypeId>,
     /// The types of what a shader for ray tracing gets.
     arguments: Vec<TypeId>,
+    /// The variables of the module that the shader writes to. Each thread has its own.
+    changed: BTreeSet<usize>,
 }
 
 /// How the blocks of a function belong together.
@@ -1095,6 +1097,10 @@ impl Writer<'_> {
             }
             Operation::Store(to, value) => {
                 let (text, ty) = self.memory(*to)?;
+                if let Some(variable) = text.strip_prefix('g') {
+                    let digits = variable.find(|c: char| !c.is_ascii_digit()).unwrap_or(variable.len());
+                    self.changed.extend(variable[..digits].parse::<usize>());
+                }
                 if let Some((n, name)) = self.vector_type(self.type_of(*value)?)? {
                     let (count, inner) = self.vector_type(ty)?.ok_or("a vector is stored as something else")?;
                     let value = Self::convert(&format!("{inner}{count}"), &format!("{name}{n}"), &self.vector(*value)?);
@@ -2437,6 +2443,7 @@ fn write<'a>(
         shares: shares(&shader.module, function),
         payload: None,
         arguments: Vec::new(),
+        changed: BTreeSet::new(),
     };
     let arguments: &[&str] = match shader.ray {
         Some(Ray::AnyHit | Ray::ClosestHit) => &["payload", "attributes"],
@@ -3010,7 +3017,12 @@ fn declare_variables(w: &Writer, defined: &mut BTreeSet<TypeId>, globals: &mut S
         let (Some(value), Ok(text)) = (v.value, w.declared(v.ty, &name)) else { continue };
         let Some(Value::Constant(ty, constant)) = w.module.values.get(value) else { continue };
         w.define(v.ty, defined, globals)?;
-        let _ = writeln!(globals, "constant {text} = {};", w.literal(*ty, constant)?);
+        let value = w.literal(*ty, constant)?;
+        if w.changed.contains(&n) {
+            let _ = writeln!(start, "    {text} = {value};");
+        } else {
+            let _ = writeln!(globals, "constant {text} = {value};");
+        }
     }
     for i in w.function.blocks.iter().flatten() {
         if let Operation::Allocate(ty) = i.operation {

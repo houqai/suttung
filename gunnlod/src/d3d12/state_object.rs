@@ -11,8 +11,9 @@ use crate::dxil::{self, Shader};
 use crate::metal::{self, Id, Obj};
 use crate::once;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const ID3D12_STATE_OBJECT: Guid = guid(0x47016943, 0xfca8, 0x4594, 0x93ea_af258b55346d);
 const ID3D12_STATE_OBJECT_PROPERTIES: Guid = guid(0xde5fa827, 0x9bf9, 0x4f26, 0x89ff_d7f56fde3860);
@@ -276,14 +277,18 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
 
     let (mut identifiers, mut pipeline) = (HashMap::new(), None);
     if desc.kind == IS_PIPELINE {
-        let functions = compile_all(&exports);
+        let functions = crate::timed("shaders for ray tracing", || compile_all(&exports));
         // From 1 on, and 0 for those that do not exist.
         let mut places = HashMap::new();
         let mut table = Vec::new();
         for (e, function) in exports.iter().zip(functions) {
             if let Some(function) = function {
-                table.push(function);
-                places.insert(&e.name[..], table.len() as u32);
+                // Different names can stand for the same code.
+                let at = table.iter().position(|f| *f == function).unwrap_or_else(|| {
+                    table.push(function);
+                    table.len() - 1
+                });
+                places.insert(&e.name[..], at as u32 + 1);
             }
         }
         let place = |name: &Option<String>| name.as_ref().and_then(|n| places.get(&n[..])).copied().unwrap_or(0);
@@ -299,38 +304,55 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
         for g in &groups {
             identifiers.insert(g.name.clone(), new([place(&g.shaders[0]), place(&g.shaders[1]), place(&g.shaders[2])]));
         }
-        pipeline = Some(new_pipeline(&table, depth, flags)?);
+        pipeline = Some(crate::timed("a pipeline for ray tracing", || new_pipeline(&table, depth, flags))?);
     }
     Ok(Ref::new(StateObject {
         device: Back::new(device), exports, groups, identifiers, pipeline, stack: AtomicU64::new(0),
     }))
 }
+/// Compiles a shader, unless another pipeline has done so already. The name comes from the code,
+/// since functions of one pipeline must not have the same name.
+fn compile_function(name: &str, source: &str) -> Option<Obj> {
+    type Functions = HashMap<u128, Arc<OnceLock<Option<Obj>>>>;
+    static FUNCTIONS: Mutex<Option<Functions>> = Mutex::new(None);
+    let hash = |start: u8| {
+        let mut hasher = DefaultHasher::new();
+        (start, source).hash(&mut hasher);
+        hasher.finish()
+    };
+    let key = u128::from(hash(0)) << 64 | u128::from(hash(1));
+    let function = FUNCTIONS.lock().unwrap().get_or_insert_default().entry(key).or_default().clone();
+    function.get_or_init(|| {
+        let own = format!("ray_{key:032x}");
+        let compiled = metal::compile_visible(&source.replacen(&format!("void {NAME}("), &format!("void {own}("), 1), &own);
+        compiled.map_err(|e| once(format!("the shader {name} for ray tracing does not work: {e}"))).ok()
+    }).clone()
+}
+/// What a function is called before its name is known.
+const NAME: &str = "ray_shader";
+
 /// Compiles all shaders, with several threads.
 fn compile_all(exports: &[Export]) -> Vec<Option<Obj>> {
-    // Functions of one pipeline must not have the same name.
-    static NUMBER: AtomicUsize = AtomicUsize::new(0);
     let next = AtomicUsize::new(0);
     let done: Vec<OnceLock<Obj>> = exports.iter().map(|_| OnceLock::new()).collect();
-    let compile = |e: &Export| -> Result<Obj, String> {
-        let name = format!("ray_{}", NUMBER.fetch_add(1, SeqCst));
+    let translate = |e: &Export| -> Result<String, String> {
         let layout = |s: &Option<Ref<RootSignature>>| s.as_ref().map(|s| s.layout.clone());
         let (global, local) = (layout(&e.global), layout(&e.local));
-        let source = dxil::translate_ray(&e.shader, &name, &|class, register, space| {
+        let source = dxil::translate_ray(&e.shader, NAME, &|class, register, space| {
             let find = |l: &Option<super::root::Layout>, is_local| l.as_ref()?.found(class, register, space, is_local);
             find(&local, true).or_else(|| find(&global, false))
         })?;
         if std::env::var_os("GUNNLOD_DUMP").is_some() {
             eprintln!("--- {}\n{source}", e.name);
         }
-        metal::compile(&source, &name)
+        Ok(source)
     };
     let work = || {
         while let Some(i) = Some(next.fetch_add(1, SeqCst)).filter(|i| *i < exports.len()) {
-            match compile(&exports[i]) {
-                Ok(function) => {
-                    let _ = done[i].set(function);
-                }
-                Err(problem) => once(format!("the shader {} for ray tracing does not work: {problem}", exports[i].name)),
+            let name = &exports[i].name;
+            let source = translate(&exports[i]).map_err(|e| once(format!("the shader {name} for ray tracing does not work: {e}")));
+            if let Some(function) = source.ok().and_then(|s| compile_function(name, &s)) {
+                let _ = done[i].set(function);
             }
         }
     };
@@ -355,7 +377,7 @@ fn new_pipeline(functions: &[Obj], depth: u32, flags: u32) -> Result<RayPipeline
         msg!(list.0, "addObject:", f.0 => Id; ());
     }
     let linked = metal::new(c"MTLLinkedFunctions");
-    msg!(linked.0, "setFunctions:", list.0 => Id; ());
+    msg!(linked.0, "setBinaryFunctions:", list.0 => Id; ());
     let d = metal::new(c"MTLComputePipelineDescriptor");
     msg!(d.0, "setComputeFunction:", kernel.0 => Id; ());
     msg!(d.0, "setLinkedFunctions:", linked.0 => Id; ());

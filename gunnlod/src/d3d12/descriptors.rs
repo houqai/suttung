@@ -206,7 +206,8 @@ pub unsafe extern "win64" fn CreateDescriptorHeap(
     const SHADER_VISIBLE: u32 = 1;
     let entries = if desc.flags & SHADER_VISIBLE != 0 {
         let _pool = Pool::new();
-        let Some(block) = Block::new(desc.count as usize * size_of::<Entry>()) else { return E_OUTOFMEMORY };
+        // Shaders for ray tracing only know its address.
+        let Some(block) = Block::reachable(desc.count as usize * size_of::<Entry>()) else { return E_OUTOFMEMORY };
         Some(block)
     } else {
         None

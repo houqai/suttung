@@ -39,7 +39,8 @@ and exits with code 127.
   tables, root signatures 1.0 and 1.1, render passes, indirect drawing, queries. Vertex, pixel
   and compute shaders up to model 5.1. From macOS 15 on also shaders up to model 6.6 (DXIL), with
   descriptors chosen by the shader, waves, numbers of 16 bits, tessellation of triangles and
-  quads, stream output of vertex shaders, and mesh and amplification shaders.
+  quads, stream output of vertex shaders, mesh and amplification shaders, and ray tracing of
+  tier 1.1.
 
 ## What is missing
 
@@ -88,6 +89,8 @@ again: frames per second, the same for the slowest 1% and 0.1% of the last 4000 
 and the load of the graphics card, the load of the processor, memory, draw commands per frame,
 compiled shaders, and a diagram of the last 120 frames. Pauses of more than a second do not count
 as frames. `GUNNLOD_HUD=1` shows them from the start.
+
+`GUNNLOD_RAYS=0` hides ray tracing from programs.
 
 `GUNNLOD_DUMP=1` prints every shader after its translation. `GUNNLOD_FRAMES=folder` saves one
 picture of each second there. `GUNNLOD_TIMES=1` reports late frames and what they waited for, and

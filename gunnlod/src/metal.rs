@@ -185,6 +185,23 @@ pub struct ClearColor(pub [f64; 4]);
 /// Compiles a function of a shader.
 pub fn compile(source: &str, name: &str) -> Result<Obj, String> {
     let _pool = Pool::new();
+    let library = compile_library(source)?;
+    Obj::owned(msg!(library.0, "newFunctionWithName:", string(name) => Id; Id)).ok_or_else(|| "no such function".into())
+}
+/// Compiles a function that others call, down to the code of the graphics card. Pipelines then
+/// only need to link it.
+pub fn compile_visible(source: &str, name: &str) -> Result<Obj, String> {
+    const TO_BINARY: usize = 1;
+    let _pool = Pool::new();
+    let library = compile_library(source)?;
+    let d = new(c"MTLFunctionDescriptor");
+    msg!(d.0, "setName:", string(name) => Id; ());
+    msg!(d.0, "setOptions:", TO_BINARY => usize; ());
+    let mut problem: Id = std::ptr::null_mut();
+    Obj::owned(msg!(library.0, "newFunctionWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id)).ok_or_else(|| error(problem))
+}
+fn compile_library(source: &str) -> Result<Obj, String> {
+    let _pool = Pool::new();
     let device = device().ok_or("no graphics card")?;
     let options = new(c"MTLCompileOptions");
     // Direct3D has exact rules for infinities and NaN.
@@ -196,5 +213,5 @@ pub fn compile(source: &str, name: &str) -> Result<Obj, String> {
         string(source) => Id, options.0 => Id, &mut problem => *mut Id; Id));
     let library = library.ok_or_else(|| error(problem))?;
     crate::hud::count_shader();
-    Obj::owned(msg!(library.0, "newFunctionWithName:", string(name) => Id; Id)).ok_or_else(|| "no such function".into())
+    Ok(library)
 }

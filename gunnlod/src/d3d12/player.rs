@@ -158,7 +158,7 @@ impl Player {
             pass_counts: false,
             counting: Vec::new(),
             counts: None,
-            zeros: Block::new(ZEROS)?,
+            zeros: Block::reachable(ZEROS)?,
             default_sampler: SamplerDesc::DEFAULT.object(device)?,
             no_depth: DepthDesc::OFF.object(device)?,
             clear_shaders: HashMap::new(),

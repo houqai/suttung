@@ -22,7 +22,9 @@ pub fn has_rays() -> bool {
     static HAS: OnceLock<bool> = OnceLock::new();
     *HAS.get_or_init(|| {
         let has = |d: Id| msg!(d, "supportsRaytracing"; bool) && msg!(d, "supportsFamily:", APPLE_6 => usize; bool);
-        has_reachable() && metal::device().is_some_and(has)
+        // For looking into problems: programs then see a graphics card without it.
+        let is_unwanted = std::env::var_os("GUNNLOD_RAYS").is_some_and(|v| v == "0");
+        !is_unwanted && has_reachable() && metal::device().is_some_and(has)
     })
 }
 
