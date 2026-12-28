@@ -31,6 +31,7 @@ api! {
     MFCreateSourceResolver MFCreateMediaSession MFCreateTopology MFCreateTopologyNode MFGetService
     MFCreateSampleGrabberSinkActivate MFCreateAudioRendererActivate MFEnumDeviceSources MFCreateDeviceSource
     MFCreateSample MFCreateAlignedMemoryBuffer MFCreateDXGIDeviceManager MFCreateSinkWriterFromURL
+    MFCreateSourceReaderFromByteStream MFCreateSourceReaderFromMediaSource MFCreateMFByteStreamOnStream
 }
 
 const E_NOT_SUFFICIENT_BUFFER: Hresult = 0x8007_007a;
@@ -221,6 +222,9 @@ not_yet! {
     MFCreateAlignedMemoryBuffer(_size, _alignment);
     MFCreateDXGIDeviceManager(_token);
     MFCreateSinkWriterFromURL(_url, _stream, _attributes);
+    MFCreateSourceReaderFromByteStream(_stream, _attributes);
+    MFCreateSourceReaderFromMediaSource(_source, _attributes);
+    MFCreateMFByteStreamOnStream(_stream);
 }
 
 // --- Media types ---

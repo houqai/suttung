@@ -61,7 +61,7 @@ api! { lookup_here:
     fgetws fgetwc getwc ungetwc fputwc putwc fputws _lock_file _unlock_file _fileno _isatty perror remove rename _unlink unlink
     __stdio_common_vfprintf __stdio_common_vfwprintf __stdio_common_vsprintf __stdio_common_vswprintf
     __stdio_common_vsprintf_s __stdio_common_vsnprintf_s __stdio_common_vsnwprintf_s
-    __stdio_common_vsscanf __stdio_common_vfscanf
+    __stdio_common_vsscanf __stdio_common_vswscanf __stdio_common_vfscanf
 
     strlen strcmp strncmp strcpy strncpy strcat strncat strchr strrchr strstr strspn strcspn strpbrk strtok
     _strdup _stricmp _strnicmp memcpy memmove memset memcmp memchr
@@ -1054,6 +1054,15 @@ unsafe extern "win64" fn __stdio_common_vsscanf(
     options: u64, buf: *const u8, size: usize, fmt: Str, _locale: usize, args: *const u64,
 ) -> c_int {
     scan::scan(options, &mut Input::new(Source::Memory(buf, size)), CStr::from_ptr(fmt).to_bytes(), VaList(args))
+}
+/// Works on UTF-8, so widths count bytes.
+unsafe extern "win64" fn __stdio_common_vswscanf(
+    options: u64, buf: *const u16, size: usize, fmt: *const u16, _locale: usize, args: *const u64,
+) -> c_int {
+    let len = (0..size).take_while(|&i| *buf.add(i) != 0).count();
+    let text = String::from_utf16_lossy(std::slice::from_raw_parts(buf, len));
+    let source = Source::Memory(text.as_ptr(), text.len());
+    scan::scan(options | scan::WIDE, &mut Input::new(source), str_w(fmt).as_bytes(), VaList(args))
 }
 unsafe extern "win64" fn __stdio_common_vfscanf(options: u64, f: Ptr, fmt: Str, _locale: usize, args: *const u64) -> c_int {
     scan::scan(options, &mut Input::new(Source::File(f)), CStr::from_ptr(fmt).to_bytes(), VaList(args))

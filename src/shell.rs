@@ -31,10 +31,15 @@ api! {
     CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom CryptCreateHash CryptEnumProvidersW
     CryptGetUserKey SystemFunction036
     OpenSCManagerA OpenSCManagerW OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx
-    StartServiceA StartServiceW ControlService
+    StartServiceA StartServiceW ControlService EnumServicesStatusW
     SetupDiGetClassDevsExW SetupDiGetDevicePropertyW SetupDiOpenDevRegKey SetupGetInfDriverStoreLocationW CM_Get_Device_IDW
     ImmCreateContext ImmDestroyContext ImmGetDescriptionW ImmGetIMEFileNameW ImmGetProperty
+    CM_Get_Device_ID_ListW CM_Get_Device_ID_List_SizeW CM_Get_DevNode_PropertyW CM_Locate_DevNodeW CM_MapCrToWin32Err
+    SetupDiGetDeviceInstanceIdW SetupDiGetDeviceRegistryPropertyW ImmGetDefaultIMEWnd PrivilegeCheck
+    GetCurrentProcessExplicitAppUserModelID SetCurrentProcessExplicitAppUserModelID
+    ShellExecuteA EventSetInformation EventWrite EventEnabled EventProviderEnabled
 }
+pub const COMCTL32_ORDINALS: &[(u16, &str)] = &[(345, "TaskDialogIndirect")];
 
 // --- shell32 ---
 
@@ -112,6 +117,22 @@ unsafe extern "win64" fn ShellExecuteW(
     const SE_ERR_NOASSOC: usize = 31;
     const ERROR_NO_ASSOCIATION: u32 = 1155;
     fail(ERROR_NO_ASSOCIATION, SE_ERR_NOASSOC)
+}
+
+unsafe extern "win64" fn ShellExecuteA(
+    owner: usize, _verb: usize, _file: usize, _parameters: usize, _directory: usize, show: i32,
+) -> usize {
+    let none = std::ptr::null();
+    ShellExecuteW(owner, none, none, none, none, show)
+}
+
+/// The name under which windows are grouped in the task bar.
+unsafe extern "win64" fn SetCurrentProcessExplicitAppUserModelID(_id: *const u16) -> u32 {
+    0
+}
+unsafe extern "win64" fn GetCurrentProcessExplicitAppUserModelID(out: *mut usize) -> u32 {
+    *out = 0;
+    E_FAIL
 }
 
 /// Splits a command line by the rules of Windows: 2n backslashes before a quote are n
@@ -214,6 +235,11 @@ unsafe extern "win64" fn OpenThreadToken(_thread: Handle, _access: u32, _own: Bo
     *out = 0;
     fail(ERROR_NO_TOKEN, 0)
 }
+/// The program has no special rights.
+unsafe extern "win64" fn PrivilegeCheck(_token: Handle, _wanted: usize, out: *mut Bool) -> Bool {
+    *out = 0;
+    1
+}
 unsafe extern "win64" fn LookupPrivilegeValueA(_system: usize, _name: usize, _out: usize) -> Bool {
     fail(ERROR_ACCESS_DENIED, 0)
 }
@@ -248,6 +274,18 @@ unsafe extern "win64" fn EventRegister(_provider: usize, _callback: usize, _argu
     *out = 0;
     0
 }
+unsafe extern "win64" fn EventSetInformation(_registration: u64, _class: u32, _data: usize, _len: u32) -> u32 {
+    0
+}
+unsafe extern "win64" fn EventWrite(_registration: u64, _event: usize, _count: u32, _data: usize) -> u32 {
+    0
+}
+unsafe extern "win64" fn EventEnabled(_registration: u64, _event: usize) -> u8 {
+    0
+}
+unsafe extern "win64" fn EventProviderEnabled(_registration: u64, _level: u8, _keyword: u64) -> u8 {
+    0
+}
 unsafe extern "win64" fn EventUnregister(_registration: u64) -> u32 {
     0
 }
@@ -272,7 +310,7 @@ macro_rules! no_services {
 }
 no_services! {
     OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx StartServiceA StartServiceW
-    ControlService
+    ControlService EnumServicesStatusW
 }
 
 // Of the old cryptography only random numbers work.
@@ -388,6 +426,38 @@ unsafe extern "win64" fn CM_Get_Device_IDA(_device: u32, _out: usize, _len: u32,
     CR_NO_SUCH_DEVNODE
 }
 
+unsafe extern "win64" fn SetupDiGetDeviceInstanceIdW(
+    _list: Handle, _device: usize, _out: usize, _len: u32, _needed: usize,
+) -> Bool {
+    fail(ERROR_INVALID_HANDLE, 0)
+}
+unsafe extern "win64" fn SetupDiGetDeviceRegistryPropertyW(
+    _list: Handle, _device: usize, _property: u32, _kind: usize, _out: usize, _len: u32, _needed: usize,
+) -> Bool {
+    fail(ERROR_INVALID_HANDLE, 0)
+}
+unsafe extern "win64" fn CM_Locate_DevNodeW(_out: usize, _id: usize, _flags: u32) -> u32 {
+    CR_NO_SUCH_DEVNODE
+}
+unsafe extern "win64" fn CM_Get_DevNode_PropertyW(
+    _device: u32, _key: usize, _kind: usize, _out: usize, _len: usize, _flags: u32,
+) -> u32 {
+    CR_NO_SUCH_DEVNODE
+}
+/// An empty list still has a NUL at its end.
+unsafe extern "win64" fn CM_Get_Device_ID_List_SizeW(out: *mut u32, _filter: usize, _flags: u32) -> u32 {
+    *out = 1;
+    0
+}
+unsafe extern "win64" fn CM_Get_Device_ID_ListW(_filter: usize, out: *mut u16, room: u32, _flags: u32) -> u32 {
+    if room > 0 {
+        *out = 0;
+    }
+    0
+}
+unsafe extern "win64" fn CM_MapCrToWin32Err(result: u32, default: u32) -> u32 {
+    if result == 0 { 0 } else { default }
+}
 unsafe extern "win64" fn SetupDiGetClassDevsExW(
     _class: usize, _enumerator: usize, _parent: usize, _flags: u32, _list: Handle, _computer: usize, _reserved: usize,
 ) -> Handle {
@@ -431,6 +501,9 @@ unsafe extern "win64" fn ImmGetProperty(_layout: Handle, _what: u32) -> u32 {
 }
 
 unsafe extern "win64" fn ImmGetContext(_hwnd: usize) -> Handle {
+    0
+}
+unsafe extern "win64" fn ImmGetDefaultIMEWnd(_hwnd: usize) -> usize {
     0
 }
 unsafe extern "win64" fn ImmReleaseContext(_hwnd: usize, _context: Handle) -> Bool {

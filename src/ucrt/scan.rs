@@ -3,6 +3,8 @@ use crate::ucrt::{c, format::VaList, wide_units};
 use std::ffi::{c_char, c_void};
 
 const SECURE: u64 = 0x01;
+/// Our own: texts are stored in wide characters, unless the format says otherwise.
+pub const WIDE: u64 = 1 << 63;
 
 pub enum Source {
     /// Ends at the length limit or at NUL.
@@ -209,6 +211,8 @@ pub unsafe fn scan(options: u64, input: &mut Input, fmt: &[u8], mut args: VaList
                 _ => break,
             }
         }
+
+        wide |= options & WIDE != 0 && size != 2;
 
         let conv = at(i);
         i += 1;

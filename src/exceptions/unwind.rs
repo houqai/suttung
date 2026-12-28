@@ -3,6 +3,7 @@
 //! Not supported: exceptions inside an epilog. They are treated as if in the body.
 use super::context::{Context, RSP};
 use crate::loader;
+use std::sync::Mutex;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -14,18 +15,69 @@ pub struct RuntimeFunction {
 
 /// Finds the table entry of a function. Functions without one do not touch the stack.
 pub fn find_function(pc: usize) -> Option<&'static RuntimeFunction> {
-    let module = loader::containing(pc)?;
-    let base = module.image.base;
-    let rva = (pc - base) as u32;
-    let table: &'static [RuntimeFunction] =
-        unsafe { std::slice::from_raw_parts(module.functions as *const _, module.function_count) };
-    let after = table.partition_point(|f| f.begin <= rva);
-    let mut found = table[..after].last().filter(|f| rva < f.end)?;
+    let in_module = || {
+        let module = loader::containing(pc)?;
+        let base = module.image.base;
+        let rva = (pc - base) as u32;
+        let table: &'static [RuntimeFunction] =
+            unsafe { std::slice::from_raw_parts(module.functions as *const _, module.function_count) };
+        let after = table.partition_point(|f| f.begin <= rva);
+        Some((base, table[..after].last().filter(|f| rva < f.end)?))
+    };
+    let (base, mut found) = in_module().or_else(|| find_added(pc))?;
     // With the lowest bit set, the entry points to another one.
     if found.unwind & 1 != 0 {
         found = unsafe { &*((base + (found.unwind & !1) as usize) as *const RuntimeFunction) };
     }
     Some(found)
+}
+
+/// A table for code that the program has made itself. The program keeps its memory.
+#[derive(Clone, Copy)]
+struct Added {
+    table: usize,
+    count: usize,
+    base: usize,
+}
+static ADDED: Mutex<Vec<Added>> = Mutex::new(Vec::new());
+
+/// Such a table need not be sorted.
+fn find_added(pc: usize) -> Option<(usize, &'static RuntimeFunction)> {
+    let added = ADDED.lock().unwrap();
+    added.iter().rev().find_map(|a| {
+        let rva = u32::try_from(pc.checked_sub(a.base)?).ok()?;
+        let table: &'static [RuntimeFunction] = unsafe { std::slice::from_raw_parts(a.table as *const _, a.count) };
+        Some((a.base, table.iter().find(|f| (f.begin..f.end).contains(&rva))?))
+    })
+}
+/// The start of the program, the DLL, or the code with a table of its own that contains an address, or 0.
+pub fn image_base(pc: usize) -> usize {
+    let added = || find_added(pc).map(|(base, _)| base);
+    loader::containing(pc).map(|l| l.image.base).or_else(added).unwrap_or(0)
+}
+pub unsafe extern "win64" fn RtlAddFunctionTable(table: usize, count: u32, base: usize) -> u8 {
+    ADDED.lock().unwrap().push(Added { table, count: count as usize, base });
+    1
+}
+pub unsafe extern "win64" fn RtlDeleteFunctionTable(table: usize) -> u8 {
+    let mut added = ADDED.lock().unwrap();
+    let before = added.len();
+    added.retain(|a| a.table != table);
+    (added.len() < before) as u8
+}
+/// Its handle is the address of the table.
+pub unsafe extern "win64" fn RtlAddGrowableFunctionTable(
+    out: *mut usize, table: usize, count: u32, _most: u32, base: usize, _end: usize,
+) -> u32 {
+    *out = table;
+    RtlAddFunctionTable(table, count, base);
+    0
+}
+pub unsafe extern "win64" fn RtlGrowFunctionTable(table: usize, count: u32) {
+    ADDED.lock().unwrap().iter_mut().filter(|a| a.table == table).for_each(|a| a.count = count as usize);
+}
+pub unsafe extern "win64" fn RtlDeleteGrowableFunctionTable(table: usize) {
+    RtlDeleteFunctionTable(table);
 }
 
 pub const HAS_EXCEPTION_HANDLER: u32 = 1;

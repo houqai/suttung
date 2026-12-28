@@ -2,7 +2,7 @@
 use super::system::{copy_or_size, wide};
 use super::{fail, str_a, str_w, to_fd, Bool};
 use super::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
-use super::{ERROR_NOT_SUPPORTED, INVALID_HANDLE};
+use super::ERROR_NOT_SUPPORTED;
 use crate::modules::{api, Handle};
 use crate::sync::{self, objects, Kind, CURRENT_PROCESS};
 use crate::{loader, sys, thread};
@@ -21,21 +21,23 @@ api! {
     FlsAlloc FlsFree FlsGetValue FlsSetValue IsThreadAFiber
     IsProcessorFeaturePresent GetLogicalProcessorInformation GetLogicalProcessorInformationEx
     GetNumaHighestNodeNumber GetActiveProcessorCount GetActiveProcessorGroupCount GetMaximumProcessorCount
+    GetCurrentProcessorNumberEx GetThreadGroupAffinity SetThreadGroupAffinity FlushProcessWriteBuffers
     GetCurrentProcessorNumber SetThreadAffinityMask SetProcessAffinityMask SetThreadIdealProcessor
     OpenProcess OpenThread GetProcessId GetExitCodeProcess GetProcessTimes GetThreadTimes GetProcessHandleCount
     GetPriorityClass SetPriorityClass GetProcessWorkingSetSize SetProcessWorkingSetSize IsWow64Process
-    GetThreadContext TerminateThread SetThreadErrorMode GetErrorMode CreateProcessA CreateProcessW CreateToolhelp32Snapshot
+    GetThreadContext TerminateThread SetThreadErrorMode GetErrorMode CreateProcessA CreateProcessW
     SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost
-    K32EnumProcessModules K32EnumProcessModulesEx K32GetModuleFileNameExA K32GetModuleFileNameExW
+    EnumProcesses K32EnumProcesses K32EnumProcessModules K32EnumProcessModulesEx K32GetModuleFileNameExA K32GetModuleFileNameExW
     K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleInformation K32GetProcessMemoryInfo
     EnumProcessModules GetModuleFileNameExA GetModuleFileNameExW GetModuleBaseNameA GetModuleBaseNameW
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
+    SetThreadContext PeekNamedPipe FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
     FindResourceA FindResourceW FindResourceExW LoadResource LockResource SizeofResource FreeResource
     GetComputerNameA GetComputerNameW SetDllDirectoryA SetDllDirectoryW GetDllDirectoryW SetDefaultDllDirectories
     AddDllDirectory SetHandleInformation GetHandleInformation SetHandleCount SetStdHandle
     ExpandEnvironmentStringsA ExpandEnvironmentStringsW GetEnvironmentStrings GetEnvironmentStringsW
     FreeEnvironmentStringsA FreeEnvironmentStringsW DebugBreak
-    AllocConsole AttachConsole FreeConsole GetConsoleWindow GetConsoleMode SetConsoleMode GetConsoleCP GetConsoleOutputCP
+    ReadConsoleW AllocConsole AttachConsole FreeConsole GetConsoleWindow GetConsoleMode SetConsoleMode GetConsoleCP GetConsoleOutputCP
     SetConsoleCP SetConsoleOutputCP SetConsoleCtrlHandler GetConsoleScreenBufferInfo SetConsoleTextAttribute
     SetConsoleTitleA SetConsoleTitleW SetConsoleScreenBufferSize SetConsoleWindowInfo
 }
@@ -329,7 +331,33 @@ unsafe extern "win64" fn GetActiveProcessorGroupCount() -> u16 {
 unsafe extern "win64" fn GetCurrentProcessorNumber() -> u32 {
     thread::current_id() / 4 % processors()
 }
+unsafe extern "win64" fn GetCurrentProcessorNumberEx(out: *mut [u16; 2]) {
+    *out = [0, GetCurrentProcessorNumber() as u16]; // the group and the number
+}
 // macOS chooses the processors itself.
+unsafe extern "win64" fn GetThreadGroupAffinity(_thread: Handle, out: *mut [u64; 2]) -> Bool {
+    *out = [all_processors() as u64, 0];
+    1
+}
+unsafe extern "win64" fn SetThreadGroupAffinity(thread: Handle, _new: *const [u64; 2], old: *mut [u64; 2]) -> Bool {
+    if old.is_null() { 1 } else { GetThreadGroupAffinity(thread, old) }
+}
+/// Makes all other threads of the process see what this one has written before.
+unsafe extern "win64" fn FlushProcessWriteBuffers() {
+    // Taking a page away interrupts every processor that runs the process, which is a barrier for each.
+    static PAGE: Mutex<usize> = Mutex::new(0);
+    const SIZE: usize = 0x4000;
+    let mut page = PAGE.lock().unwrap();
+    if *page == 0 {
+        *page = sys::map_anon(0, SIZE, sys::PROT_READ | sys::PROT_WRITE).unwrap_or(0);
+    }
+    if *page != 0 {
+        sys::mprotect(*page as *mut c_void, SIZE, sys::PROT_READ | sys::PROT_WRITE);
+        std::ptr::write_volatile(*page as *mut u8, 1);
+        sys::mprotect(*page as *mut c_void, SIZE, sys::PROT_READ);
+    }
+    std::sync::atomic::fence(SeqCst);
+}
 unsafe extern "win64" fn SetThreadAffinityMask(_thread: Handle, _mask: usize) -> usize {
     all_processors()
 }
@@ -344,7 +372,7 @@ unsafe extern "win64" fn SetThreadIdealProcessor(_thread: Handle, _processor: u3
 
 struct Process;
 
-fn is_own(process: Handle) -> bool {
+pub fn is_own(process: Handle) -> bool {
     process == CURRENT_PROCESS || sync::other::<Process>(process).is_some()
 }
 unsafe extern "win64" fn OpenProcess(_access: u32, _inherit: Bool, id: u32) -> Handle {
@@ -440,6 +468,14 @@ unsafe extern "win64" fn IsWow64Process(_process: Handle, out: *mut Bool) -> Boo
 unsafe extern "win64" fn GetThreadContext(_thread: Handle, _out: usize) -> Bool {
     fail(ERROR_NOT_SUPPORTED, 0)
 }
+unsafe extern "win64" fn SetThreadContext(_thread: Handle, _context: usize) -> Bool {
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+unsafe extern "win64" fn PeekNamedPipe(
+    _pipe: Handle, _out: usize, _room: u32, _read: usize, _available: usize, _left: usize,
+) -> Bool {
+    fail(ERROR_INVALID_HANDLE, 0)
+}
 unsafe extern "win64" fn TerminateThread(_thread: Handle, _code: u32) -> Bool {
     fail(ERROR_ACCESS_DENIED, 0)
 }
@@ -464,9 +500,6 @@ unsafe extern "win64" fn CreateProcessW(
     _environment: usize, _directory: usize, _startup: usize, _out: usize,
 ) -> Bool {
     fail(ERROR_FILE_NOT_FOUND, 0)
-}
-unsafe extern "win64" fn CreateToolhelp32Snapshot(_what: u32, _process: u32) -> Handle {
-    fail(ERROR_NOT_SUPPORTED, INVALID_HANDLE)
 }
 unsafe extern "win64" fn SetProcessShutdownParameters(_level: u32, _flags: u32) -> Bool {
     1
@@ -494,6 +527,18 @@ unsafe extern "win64" fn SetThreadPriorityBoost(_thread: Handle, _disable: Bool)
 
 // --- Loaded modules and memory. Newer programs use the names with K32. ---
 
+/// Only this process is visible.
+unsafe extern "win64" fn K32EnumProcesses(out: *mut u32, room: u32, needed: *mut u32) -> Bool {
+    *needed = 0;
+    if room >= 4 {
+        *out = std::process::id();
+        *needed = 4;
+    }
+    1
+}
+unsafe extern "win64" fn EnumProcesses(out: *mut u32, room: u32, needed: *mut u32) -> Bool {
+    K32EnumProcesses(out, room, needed)
+}
 unsafe extern "win64" fn K32EnumProcessModules(_process: Handle, out: *mut Handle, room: u32, needed: *mut u32) -> Bool {
     let all = loader::handles();
     let n = all.len().min(room as usize / size_of::<Handle>());
@@ -600,6 +645,20 @@ unsafe extern "win64" fn FindResourceW(module: Handle, name: *const u16, kind: *
 unsafe extern "win64" fn FindResourceExW(module: Handle, kind: *const u16, name: *const u16, _language: u16) -> usize {
     FindResourceW(module, name, kind)
 }
+unsafe extern "win64" fn FindResourceExA(module: Handle, kind: *const i8, name: *const i8, _language: u16) -> usize {
+    FindResourceA(module, name, kind)
+}
+/// Each resource seems to exist in American English only.
+unsafe extern "win64" fn EnumResourceLanguagesA(
+    module: Handle, kind: *const i8, name: *const i8,
+    f: unsafe extern "win64" fn(Handle, *const i8, *const i8, u16, isize) -> Bool, argument: isize,
+) -> Bool {
+    const ENGLISH: u16 = 0x409;
+    if FindResourceA(module, name, kind) == 0 { 0 } else { f(module, kind, name, ENGLISH, argument) }
+}
+unsafe extern "win64" fn EnumResourceTypesA(_module: Handle, _f: usize, _argument: isize) -> Bool {
+    fail(ERROR_RESOURCE_TYPE_NOT_FOUND, 0)
+}
 /// `found` points to the place of the data in the image, and its length.
 unsafe extern "win64" fn LoadResource(module: Handle, found: *const [u32; 4]) -> usize {
     if found.is_null() {
@@ -698,7 +757,7 @@ unsafe extern "win64" fn ExpandEnvironmentStringsA(text: *const i8, out: *mut u8
 unsafe extern "win64" fn ExpandEnvironmentStringsW(text: *const u16, out: *mut u16, room: u32) -> u32 {
     write_expanded(&wide(&expand(&str_w(text))), out, room)
 }
-fn environment() -> String {
+pub fn environment() -> String {
     std::env::vars().map(|(k, v)| format!("{k}={v}\0")).collect::<String>() + "\0"
 }
 unsafe fn leak<T: Copy>(text: &[T]) -> *mut T {
@@ -740,6 +799,9 @@ unsafe extern "win64" fn FreeConsole() -> Bool {
 }
 unsafe extern "win64" fn GetConsoleWindow() -> Handle {
     0
+}
+unsafe extern "win64" fn ReadConsoleW(_h: Handle, _out: usize, _len: u32, _done: usize, _control: usize) -> Bool {
+    fail(ERROR_INVALID_HANDLE, 0)
 }
 unsafe extern "win64" fn GetConsoleMode(h: Handle, out: *mut u32) -> Bool {
     if !is_console(h) {

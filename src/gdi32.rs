@@ -18,7 +18,20 @@ use text::{mix, Description, Font};
 const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 
+// There is no kernel driver that could be asked.
+const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
+unsafe extern "win64" fn D3DKMTOpenAdapterFromLuid(_data: usize) -> u32 {
+    STATUS_NOT_SUPPORTED
+}
+unsafe extern "win64" fn D3DKMTQueryAdapterInfo(_data: usize) -> u32 {
+    STATUS_NOT_SUPPORTED
+}
+unsafe extern "win64" fn D3DKMTCloseAdapter(_data: usize) -> u32 {
+    STATUS_NOT_SUPPORTED
+}
+
 api! {
+    D3DKMTOpenAdapterFromLuid D3DKMTQueryAdapterInfo D3DKMTCloseAdapter
     GetDeviceGammaRamp SetDeviceGammaRamp GetICMProfileA GetICMProfileW
     CreateCompatibleDC CreateDCA CreateDCW DeleteDC SaveDC RestoreDC GetDeviceCaps GdiFlush GetObjectType
     CreateCompatibleBitmap CreateBitmap CreateDIBSection CreateDIBitmap GetDIBits SetDIBits SetDIBColorTable

@@ -1,6 +1,6 @@
 //! Calendar times, time zones, languages and kinds of characters. The user always has American English.
 use super::system::{copy_or_size, wide};
-use super::{fail, input, output, str_w, Bool, UNIX_EPOCH};
+use super::{fail, input, output, str_a, str_w,Bool, UNIX_EPOCH};
 use super::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER};
 use crate::modules::api;
 use std::ffi::{c_char, c_int, c_long};
@@ -12,6 +12,7 @@ api! {
     GetSystemTime GetLocalTime GetSystemTimePreciseAsFileTime FileTimeToSystemTime SystemTimeToFileTime CompareFileTime
     FileTimeToLocalFileTime LocalFileTimeToFileTime SystemTimeToTzSpecificLocalTime TzSpecificLocalTimeToSystemTime
     GetTimeZoneInformation GetDynamicTimeZoneInformation
+    FileTimeToDosDateTime DosDateTimeToFileTime EnumCalendarInfoA GetDateFormatA GetTimeFormatA
     GetDateFormatW GetDateFormatEx GetTimeFormatW GetTimeFormatEx GetNumberFormatEx GetCurrencyFormatEx
     GetACP GetOEMCP GetCPInfo IsValidCodePage AreFileApisANSI
     GetThreadLocale SetThreadLocale GetUserDefaultLCID GetSystemDefaultLCID GetUserDefaultLangID GetSystemDefaultLangID
@@ -238,6 +239,53 @@ unsafe extern "win64" fn GetDateFormatW(
     _locale: u32, flags: u32, time: *const SystemTime, format: *const u16, out: *mut u16, room: i32,
 ) -> i32 {
     format_date(flags, time, format, out, room)
+}
+type Format = unsafe fn(u32, *const SystemTime, *const u16, *mut u16, i32) -> i32;
+unsafe fn format_a(f: Format, flags: u32, time: *const SystemTime, format: *const i8, out: *mut u8, room: i32) -> i32 {
+    let format: Option<Vec<u16>> = (!format.is_null()).then(|| str_a(format).encode_utf16().chain([0]).collect());
+    let mut text = [0u16; 512];
+    let format = format.as_ref().map_or(std::ptr::null(), |f| f.as_ptr());
+    if f(flags, time, format, text.as_mut_ptr(), text.len() as i32) == 0 {
+        return 0;
+    }
+    let text = format!("{}\0", str_w(text.as_ptr()));
+    output(text.as_bytes(), out, room)
+}
+unsafe extern "win64" fn GetDateFormatA(
+    _locale: u32, flags: u32, time: *const SystemTime, format: *const i8, out: *mut u8, room: i32,
+) -> i32 {
+    format_a(format_date, flags, time, format, out, room)
+}
+unsafe extern "win64" fn GetTimeFormatA(
+    _locale: u32, flags: u32, time: *const SystemTime, format: *const i8, out: *mut u8, room: i32,
+) -> i32 {
+    format_a(format_time, flags, time, format, out, room)
+}
+/// Two seconds, minutes and hours in one number, and days, months and years since 1980 in another.
+unsafe extern "win64" fn FileTimeToDosDateTime(time: *const u64, date: *mut u16, clock: *mut u16) -> Bool {
+    let [year, month, _, day, hour, minute, second, _] = to_calendar(time.read_unaligned());
+    if !(1980..=2107).contains(&year) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    *date = (year - 1980) << 9 | month << 5 | day;
+    *clock = hour << 11 | minute << 5 | second / 2;
+    1
+}
+unsafe extern "win64" fn DosDateTimeToFileTime(date: u16, clock: u16, out: *mut u64) -> Bool {
+    let time = [(date >> 9) + 1980, date >> 5 & 15, 0, date & 31, clock >> 11, clock >> 5 & 63, (clock & 31) * 2, 0];
+    let Some(time) = from_calendar(&time) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    out.write_unaligned(time);
+    1
+}
+/// Only the Gregorian calendar, of which nothing but the number is known.
+unsafe extern "win64" fn EnumCalendarInfoA(
+    f: unsafe extern "win64" fn(*const i8) -> Bool, _locale: u32, _calendar: u32, what: u32,
+) -> Bool {
+    const NUMBER: u32 = 1;
+    if what == NUMBER {
+        f(c"1".as_ptr());
+    }
+    1
 }
 unsafe extern "win64" fn GetDateFormatEx(
     _locale: usize, flags: u32, time: *const SystemTime, format: *const u16, out: *mut u16, room: i32, _calendar: usize,

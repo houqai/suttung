@@ -6,7 +6,7 @@ use crate::image::Image;
 use crate::kernel32::{fail, unix_path, windows_path};
 use crate::modules::{Handle, Module};
 use crate::thread::{self, Blocking};
-use crate::{pe, pe::Pe};
+use crate::{pe, pe::Pe, peb, trace};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -173,6 +173,10 @@ fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String>
     }
     LIBRARIES[at].store(library as *const _ as *mut _, SeqCst);
     COUNT.store(at + 1, SeqCst);
+    peb::add_module(library.image.base, library.entry, library.image.size, &windows_path(&library.path));
+    if at == 0 {
+        Module::load_first();
+    }
 
     let finish = || {
         library.image.bind_imports(pe, resolve_import)?;
@@ -195,10 +199,17 @@ pub enum Symbol<'a> {
     Ordinal(u16),
 }
 
+/// Our replacement for a DLL of Windows, unless the program has brought its own along.
+fn replacement(dll: &str) -> Option<Module> {
+    let module = Module::by_name(dll)?;
+    let own = || program().path.with_file_name(module.file_name()).exists();
+    (!module.is_often_brought_along() || !own()).then_some(module)
+}
+
 /// Finds an imported function, and loads its DLL if that has not happened yet.
 /// A DLL that is broken gets a message here, since a missing import is not an error yet.
 fn resolve_import(dll: &str, symbol: Symbol) -> Option<usize> {
-    if let Some(module) = Module::by_name(dll) {
+    if let Some(module) = replacement(dll) {
         return builtin(module, symbol);
     }
     match open(dll) {
@@ -307,7 +318,7 @@ impl Library {
             Some(n) => Symbol::Ordinal(n.parse().ok()?),
             None => Symbol::Name(name),
         };
-        match Module::by_name(dll) {
+        match replacement(dll) {
             Some(module) => builtin(module, symbol),
             None => open(dll).ok()?.export(symbol, depth + 1),
         }
@@ -420,13 +431,14 @@ pub fn set_directory(path: Option<String>) {
 }
 /// The handles of the program and its DLLs.
 pub fn handles() -> Vec<Handle> {
-    all().filter(|l| !l.failed.load(SeqCst)).map(|l| l.image.base).collect()
+    let ours = Module::loaded().map(Module::handle);
+    all().filter(|l| !l.failed.load(SeqCst)).map(|l| l.image.base).chain(ours).collect()
 }
 
 /// Returns the handle of a loaded module. An empty name stands for the program.
 pub fn find(name: Option<&str>) -> Handle {
     let Some(name) = name else { return program().image.base };
-    if let Some(module) = Module::by_name(name) {
+    if let Some(module) = replacement(name) {
         return module.handle();
     }
     let mut name = name.replace('\\', "/").to_lowercase();
@@ -438,7 +450,7 @@ pub fn find(name: Option<&str>) -> Handle {
     found.map_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0), |l| l.image.base)
 }
 pub fn load_library(name: &str) -> Handle {
-    if let Some(module) = Module::by_name(name) {
+    if let Some(module) = replacement(name) {
         return module.handle();
     }
     let _locked = LOCK.enter();
@@ -467,7 +479,14 @@ pub fn function(handle: Handle, symbol: Symbol) -> usize {
             found
         }
     };
-    found.unwrap_or_else(|| fail(ERROR_PROC_NOT_FOUND, 0))
+    found.unwrap_or_else(|| {
+        let dll = path_of(handle).unwrap_or_default();
+        fail(ERROR_PROC_NOT_FOUND, trace::missing(&dll, symbol))
+    })
+}
+pub fn size_of_image(handle: Handle) -> u32 {
+    let ours = || Module::by_handle(handle).map(|m| m.size());
+    by_handle(handle).map(|l| l.image.size).or_else(ours).unwrap_or(0) as u32
 }
 /// The path of a module in Windows form.
 pub fn path_of(handle: Handle) -> Option<String> {

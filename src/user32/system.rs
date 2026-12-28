@@ -8,7 +8,7 @@ api! {
     MonitorFromWindow MonitorFromPoint MonitorFromRect GetMonitorInfoA GetMonitorInfoW EnumDisplayMonitors
     EnumDisplaySettingsA EnumDisplaySettingsW EnumDisplaySettingsExA EnumDisplaySettingsExW
     ChangeDisplaySettingsA ChangeDisplaySettingsW ChangeDisplaySettingsExA ChangeDisplaySettingsExW
-    EnumDisplayDevicesA EnumDisplayDevicesW
+    EnumDisplayDevicesA EnumDisplayDevicesW GetDisplayConfigBufferSizes QueryDisplayConfig DisplayConfigGetDeviceInfo
     SetProcessDPIAware IsProcessDPIAware SetProcessDpiAwarenessContext SetThreadDpiAwarenessContext
     GetThreadDpiAwarenessContext AreDpiAwarenessContextsEqual IsValidDpiAwarenessContext
     GetDpiForWindow GetDpiForSystem EnableNonClientDpiScaling
@@ -23,7 +23,7 @@ api! {
     SetRect SetRectEmpty CopyRect IsRectEmpty PtInRect OffsetRect InflateRect IntersectRect UnionRect EqualRect
     SubtractRect SetProcessDefaultLayout NotifyWinEvent
     CharUpperA CharUpperW CharLowerA CharLowerW CharUpperBuffW CharLowerBuffW CharNextA CharNextW CharPrevW
-    IsCharAlphaW IsCharAlphaNumericW IsCharUpperW IsCharLowerW
+    IsCharAlphaW IsCharAlphaNumericW IsCharUpperW IsCharLowerW CharUpperBuffA CharLowerBuffA CharToOemA OemToCharA
 }
 
 const ERROR_NOT_SUPPORTED: u32 = 50;
@@ -207,6 +207,20 @@ unsafe fn display_device<T: std::marker::Copy + Default>(index: u32, out: *mut u
 }
 unsafe extern "win64" fn EnumDisplayDevicesA(_device: usize, index: u32, out: *mut u8, _flags: u32) -> Bool {
     display_device(index, out, |s| s.as_bytes().to_vec())
+}
+// How screens are connected is not known, so the list is empty.
+unsafe extern "win64" fn GetDisplayConfigBufferSizes(_flags: u32, paths: *mut u32, modes: *mut u32) -> u32 {
+    (*paths, *modes) = (0, 0);
+    0
+}
+unsafe extern "win64" fn QueryDisplayConfig(
+    _flags: u32, paths: *mut u32, _path_list: usize, modes: *mut u32, _mode_list: usize, _topology: usize,
+) -> u32 {
+    (*paths, *modes) = (0, 0);
+    0
+}
+unsafe extern "win64" fn DisplayConfigGetDeviceInfo(_data: usize) -> u32 {
+    ERROR_NOT_SUPPORTED
 }
 unsafe extern "win64" fn EnumDisplayDevicesW(_device: usize, index: u32, out: *mut u8, _flags: u32) -> Bool {
     display_device(index, out, |s| s.encode_utf16().collect::<Vec<u16>>())
@@ -540,6 +554,24 @@ unsafe extern "win64" fn CharUpperBuffW(p: *mut u16, len: u32) -> u32 {
 unsafe extern "win64" fn CharLowerBuffW(p: *mut u16, len: u32) -> u32 {
     change_units(p, len as usize, false);
     len
+}
+/// Only changes ASCII, since others could need another number of bytes.
+unsafe extern "win64" fn CharUpperBuffA(p: *mut u8, len: u32) -> u32 {
+    std::slice::from_raw_parts_mut(p, len as usize).make_ascii_uppercase();
+    len
+}
+unsafe extern "win64" fn CharLowerBuffA(p: *mut u8, len: u32) -> u32 {
+    std::slice::from_raw_parts_mut(p, len as usize).make_ascii_lowercase();
+    len
+}
+// Both kinds of texts are UTF-8 here.
+unsafe extern "win64" fn CharToOemA(text: *const u8, out: *mut u8) -> Bool {
+    let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+    std::ptr::copy(text, out, len + 1);
+    1
+}
+unsafe extern "win64" fn OemToCharA(text: *const u8, out: *mut u8) -> Bool {
+    CharToOemA(text, out)
 }
 unsafe extern "win64" fn CharNextA(p: *const u8) -> *const u8 {
     let mut next = p;

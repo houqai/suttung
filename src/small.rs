@@ -1,8 +1,10 @@
 //! System DLLs of which only a few functions exist here: d3d9, dwmapi, uiautomationcore,
-//! shlwapi, dsound, xinput, secur32, wininet and avrt.
+//! shlwapi, dsound, dinput8, xinput, hid, secur32, wininet, avrt, propsys and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
 use crate::modules::api;
+use gunnlod::com::{guid, Class, Guid, Interface, Ref, This, Unknown, IUNKNOWN};
+use gunnlod::interfaces;
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -22,7 +24,12 @@ api! {
     XInputGetStateEx
     InitSecurityInterfaceA InitSecurityInterfaceW InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
+    QISearch DirectInput8Create HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader
+    HidD_FreePreparsedData HidD_GetAttributes HidD_GetFeature HidD_SetFeature HidD_GetInputReport HidD_SetOutputReport
+    HidD_GetManufacturerString HidD_GetProductString HidD_GetSerialNumberString HidD_GetPreparsedData
+    HidP_GetCaps HidP_GetValueCaps HidP_GetButtonCaps
 }
+pub const SHLWAPI_ORDINALS: &[(u16, &str)] = &[(219, "QISearch")];
 pub const DSOUND_ORDINALS: &[(u16, &str)] = &[
     (1, "DirectSoundCreate"),
     (2, "DirectSoundEnumerateA"),
@@ -148,6 +155,146 @@ unsafe extern "win64" fn PathFindFileNameW(path: *const u16) -> *const u16 {
 unsafe extern "win64" fn PathIsRelativeW(path: *const u16) -> Bool {
     let path = str_w(path);
     !(path.starts_with(['\\', '/']) || path.as_bytes().get(1) == Some(&b':')) as Bool
+}
+
+/// Finds an interface in a table of ids and offsets in the object, for QueryInterface.
+unsafe extern "win64" fn QISearch(object: usize, table: *const (*const Guid, u32), id: *const Guid, out: *mut usize) -> u32 {
+    const E_NOINTERFACE: u32 = 0x8000_4002;
+    const E_POINTER: u32 = 0x8000_4003;
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = 0;
+    for i in 0.. {
+        let (known, offset) = *table.add(i);
+        if known.is_null() {
+            break;
+        }
+        if *known == *id || *id == IUNKNOWN {
+            let found = object + offset as usize;
+            std::mem::forget(Unknown::new(found));
+            *out = found;
+            return S_OK;
+        }
+    }
+    E_NOINTERFACE
+}
+
+// --- dinput8: no devices. Keyboard and mouse come as messages and raw input. ---
+
+const DIERR_DEVICENOTREG: u32 = 0x8004_0154;
+const DIRECT_INPUT_8A: Guid = guid(0xbf79_8030, 0x483a, 0x4da2, 0xaa99_5d64_ed36_9700);
+const DIRECT_INPUT_8W: Guid = guid(0xbf79_8031, 0x483a, 0x4da2, 0xaa99_5d64_ed36_9700);
+
+struct DirectInput;
+impl Class for DirectInput {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(DirectInput, "IDirectInput8"; [DIRECT_INPUT_8A, DIRECT_INPUT_8W] {
+            CreateDevice EnumDevices GetDeviceStatus "RunControlPanel" Initialize FindDevice EnumDevicesBySemantics
+            "ConfigureDevices" })
+    }
+}
+unsafe extern "win64" fn CreateDevice(_this: This<DirectInput>, _id: usize, out: *mut usize, _outer: usize) -> u32 {
+    *out = 0;
+    DIERR_DEVICENOTREG
+}
+unsafe extern "win64" fn EnumDevices(_this: This<DirectInput>, _class: u32, _f: usize, _argument: usize, _flags: u32) -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn GetDeviceStatus(_this: This<DirectInput>, _id: usize) -> u32 {
+    DIERR_DEVICENOTREG
+}
+unsafe extern "win64" fn Initialize(_this: This<DirectInput>, _instance: usize, _version: u32) -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn FindDevice(_this: This<DirectInput>, _class: usize, _name: usize, _out: usize) -> u32 {
+    DIERR_DEVICENOTREG
+}
+unsafe extern "win64" fn EnumDevicesBySemantics(
+    _this: This<DirectInput>, _user: usize, _format: usize, _f: usize, _argument: usize, _flags: u32,
+) -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn DirectInput8Create(
+    _instance: usize, _version: u32, _id: usize, out: *mut usize, _outer: usize,
+) -> u32 {
+    Ref::new(DirectInput).give_to(out);
+    S_OK
+}
+
+// --- hid ---
+
+unsafe extern "win64" fn HidD_GetHidGuid(out: *mut Guid) {
+    *out = guid(0x4d1e_55b2, 0xf16f, 0x11cf, 0x88cb_0011_1100_0030);
+}
+
+/// Functions for a device. All of them fail with 0, or with a status that is not success.
+macro_rules! no_devices {
+    ($($name:ident = $result:expr;)*) => {
+        $(unsafe extern "win64" fn $name() -> u32 {
+            $result
+        })*
+    };
+}
+const HIDP_STATUS_INVALID_PREPARSED_DATA: u32 = 0xc011_0001;
+no_devices! {
+    HidD_FreePreparsedData = 0;
+    HidD_GetAttributes = 0;
+    HidD_GetFeature = 0;
+    HidD_SetFeature = 0;
+    HidD_GetInputReport = 0;
+    HidD_SetOutputReport = 0;
+    HidD_GetManufacturerString = 0;
+    HidD_GetProductString = 0;
+    HidD_GetSerialNumberString = 0;
+    HidD_GetPreparsedData = 0;
+    HidP_GetCaps = HIDP_STATUS_INVALID_PREPARSED_DATA;
+    HidP_GetValueCaps = HIDP_STATUS_INVALID_PREPARSED_DATA;
+    HidP_GetButtonCaps = HIDP_STATUS_INVALID_PREPARSED_DATA;
+}
+
+// --- propsys ---
+
+/// The text is allocated like all memory of COM.
+unsafe extern "win64" fn PropVariantToStringAlloc(value: *const [usize; 3], out: *mut *mut u16) -> u32 {
+    const E_INVALIDARG: u32 = 0x8007_0057;
+    let text = match ((*value)[0] as u16, (*value)[1]) {
+        (0, _) => String::new(),
+        (31, text) if text != 0 => str_w(text as *const u16), // VT_LPWSTR
+        (3, number) => (number as i32).to_string(),           // VT_I4
+        (19, number) => (number as u32).to_string(),          // VT_UI4
+        (21, number) => (number as u64).to_string(),          // VT_UI8
+        _ => {
+            *out = std::ptr::null_mut();
+            return E_INVALIDARG;
+        }
+    };
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    *out = crate::sys::malloc(units.len() * 2) as *mut u16;
+    std::ptr::copy_nonoverlapping(units.as_ptr(), *out, units.len());
+    S_OK
+}
+
+// --- dbghelp ---
+
+unsafe extern "win64" fn ImageNtHeader(image: usize) -> usize {
+    const MZ: u16 = 0x5a4d;
+    if image == 0 || *(image as *const u16) != MZ {
+        return 0;
+    }
+    image + *((image + 0x3c) as *const u32) as usize
+}
+/// Only works for loaded images, where addresses are not the same as places in the file.
+unsafe extern "win64" fn ImageDirectoryEntryToData(image: usize, mapped: u8, index: u16, size: *mut u32) -> usize {
+    const FIRST: usize = 24 + 112; // in the headers of a 64-bit image
+    *size = 0;
+    let headers = ImageNtHeader(image & !3);
+    if headers == 0 || mapped == 0 || index >= 16 {
+        return 0;
+    }
+    let [start, len] = *((headers + FIRST + usize::from(index) * 8) as *const [u32; 2]);
+    *size = len;
+    if start == 0 { 0 } else { (image & !3) + start as usize }
 }
 
 // --- dsound: no devices, so that programs use another way ---

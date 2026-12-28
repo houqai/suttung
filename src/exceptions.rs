@@ -23,12 +23,15 @@ use context::{restore, with_caller_context, Context, RtlCaptureContext, RAX, RSP
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
-use unwind::{find_function, unwind_frame, Pointers, RuntimeFunction, HAS_EXCEPTION_HANDLER, HAS_UNWIND_HANDLER};
+use unwind::{RtlAddFunctionTable, RtlAddGrowableFunctionTable, RtlDeleteFunctionTable, RtlDeleteGrowableFunctionTable, RtlGrowFunctionTable};
+use unwind::{find_function, image_base, unwind_frame, Pointers, RuntimeFunction, HAS_EXCEPTION_HANDLER, HAS_UNWIND_HANDLER};
 
 api! { raw:
     RaiseException RtlCaptureContext RtlLookupFunctionEntry RtlVirtualUnwind RtlUnwindEx RtlUnwind
     RtlRestoreContext RtlPcToFileHeader SetUnhandledExceptionFilter UnhandledExceptionFilter
     AddVectoredExceptionHandler RemoveVectoredExceptionHandler __C_specific_handler
+    RtlAddFunctionTable RtlDeleteFunctionTable
+    RtlAddGrowableFunctionTable RtlGrowFunctionTable RtlDeleteGrowableFunctionTable
 }
 
 #[repr(C)]
@@ -138,11 +141,6 @@ pub extern "win64" fn forget_passes_below(sp: u64) {
     BRIDGES.with_borrow_mut(|b| b.retain(|e| e.at >= sp));
 }
 
-/// The start of the program or DLL that contains an address, or 0.
-fn image_base(pc: usize) -> usize {
-    loader::containing(pc).map_or(0, |l| l.image.base)
-}
-
 /// Leaves our code for good and continues the program.
 unsafe fn resume(context: &Context) -> ! {
     forget_passes_below(context.regs[RSP]);
@@ -248,8 +246,9 @@ unsafe fn report(record: &Record, context: &Context) {
     eprintln!("suttung: unhandled exception {:#x}{name} at {}{detail}", record.code, loader::describe(record.address as usize));
     const MOST: usize = 24;
     let mut walk = *context;
-    for _ in 0..MOST {
-        if cross_bridge(&mut walk).is_none() {
+    for i in 0..MOST {
+        // As in `dispatch`, the first frame may be a bad address.
+        if i > 0 && cross_bridge(&mut walk).is_none() {
             break;
         }
         let pc = walk.rip as usize;

@@ -4,9 +4,12 @@
 #![allow(non_snake_case)]
 pub mod files;
 mod locale;
+mod native;
+mod native_files;
 pub mod pool;
 pub mod process;
 pub mod system;
+mod work;
 
 use crate::loader::{self, Symbol};
 use crate::modules::{api, Handle};
@@ -44,6 +47,12 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| process::lookup(name))
         .or_else(|| locale::lookup(name))
         .or_else(|| pool::lookup(name))
+        .or_else(|| work::lookup(name))
+        .or_else(|| {
+            // ntdll has two names for each of these.
+            let name = name.strip_prefix("Zw").map_or(name.to_owned(), |rest| format!("Nt{rest}"));
+            native::lookup(&name).or_else(|| native_files::lookup(&name))
+        })
 }
 
 api! { lookup_here:
@@ -56,7 +65,7 @@ api! { lookup_here:
     DisableThreadLibraryCalls
     Sleep SleepEx GetTickCount64 QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime
     GetCurrentProcessId GetTickCount GetProcessAffinityMask IsDebuggerPresent OutputDebugStringA VirtualQuery
-    timeGetTime timeBeginPeriod timeEndPeriod GetStartupInfoA GetStartupInfoW MulDiv
+    timeGetTime timeBeginPeriod timeEndPeriod timeGetDevCaps GetStartupInfoA GetStartupInfoW MulDiv
     MultiByteToWideChar WideCharToMultiByte lstrlenA lstrlenW lstrcmpW
 }
 
@@ -658,7 +667,11 @@ pub fn ticks() -> u64 {
 unsafe extern "win64" fn GetTickCount64() -> u64 {
     ticks()
 }
-// These three belong to winmm.dll. The timers of macOS are always precise.
+// These four belong to winmm.dll. The timers of macOS are always precise.
+unsafe extern "win64" fn timeGetDevCaps(out: *mut [u32; 2], _size: u32) -> u32 {
+    *out = [1, 1_000_000]; // the shortest and the longest period in milliseconds
+    0
+}
 unsafe extern "win64" fn timeGetTime() -> u32 {
     ticks() as u32
 }

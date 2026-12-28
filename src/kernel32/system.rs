@@ -16,12 +16,12 @@ const ERROR_OLD_WIN_VERSION: u32 = 1150;
 const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
 
 /// The version of Windows that programs see.
-const VERSION: (u32, u32, u32) = (10, 0, 19045);
+pub const VERSION: (u32, u32, u32) = (10, 0, 19045);
 
 api! {
     GetFileSize GetFileSizeEx SetFilePointer SetFilePointerEx SetEndOfFile FlushFileBuffers GetFileTime GetFileType
     CreateDirectoryA CreateDirectoryW GetFileAttributesA GetFileAttributesW GetCurrentDirectoryA GetCurrentDirectoryW
-    CancelIo CancelIoEx GetOverlappedResult DeviceIoControl
+    CancelIo CancelIoEx GetOverlappedResult GetOverlappedResultEx ReadFileEx CreateFile2 DeviceIoControl
     GetEnvironmentVariableA GetEnvironmentVariableW SetEnvironmentVariableA SetEnvironmentVariableW
     GetSystemInfo GetNativeSystemInfo GlobalMemoryStatus GlobalMemoryStatusEx GetSystemPowerStatus SetThreadExecutionState
     GetVersion GetVersionExA GetVersionExW RtlGetVersion VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW
@@ -75,7 +75,7 @@ fn seek(h: Handle, distance: i64, from: u32) -> Option<i64> {
         at => Some(at),
     }
 }
-unsafe extern "win64" fn SetFilePointerEx(h: Handle, distance: i64, out: *mut i64, from: u32) -> Bool {
+pub unsafe extern "win64" fn SetFilePointerEx(h: Handle, distance: i64, out: *mut i64, from: u32) -> Bool {
     let Some(at) = seek(h, distance, from) else { return 0 };
     if !out.is_null() {
         out.write_unaligned(at);
@@ -99,7 +99,7 @@ unsafe extern "win64" fn SetEndOfFile(h: Handle) -> Bool {
         _ => fail_errno(0),
     }
 }
-unsafe extern "win64" fn FlushFileBuffers(h: Handle) -> Bool {
+pub unsafe extern "win64" fn FlushFileBuffers(h: Handle) -> Bool {
     let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
     if fsync(fd) == 0 { 1 } else { fail_errno(0) }
 }
@@ -124,7 +124,7 @@ unsafe extern "win64" fn GetFileType(h: Handle) -> u32 {
     }
 }
 
-fn create_directory(path: &str) -> Bool {
+pub fn create_directory(path: &str) -> Bool {
     let Some(path) = unix_path(path) else { return fail(ERROR_PATH_NOT_FOUND, 0) };
     if unsafe { mkdir(path.as_ptr(), 0o755) } == 0 {
         return 1;
@@ -141,7 +141,7 @@ fn create_directory(path: &str) -> Bool {
 unsafe extern "win64" fn CreateDirectoryA(path: *const i8, _security: usize) -> Bool {
     create_directory(&str_a(path))
 }
-unsafe extern "win64" fn CreateDirectoryW(path: *const u16, _security: usize) -> Bool {
+pub unsafe extern "win64" fn CreateDirectoryW(path: *const u16, _security: usize) -> Bool {
     create_directory(&str_w(path))
 }
 fn attributes(path: &str) -> u32 {
@@ -190,6 +190,24 @@ unsafe extern "win64" fn CancelIoEx(_h: Handle, _overlapped: usize) -> Bool {
 }
 unsafe extern "win64" fn GetOverlappedResult(_h: Handle, overlapped: *const Overlapped, done: *mut u32, _wait: Bool) -> Bool {
     super::files::overlapped_result(overlapped, done)
+}
+/// Nothing is ever pending, so there is no need to wait.
+unsafe extern "win64" fn GetOverlappedResultEx(
+    _h: Handle, overlapped: *const Overlapped, done: *mut u32, _ms: u32, _alertable: Bool,
+) -> Bool {
+    super::files::overlapped_result(overlapped, done)
+}
+/// It would have to call the program back while this thread waits, which is not supported yet.
+unsafe extern "win64" fn ReadFileEx(_h: Handle, _out: usize, _len: u32, _overlapped: usize, _callback: usize) -> Bool {
+    gunnlod::once("ReadFileEx is not supported".into());
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+/// The attributes and the flags are in a structure.
+unsafe extern "win64" fn CreateFile2(
+    path: *const u16, access: u32, _share: u32, disposition: u32, more: *const [u32; 3],
+) -> Handle {
+    let flags = if more.is_null() { 0 } else { (*more)[1] | (*more)[2] };
+    super::create_file(&str_w(path), access, disposition, flags)
 }
 unsafe extern "win64" fn DeviceIoControl(
     _h: Handle, _code: u32, _in: usize, _in_len: u32, _out: usize, _out_len: u32, done: *mut u32, _overlapped: usize,

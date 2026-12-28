@@ -1,5 +1,9 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
+use crate::facade::Facade;
 use crate::{exceptions, gdi32, graphics, kernel32, locks, media, net, ole32, registry, shell, small, steam, sync, thread, ucrt, user32, winmm};
+use crate::{peb, trace};
+use std::cell::RefCell;
+use std::sync::OnceLock;
 
 pub type Handle = usize;
 
@@ -28,6 +32,10 @@ macro_rules! api {
                     }
                     Some(from_program as *const () as usize)
                 })*
+                "*" => {
+                    $crate::modules::list(&[$(stringify!($f)),*]);
+                    None
+                }
                 _ => None,
             }
         }
@@ -47,15 +55,21 @@ const fn dll(names: &'static [&'static str], lookup: fn(&str) -> Option<usize>) 
 }
 const KERNEL32: usize = 0;
 const UCRT: usize = 1;
-static BUILTINS: [Builtin; 35] = [
-    dll(&["kernel32", "kernelbase", "ntdll", "psapi"], |name| {
-        kernel32::lookup(name)
-            .or_else(|| sync::lookup(name))
-            .or_else(|| locks::lookup(name))
-            .or_else(|| thread::lookup(name))
-            .or_else(|| exceptions::lookup(name))
-    }),
+/// These DLLs come along with some programs, whose own ones are more complete.
+const OFTEN_BROUGHT_ALONG: [&str; 2] = ["dbghelp", "dinput8"];
+/// For both kernel32 and ntdll: nobody minds functions that belong to the other one.
+fn lookup_system(name: &str) -> Option<usize> {
+    kernel32::lookup(name)
+        .or_else(|| sync::lookup(name))
+        .or_else(|| locks::lookup(name))
+        .or_else(|| thread::lookup(name))
+        .or_else(|| exceptions::lookup(name))
+}
+const NTDLL: usize = 2;
+static BUILTINS: [Builtin; 40] = [
+    dll(&["kernel32", "kernelbase", "psapi"], lookup_system),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
+    dll(&["ntdll"], lookup_system),
     dll(&["user32"], user32::lookup),
     dll(&["gdi32", "gdi32full", "msimg32"], gdi32::lookup),
     dll(&["winmm"], winmm::lookup),
@@ -66,7 +80,7 @@ static BUILTINS: [Builtin; 35] = [
     dll(&["version"], shell::lookup),
     dll(&["setupapi", "cfgmgr32"], shell::lookup),
     dll(&["imm32"], shell::lookup),
-    dll(&["comctl32"], shell::lookup),
+    Builtin { names: &["comctl32"], lookup: shell::lookup, ordinals: shell::COMCTL32_ORDINALS },
     dll(&["d3d11"], graphics::lookup_d3d11),
     Builtin { names: &["d3d12"], lookup: graphics::lookup_d3d12, ordinals: graphics::D3D12_ORDINALS },
     dll(&["dxgi"], graphics::lookup_dxgi),
@@ -78,7 +92,11 @@ static BUILTINS: [Builtin; 35] = [
     dll(&["d3d9"], small::lookup),
     dll(&["dwmapi"], small::lookup),
     dll(&["uiautomationcore"], small::lookup),
-    dll(&["shlwapi"], small::lookup),
+    Builtin { names: &["shlwapi"], lookup: small::lookup, ordinals: small::SHLWAPI_ORDINALS },
+    dll(&["dinput8"], small::lookup),
+    dll(&["hid"], small::lookup),
+    dll(&["propsys"], small::lookup),
+    dll(&["dbghelp"], small::lookup),
     dll(&["secur32", "sspicli", "security"], small::lookup),
     dll(&["wininet"], small::lookup),
     dll(&["avrt"], small::lookup),
@@ -99,10 +117,49 @@ static BUILTINS: [Builtin; 35] = [
 #[derive(Clone, Copy)]
 pub struct Module(usize);
 
-const FIRST_HANDLE: Handle = 0x7ff0_0000;
-const HANDLE_STEP: usize = 0x1_0000;
+/// What the DLLs look like in memory, for those that were needed already.
+static FACADES: [OnceLock<Facade>; BUILTINS.len()] = [const { OnceLock::new() }; BUILTINS.len()];
+
+thread_local! {
+    static LISTED: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+}
+/// Called by all lookups that are asked for the name "*".
+pub fn list(names: &[&'static str]) {
+    LISTED.with_borrow_mut(|all| all.extend(names));
+}
 
 impl Module {
+    fn facade(self) -> &'static Facade {
+        let mut is_new = false;
+        let facade = FACADES[self.0].get_or_init(|| {
+            is_new = true;
+            let lookup = BUILTINS[self.0].lookup;
+            lookup("*");
+            let mut names = LISTED.take();
+            if self.0 == NTDLL {
+                let second = |name: &&'static str| Some(&*format!("Zw{}", name.strip_prefix("Nt")?).leak());
+                names.extend(names.iter().filter_map(second).collect::<Vec<&'static str>>());
+            }
+            let functions = names.into_iter().filter_map(|name| Some((name, trace::wrap(name, lookup(name)?)))).collect();
+            Facade::new(&self.file_name(), functions).expect("cannot allocate the image of a DLL")
+        });
+        if is_new {
+            peb::add_module(facade.base, 0, facade.size, &format!("C:\\Windows\\System32\\{}", self.file_name()));
+        }
+        facade
+    }
+    /// All that were needed already.
+    pub fn loaded() -> impl Iterator<Item = Module> {
+        (0..BUILTINS.len()).filter(|i| FACADES[*i].get().is_some()).map(Module)
+    }
+    pub fn size(self) -> usize {
+        self.facade().size
+    }
+    /// Those that every process has.
+    pub fn load_first() {
+        Module(NTDLL).facade();
+        Module(KERNEL32).facade();
+    }
     pub fn by_name(dll: &str) -> Option<Module> {
         let dll = dll.to_ascii_lowercase();
         // A path counts only if it points to the Windows directory.
@@ -111,6 +168,16 @@ impl Module {
             _ => &dll,
         };
         let dll = dll.strip_suffix(".dll").unwrap_or(dll);
+        // Sets of functions that are not in kernel32.
+        const OTHER_SETS: [(&str, &str); 6] = [
+            ("api-ms-win-core-com-", "ole32"),
+            ("api-ms-win-core-winrt-", "ole32"),
+            ("api-ms-win-core-registry-", "advapi32"),
+            ("api-ms-win-eventing-", "advapi32"),
+            ("api-ms-win-security-", "advapi32"),
+            ("api-ms-win-devices-config-", "cfgmgr32"),
+        ];
+        let dll = OTHER_SETS.iter().find(|(set, _)| dll.starts_with(set)).map_or(dll, |(_, name)| name);
         if dll.starts_with("api-ms-win-core-") {
             return Some(Module(KERNEL32));
         }
@@ -119,11 +186,14 @@ impl Module {
         }
         BUILTINS.iter().position(|b| b.names.contains(&dll)).map(Module)
     }
+    pub fn is_often_brought_along(self) -> bool {
+        OFTEN_BROUGHT_ALONG.contains(&BUILTINS[self.0].names[0])
+    }
     pub fn handle(self) -> Handle {
-        FIRST_HANDLE + self.0 * HANDLE_STEP
+        self.facade().base
     }
     pub fn by_handle(h: Handle) -> Option<Module> {
-        (0..BUILTINS.len()).map(Module).find(|m| m.handle() == h)
+        Module::loaded().find(|m| m.handle() == h)
     }
     pub fn is_c_runtime(self) -> bool {
         self.0 == UCRT
@@ -132,7 +202,10 @@ impl Module {
         format!("{}.dll", BUILTINS[self.0].names[0])
     }
     pub fn lookup(self, symbol: &str) -> Option<usize> {
-        (BUILTINS[self.0].lookup)(symbol)
+        if symbol == "*" {
+            return None;
+        }
+        self.facade().function(symbol).or_else(|| (BUILTINS[self.0].lookup)(symbol))
     }
     pub fn lookup_ordinal(self, ordinal: u16) -> Option<usize> {
         let (_, name) = BUILTINS[self.0].ordinals.iter().find(|(n, _)| *n == ordinal)?;

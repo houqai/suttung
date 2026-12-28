@@ -1,0 +1,563 @@
+//! Functions of ntdll, those that name a process (only this one is visible), lists of processes,
+//! threads and modules, atoms, and what volumes are called.
+use super::system::{copy_or_size, wide};
+use super::{fail, str_a, str_w, Bool, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery};
+use super::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, INVALID_HANDLE};
+use crate::loader::{self, Symbol};
+use crate::modules::{api, Handle};
+use crate::sync::{self, Kind};
+use crate::{sys, thread};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+
+api! {
+    FlushInstructionCache VirtualProtectEx VirtualAllocEx VirtualFreeEx VirtualQueryEx WriteProcessMemory
+    CreateRemoteThread CheckRemoteDebuggerPresent GetProcessIdOfThread GetCurrentPackageId GetCurrentPackageFullName
+    NtProtectVirtualMemory NtQuerySystemInformation NtQueryInformationProcess NtOpenSection NtClose
+    LdrGetProcedureAddress NtSetInformationThread NtQueryInformationThread
+    RtlInitUnicodeString RtlInitString RtlInitAnsiString RtlFreeUnicodeString RtlDosPathNameToNtPathName_U
+    RtlFormatCurrentUserKeyPath RtlNtStatusToDosError
+    CreateToolhelp32Snapshot Process32First Process32FirstW Process32Next Process32NextW Thread32First Thread32Next
+    Module32First Module32FirstW Module32Next Module32NextW
+    GlobalAddAtomA GlobalAddAtomW GlobalFindAtomA GlobalFindAtomW GlobalDeleteAtom
+    GetVolumeInformationA GetVolumeInformationW GetLogicalDriveStringsA GetLogicalDriveStringsW QueryDosDeviceW
+    GetVolumePathNameW GetVolumeNameForVolumeMountPointW GetTempFileNameA GetTempFileNameW
+}
+
+const ERROR_NO_MORE_FILES: u32 = 18;
+
+pub const STATUS_SUCCESS: u32 = 0;
+pub const STATUS_INFO_LENGTH_MISMATCH: u32 = 0xc000_0004;
+const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;
+pub const STATUS_INVALID_INFO_CLASS: u32 = 0xc000_0003;
+const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
+const STATUS_PROCEDURE_NOT_FOUND: u32 = 0xc000_007a;
+
+// --- This process, by a handle ---
+
+fn is_own(process: Handle) -> bool {
+    super::process::is_own(process) || fail(ERROR_INVALID_HANDLE, false)
+}
+/// The processors keep their instructions up to date themselves.
+unsafe extern "win64" fn FlushInstructionCache(_process: Handle, _at: usize, _len: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn VirtualProtectEx(process: Handle, at: usize, len: usize, protect: u32, old: *mut u32) -> Bool {
+    if is_own(process) { VirtualProtect(at, len, protect, old) } else { 0 }
+}
+unsafe extern "win64" fn VirtualAllocEx(process: Handle, at: usize, len: usize, kind: u32, protect: u32) -> usize {
+    if is_own(process) { VirtualAlloc(at, len, kind, protect) } else { 0 }
+}
+unsafe extern "win64" fn VirtualFreeEx(process: Handle, at: usize, len: usize, kind: u32) -> Bool {
+    if is_own(process) { VirtualFree(at, len, kind) } else { 0 }
+}
+unsafe extern "win64" fn VirtualQueryEx(
+    process: Handle, at: usize, out: *mut super::MemoryBasicInformation, len: usize,
+) -> usize {
+    if is_own(process) { VirtualQuery(at, out, len) } else { 0 }
+}
+/// Pages that cannot be written are made writable for a moment, as on Windows.
+unsafe extern "win64" fn WriteProcessMemory(process: Handle, at: usize, data: *const u8, len: usize, done: *mut usize) -> Bool {
+    if !is_own(process) {
+        return 0;
+    }
+    const PAGE: usize = 0x1000;
+    const ERROR_NOACCESS: u32 = 998;
+    let (start, end) = (at & !(PAGE - 1), at.saturating_add(len));
+    let mut changed = Vec::new();
+    for page in (start..end).step_by(PAGE) {
+        let Some(region) = sys::region(page).filter(|r| r.start <= page) else { return fail(ERROR_NOACCESS, 0) };
+        if region.prot & sys::PROT_WRITE == 0 {
+            changed.push((page, region.prot));
+        }
+    }
+    let set = |page: usize, prot| sys::mprotect(page as *mut c_void, PAGE, prot);
+    for (page, _) in &changed {
+        if set(*page, sys::PROT_READ | sys::PROT_WRITE) != 0 {
+            return fail(ERROR_NOACCESS, 0);
+        }
+    }
+    std::ptr::copy_nonoverlapping(data, at as *mut u8, len);
+    for (page, prot) in changed {
+        set(page, prot);
+    }
+    if !done.is_null() {
+        *done = len;
+    }
+    1
+}
+unsafe extern "win64" fn CreateRemoteThread(
+    process: Handle, security: usize, stack: usize, start: Option<thread::Start>, argument: usize, flags: u32, id: *mut u32,
+) -> Handle {
+    if is_own(process) { thread::CreateThread(security, stack, start, argument, flags, id) } else { 0 }
+}
+unsafe extern "win64" fn CheckRemoteDebuggerPresent(process: Handle, out: *mut Bool) -> Bool {
+    if !is_own(process) {
+        return 0;
+    }
+    *out = 0;
+    1
+}
+unsafe extern "win64" fn GetProcessIdOfThread(_thread: Handle) -> u32 {
+    std::process::id()
+}
+// Packages are for programs from the Microsoft store.
+const APPMODEL_ERROR_NO_PACKAGE: u32 = 15700;
+unsafe extern "win64" fn GetCurrentPackageId(_len: usize, _out: usize) -> u32 {
+    APPMODEL_ERROR_NO_PACKAGE
+}
+unsafe extern "win64" fn GetCurrentPackageFullName(_len: usize, _out: usize) -> u32 {
+    APPMODEL_ERROR_NO_PACKAGE
+}
+
+// --- ntdll. Its functions return a status instead of setting the last error. ---
+
+unsafe extern "win64" fn NtProtectVirtualMemory(
+    process: Handle, at: *mut usize, len: *mut usize, protect: u32, old: *mut u32,
+) -> u32 {
+    const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+    if VirtualProtectEx(process, *at, *len, protect, old) == 0 {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let end = (*at + *len + 0xfff) & !0xfff;
+    *at &= !0xfff;
+    *len = end - *at;
+    STATUS_SUCCESS
+}
+/// Copies an answer whose length must fit exactly.
+unsafe fn answer(data: &[u8], out: *mut u8, room: u32, needed: *mut u32) -> u32 {
+    if !needed.is_null() {
+        *needed = data.len() as u32;
+    }
+    if (room as usize) < data.len() {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+    STATUS_SUCCESS
+}
+unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, room: u32, needed: *mut u32) -> u32 {
+    const KERNEL_DEBUGGER: u32 = 35;
+    match class {
+        KERNEL_DEBUGGER => answer(&[0, 1], out, room, needed), // not enabled, and not present
+        _ => {
+            gunnlod::once(format!("NtQuerySystemInformation: class {class} is missing"));
+            STATUS_INVALID_INFO_CLASS
+        }
+    }
+}
+unsafe extern "win64" fn NtQueryInformationProcess(
+    process: Handle, class: u32, out: *mut u8, room: u32, needed: *mut u32,
+) -> u32 {
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    const STATUS_PORT_NOT_SET: u32 = 0xc000_0353;
+    const BASIC: u32 = 0;
+    const DEBUG_PORT: u32 = 7;
+    const DEBUG_OBJECT: u32 = 30;
+    const DEBUG_FLAGS: u32 = 31;
+    if !is_own(process) {
+        return STATUS_INVALID_HANDLE;
+    }
+    match class {
+        BASIC => {
+            // The exit status, the PEB, the processors, the priority, and the ids of this process and its parent.
+            let id = u64::from(std::process::id());
+            let peb = thread::peb() as u64;
+            let data: [u64; 6] = [0x103, peb, u64::MAX, 8, id, u64::from(std::os::unix::process::parent_id())];
+            answer(&data.map(u64::to_le_bytes).concat(), out, room, needed)
+        }
+        // No debugger.
+        DEBUG_PORT => answer(&[0; 8], out, room, needed),
+        DEBUG_OBJECT => STATUS_PORT_NOT_SET,
+        DEBUG_FLAGS => answer(&[1, 0, 0, 0], out, room, needed),
+        _ => {
+            gunnlod::once(format!("NtQueryInformationProcess: class {class} is missing"));
+            STATUS_INVALID_INFO_CLASS
+        }
+    }
+}
+unsafe extern "win64" fn NtSetInformationThread(_thread: Handle, class: u32, _data: usize, _len: u32) -> u32 {
+    const HIDE_FROM_DEBUGGER: u32 = 17; // there never is one
+    if class == HIDE_FROM_DEBUGGER {
+        return STATUS_SUCCESS;
+    }
+    gunnlod::once(format!("NtSetInformationThread: class {class} is missing"));
+    STATUS_INVALID_INFO_CLASS
+}
+unsafe extern "win64" fn NtQueryInformationThread(
+    _thread: Handle, class: u32, out: *mut u8, room: u32, needed: *mut u32,
+) -> u32 {
+    const HIDE_FROM_DEBUGGER: u32 = 17;
+    if class == HIDE_FROM_DEBUGGER {
+        return answer(&[1], out, room, needed);
+    }
+    gunnlod::once(format!("NtQueryInformationThread: class {class} is missing"));
+    STATUS_INVALID_INFO_CLASS
+}
+unsafe extern "win64" fn NtOpenSection(_out: usize, _access: u32, _name: usize) -> u32 {
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+unsafe extern "win64" fn NtClose(handle: Handle) -> u32 {
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    if super::CloseHandle(handle) != 0 { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
+}
+unsafe extern "win64" fn RtlNtStatusToDosError(status: u32) -> u32 {
+    const ERROR_MR_MID_NOT_FOUND: u32 = 317;
+    match status {
+        STATUS_SUCCESS => 0,
+        0xc000_0005 => 998,
+        0xc000_0008 => ERROR_INVALID_HANDLE,
+        STATUS_INFO_LENGTH_MISMATCH => 24,
+        STATUS_INVALID_PARAMETER | STATUS_INVALID_INFO_CLASS => ERROR_INVALID_PARAMETER,
+        0xc000_0022 => super::ERROR_ACCESS_DENIED,
+        STATUS_OBJECT_NAME_NOT_FOUND => ERROR_FILE_NOT_FOUND,
+        STATUS_PROCEDURE_NOT_FOUND => 127,
+        _ => ERROR_MR_MID_NOT_FOUND,
+    }
+}
+
+/// UNICODE_STRING or ANSI_STRING: both lengths are in bytes.
+#[repr(C)]
+pub struct NativeText<T> {
+    pub len: u16,
+    pub room: u16,
+    pub text: *const T,
+}
+unsafe fn describe<T: Copy + Default + PartialEq>(out: *mut NativeText<T>, text: *const T) {
+    let count = if text.is_null() { 0 } else { (0..).take_while(|&i| *text.add(i) != T::default()).count() };
+    let unit = size_of::<T>();
+    let bytes = (count * unit).min(0xffff - unit);
+    *out = NativeText { len: bytes as u16, room: if text.is_null() { 0 } else { (bytes + unit) as u16 }, text };
+}
+unsafe extern "win64" fn RtlInitUnicodeString(out: *mut NativeText<u16>, text: *const u16) {
+    describe(out, text);
+}
+unsafe extern "win64" fn RtlInitString(out: *mut NativeText<u8>, text: *const u8) {
+    describe(out, text);
+}
+unsafe extern "win64" fn RtlInitAnsiString(out: *mut NativeText<u8>, text: *const u8) {
+    describe(out, text);
+}
+/// For a text that `RtlFreeUnicodeString` can free.
+unsafe fn allocate(out: *mut NativeText<u16>, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let copy = sys::malloc(units.len() * 2) as *mut u16;
+    std::ptr::copy_nonoverlapping(units.as_ptr(), copy, units.len());
+    describe(out, copy);
+}
+unsafe extern "win64" fn RtlFreeUnicodeString(text: *mut NativeText<u16>) {
+    sys::free((*text).text as *mut c_void);
+    *text = NativeText { len: 0, room: 0, text: std::ptr::null() };
+}
+unsafe extern "win64" fn RtlDosPathNameToNtPathName_U(
+    path: *const u16, out: *mut NativeText<u16>, name: *mut *const u16, _folder: usize,
+) -> u8 {
+    if path.is_null() || *path == 0 {
+        return 0;
+    }
+    allocate(out, &format!("\\??\\{}", super::files::full_path(&str_w(path))));
+    if !name.is_null() {
+        let units = std::slice::from_raw_parts((*out).text, usize::from((*out).len) / 2);
+        let last = units.iter().rposition(|u| *u == u16::from(b'\\')).map_or(0, |i| i + 1);
+        *name = if last == units.len() { std::ptr::null() } else { (*out).text.add(last) };
+    }
+    1
+}
+unsafe extern "win64" fn RtlFormatCurrentUserKeyPath(out: *mut NativeText<u16>) -> u32 {
+    allocate(out, "\\REGISTRY\\USER\\S-1-5-21-1000000000-1000000000-1000000000-1000");
+    STATUS_SUCCESS
+}
+unsafe extern "win64" fn LdrGetProcedureAddress(
+    module: Handle, name: *const NativeText<u8>, ordinal: u32, out: *mut usize,
+) -> u32 {
+    let text;
+    let symbol = if name.is_null() {
+        Symbol::Ordinal(ordinal as u16)
+    } else {
+        let bytes = std::slice::from_raw_parts((*name).text, (*name).len.into());
+        text = String::from_utf8_lossy(bytes).into_owned();
+        Symbol::Name(&text)
+    };
+    *out = loader::function(module, symbol);
+    if *out == 0 { STATUS_PROCEDURE_NOT_FOUND } else { STATUS_SUCCESS }
+}
+
+// --- Lists of processes, threads and modules ---
+
+#[derive(Clone)]
+struct Module {
+    base: usize,
+    size: u32,
+    path: String,
+}
+struct Snapshot {
+    has_process: bool,
+    threads: Vec<u32>,
+    modules: Vec<Module>,
+    /// The next process, thread and module to report.
+    next: Mutex<[usize; 3]>,
+}
+unsafe extern "win64" fn CreateToolhelp32Snapshot(what: u32, process: u32) -> Handle {
+    const PROCESSES: u32 = 2;
+    const THREADS: u32 = 4;
+    const MODULES: u32 = 8 | 16;
+    if process != 0 && process != std::process::id() && what & MODULES != 0 {
+        return fail(super::ERROR_ACCESS_DENIED, INVALID_HANDLE);
+    }
+    let modules = || {
+        let list = loader::handles().into_iter();
+        list.filter_map(|h| Some(Module { base: h, size: loader::size_of_image(h), path: loader::path_of(h)? })).collect()
+    };
+    let snapshot = Snapshot {
+        has_process: what & PROCESSES != 0,
+        threads: if what & THREADS != 0 { thread::all_ids() } else { Vec::new() },
+        modules: if what & MODULES != 0 { modules() } else { Vec::new() },
+        next: Mutex::new([0; 3]),
+    };
+    sync::create(None, Kind::Other(Arc::new(snapshot)))
+}
+/// The place of the next entry of a kind. `first` starts again.
+fn advance(snapshot: &Snapshot, kind: usize, first: bool, count: usize) -> Option<usize> {
+    let mut next = snapshot.next.lock().unwrap();
+    if first {
+        next[kind] = 0;
+    }
+    if next[kind] >= count {
+        return fail(ERROR_NO_MORE_FILES, None);
+    }
+    next[kind] += 1;
+    Some(next[kind] - 1)
+}
+unsafe fn put<T: Copy>(out: *mut u8, at: usize, value: T) {
+    (out.add(at) as *mut T).write_unaligned(value);
+}
+/// Writes a text with a NUL into a field for `room` units.
+unsafe fn put_text(out: *mut u8, at: usize, room: usize, text: &str, is_wide: bool) {
+    if is_wide {
+        let units: Vec<u16> = text.encode_utf16().take(room - 1).chain([0]).collect();
+        std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, out.add(at), units.len() * 2);
+    } else {
+        let bytes: Vec<u8> = text.bytes().take(room - 1).chain([0]).collect();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(at), bytes.len());
+    }
+}
+const MAX_PATH: usize = 260;
+fn file_name(path: &str) -> &str {
+    path.rsplit('\\').next().unwrap_or(path)
+}
+
+unsafe fn next_process(h: Handle, out: *mut u8, first: bool, is_wide: bool) -> Bool {
+    let Some(snapshot) = sync::other::<Snapshot>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    if advance(&snapshot, 0, first, snapshot.has_process as usize).is_none() {
+        return 0;
+    }
+    const PRIORITY: i32 = 8;
+    put(out, 4, 0u32);
+    put(out, 8, std::process::id());
+    put(out, 16, [0u64; 1]);
+    put(out, 24, [0, thread::all_ids().len() as u32, std::os::unix::process::parent_id(), PRIORITY as u32, 0]);
+    put_text(out, 44, MAX_PATH, file_name(&loader::path_of(0).unwrap_or_default()), is_wide);
+    1
+}
+unsafe extern "win64" fn Process32First(h: Handle, out: *mut u8) -> Bool {
+    next_process(h, out, true, false)
+}
+unsafe extern "win64" fn Process32FirstW(h: Handle, out: *mut u8) -> Bool {
+    next_process(h, out, true, true)
+}
+unsafe extern "win64" fn Process32Next(h: Handle, out: *mut u8) -> Bool {
+    next_process(h, out, false, false)
+}
+unsafe extern "win64" fn Process32NextW(h: Handle, out: *mut u8) -> Bool {
+    next_process(h, out, false, true)
+}
+unsafe fn next_thread(h: Handle, out: *mut u8, first: bool) -> Bool {
+    let Some(snapshot) = sync::other::<Snapshot>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let Some(i) = advance(&snapshot, 1, first, snapshot.threads.len()) else { return 0 };
+    const PRIORITY: u32 = 8;
+    put(out, 4, [0, snapshot.threads[i], std::process::id(), PRIORITY, 0, 0]);
+    1
+}
+unsafe extern "win64" fn Thread32First(h: Handle, out: *mut u8) -> Bool {
+    next_thread(h, out, true)
+}
+unsafe extern "win64" fn Thread32Next(h: Handle, out: *mut u8) -> Bool {
+    next_thread(h, out, false)
+}
+unsafe fn next_module(h: Handle, out: *mut u8, first: bool, is_wide: bool) -> Bool {
+    let Some(snapshot) = sync::other::<Snapshot>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let Some(i) = advance(&snapshot, 2, first, snapshot.modules.len()) else { return 0 };
+    const NAME: usize = 48;
+    const NAME_ROOM: usize = 256;
+    let module = &snapshot.modules[i];
+    put(out, 4, [1, std::process::id(), 1, 1]);
+    put(out, 24, module.base);
+    put(out, 32, module.size);
+    put(out, 40, module.base);
+    put_text(out, NAME, NAME_ROOM, file_name(&module.path), is_wide);
+    put_text(out, NAME + NAME_ROOM * if is_wide { 2 } else { 1 }, MAX_PATH, &module.path, is_wide);
+    1
+}
+unsafe extern "win64" fn Module32First(h: Handle, out: *mut u8) -> Bool {
+    next_module(h, out, true, false)
+}
+unsafe extern "win64" fn Module32FirstW(h: Handle, out: *mut u8) -> Bool {
+    next_module(h, out, true, true)
+}
+unsafe extern "win64" fn Module32Next(h: Handle, out: *mut u8) -> Bool {
+    next_module(h, out, false, false)
+}
+unsafe extern "win64" fn Module32NextW(h: Handle, out: *mut u8) -> Bool {
+    next_module(h, out, false, true)
+}
+
+// --- Atoms: numbers for texts. Case does not matter. ---
+
+const FIRST_ATOM: usize = 0xc000;
+/// Each text and how often it was added.
+static ATOMS: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+/// Small "pointers" and texts like "#123" are numbers already.
+unsafe fn atom(name: usize, read: impl FnOnce() -> String, add: bool) -> u16 {
+    if name < 0x1_0000 {
+        return name as u16;
+    }
+    let name = read().to_lowercase();
+    if let Some(number) = name.strip_prefix('#').and_then(|n| n.parse().ok()).filter(|n| usize::from(*n) < FIRST_ATOM) {
+        return number;
+    }
+    let mut atoms = ATOMS.lock().unwrap();
+    let found = atoms.iter().position(|(n, count)| *n == name && *count > 0);
+    let Some(i) = found.or_else(|| add.then_some(atoms.len())) else { return fail(ERROR_FILE_NOT_FOUND, 0) };
+    if i == atoms.len() {
+        atoms.push((name, 0));
+    }
+    atoms[i].1 += add as u32;
+    (FIRST_ATOM + i) as u16
+}
+unsafe extern "win64" fn GlobalAddAtomA(name: *const i8) -> u16 {
+    atom(name as usize, || str_a(name), true)
+}
+unsafe extern "win64" fn GlobalAddAtomW(name: *const u16) -> u16 {
+    atom(name as usize, || str_w(name), true)
+}
+unsafe extern "win64" fn GlobalFindAtomA(name: *const i8) -> u16 {
+    atom(name as usize, || str_a(name), false)
+}
+unsafe extern "win64" fn GlobalFindAtomW(name: *const u16) -> u16 {
+    atom(name as usize, || str_w(name), false)
+}
+unsafe extern "win64" fn GlobalDeleteAtom(atom: u16) -> u16 {
+    if let Some(i) = usize::from(atom).checked_sub(FIRST_ATOM) {
+        if let Some((_, count)) = ATOMS.lock().unwrap().get_mut(i) {
+            *count = count.saturating_sub(1);
+        }
+    }
+    0
+}
+
+// --- Volumes and temporary files ---
+
+/// A number that stays the same on this Mac: when its system volume was made.
+fn serial_number() -> u32 {
+    let made = std::fs::metadata("/").and_then(|data| data.created());
+    made.map_or(1, |t| super::file_time(t) as u32 ^ (super::file_time(t) >> 32) as u32)
+}
+unsafe fn volume(serial: *mut u32, longest: *mut u32, flags: *mut u32) {
+    const KEEPS_CASE_AND_KNOWS_UNICODE: u32 = 2 | 4;
+    for (out, value) in [(serial, serial_number()), (longest, 255), (flags, KEEPS_CASE_AND_KNOWS_UNICODE)] {
+        if !out.is_null() {
+            *out = value;
+        }
+    }
+}
+unsafe extern "win64" fn GetVolumeInformationA(
+    _root: *const i8, name: *mut u8, name_room: u32, serial: *mut u32, longest: *mut u32, flags: *mut u32,
+    system: *mut u8, system_room: u32,
+) -> Bool {
+    volume(serial, longest, flags);
+    if !name.is_null() && name_room > 0 {
+        *name = 0;
+    }
+    (system.is_null() || copy_or_size(b"NTFS", system, system_room) == 4) as Bool
+}
+unsafe extern "win64" fn GetVolumeInformationW(
+    _root: *const u16, name: *mut u16, name_room: u32, serial: *mut u32, longest: *mut u32, flags: *mut u32,
+    system: *mut u16, system_room: u32,
+) -> Bool {
+    volume(serial, longest, flags);
+    if !name.is_null() && name_room > 0 {
+        *name = 0;
+    }
+    (system.is_null() || copy_or_size(&wide("NTFS"), system, system_room) == 4) as Bool
+}
+unsafe extern "win64" fn GetLogicalDriveStringsA(room: u32, out: *mut u8) -> u32 {
+    copy_or_size(b"Z:\\\0", out, room)
+}
+unsafe extern "win64" fn GetLogicalDriveStringsW(room: u32, out: *mut u16) -> u32 {
+    copy_or_size(&wide("Z:\\\0"), out, room)
+}
+unsafe extern "win64" fn GetVolumePathNameW(_path: *const u16, out: *mut u16, room: u32) -> Bool {
+    (copy_or_size(&wide("Z:\\"), out, room) == 3) as Bool
+}
+unsafe extern "win64" fn GetVolumeNameForVolumeMountPointW(_path: *const u16, out: *mut u16, room: u32) -> Bool {
+    let name = wide(&format!("\\\\?\\Volume{{{:08x}-0000-0000-0000-100000000000}}\\", serial_number()));
+    (copy_or_size(&name, out, room) as usize == name.len()) as Bool
+}
+unsafe extern "win64" fn QueryDosDeviceW(name: *const u16, out: *mut u16, room: u32) -> u32 {
+    if name.is_null() || !str_w(name).eq_ignore_ascii_case("z:") {
+        return fail(ERROR_FILE_NOT_FOUND, 0);
+    }
+    let text = wide("\\Device\\HarddiskVolume1\0\0");
+    if (room as usize) < text.len() {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+    text.len() as u32
+}
+
+/// Makes an empty file with a new name, unless the program gives the number for the name.
+fn temporary_file(folder: &str, prefix: &str, number: u32) -> Option<(String, u32)> {
+    const ERROR_DIRECTORY: u32 = 267;
+    let prefix: String = prefix.chars().take(3).collect();
+    let name = |n: u32| format!("{}\\{prefix}{n:X}.TMP", folder.trim_end_matches('\\'));
+    if number & 0xffff != 0 {
+        return Some((name(number & 0xffff), number & 0xffff));
+    }
+    let start = super::ticks() as u32;
+    for i in 0..0xffff {
+        let n = (start.wrapping_add(i) & 0xffff).max(1);
+        let Some(path) = super::unix_path(&name(n)) else { break };
+        let path = path.to_string_lossy().into_owned();
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(_) => return Some((name(n), n)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => break,
+        }
+    }
+    fail(ERROR_DIRECTORY, None)
+}
+unsafe extern "win64" fn GetTempFileNameA(folder: *const i8, prefix: *const i8, number: u32, out: *mut u8) -> u32 {
+    let Some((name, number)) = temporary_file(&str_a(folder), &str_a(prefix), number) else { return 0 };
+    if copy_or_size(name.as_bytes(), out, MAX_PATH as u32) as usize == name.len() { number } else { 0 }
+}
+unsafe extern "win64" fn GetTempFileNameW(folder: *const u16, prefix: *const u16, number: u32, out: *mut u16) -> u32 {
+    let Some((name, number)) = temporary_file(&str_w(folder), &str_w(prefix), number) else { return 0 };
+    let units = wide(&name);
+    if copy_or_size(&units, out, MAX_PATH as u32) as usize == units.len() { number } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atoms() {
+        unsafe {
+            let first = GlobalAddAtomA(c"Suttung".as_ptr());
+            assert_eq!(GlobalFindAtomA(c"SUTTUNG".as_ptr()), first);
+            assert_eq!(GlobalFindAtomA(c"#77".as_ptr()), 77);
+            GlobalDeleteAtom(first);
+            assert_eq!(GlobalFindAtomA(c"suttung".as_ptr()), 0);
+        }
+    }
+}

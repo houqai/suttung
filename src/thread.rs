@@ -2,17 +2,17 @@
 //!
 //! Windows code finds the TEB through the GS register. macOS keeps its own
 //! per-thread data there, but leaves gs:0x30 (TEB self pointer) and gs:0x58
-//! (TLS array) free for Windows compatibility. Code that reads other fields
-//! straight from GS, such as the PEB at gs:0x60, is not supported.
+//! (TLS array) free for Windows compatibility. We also take gs:0x60 (PEB).
+//! Code that reads other fields straight from GS is not supported.
 #![allow(non_snake_case)]
 pub mod returns;
 
 use crate::exceptions::signals::{self, SIGUSR1};
-use crate::kernel32::{fail, Bool};
+use crate::kernel32::{command_line, fail, str_w, system::current_directory, Bool};
 use crate::loader::{self, Tls};
 use crate::modules::{api, Handle};
 use crate::sync::{self, objects, Kind, Object};
-use crate::sys;
+use crate::{peb, sys};
 use std::arch::asm;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -114,6 +114,13 @@ pub fn current_object() -> Option<Arc<Object>> {
 
 /// All threads that were started. Those that nothing refers to any more are gone.
 static THREADS: Mutex<Vec<(u32, Weak<Object>)>> = Mutex::new(Vec::new());
+pub fn all_ids() -> Vec<u32> {
+    THREADS.lock().unwrap().iter().filter(|(_, object)| object.strong_count() > 0).map(|(id, _)| *id).collect()
+}
+/// The address of the process environment block.
+pub fn peb() -> usize {
+    program().peb
+}
 pub fn by_id(id: u32) -> Option<Arc<Object>> {
     THREADS.lock().unwrap().iter().find(|(other, _)| *other == id)?.1.upgrade()
 }
@@ -160,21 +167,18 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
     unsafe {
         asm!("mov gs:[0x30], {}", in(reg) teb, options(nostack, preserves_flags));
         asm!("mov gs:[0x58], {}", in(reg) tls, options(nostack, preserves_flags));
+        // macOS uses this place only for `localtime`, which nothing here calls.
+        asm!("mov gs:[0x60], {}", in(reg) program().peb, options(nostack, preserves_flags));
     }
     control.start();
 }
 
 /// Starts the main thread of the program.
 pub fn start_main(entry: usize, stack_size: usize) -> Result<(), String> {
-    let peb = Box::leak(Box::new([0usize; 0x1000 / 8]));
-    peb[0x10 / 8] = loader::program().image.base;
-    // RTL_USER_PROCESS_PARAMETERS. The C runtime looks at its flags before the program ends.
-    let parameters = Box::leak(Box::new([0usize; 0x1000 / 8]));
-    const NORMALIZED: usize = 1;
-    parameters[0] = 0x1000 << 32 | 0x1000; // sizes
-    parameters[1] = NORMALIZED;
-    peb[0x20 / 8] = parameters.as_ptr() as usize;
-    let _ = PROGRAM.set(Program { stack_size, peb: peb.as_ptr() as usize });
+    let path = loader::path_of(0).unwrap_or_default();
+    let command_line = unsafe { str_w(command_line().1) };
+    peb::set_parameters(&path, &command_line, &current_directory());
+    let _ = PROGRAM.set(Program { stack_size, peb: peb::address() });
     let (handle, _) = spawn(0, run_program, entry, false).ok_or("cannot create the main thread")?;
     sync::close(handle);
     Ok(())
@@ -195,7 +199,7 @@ pub fn exit_process(code: u32) -> ! {
     std::process::exit(code as i32)
 }
 
-type Start = unsafe extern "win64" fn(usize) -> u32;
+pub type Start =unsafe extern "win64" fn(usize) -> u32;
 struct NewThread {
     id: u32,
     object: Arc<Object>,
@@ -270,10 +274,13 @@ pub fn exit(code: u32) -> ! {
     TLS.lock().unwrap().threads.retain(|t| t.id != current_id());
     drop(TEB.take());
     signals::remove_stack();
-    unsafe { sys::pthread_exit(std::ptr::null_mut()) }
+    unsafe {
+        asm!("mov qword ptr gs:[0x60], 0", options(nostack, preserves_flags));
+        sys::pthread_exit(std::ptr::null_mut())
+    }
 }
 
-unsafe extern "win64" fn CreateThread(
+pub unsafe extern "win64" fn CreateThread(
     _security: usize, stack_size: usize, start: Option<Start>, argument: usize, flags: u32, id_out: *mut u32,
 ) -> Handle {
     const CREATE_SUSPENDED: u32 = 4;

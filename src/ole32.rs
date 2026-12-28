@@ -20,13 +20,16 @@ api! {
     CoInitialize CoInitializeEx CoUninitialize OleInitialize OleUninitialize CoCreateInstance
     CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree CoGetMalloc PropVariantClear
     CLSIDFromString IIDFromString StringFromGUID2 CoCreateGuid IsEqualGUID
-    SysAllocString SysAllocStringLen SysFreeString SysStringLen SysStringByteLen
+    SysAllocString SysAllocStringLen SysReAllocStringLen SysFreeString SysStringLen SysStringByteLen
     PropVariantCopy VariantInit VariantClear VariantCopy
     RegisterDragDrop RevokeDragDrop ReleaseStgMedium
+    CoInitializeSecurity CoSetProxyBlanket RoInitialize RoUninitialize RoGetActivationFactory RoActivateInstance
+    WindowsCreateString WindowsCreateStringReference WindowsDeleteString WindowsGetStringRawBuffer WindowsGetStringLen
 }
 pub const OLEAUT32_ORDINALS: &[(u16, &str)] = &[
     (2, "SysAllocString"),
     (4, "SysAllocStringLen"),
+    (5, "SysReAllocStringLen"),
     (6, "SysFreeString"),
     (7, "SysStringLen"),
     (8, "VariantInit"),
@@ -293,6 +296,15 @@ unsafe extern "win64" fn SysAllocStringLen(text: *const u16, len: u32) -> *mut u
     }
     start as *mut u16
 }
+/// The new text may be a part of the old one.
+unsafe extern "win64" fn SysReAllocStringLen(place: *mut *mut u16, text: *const u16, len: u32) -> i32 {
+    let new = SysAllocStringLen(text, len);
+    if new.is_null() {
+        return 0;
+    }
+    SysFreeString(std::mem::replace(&mut *place, new));
+    1
+}
 unsafe extern "win64" fn SysAllocString(text: *const u16) -> *mut u16 {
     if text.is_null() {
         return std::ptr::null_mut();
@@ -310,6 +322,84 @@ unsafe extern "win64" fn SysStringByteLen(text: *const u16) -> u32 {
 }
 unsafe extern "win64" fn SysStringLen(text: *const u16) -> u32 {
     SysStringByteLen(text) / 2
+}
+
+// Security only matters between processes.
+unsafe extern "win64" fn CoInitializeSecurity() -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn CoSetProxyBlanket() -> u32 {
+    S_OK
+}
+
+// --- The Windows Runtime. It has texts, but no classes. ---
+
+/// What an HSTRING points to. An empty text is a null pointer.
+#[repr(C)]
+struct RuntimeText {
+    /// Whether it has memory of its own, which follows.
+    owned: u32,
+    len: u32,
+    text: *const u16,
+}
+
+unsafe extern "win64" fn RoInitialize(kind: u32) -> u32 {
+    const MULTITHREADED: u32 = 1;
+    CoInitializeEx(0, if kind == MULTITHREADED { 0 } else { 2 })
+}
+unsafe extern "win64" fn RoUninitialize() {
+    CoUninitialize()
+}
+unsafe extern "win64" fn RoGetActivationFactory(_class: *const RuntimeText, _id: usize, out: *mut usize) -> u32 {
+    *out = 0;
+    REGDB_E_CLASSNOTREG
+}
+unsafe extern "win64" fn RoActivateInstance(_class: *const RuntimeText, out: *mut usize) -> u32 {
+    *out = 0;
+    REGDB_E_CLASSNOTREG
+}
+/// The program provides the memory and keeps the text alive.
+unsafe extern "win64" fn WindowsCreateStringReference(
+    text: *const u16, len: u32, header: *mut RuntimeText, out: *mut *mut RuntimeText,
+) -> u32 {
+    if header.is_null() || out.is_null() || len > 0 && text.is_null() {
+        return E_INVALIDARG;
+    }
+    *header = RuntimeText { owned: 0, len, text };
+    *out = if len == 0 { std::ptr::null_mut() } else { header };
+    S_OK
+}
+unsafe extern "win64" fn WindowsCreateString(text: *const u16, len: u32, out: *mut *mut RuntimeText) -> u32 {
+    if out.is_null() || len > 0 && text.is_null() {
+        return E_INVALIDARG;
+    }
+    *out = std::ptr::null_mut();
+    if len > 0 {
+        let new = sys::malloc(size_of::<RuntimeText>() + (len as usize + 1) * 2) as *mut RuntimeText;
+        let copy = new.add(1) as *mut u16;
+        std::ptr::copy_nonoverlapping(text, copy, len as usize);
+        *copy.add(len as usize) = 0;
+        *new = RuntimeText { owned: 1, len, text: copy };
+        *out = new;
+    }
+    S_OK
+}
+unsafe extern "win64" fn WindowsDeleteString(text: *mut RuntimeText) -> u32 {
+    if !text.is_null() && (*text).owned != 0 {
+        sys::free(text as *mut c_void);
+    }
+    S_OK
+}
+unsafe extern "win64" fn WindowsGetStringRawBuffer(text: *const RuntimeText, len: *mut u32) -> *const u16 {
+    static EMPTY: u16 = 0;
+    let (units, start) = if text.is_null() { (0, &EMPTY as *const u16) } else { ((*text).len, (*text).text) };
+    if !len.is_null() {
+        *len = units;
+    }
+    start
+}
+unsafe extern "win64" fn WindowsGetStringLen(text: *const RuntimeText) -> u32 {
+    if text.is_null() { 0 } else { (*text).len }
 }
 
 #[cfg(test)]

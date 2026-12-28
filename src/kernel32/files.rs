@@ -25,7 +25,8 @@ api! {
     SetCurrentDirectoryA SetCurrentDirectoryW RemoveDirectoryA RemoveDirectoryW
     MoveFileA MoveFileW MoveFileExA MoveFileExW CopyFileA CopyFileW ReplaceFileW
     GetDiskFreeSpaceExA GetDiskFreeSpaceExW GetDriveTypeA GetDriveTypeW GetLogicalDrives
-    GetFinalPathNameByHandleW ReOpenFile GetFileInformationByHandle
+    GetFinalPathNameByHandleW ReOpenFile GetFileInformationByHandle GetFileInformationByHandleEx SetFileInformationByHandle
+    CreateHardLinkW CreateSymbolicLinkW CreateDirectoryExW
     CreateFileMappingA CreateFileMappingW MapViewOfFile MapViewOfFileEx UnmapViewOfFile FlushViewOfFile
 }
 
@@ -112,7 +113,7 @@ fn properties(data: &Metadata) -> [u32; 9] {
     let [c, u, w] = [created, used, written].map(|t| [t as u32, (t >> 32) as u32]);
     [attributes_of(data), c[0], c[1], u[0], u[1], w[0], w[1], (size >> 32) as u32, size as u32]
 }
-unsafe fn get_attributes(path: &str, out: *mut [u32; 9]) -> Bool {
+pub unsafe fn get_attributes(path: &str, out: *mut [u32; 9]) -> Bool {
     let Some(path) = std_path(path) else { return 0 };
     let Ok(data) = std::fs::metadata(path) else { return fail_errno(0) };
     out.write_unaligned(properties(&data));
@@ -464,7 +465,7 @@ unsafe extern "win64" fn GetLogicalDrives() -> u32 {
 
 // --- Open files ---
 
-fn path_of(h: Handle) -> Option<PathBuf> {
+pub fn path_of(h: Handle) -> Option<PathBuf> {
     const F_GETPATH: c_int = 50;
     let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, None) };
     let mut buf = [0 as c_char; 1024];
@@ -481,6 +482,97 @@ unsafe extern "win64" fn ReOpenFile(h: Handle, access: u32, _share: u32, flags: 
     const OPEN_EXISTING: u32 = 3;
     let Some(path) = path_of(h) else { return INVALID_HANDLE };
     create_file(&windows_path(&path), access, OPEN_EXISTING, flags)
+}
+
+const FILE_BASIC_INFO: u32 = 0;
+
+pub unsafe extern "win64" fn GetFileInformationByHandleEx(h: Handle, class: u32, out: *mut u8, room: u32) -> Bool {
+    use std::os::unix::fs::MetadataExt;
+    const STANDARD: u32 = 1;
+    const NAME: u32 = 2;
+    const ATTRIBUTE_TAG: u32 = 9;
+    const STORAGE: u32 = 16;
+    const ALIGNMENT: u32 = 17;
+    const ID: u32 = 18;
+    const SECTOR: u32 = 4096;
+    let Some(data) = super::system::metadata(h) else { return 0 };
+    let p = properties(&data);
+    let words = |list: &[u32]| list.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let info = match class {
+        // Creation, access, writing and any other change.
+        FILE_BASIC_INFO => words(&[p[1], p[2], p[3], p[4], p[5], p[6], p[5], p[6], p[0], 0]),
+        STANDARD => {
+            let used = data.blocks() * 512;
+            let is_folder = (data.is_dir() as u32) << 8;
+            words(&[used as u32, (used >> 32) as u32, p[8], p[7], data.nlink() as u32, is_folder])
+        }
+        NAME => {
+            let Some(path) = path_of(h) else { return 0 };
+            let path = windows_path(&path);
+            let units: Vec<u8> = path[2..].encode_utf16().flat_map(u16::to_le_bytes).collect();
+            [words(&[units.len() as u32]), units].concat()
+        }
+        ATTRIBUTE_TAG => words(&[p[0], 0]),
+        STORAGE => words(&[SECTOR, SECTOR, SECTOR, SECTOR, 3, 0, 0]), // the sectors are aligned
+        ALIGNMENT => words(&[0]),
+        ID => words(&[data.dev() as u32, 0, data.ino() as u32, (data.ino() >> 32) as u32, 0, 0]),
+        _ => {
+            gunnlod::once(format!("GetFileInformationByHandleEx: class {class} is missing"));
+            return fail(ERROR_INVALID_PARAMETER, 0);
+        }
+    };
+    if (room as usize) < info.len() {
+        const ERROR_MORE_DATA: u32 = 234;
+        return fail(if class == NAME { ERROR_MORE_DATA } else { super::ERROR_BAD_LENGTH }, 0);
+    }
+    std::ptr::copy_nonoverlapping(info.as_ptr(), out, info.len());
+    1
+}
+pub unsafe extern "win64" fn SetFileInformationByHandle(h: Handle, class: u32, data: *const u8, _len: u32) -> Bool {
+    const RENAME: u32 = 3;
+    const DISPOSITION: u32 = 4;
+    const ALLOCATION: u32 = 5;
+    const END_OF_FILE: u32 = 6;
+    const IO_PRIORITY_HINT: u32 = 12;
+    const DISPOSITION_EX: u32 = 21;
+    const RENAME_EX: u32 = 22;
+    let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    match class {
+        FILE_BASIC_INFO => {
+            // A time of 0 stays as it is.
+            let time = |i: usize| (data as *const u64).add(i);
+            let given = |p: *const u64| if p.read_unaligned() == 0 { std::ptr::null() } else { p };
+            SetFileTime(h, std::ptr::null(), given(time(1)), given(time(2)))
+        }
+        RENAME | RENAME_EX => {
+            let len = (data.add(16) as *const u32).read_unaligned() as usize / 2;
+            let units: Vec<u16> = (0..len).map(|i| (data.add(20) as *const u16).add(i).read_unaligned()).collect();
+            let Some(from) = path_of(h) else { return 0 };
+            move_file(&windows_path(&from), &String::from_utf16_lossy(&units), (*data & 1).into())
+        }
+        // The file stays usable for those who have it open.
+        DISPOSITION | DISPOSITION_EX if *data & 1 != 0 => {
+            let Some(path) = path_of(h) else { return 0 };
+            done(if path.is_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) })
+        }
+        DISPOSITION | DISPOSITION_EX | ALLOCATION | IO_PRIORITY_HINT => 1,
+        END_OF_FILE => {
+            if ftruncate(fd, (data as *const i64).read_unaligned()) == 0 { 1 } else { fail_errno(0) }
+        }
+        _ => fail(ERROR_INVALID_PARAMETER, 0),
+    }
+}
+unsafe extern "win64" fn CreateHardLinkW(new: *const u16, existing: *const u16, _security: usize) -> Bool {
+    let (Some(new), Some(existing)) = (std_path(&str_w(new)), std_path(&str_w(existing))) else { return 0 };
+    done(std::fs::hard_link(existing, new))
+}
+/// Windows only allows this to administrators.
+unsafe extern "win64" fn CreateSymbolicLinkW(_new: *const u16, _target: *const u16, _flags: u32) -> u8 {
+    const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    fail(ERROR_PRIVILEGE_NOT_HELD, 0)
+}
+unsafe extern "win64" fn CreateDirectoryExW(_template: *const u16, path: *const u16, security: usize) -> Bool {
+    super::system::CreateDirectoryW(path, security)
 }
 
 // --- Files in memory ---

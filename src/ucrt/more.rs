@@ -24,7 +24,7 @@ api! {
     _get_narrow_winmain_command_line _get_wide_winmain_command_line _calloc_base _malloc_base _free_base _recalloc
     __stdio_common_vfprintf_s __stdio_common_vfwprintf_s __stdio_common_vswprintf_s _cputs _vsnprintf _vsnwprintf
     _wfsopen _fsopen _wfopen_s _get_stream_buffer_pointers fgetpos fsetpos
-    _putenv _wputenv _wgetenv _putenv_s _wdupenv_s _dupenv_s _getcwd _wgetcwd _chdir _wchdir _mkdir _wmkdir _rmdir _wrmdir
+    _dclass _fdclass _putenv _wputenv _wgetenv _wgetenv_s _putenv_s _wdupenv_s _dupenv_s _getcwd _wgetcwd _chdir _wchdir _mkdir _wmkdir _rmdir _wrmdir
     _wremove _wrename _wunlink _access _waccess _fullpath _wfullpath
     _splitpath_s _wsplitpath_s _wmakepath_s
     __timezone __tzname __daylight _tzset _gmtime64_s _localtime64_s asctime _ctime64 _wctime64
@@ -383,6 +383,12 @@ unsafe extern "win64" fn _dtest(x: *const f64) -> i16 {
 unsafe extern "win64" fn _fdtest(x: *const f32) -> i16 {
     class_number((*x).classify())
 }
+unsafe extern "win64" fn _dclass(x: f64) -> i16 {
+    class_number(x.classify())
+}
+unsafe extern "win64" fn _fdclass(x: f32) -> i16 {
+    class_number(x.classify())
+}
 unsafe extern "win64" fn _finite(x: f64) -> c_int {
     x.is_finite().into()
 }
@@ -707,6 +713,19 @@ unsafe extern "win64" fn _wgetenv(name: *const u16) -> *const u16 {
     let Some(value) = variable(&str_w(name)) else { return std::ptr::null() };
     let mut known = KNOWN.lock().unwrap();
     known.get_or_insert_default().entry(value.clone()).or_insert_with(|| wide_z(&value).leak()).as_ptr()
+}
+unsafe extern "win64" fn _wgetenv_s(needed: *mut usize, out: *mut u16, room: usize, name: *const u16) -> c_int {
+    const ERANGE: c_int = 34;
+    let value = variable(&str_w(name)).map(|v| wide_z(&v)).unwrap_or_default();
+    *needed = value.len();
+    if room > 0 && !out.is_null() {
+        *out = 0;
+        if value.len() > room {
+            return ERANGE;
+        }
+        std::ptr::copy_nonoverlapping(value.as_ptr(), out, value.len());
+    }
+    0
 }
 fn wide_z(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()

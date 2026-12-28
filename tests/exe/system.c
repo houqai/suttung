@@ -228,7 +228,73 @@ static void other(void) {
     DeleteObject(bitmap), ReleaseDC(NULL, dc);
 }
 
+static LONG worked, ticked, waited;
+static void CALLBACK on_work(PTP_CALLBACK_INSTANCE i, void *add, PTP_WORK work) { InterlockedAdd(&worked, (LONG)(INT_PTR)add); }
+static void CALLBACK on_timer(PTP_CALLBACK_INSTANCE i, void *event, PTP_TIMER timer) {
+    if (InterlockedIncrement(&ticked) == 3) SetEventWhenCallbackReturns(i, event);
+}
+static void CALLBACK on_wait(PTP_CALLBACK_INSTANCE i, void *event, PTP_WAIT wait, TP_WAIT_RESULT result) {
+    waited = result == WAIT_OBJECT_0 ? 1 : 2;
+    SetEvent(event);
+}
+static void pool(void) {
+    PTP_WORK work = CreateThreadpoolWork(on_work, (void *)2, NULL);
+    for (int i = 0; i < 500; i++) SubmitThreadpoolWork(work);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CHECK(worked == 1000);
+    CloseThreadpoolWork(work);
+
+    HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL), start = CreateEventW(NULL, FALSE, FALSE, NULL);
+    PTP_TIMER timer = CreateThreadpoolTimer(on_timer, done, NULL);
+    LONGLONG due = -10000;
+    SetThreadpoolTimer(timer, (FILETIME *)&due, 1, 0);
+    CHECK(IsThreadpoolTimerSet(timer) && WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
+    SetThreadpoolTimer(timer, NULL, 0, 0);
+    WaitForThreadpoolTimerCallbacks(timer, TRUE);
+    LONG before = ticked;
+    Sleep(20);
+    CHECK(ticked == before && !IsThreadpoolTimerSet(timer));
+    CloseThreadpoolTimer(timer);
+
+    PTP_WAIT wait = CreateThreadpoolWait(on_wait, done, NULL);
+    SetThreadpoolWait(wait, start, NULL);
+    CHECK(WaitForSingleObject(done, 20) == WAIT_TIMEOUT);
+    SetEvent(start);
+    CHECK(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0 && waited == 1);
+    SetThreadpoolWait(wait, start, (FILETIME *)&due);
+    CHECK(WaitForSingleObject(done, 5000) == WAIT_OBJECT_0 && waited == 2);
+    CloseThreadpoolWait(wait);
+    CloseHandle(done), CloseHandle(start);
+}
+
+// Programs also look at the DLLs of the system without calling functions for that.
+static void images(void) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    BYTE *base = (BYTE *)ntdll;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    CHECK(nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.ImageBase == (ULONG_PTR)base);
+    IMAGE_EXPORT_DIRECTORY *exports = (void *)(base + nt->OptionalHeader.DataDirectory[0].VirtualAddress);
+    DWORD *names = (DWORD *)(base + exports->AddressOfNames), *functions = (DWORD *)(base + exports->AddressOfFunctions);
+    WORD *ordinals = (WORD *)(base + exports->AddressOfNameOrdinals);
+    void *close = NULL;
+    for (DWORD i = 0; i < exports->NumberOfNames; i++)
+        if (!strcmp((char *)base + names[i], "NtClose")) close = base + functions[ordinals[i]];
+    CHECK(close && close == (void *)GetProcAddress(ntdll, "NtClose"));
+    CHECK(((NTSTATUS(WINAPI *)(HANDLE))close)(CreateEventW(NULL, FALSE, FALSE, NULL)) == 0);
+
+    // The process environment block, and the first two modules in its list.
+    BYTE *peb;
+    __asm__("mov %%gs:0x60, %0" : "=r"(peb));
+    CHECK(*(HMODULE *)(peb + 0x10) == GetModuleHandleW(NULL));
+    LIST_ENTRY *list = (LIST_ENTRY *)(*(BYTE **)(peb + 0x18) + 0x10);
+    CHECK(*(HMODULE *)((BYTE *)list->Flink + 0x30) == GetModuleHandleW(NULL));
+    CHECK(*(HMODULE *)((BYTE *)list->Flink->Flink + 0x30) == ntdll);
+    CHECK(!wcscmp(*(WCHAR **)(*(BYTE **)(peb + 0x20) + 0x78), GetCommandLineW()));
+}
+
 int main(void) {
+    pool();
+    images();
     clipboard();
     sound();
     newer_sound();

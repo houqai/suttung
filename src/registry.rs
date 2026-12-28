@@ -15,7 +15,8 @@ const ERROR_MORE_DATA: u32 = 234;
 api! {
     RegOpenKeyExA RegOpenKeyExW RegQueryValueExA RegQueryValueExW RegGetValueA RegGetValueW RegCloseKey
     RegCreateKeyExA RegCreateKeyExW RegSetValueExA RegSetValueExW RegDeleteKeyA RegDeleteKeyW RegDeleteValueW
-    RegEnumKeyA RegEnumKeyExW RegEnumValueW RegQueryInfoKeyW
+    RegEnumKeyA RegEnumKeyExA RegEnumKeyExW RegEnumValueW RegQueryInfoKeyA RegQueryInfoKeyW
+    RegOpenKeyA RegOpenKeyW RegFlushKey RegDeleteValueA RegEnumValueA
 }
 
 pub const CURRENT_USER: u32 = 0x8000_0001;
@@ -170,5 +171,15 @@ macro_rules! nothing_there {
     };
 }
 nothing_there! {
-    RegDeleteKeyA RegDeleteKeyW RegDeleteValueW RegEnumKeyA RegEnumKeyExW RegEnumValueW RegQueryInfoKeyW
+    RegDeleteKeyA RegDeleteKeyW RegDeleteValueW RegEnumKeyA RegEnumKeyExA RegEnumKeyExW RegEnumValueW
+    RegQueryInfoKeyA RegQueryInfoKeyW RegDeleteValueA RegEnumValueA
+}
+unsafe extern "win64" fn RegFlushKey(_key: Handle) -> u32 {
+    ERROR_SUCCESS
+}
+unsafe extern "win64" fn RegOpenKeyA(key: Handle, path: *const i8, out: *mut Handle) -> u32 {
+    give(open(key, &name_a(path)), out)
+}
+unsafe extern "win64" fn RegOpenKeyW(key: Handle, path: *const u16, out: *mut Handle) -> u32 {
+    give(open(key, &name_w(path)), out)
 }

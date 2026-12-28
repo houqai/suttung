@@ -1,0 +1,138 @@
+//! What the DLLs that we replace look like in memory. Some programs do not ask GetProcAddress, but
+//! read the headers and the list of exported functions of a DLL themselves, or change the first
+//! instructions of a function. So each of our DLLs has an image with headers, exports, and a
+//! short piece of code for each function that jumps to the real one.
+use crate::sys;
+use std::collections::HashMap;
+
+pub struct Facade {
+    pub base: usize,
+    pub size: usize,
+    functions: HashMap<&'static str, usize>,
+}
+
+const PAGE: usize = 0x1000;
+const GRANULARITY: usize = 0x1_0000;
+const STUB: usize = 16;
+
+fn pages(n: usize) -> usize {
+    n.div_ceil(PAGE) * PAGE
+}
+fn put(image: &mut [u8], at: usize, bytes: &[u8]) {
+    image[at..at + bytes.len()].copy_from_slice(bytes);
+}
+fn put32(image: &mut [u8], at: usize, value: usize) {
+    put(image, at, &(value as u32).to_le_bytes());
+}
+fn put16(image: &mut [u8], at: usize, value: usize) {
+    put(image, at, &(value as u16).to_le_bytes());
+}
+
+impl Facade {
+    /// `functions` are the names and the addresses of the real ones.
+    pub fn new(dll: &str, mut functions: Vec<(&'static str, usize)>) -> Option<Facade> {
+        functions.sort();
+        functions.dedup_by_key(|(name, _)| *name);
+        let n = functions.len();
+        let texts: usize = functions.iter().map(|(name, _)| name.len() + 1).sum::<usize>() + dll.len() + 1;
+        const DIRECTORY: usize = 40;
+        let code = PAGE;
+        let exports = code + pages((n * STUB).max(1));
+        let exports_len = DIRECTORY + n * 10 + texts;
+        let size = exports + pages(exports_len);
+
+        let raw = sys::map_anon(0, size + GRANULARITY, sys::PROT_READ | sys::PROT_WRITE)?;
+        let base = raw.next_multiple_of(GRANULARITY);
+        let image = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, size) };
+
+        const HEADERS: usize = 0x80;
+        const OPTIONAL: usize = HEADERS + 24;
+        const OPTIONAL_LEN: usize = 240;
+        put(image, 0, b"MZ");
+        put32(image, 0x3c, HEADERS);
+        put(image, HEADERS, b"PE\0\0");
+        put16(image, HEADERS + 4, 0x8664);
+        put16(image, HEADERS + 6, 2); // sections
+        put16(image, HEADERS + 20, OPTIONAL_LEN);
+        put16(image, HEADERS + 22, 0x2022); // a DLL that can be anywhere
+        put16(image, OPTIONAL, 0x20b);
+        put32(image, OPTIONAL + 4, exports - code);
+        put32(image, OPTIONAL + 8, size - exports);
+        put32(image, OPTIONAL + 20, code);
+        put(image, OPTIONAL + 24, &base.to_le_bytes());
+        put32(image, OPTIONAL + 32, PAGE);
+        put32(image, OPTIONAL + 36, PAGE); // in the file, which does not exist
+        put16(image, OPTIONAL + 40, 10); // the version of Windows
+        put16(image, OPTIONAL + 48, 10);
+        put32(image, OPTIONAL + 56, size);
+        put32(image, OPTIONAL + 60, PAGE);
+        put16(image, OPTIONAL + 68, 3);
+        put16(image, OPTIONAL + 70, 0x160);
+        put32(image, OPTIONAL + 108, 16);
+        put32(image, OPTIONAL + 112, exports);
+        put32(image, OPTIONAL + 116, exports_len);
+        let sections = [(".text", code, exports - code, 0x6000_0020), (".rdata", exports, size - exports, 0x4000_0040)];
+        for (i, (name, start, len, flags)) in sections.into_iter().enumerate() {
+            let at = OPTIONAL + OPTIONAL_LEN + i * 40;
+            put(image, at, name.as_bytes());
+            for (field, value) in [(8, len), (12, start), (16, len), (20, start), (36, flags)] {
+                put32(image, at + field, value);
+            }
+        }
+
+        let (addresses, names, ordinals) = (exports + DIRECTORY, exports + DIRECTORY + n * 4, exports + DIRECTORY + n * 8);
+        let mut text = ordinals + n * 2;
+        put32(image, exports + 12, text);
+        for (field, value) in [(16, 1), (20, n), (24, n), (28, addresses), (32, names), (36, ordinals)] {
+            put32(image, exports + field, value);
+        }
+        put(image, text, dll.as_bytes());
+        text += dll.len() + 1;
+        let mut found = HashMap::new();
+        for (i, (name, function)) in functions.into_iter().enumerate() {
+            let stub = code + i * STUB;
+            put(image, stub, &[0x49, 0xbb]); // mov r11, function
+            put(image, stub + 2, &function.to_le_bytes());
+            put(image, stub + 10, &[0x41, 0xff, 0xe3, 0xcc, 0xcc, 0xcc]); // jmp r11
+            put32(image, addresses + i * 4, stub);
+            put32(image, names + i * 4, text);
+            put16(image, ordinals + i * 2, i);
+            put(image, text, name.as_bytes());
+            text += name.len() + 1;
+            found.insert(name, base + stub);
+        }
+        unsafe {
+            sys::mprotect(base as *mut _, code, sys::PROT_READ);
+            sys::mprotect((base + code) as *mut _, exports - code, sys::PROT_READ | sys::PROT_EXEC);
+            sys::mprotect((base + exports) as *mut _, size - exports, sys::PROT_READ);
+        }
+        Some(Facade { base, size, functions: found })
+    }
+    pub fn function(&self, name: &str) -> Option<usize> {
+        self.functions.get(name).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports() {
+        let facade = Facade::new("test.dll", vec![("Second", 0x2222), ("First", 0x1111)]).unwrap();
+        let image = unsafe { std::slice::from_raw_parts(facade.base as *const u8, facade.size) };
+        // The same reader that is used for real files.
+        let pe = crate::pe::parse(image).unwrap();
+        assert!(pe.is_dll);
+        assert_eq!((pe.image_base, pe.image_size, pe.sections.len()), (facade.base, facade.size, 2));
+        let u32_at = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) as usize;
+        let (exports, _) = pe.dirs[0];
+        assert_eq!(u32_at(exports + 24), 2);
+        let name = u32_at(u32_at(exports + 32) + 4);
+        assert_eq!(&image[name..name + 7], b"Second\0");
+        let stub = u32_at(u32_at(exports + 28) + 4);
+        assert_eq!(facade.function("Second"), Some(facade.base + stub));
+        assert_eq!(image[stub..stub + 4], [0x49, 0xbb, 0x22, 0x22]);
+        assert_eq!(facade.function("Third"), None);
+    }
+}

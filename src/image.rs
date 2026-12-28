@@ -145,16 +145,13 @@ impl Image {
         if missing.is_empty() {
             return Ok(());
         }
+        if std::env::var_os("SUTTUNG_MISSING").is_some() {
+            missing.iter().for_each(|(_, name)| eprintln!("suttung: missing {name}"));
+        }
         let size = page_up(missing.len() * STUB);
         let code = sys::map_anon(0, size, sys::PROT_READ | sys::PROT_WRITE).ok_or("cannot allocate stubs")?;
         for (i, (slot, name)) in missing.iter().enumerate() {
-            let name = CString::new(name.as_str()).unwrap().into_raw(); // lives as long as the process
-            let mut stub = Vec::with_capacity(STUB);
-            stub.extend([0x48, 0xb9]); // mov rcx, name
-            stub.extend((name as usize).to_le_bytes());
-            stub.extend([0x48, 0xb8]); // mov rax, missing_import
-            stub.extend((missing_import as *const () as usize).to_le_bytes());
-            stub.extend([0xff, 0xe0]); // jmp rax
+            let stub = missing_stub(name);
             let at = code + i * STUB;
             unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), at as *mut u8, stub.len()) };
             self.write(*slot, at)?;
@@ -223,6 +220,17 @@ fn set_protection(at: usize, len: usize, prot: i32) -> Result<(), String> {
     }
 }
 
+/// Code that reports a function when it is called.
+pub fn missing_stub(name: &str) -> Vec<u8> {
+    let name = CString::new(name).unwrap().into_raw(); // lives as long as the process
+    let mut stub = Vec::new();
+    stub.extend([0x48, 0xb9]); // mov rcx, name
+    stub.extend((name as usize).to_le_bytes());
+    stub.extend([0x48, 0xb8]); // mov rax, missing_import
+    stub.extend((missing_import as *const () as usize).to_le_bytes());
+    stub.extend([0xff, 0xe0]); // jmp rax
+    stub
+}
 unsafe extern "win64" fn missing_import(name: *const c_char) -> ! {
     eprintln!("suttung: called unimplemented function {}", CStr::from_ptr(name).to_string_lossy());
     std::process::exit(crate::EXIT_LOADER_ERROR);
