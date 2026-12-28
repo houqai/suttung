@@ -7,6 +7,7 @@ mod device;
 mod fence;
 mod list;
 mod memory;
+mod newer;
 mod pipeline;
 mod player;
 mod queue;

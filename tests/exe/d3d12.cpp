@@ -185,7 +185,7 @@ static void features() {
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_0};
     D3D12_FEATURE_DATA_FEATURE_LEVELS level = {2, levels};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_FEATURE_LEVELS, &level, sizeof(level)) == S_OK);
-    CHECK(level.MaxSupportedFeatureLevel == D3D_FEATURE_LEVEL_11_0);
+    CHECK(level.MaxSupportedFeatureLevel == D3D_FEATURE_LEVEL_12_0);
     D3D12_FEATURE_DATA_FORMAT_INFO info = {DXGI_FORMAT_D24_UNORM_S8_UINT};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info)) == S_OK && info.PlaneCount == 2);
 
@@ -701,6 +701,118 @@ static void model_6(const std::string &version) {
     CHECK(v[0] == 101 && v[1] == 177 && v[2] == 104 && v[3] == 108);
 }
 
+/// One part of the description of a pipeline.
+template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE KIND, typename T> struct alignas(8) Part {
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE kind = KIND;
+    T value;
+};
+/// What the newer interfaces add.
+static void newer() {
+    Ptr<ID3D12Device10> d;
+    CHECK(device->QueryInterface(OUT(d)) == S_OK);
+
+    // --- Resources ---
+    D3D12_RESOURCE_DESC1 descs[2] = {{D3D12_RESOURCE_DIMENSION_BUFFER, 0, 100, 1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR},
+                                     {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}}};
+    D3D12_RESOURCE_ALLOCATION_INFO all;
+    D3D12_RESOURCE_ALLOCATION_INFO1 each[2];
+    d->GetResourceAllocationInfo2(&all, 0, 2, descs, each);
+    CHECK(all.SizeInBytes == 5 * 65536 && each[1].Offset == 65536 && each[1].SizeInBytes == 4 * 65536);
+    D3D12_HEAP_PROPERTIES properties = {D3D12_HEAP_TYPE_DEFAULT};
+    Ptr<ID3D12Resource2> made;
+    CHECK(d->CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &descs[1], D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, 0,
+                                      nullptr, OUT(made)) == S_OK);
+    D3D12_RESOURCE_DESC1 again;
+    made->GetDesc1(&again);
+    CHECK(again.Width == 256 && again.Format == DXGI_FORMAT_R8G8B8A8_UNORM && again.SamplerFeedbackMipRegion.Width == 0);
+
+    // --- Several fences ---
+    Ptr<ID3D12Fence> fences[2];
+    for (auto &f : fences) CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, OUT(f)) == S_OK);
+    ID3D12Fence *both[] = {fences[0], fences[1]};
+    UINT64 values[] = {1, 2};
+    HANDLE any = CreateEventA(NULL, TRUE, FALSE, NULL), every = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(d->SetEventOnMultipleFenceCompletion(both, values, 2, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY, any) == S_OK);
+    CHECK(d->SetEventOnMultipleFenceCompletion(both, values, 2, D3D12_MULTIPLE_FENCE_WAIT_FLAG_ALL, every) == S_OK);
+    CHECK(WaitForSingleObject(any, 20) == WAIT_TIMEOUT);
+    CHECK(d->EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, 0, nullptr, fences[1], 2) == S_OK);
+    CHECK(WaitForSingleObject(any, 1000) == WAIT_OBJECT_0 && WaitForSingleObject(every, 20) == WAIT_TIMEOUT);
+    fences[0]->Signal(1);
+    CHECK(WaitForSingleObject(every, 1000) == WAIT_OBJECT_0);
+    CloseHandle(any), CloseHandle(every);
+
+    // --- A pipeline in parts, whose other parts have their usual meaning ---
+    std::string vs = file("vs_corners"), ps = file("ps_loop");
+    D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0};
+    D3D12_STATIC_SAMPLER_DESC sampler = {D3D12_FILTER_MIN_MAG_MIP_POINT};
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    RootSignature signature = root({numbers(0, 8), table(&range, 1)}, &sampler);
+    D3D12_RASTERIZER_DESC raster = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+    D3D12_RT_FORMAT_ARRAY formats = {{DXGI_FORMAT_R32G32B32A32_FLOAT}, 1};
+    struct {
+        Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> root;
+        Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> vs;
+        Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+        Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
+        Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> formats;
+        Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> samples;
+    } parts;
+    parts.root.value = signature, parts.vs.value = {vs.data(), vs.size()}, parts.ps.value = {ps.data(), ps.size()};
+    parts.raster.value = raster, parts.formats.value = formats, parts.samples.value = {4, 0};
+    D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(parts), &parts};
+    Pipeline pipeline;
+    CHECK(d->CreatePipelineState(&stream, OUT(pipeline)) == S_OK);
+    stream.SizeInBytes = 20;
+    Pipeline none;
+    CHECK(d->CreatePipelineState(&stream, OUT(none)) == E_INVALIDARG && !none.p);
+
+    // --- A render pass that clears before and resolves after, and new barriers ---
+    Resource target = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, 1, 4);
+    Resource result = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    Ptr<ID3D12CommandAllocator> allocator;
+    Ptr<ID3D12GraphicsCommandList7> list;
+    CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, OUT(allocator)) == S_OK);
+    CHECK(d->CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE, OUT(list)) == S_OK);
+    CHECK(list->Close() == E_FAIL); // it starts closed
+    CHECK(list->Reset(allocator, pipeline) == S_OK);
+    D3D12_RENDER_PASS_ENDING_ACCESS_RESOLVE_SUBRESOURCE_PARAMETERS part = {0, 0, 0, 0, {0, 0, 4, 4}};
+    D3D12_RENDER_PASS_RENDER_TARGET_DESC pass = {start(rtv)};
+    pass.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR;
+    pass.BeginningAccess.Clear.ClearValue.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    pass.BeginningAccess.Clear.ClearValue.Color[0] = 5;
+    pass.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE;
+    pass.EndingAccess.Resolve = {target, result, 1, &part, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOLVE_MODE_AVERAGE, TRUE};
+    list->BeginRenderPass(1, &pass, nullptr, D3D12_RENDER_PASS_FLAG_NONE);
+    list->SetDescriptorHeaps(1, &visible);
+    list->SetGraphicsRootSignature(signature);
+    list->SetGraphicsRoot32BitConstant(0, 1, 4);
+    list->SetGraphicsRootDescriptorTable(1, gpu(50));
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+    D3D12_RECT rect = {0, 0, 4, 4};
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &rect);
+    list->DrawInstanced(3, 1, 0, 0);
+    list->EndRenderPass();
+    D3D12_TEXTURE_BARRIER barrier = {D3D12_BARRIER_SYNC_RESOLVE, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_RESOLVE_DEST,
+                                     D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_LAYOUT_RESOLVE_DEST, D3D12_BARRIER_LAYOUT_COPY_SOURCE, result};
+    D3D12_GLOBAL_BARRIER global = {D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL};
+    D3D12_BARRIER_GROUP groups[2] = {{D3D12_BARRIER_TYPE_GLOBAL, 1}, {D3D12_BARRIER_TYPE_TEXTURE, 1}};
+    groups[0].pGlobalBarriers = &global, groups[1].pTextureBarriers = &barrier;
+    list->Barrier(2, groups);
+    CHECK(list->Close() == S_OK);
+    ID3D12CommandList *lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    wait_for(queue);
+    auto t = read_texture(result);
+    // The triangle covers the lower left half, and four samples on the edge are mixed.
+    float inside = *(float *)&t[4 * 12], outside = *(float *)&t[4 * 3], edge = *(float *)&t[0];
+    CHECK(inside == 2 && outside == 5 && edge > 2 && edge < 5);
+}
+
 /// One queue waits for another one, which waits for the program.
 static void queues() {
     D3D12_COMMAND_QUEUE_DESC d = {D3D12_COMMAND_LIST_TYPE_COPY};
@@ -786,6 +898,7 @@ int main(int argc, char **argv) {
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);
     if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) model_6(""), model_6("_66");
     else puts("no shader model 6 before macOS 15");
+    if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) newer();
     queues();
     swap_chain();
     visible->Release();

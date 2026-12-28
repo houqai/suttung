@@ -350,7 +350,7 @@ pub struct TargetBlend {
     pub mask: u8,
 }
 impl TargetBlend {
-    const DEFAULT: TargetBlend =
+    pub const DEFAULT: TargetBlend =
         TargetBlend { enabled: 0, logic: 0, color: [2, 1, 1], alpha: [2, 1, 1], logic_op: 5, mask: 15 };
 }
 /// D3D11_RENDER_TARGET_BLEND_DESC
@@ -501,6 +501,15 @@ impl DepthDesc {
     };
     /// Neither tests nor writes.
     pub const OFF: DepthDesc = DepthDesc { enabled: 0, ..DepthDesc::DEFAULT };
+    /// From D3D12_DEPTH_STENCIL_DESC2, whose faces have masks of their own. We only have one mask.
+    pub fn from_second(words: &[u32; 15]) -> DepthDesc {
+        let [enabled, writes, compare, stencil, a, b, c, d, masks, e, f, g, h, ..] = *words;
+        let [read_mask, write_mask, ..] = masks.to_le_bytes();
+        DepthDesc {
+            enabled: enabled as i32, writes, compare, stencil: stencil as i32, read_mask, write_mask,
+            faces: [[a, b, c, d], [e, f, g, h]],
+        }
+    }
     pub fn is_valid(&self) -> bool {
         let ok = |n: u32| (1..=8).contains(&n);
         (self.enabled == 0 || ok(self.compare)) && (self.stencil == 0 || self.faces.as_flattened().iter().all(|n| ok(*n)))

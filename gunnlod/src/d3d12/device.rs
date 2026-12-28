@@ -1,6 +1,6 @@
 //! The device, which makes all other objects.
 use super::*;
-use super::{descriptors::*, fence::*, list::*, memory::*, pipeline::*, queue::*, root::*};
+use super::{descriptors::*, fence::*, list::*, memory::*, newer::*, pipeline::*, queue::*, root::*};
 use crate::dxgi::{Adapter, LUID};
 use crate::metal::{self, Obj};
 use crate::state::{Code, SamplerDesc};
@@ -11,9 +11,20 @@ use std::sync::{Arc, Mutex};
 
 const ID3D12_DEVICE: Guid = guid(0x189819f1, 0x1db6, 0x4b57, 0xbe54_1821339b85f7);
 const ID3D12_DEVICE1: Guid = guid(0x77acce80, 0x638e, 0x4e65, 0x8895_c1f23386863e);
+const ID3D12_DEVICE2: Guid = guid(0x30baa41e, 0xb15b, 0x475c, 0xa0bb_1af5c5b64328);
+const ID3D12_DEVICE3: Guid = guid(0x81dadc15, 0x2bad, 0x4392, 0x93c5_101345c4aa98);
+const ID3D12_DEVICE4: Guid = guid(0xe865df17, 0xa9ee, 0x46f9, 0xa463_3098315aa2e5);
+const ID3D12_DEVICE5: Guid = guid(0x8b4f173b, 0x2fea, 0x4b80, 0x8f58_4307191ab95d);
+const ID3D12_DEVICE6: Guid = guid(0xc70b221b, 0x40e4, 0x4a17, 0x89af_025a0727a6dc);
+const ID3D12_DEVICE7: Guid = guid(0x5c014b53, 0x68a1, 0x4b9b, 0x8bd1_dd6046b9358b);
+const ID3D12_DEVICE8: Guid = guid(0x9218e6bb, 0xf944, 0x4f7e, 0xa75c_b1b2c7b701f3);
+const ID3D12_DEVICE9: Guid = guid(0x4c80e962, 0xf032, 0x4f60, 0xbc9e_ebc2cfa1d83c);
+const ID3D12_DEVICE10: Guid = guid(0x517f8718, 0xaa66, 0x49f9, 0xb02b_a7ab89c06031);
 const DXGI_ERROR_UNSUPPORTED: Hresult = 0x887a_0004;
 const DXGI_ERROR_SDK_COMPONENT_MISSING: Hresult = 0x887a_002d;
 const LEVEL_11_0: u32 = 0xb000;
+/// Only reserved resources are missing for this one.
+const LEVEL_12_0: u32 = 0xc000;
 
 pub struct Device {
     /// The length and two different hashes of the bytes. Programs use a shader in many pipelines.
@@ -24,7 +35,8 @@ pub struct Device {
 }
 impl Class for Device {
     fn interfaces(&self) -> &'static [Interface] {
-        interfaces!(Device, "ID3D12Device"; [ID3D12_DEVICE, ID3D12_DEVICE1, ID3D12_OBJECT] {
+        interfaces!(Device, "ID3D12Device"; [ID3D12_DEVICE, ID3D12_DEVICE1, ID3D12_DEVICE2, ID3D12_DEVICE3, ID3D12_DEVICE4,
+            ID3D12_DEVICE5, ID3D12_DEVICE6, ID3D12_DEVICE7, ID3D12_DEVICE8, ID3D12_DEVICE9, ID3D12_DEVICE10, ID3D12_OBJECT] {
             (get_private::<Device>) (set_private::<Device>) (set_private_interface::<Device>) (SetName::<Device>)
             GetNodeCount CreateCommandQueue CreateCommandAllocator CreateGraphicsPipelineState CreateComputePipelineState
             CreateCommandList CheckFeatureSupport CreateDescriptorHeap GetDescriptorHandleIncrementSize CreateRootSignature
@@ -34,7 +46,19 @@ impl Class for Device {
             "CreateSharedHandle" "OpenSharedHandle" "OpenSharedHandleByName" MakeResident Evict CreateFence
             GetDeviceRemovedReason GetCopyableFootprints CreateQueryHeap SetStablePowerState CreateCommandSignature
             "GetResourceTiling" GetAdapterLuid
-            CreatePipelineLibrary "SetEventOnMultipleFenceCompletion" SetResidencyPriority
+            CreatePipelineLibrary SetEventOnMultipleFenceCompletion SetResidencyPriority
+            CreatePipelineState
+            "OpenExistingHeapFromAddress" "OpenExistingHeapFromFileMapping" EnqueueMakeResident
+            CreateCommandList1 "CreateProtectedResourceSession" CreateCommittedResource1 CreateHeap1 "CreateReservedResource1"
+            GetResourceAllocationInfo1
+            "CreateLifetimeTracker" "RemoveDevice" EnumerateMetaCommands "EnumerateMetaCommandParameters" "CreateMetaCommand"
+            "CreateStateObject" "GetRaytracingAccelerationStructurePrebuildInfo" "CheckDriverMatchingIdentifier"
+            SetBackgroundProcessingMode
+            "AddToStateObject" "CreateProtectedResourceSession1"
+            GetResourceAllocationInfo2 CreateCommittedResource2 CreatePlacedResource1
+            "CreateSamplerFeedbackUnorderedAccessView" GetCopyableFootprints1
+            CreateShaderCacheSession "ShaderCacheControl" CreateCommandQueue1
+            CreateCommittedResource3 CreatePlacedResource2 "CreateReservedResource2"
         })
     }
 }
@@ -135,7 +159,7 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
                 return E_INVALIDARG;
             }
             let all = std::slice::from_raw_parts(levels, *count as usize);
-            let Some(best) = all.iter().copied().filter(|l| *l <= LEVEL_11_0).max() else { return E_INVALIDARG };
+            let Some(best) = all.iter().copied().filter(|l| *l <= LEVEL_12_0).max() else { return E_INVALIDARG };
             *most = best;
             return S_OK;
         }
@@ -182,6 +206,20 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         // The last one: numbers of 16 bits.
         (23, _) => if has_reachable() { &[0, 0, 1] } else { &[0, 0, 0] },
         (27, _) => &[0, 0, 0],
+        (30, _) => &[0, 0, 0, 0, 0],
+        (32, _) => &[0, 0],
+        (36, _) => &[1], // sizes of compressed textures that are no multiple of 4
+        (37, _) => &[0, 0, 0, 0, 0, 0],
+        (39, _) => &[0, 0],
+        (40, _) => &[0],
+        // The newer kind of barriers.
+        (41, _) => &[0, 1, 0],
+        (42, _) => &[0, 0, 0, 0, 0, 0],
+        (43, _) => &[0, 0, 0],
+        (44, _) => &[0, 0],
+        (45, _) => &[0, 0],
+        (46, _) => &[0, 0],
+        (47, _) => &[1],
         _ => return E_INVALIDARG,
     };
     if words != answer.len() {
@@ -199,8 +237,8 @@ pub unsafe extern "win64" fn D3D12CreateDevice(
     if !out.is_null() {
         *out = 0;
     }
-    if metal::device().is_none() || !(LEVEL_11_0..=LEVEL_11_0).contains(&level) {
-        if level > LEVEL_11_0 {
+    if metal::device().is_none() || !(LEVEL_11_0..=LEVEL_12_0).contains(&level) {
+        if level > LEVEL_12_0 {
             return DXGI_ERROR_UNSUPPORTED;
         }
         once("there is no graphics card for Metal, or the program wants a wrong feature level".into());

@@ -13,6 +13,11 @@ const ID3D12_COMMAND_LIST: Guid = guid(0x7116d91c, 0xe7e4, 0x47ce, 0xb8c6_ec8168
 const ID3D12_GRAPHICS_COMMAND_LIST: Guid = guid(0x5b160d0f, 0xac1b, 0x4185, 0x8ba8_b3ae42a5a455);
 const ID3D12_GRAPHICS_COMMAND_LIST1: Guid = guid(0x553103fb, 0x1fe7, 0x4557, 0xbb38_946d7d0e7ca7);
 const ID3D12_GRAPHICS_COMMAND_LIST2: Guid = guid(0x38c3e585, 0xff17, 0x412c, 0x9150_4fc6f9d72a28);
+const ID3D12_GRAPHICS_COMMAND_LIST3: Guid = guid(0x6fda83a7, 0xb84c, 0x4e38, 0x9ac8_c7bd22016b3d);
+const ID3D12_GRAPHICS_COMMAND_LIST4: Guid = guid(0x8754318e, 0xd3a9, 0x4541, 0x98cf_645b50dc4874);
+const ID3D12_GRAPHICS_COMMAND_LIST5: Guid = guid(0x55050859, 0x4024, 0x474c, 0x87f5_6472eaee44ea);
+const ID3D12_GRAPHICS_COMMAND_LIST6: Guid = guid(0xc3827890, 0xe548, 0x4cfa, 0x96cf_5689a9370f80);
+const ID3D12_GRAPHICS_COMMAND_LIST7: Guid = guid(0xdd171223, 0x8b61, 0x4769, 0x90e3_160ccde4e2c1);
 const ID3D12_COMMAND_ALLOCATOR: Guid = guid(0x6102dee4, 0xaf59, 0x4b09, 0xb999_b44d73f09b24);
 const ID3D12_COMMAND_SIGNATURE: Guid = guid(0xc36a797c, 0xec80, 0x4f0a, 0x8985_a7b2475082d1);
 const ID3D12_QUERY_HEAP: Guid = guid(0x0d9658ae, 0xed45, 0x469e, 0xa61d_970ec583cab4);
@@ -77,6 +82,8 @@ pub struct List {
     /// Notes that are complete stay until the list is reset.
     commands: Mutex<Vec<Command>>,
     is_open: AtomicBool,
+    /// What has to be resolved at the end of the current render pass.
+    resolves: Mutex<Vec<Command>>,
 }
 impl Child for List {
     fn device(&self) -> &Back<Device> {
@@ -89,7 +96,8 @@ impl Class for List {
         const C: usize = COMPUTE;
         interfaces!(List, "ID3D12GraphicsCommandList";
             [ID3D12_GRAPHICS_COMMAND_LIST, ID3D12_GRAPHICS_COMMAND_LIST1, ID3D12_GRAPHICS_COMMAND_LIST2, ID3D12_COMMAND_LIST,
-             ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
+             ID3D12_GRAPHICS_COMMAND_LIST3, ID3D12_GRAPHICS_COMMAND_LIST4, ID3D12_GRAPHICS_COMMAND_LIST5,
+             ID3D12_GRAPHICS_COMMAND_LIST6, ID3D12_GRAPHICS_COMMAND_LIST7, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
                 (get_private::<List>) (set_private::<List>) (set_private_interface::<List>) (SetName::<List>)
                 (GetDevice::<List>) GetType Close Reset ClearState DrawInstanced DrawIndexedInstanced Dispatch
                 CopyBufferRegion CopyTextureRegion CopyResource "CopyTiles" ResolveSubresource IASetPrimitiveTopology
@@ -104,6 +112,13 @@ impl Class for List {
                 BeginQuery EndQuery ResolveQueryData SetPredication SetMarker SetMarker EndEvent ExecuteIndirect
                 "AtomicCopyBufferUINT" "AtomicCopyBufferUINT64" OMSetDepthBounds "SetSamplePositions"
                 ResolveSubresourceRegion "SetViewInstanceMask" WriteBufferImmediate
+                SetProtectedResourceSession
+                BeginRenderPass EndRenderPass "InitializeMetaCommand" "ExecuteMetaCommand"
+                "BuildRaytracingAccelerationStructure" "EmitRaytracingAccelerationStructurePostbuildInfo"
+                "CopyRaytracingAccelerationStructure" "SetPipelineState1" "DispatchRays"
+                RSSetShadingRate RSSetShadingRateImage
+                "DispatchMesh"
+                Barrier
             })
     }
     fn used(&self, yes: bool) {
@@ -127,11 +142,14 @@ pub unsafe extern "win64" fn CreateCommandList(
     this: This<Device>, _nodes: u32, kind: u32, _allocator: This<Allocator>, pipeline: This<Pipeline>, id: *const Guid,
     out: *mut usize,
 ) -> Hresult {
-    let commands = pipeline.get().map(Command::Pipeline).into_iter().collect();
-    let list = List {
-        device: Back::new(&this.object()), kind, commands: Mutex::new(commands), is_open: AtomicBool::new(true),
-    };
-    give(Ref::new(list), id, out)
+    give(new_list(&this.object(), kind, pipeline.get(), true), id, out)
+}
+pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>, is_open: bool) -> Ref<List> {
+    let commands = pipeline.map(Command::Pipeline).into_iter().collect();
+    Ref::new(List {
+        device: Back::new(device), kind, commands: Mutex::new(commands), is_open: AtomicBool::new(is_open),
+        resolves: Mutex::default(),
+    })
 }
 unsafe extern "win64" fn GetType(this: L) -> u32 {
     this.kind
@@ -388,9 +406,158 @@ unsafe extern "win64" fn ClearUnorderedAccessViewFloat(
 }
 unsafe extern "win64" fn DiscardResource(_this: L, _resource: usize, _region: usize) {}
 
+// --- Render passes ---
+
+/// D3D12_RENDER_PASS_BEGINNING_ACCESS, with the format and the numbers for clearing.
+#[repr(C)]
+struct Beginning {
+    kind: u32,
+    format: u32,
+    values: [f32; 4],
+}
+/// D3D12_RENDER_PASS_ENDING_ACCESS, with what is resolved.
+#[repr(C)]
+struct Ending {
+    kind: u32,
+    from: This<Resource>,
+    to: This<Resource>,
+    count: u32,
+    /// Number of the part in both resources, the corner in the target, and a rectangle.
+    parts: *const [u32; 8],
+    format: u32,
+    mode: u32,
+    preserves: i32,
+}
+/// D3D12_RENDER_PASS_RENDER_TARGET_DESC
+#[repr(C)]
+struct PassTarget {
+    handle: usize,
+    beginning: Beginning,
+    ending: Ending,
+}
+/// D3D12_RENDER_PASS_DEPTH_STENCIL_DESC: first for depth, then for stencil.
+#[repr(C)]
+struct PassDepth {
+    handle: usize,
+    beginnings: [Beginning; 2],
+    endings: [Ending; 2],
+}
+impl Beginning {
+    fn clears(&self) -> bool {
+        const CLEAR: u32 = 2;
+        self.kind == CLEAR
+    }
+}
+impl Ending {
+    unsafe fn resolves(&self) -> Vec<Command> {
+        const RESOLVE: u32 = 2;
+        const AVERAGE: [u32; 2] = [0, 3]; // decompressing is the same for us
+        if self.kind != RESOLVE || self.parts.is_null() {
+            return Vec::new();
+        }
+        if !AVERAGE.contains(&self.mode) && self.mode != 0 {
+            once(format!("resolving in the way {} is not supported, this averages", self.mode));
+        }
+        let (Some(to), Some(from)) = (self.to.get(), self.from.get()) else { return Vec::new() };
+        let (Some(a), Some(b)) = (to.body.desc(), from.body.desc()) else { return Vec::new() };
+        numbers(self.parts, self.count).iter().map(|part| Command::Resolve {
+            to: (to.body.clone(), Sub::of(a, part[1])), from: (from.body.clone(), Sub::of(b, part[0])),
+        }).collect()
+    }
+}
+/// Render passes of Metal are found out from the commands, so this only sets the targets.
+unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const PassTarget, depth: *const PassDepth, _flags: u32) {
+    let targets = if count == 0 || targets.is_null() { &[] } else { std::slice::from_raw_parts(targets, count as usize) };
+    let mut resolves = this.resolves.lock().unwrap();
+    resolves.clear();
+    for t in targets {
+        if let Some(target) = read(t.handle).filter(|_| t.beginning.clears()) {
+            this.note(Command::Clear { target, color: t.beginning.values, depth: None, stencil: None });
+        }
+        resolves.extend(t.ending.resolves());
+    }
+    let mut depth_target = None;
+    if let Some(d) = depth.as_ref() {
+        depth_target = read(d.handle);
+        let [first, second] = &d.beginnings;
+        let depth = first.clears().then_some(first.values[0]);
+        let stencil = second.clears().then_some(second.values[1].to_bits() as u8);
+        if let Some(target) = depth_target.clone().filter(|_| depth.is_some() || stencil.is_some()) {
+            this.note(Command::Clear { target, color: [0.0; 4], depth, stencil });
+        }
+        resolves.extend(d.endings[0].resolves());
+    }
+    this.note(Command::Targets(targets.iter().map(|t| read(t.handle)).collect(), depth_target));
+}
+unsafe extern "win64" fn EndRenderPass(this: L) {
+    let resolves = std::mem::take(&mut *this.resolves.lock().unwrap());
+    this.commands().extend(resolves);
+}
+// There is only one shading rate, and nothing is protected.
+unsafe extern "win64" fn SetProtectedResourceSession(_this: L, _session: usize) {}
+unsafe extern "win64" fn RSSetShadingRate(_this: L, _rate: u32, _combiners: usize) {}
+unsafe extern "win64" fn RSSetShadingRateImage(_this: L, _image: usize) {}
+
+// --- Barriers ---
+
+/// D3D12_BARRIER_GROUP
+#[repr(C)]
+struct BarrierGroup {
+    kind: u32,
+    count: u32,
+    barriers: *const u8,
+}
+/// The start of D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER and D3D12_BUFFER_BARRIER.
+#[repr(C)]
+struct Access {
+    _sync: [u32; 2],
+    before: u32,
+    _after: u32,
+}
+/// D3D12_TEXTURE_BARRIER
+#[repr(C)]
+struct TextureBarrier {
+    access: Access,
+    _layouts: [u32; 2],
+    resource: This<Resource>,
+    _parts: [u32; 6],
+    _flags: u32,
+}
+/// The newer kind of barriers.
+unsafe extern "win64" fn Barrier(this: L, count: u32, groups: *const BarrierGroup) {
+    const GLOBAL: u32 = 0;
+    const TEXTURE: u32 = 1;
+    const BUFFER_SIZE: usize = 40;
+    const TARGET: u32 = 8 | 0x20;
+    const UNORDERED: u32 = 0x10;
+    // Common access is every kind.
+    let has = |access: &Access, kind: u32| access.before == 0 || access.before & kind != 0;
+    let mut ends_writes = false;
+    for i in 0..count as usize {
+        let group = &*groups.add(i);
+        let size = match group.kind {
+            GLOBAL => size_of::<Access>(),
+            TEXTURE => size_of::<TextureBarrier>(),
+            _ => BUFFER_SIZE,
+        };
+        for n in 0..group.count as usize {
+            let access = &*(group.barriers.add(n * size) as *const Access);
+            ends_writes |= has(access, UNORDERED);
+            if group.kind == TEXTURE && has(access, TARGET) {
+                if let Some(resource) = (*(access as *const Access as *const TextureBarrier)).resource.get() {
+                    this.note(Command::EndTarget(resource.body.clone()));
+                }
+            }
+        }
+    }
+    if ends_writes {
+        this.note(Command::EndWrites);
+    }
+}
+
 /// D3D12_RESOURCE_BARRIER, for transitions and for unordered access.
 #[repr(C)]
-struct Barrier {
+struct OldBarrier {
     kind: u32,
     flags: u32,
     resource: This<Resource>,
@@ -399,7 +566,7 @@ struct Barrier {
     after: u32,
 }
 /// Metal keeps the order of commands by itself. Only drawing in one pass needs help.
-unsafe extern "win64" fn ResourceBarrier(this: L, count: u32, barriers: *const Barrier) {
+unsafe extern "win64" fn ResourceBarrier(this: L, count: u32, barriers: *const OldBarrier) {
     const TRANSITION: u32 = 0;
     const ALIASING: u32 = 1;
     const BEGIN_ONLY: u32 = 1;

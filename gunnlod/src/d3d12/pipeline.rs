@@ -311,22 +311,135 @@ pub unsafe extern "win64" fn CreateGraphicsPipelineState(
     }
     give_pipeline(graphics(&this.object(), &*desc), id, out)
 }
+unsafe fn compute(device: &Ref<Device>, named: This<RootSignature>, shader: Bytes) -> Result<Ref<Pipeline>, Hresult> {
+    let root = root_of(device, named, &[shader])?;
+    let code = shader.code(device, Stage::Compute)?;
+    let ahead = code.clone();
+    work::start(false, move || {
+        ahead.compiled(false);
+    });
+    let work = Work::Compute(Part::new(code, false, root::ALL));
+    Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), root, work }))
+}
 pub unsafe extern "win64" fn CreateComputePipelineState(
     this: This<Device>, desc: *const ComputeDesc, id: *const Guid, out: *mut usize,
 ) -> Hresult {
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    let (device, d) = (this.object(), &*desc);
-    let make = || {
-        let root = root_of(&device, d.root, &[d.shader])?;
-        let code = d.shader.code(&device, Stage::Compute)?;
-        let ahead = code.clone();
-        work::start(false, move || {
-            ahead.compiled(false);
-        });
-        let work = Work::Compute(Part::new(code, false, root::ALL));
-        Ok(Ref::new(Pipeline { device: Back::new(&device), id: new_id(), root, work }))
-    };
-    give_pipeline(make(), id, out)
+    give_pipeline(compute(&this.object(), (*desc).root, (*desc).shader), id, out)
+}
+
+// --- Descriptions in parts ---
+
+/// D3D12_PIPELINE_STATE_STREAM_DESC
+#[repr(C)]
+pub struct Stream {
+    len: usize,
+    data: *const u8,
+}
+impl GraphicsDesc {
+    /// What the parts mean that a program leaves out.
+    fn new() -> GraphicsDesc {
+        // Zeros are right for everything but these.
+        let mut d: GraphicsDesc = unsafe { std::mem::zeroed() };
+        d.blend.targets = [TargetBlend::DEFAULT; 8];
+        d.sample_mask = u32::MAX;
+        (d.raster.fill, d.raster.cull, d.raster.depth_clip) = (3, 3, 1);
+        d.depth = DepthDesc::DEFAULT;
+        d.topology = 3;
+        d.samples = [1, 0];
+        d
+    }
+}
+/// Each part starts at a multiple of 8, with its kind and then its contents.
+unsafe fn from_stream(device: &Ref<Device>, stream: &Stream) -> Result<Ref<Pipeline>, Hresult> {
+    let mut d = GraphicsDesc::new();
+    let mut compute_shader = Bytes { data: std::ptr::null(), len: 0 };
+    let mut at = 0;
+    while at + 8 <= stream.len {
+        let start = stream.data.add(at);
+        let kind = *(start as *const u32);
+        // Contents with pointers start at 8, all others at 4.
+        let (offset, len) = match kind {
+            0 => (8, 8),
+            1..=6 | 0x13 | 0x18 | 0x19 => (8, 16),
+            7 => (8, 32),
+            8 => (4, size_of::<BlendDesc<TargetBlend>>()),
+            0xa | 0x1b => (4, size_of::<RasterDesc12>()),
+            0xb => (4, size_of::<DepthDesc>()),
+            0xc => (8, size_of::<Elements>()),
+            9 | 0xd | 0xe | 0x10 | 0x12 | 0x14 => (4, 4),
+            0xf => (4, 36),
+            0x11 => (4, 8),
+            0x15 => (4, size_of::<DepthDesc>() + 4),
+            0x16 => (8, 24),
+            0x1a => (4, 60),
+            0x1c => (4, 40),
+            _ => {
+                once(format!("the description of a pipeline has a part of the unknown kind {kind}"));
+                return Err(E_INVALIDARG);
+            }
+        };
+        if at + offset + len > stream.len {
+            return Err(E_INVALIDARG);
+        }
+        let p = start.add(offset);
+        let number = *(p as *const u32);
+        match kind {
+            0 => d.root = (p as *const This<RootSignature>).read(),
+            1..=5 => d.shaders[kind as usize - 1] = *(p as *const Bytes),
+            6 => compute_shader = *(p as *const Bytes),
+            7 => d.stream_count = *(p as *const u32).add(2),
+            8 => d.blend = *(p as *const BlendDesc<TargetBlend>),
+            9 => d.sample_mask = number,
+            0xa | 0x1b => {
+                d.raster = (p as *const RasterDesc12).read();
+                if kind == 0x1b {
+                    // Here the bias is a number with a fraction.
+                    d.raster.bias = f32::from_bits(d.raster.bias as u32) as i32;
+                }
+            }
+            0x1c => {
+                let [fill, cull, front, bias, clamp, slope, clip, lines, forced, conservative] = *(p as *const [u32; 10]);
+                d.raster = RasterDesc12 {
+                    fill, cull, front_counter_clockwise: front as i32, bias: f32::from_bits(bias) as i32,
+                    bias_clamp: f32::from_bits(clamp), slope_bias: f32::from_bits(slope), depth_clip: clip as i32,
+                    multisample: (lines == 1 || lines == 3) as i32, smooth_lines: (lines == 2) as i32, forced_samples: forced,
+                    conservative,
+                };
+            }
+            0xb | 0x15 => {
+                d.depth = *(p as *const DepthDesc);
+                if kind == 0x15 && *(p.add(size_of::<DepthDesc>()) as *const i32) != 0 {
+                    once("depth bounds are not supported".into());
+                }
+            }
+            0x1a => d.depth = DepthDesc::from_second(&*(p as *const [u32; 15])),
+            0xc => d.elements = (p as *const Elements).read(),
+            0xd => d.strip_cut = number,
+            0xe => d.topology = number,
+            0xf => {
+                d.targets = *(p as *const [u32; 8]);
+                d.target_count = *(p as *const u32).add(8);
+            }
+            0x10 => d.depth_format = number,
+            0x11 => d.samples = *(p as *const [u32; 2]),
+            0x18 | 0x19 if (*(p as *const Bytes)).len != 0 => {
+                once("mesh shaders are not supported".into());
+                return Err(E_INVALIDARG);
+            }
+            _ => {}
+        }
+        at = (at + offset + len).next_multiple_of(8);
+    }
+    if compute_shader.len != 0 { compute(device, d.root, compute_shader) } else { graphics(device, &d) }
+}
+pub unsafe extern "win64" fn CreatePipelineState(
+    this: This<Device>, stream: *const Stream, id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if stream.is_null() || (*stream).data.is_null() {
+        return E_INVALIDARG;
+    }
+    give_pipeline(from_stream(&this.object(), &*stream), id, out)
 }

@@ -1,4 +1,5 @@
 //! Heaps, buffers and textures, and where they are in the address space of the graphics card.
+use super::newer::{GetProtectedResourceSession, ResourceDesc1};
 use super::*;
 use crate::format::{self, format};
 use crate::metal::{self, Id, Obj, Pool};
@@ -9,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 const ID3D12_HEAP: Guid = guid(0x6b3b2502, 0x6e51, 0x45b3, 0x90ee_9884265e8df3);
+const ID3D12_HEAP1: Guid = guid(0x572f7389, 0x2168, 0x49e3, 0x9693_d6df5871bf6d);
 const ID3D12_RESOURCE: Guid = guid(0x696442be, 0xa72e, 0x4059, 0xbc79_5b5c98040fad);
+const ID3D12_RESOURCE1: Guid = guid(0x9d5e227a, 0x4430, 0x4161, 0x88b3_3eca6bb16e19);
+const ID3D12_RESOURCE2: Guid = guid(0xbe36ec3b, 0xea85, 0x4aeb, 0xa45a_e9d76404a495);
 
 /// D3D12_RESOURCE_DESC
 #[repr(C)]
@@ -312,9 +316,9 @@ impl Child for Heap {
 }
 impl Class for Heap {
     fn interfaces(&self) -> &'static [Interface] {
-        interfaces!(Heap, "ID3D12Heap"; [ID3D12_HEAP, ID3D12_PAGEABLE, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
+        interfaces!(Heap, "ID3D12Heap"; [ID3D12_HEAP, ID3D12_HEAP1, ID3D12_PAGEABLE, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
             (get_private::<Heap>) (set_private::<Heap>) (set_private_interface::<Heap>) (SetName::<Heap>)
-            (GetDevice::<Heap>) GetHeapDesc
+            (GetDevice::<Heap>) GetHeapDesc (GetProtectedResourceSession::<Heap>)
         })
     }
     fn used(&self, yes: bool) {
@@ -352,10 +356,11 @@ impl Child for Resource {
 }
 impl Class for Resource {
     fn interfaces(&self) -> &'static [Interface] {
-        interfaces!(Resource, "ID3D12Resource"; [ID3D12_RESOURCE, ID3D12_PAGEABLE, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
+        interfaces!(Resource, "ID3D12Resource"; [ID3D12_RESOURCE, ID3D12_RESOURCE1, ID3D12_RESOURCE2, ID3D12_PAGEABLE,
+            ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
             (get_private::<Resource>) (set_private::<Resource>) (set_private_interface::<Resource>) (SetName::<Resource>)
             (GetDevice::<Resource>) Map Unmap GetDesc GetGPUVirtualAddress "WriteToSubresource" "ReadFromSubresource"
-            GetHeapProperties
+            GetHeapProperties (GetProtectedResourceSession::<Resource>) GetDesc1
         })
     }
     fn used(&self, yes: bool) {
@@ -377,6 +382,10 @@ unsafe extern "win64" fn Map(this: This<Resource>, _sub: u32, _read: *const [usi
 unsafe extern "win64" fn Unmap(_this: This<Resource>, _sub: u32, _written: *const [usize; 2]) {}
 unsafe extern "win64" fn GetDesc(this: This<Resource>, out: *mut ResourceDesc) -> *mut ResourceDesc {
     out.write(this.desc);
+    out
+}
+unsafe extern "win64" fn GetDesc1(this: This<Resource>, out: *mut ResourceDesc1) -> *mut ResourceDesc1 {
+    ResourceDesc1::write(out, &this.desc);
     out
 }
 unsafe extern "win64" fn GetGPUVirtualAddress(this: This<Resource>) -> u64 {
@@ -569,12 +578,17 @@ pub unsafe extern "win64" fn GetCopyableFootprints(
 pub unsafe extern "win64" fn GetResourceAllocationInfo(
     _this: This<Device>, out: *mut [u64; 2], _mask: u32, count: u32, descs: *const ResourceDesc,
 ) -> *mut [u64; 2] {
+    allocation(out, (0..count as usize).map(|i| &*descs.add(i)), std::ptr::null_mut())
+}
+/// The size and the alignment for all together. `each` may get offset, alignment and size of each.
+pub unsafe fn allocation<'a>(
+    out: *mut [u64; 2], descs: impl Iterator<Item = &'a ResourceDesc>, each: *mut [u64; 3],
+) -> *mut [u64; 2] {
     const SMALL: u64 = 0x1000;
     const NORMAL: u64 = 0x1_0000;
     const SAMPLES: u64 = 0x40_0000;
     let (mut end, mut most) = (0u64, SMALL);
-    for i in 0..count as usize {
-        let desc = &*descs.add(i);
+    for (i, desc) in descs.enumerate() {
         let size = match desc.read() {
             _ if desc.dimension == BUFFER => desc.width,
             Some(texture) => texture.linear_size() as u64 * u64::from(texture.samples),
@@ -588,7 +602,11 @@ pub unsafe extern "win64" fn GetResourceAllocationInfo(
             SMALL if size <= NORMAL && desc.dimension != BUFFER => SMALL,
             _ => NORMAL,
         };
-        end = end.next_multiple_of(alignment) + size.next_multiple_of(alignment);
+        let (start, size) = (end.next_multiple_of(alignment), size.next_multiple_of(alignment));
+        if !each.is_null() {
+            *each.add(i) = [start, alignment, size];
+        }
+        end = start + size;
         most = most.max(alignment);
     }
     *out = [end, most];
