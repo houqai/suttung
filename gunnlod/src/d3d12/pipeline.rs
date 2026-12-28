@@ -1,12 +1,13 @@
 //! Pipeline states.
 use super::root::{self, new_root_signature, Register, RootSignature, Source};
 use super::*;
-use crate::context::{new_pipeline, PipelineKey, Recipe, TARGETS, VERTEX_BUFFERS};
+use crate::context::{describe_vertices, new_pipeline, PipelineKey, Recipe, TARGETS, VERTEX_BUFFERS};
 use crate::dxbc::Stage;
 use crate::dxil::Class as Chosen;
 use crate::format::{self, format};
-use crate::metal::{self, Obj};
-use crate::msl::Kind;
+use crate::metal::{self, Id, Obj};
+use crate::dxil::Patch;
+use crate::msl::{Kind, Memory, Role};
 use crate::once;
 use crate::state::*;
 use crate::work::{self, Later};
@@ -18,17 +19,22 @@ const ID3D12_PIPELINE_STATE: Guid = guid(0x765a30f3, 0xf624, 0x4c6f, 0xa828_ace9
 /// A shader, and where it finds each of its bindings.
 pub struct Part {
     pub code: Arc<Code>,
-    dual_source: bool,
+    role: Role,
     visibility: u32,
     sources: OnceLock<Vec<Option<Source>>>,
 }
 impl Part {
-    fn new(code: Arc<Code>, dual_source: bool, visibility: u32) -> Part {
-        Part { code, dual_source, visibility, sources: OnceLock::new() }
+    /// The compiler starts in the background.
+    fn new(code: Arc<Code>, role: Role, visibility: u32) -> Part {
+        let ahead = code.clone();
+        work::start(false, move || {
+            ahead.compiled(role);
+        });
+        Part { code, role, visibility, sources: OnceLock::new() }
     }
     /// Waits until the shader is compiled.
     pub fn compiled(&self) -> Option<&Compiled> {
-        self.code.compiled(self.dual_source)
+        self.code.compiled(self.role)
     }
     /// Whether the shader chooses descriptors itself, so that Metal does not know what it uses.
     pub fn chooses(&self) -> bool {
@@ -51,7 +57,7 @@ impl Part {
                         Chosen::Constants => Register::Constants,
                         Chosen::Sampler => Register::Sampler,
                     },
-                    Kind::Sizes | Kind::Heap(_) => return None,
+                    Kind::Sizes | Kind::Heap(_) | Kind::Memory(_) => return None,
                 };
                 let (register, space) = self.code.register(compiled, b.slot);
                 let source = root.layout.source(&device, self.visibility, kind, register, space);
@@ -63,8 +69,56 @@ impl Part {
         })
     }
 }
+/// The stages before the domain shader, which run as compute shaders.
+pub struct Tessellation {
+    /// The vertex shader.
+    pub capture: Part,
+    /// Runs once for each point of a patch.
+    pub hull: Part,
+    /// Runs once for each patch.
+    pub constants: Part,
+    pub patch: Patch,
+    /// Pipelines for the vertex shader, one for each way to read vertices.
+    captures: Mutex<HashMap<([u32; VERTEX_BUFFERS], Option<usize>), Option<Obj>>>,
+}
+impl Tessellation {
+    /// `indices` is a MTLIndexType.
+    pub fn capture_state(
+        &self, compiled: &Compiled, attributes: &[Attribute], strides: [u32; VERTEX_BUFFERS], indices: Option<usize>,
+    ) -> Option<Obj> {
+        let make = || {
+            // The numbers of Metal: the same for all, for each column of threads, and for each row.
+            const FOR_ALL: usize = 0;
+            const COLUMN: usize = 5;
+            const ROW: usize = 6;
+            const COLUMN_INDEXED: usize = 7;
+            let device = metal::device().ok_or("no graphics card")?;
+            let input = metal::new(c"MTLStageInputOutputDescriptor");
+            let column = if indices.is_some() { COLUMN_INDEXED } else { COLUMN };
+            describe_vertices(input.0, &self.capture.code, attributes, &strides, [FOR_ALL, column, ROW])?;
+            if let Some(kind) = indices {
+                let binding = compiled.bindings.iter().find(|b| b.kind == Kind::Memory(Memory::Indices));
+                let index = binding.ok_or("the shader has no indices")?.index;
+                msg!(input.0, "setIndexType:", kind => usize; ());
+                msg!(input.0, "setIndexBufferIndex:", index as usize => usize; ());
+            }
+            let d = metal::new(c"MTLComputePipelineDescriptor");
+            msg!(d.0, "setComputeFunction:", compiled.function.0 => Id; ());
+            msg!(d.0, "setStageInputDescriptor:", input.0 => Id; ());
+            let mut problem: Id = std::ptr::null_mut();
+            let null: Id = std::ptr::null_mut();
+            Obj::owned(msg!(device, "newComputePipelineStateWithDescriptor:options:reflection:error:",
+                d.0 => Id, 0 => usize, null => Id, &mut problem => *mut Id; Id))
+                .ok_or_else(|| format!("Metal cannot make a pipeline for vertices: {}", metal::error(problem)))
+        };
+        let mut captures = self.captures.lock().unwrap();
+        captures.entry((strides, indices)).or_insert_with(|| make().map_err(once).ok()).clone()
+    }
+}
 pub struct Graphics {
+    /// The domain shader, if there is tessellation.
     pub vertex: Part,
+    pub tessellation: Option<Tessellation>,
     pub pixel: Option<Part>,
     geometry: Option<Arc<Code>>,
     pub attributes: Arc<Vec<Attribute>>,
@@ -131,6 +185,7 @@ impl Graphics {
             attributes: Some(self.attributes.clone()),
             blend: self.blend,
             dual_source: self.dual_source,
+            patch: self.tessellation.as_ref().map(|t| t.patch),
         };
         let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
         let pipeline = Arc::new(Later::new(false, make));
@@ -234,9 +289,6 @@ unsafe fn root_of(device: &Ref<Device>, named: This<RootSignature>, shaders: &[B
 unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc) -> Result<Ref<Pipeline>, Hresult> {
     let root = root_of(device, d.root, &d.shaders)?;
     let [vertex, pixel, domain, hull, geometry] = d.shaders;
-    if domain.len != 0 || hull.len != 0 {
-        once("tessellation is not supported, what it draws is missing".into());
-    }
     if d.stream_count != 0 {
         once("writing vertices to buffers is not supported".into());
     }
@@ -260,9 +312,27 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc) -> Result<Ref<Pipelin
         depth = DepthDesc::OFF;
     }
     let gpu = metal::device().ok_or(E_FAIL)?;
+    let (mut vertex, mut tessellation) = (Some(vertex), None);
+    if hull.len != 0 {
+        let (hull, domain) = (hull.code(device, Stage::Hull)?, domain.code(device, Stage::Domain)?);
+        let Some(patch) = hull.patch() else {
+            once("tessellation with shaders before model 6 is not supported, what it draws is missing".into());
+            return Err(E_NOTIMPL);
+        };
+        tessellation = vertex.replace(domain).map(|vertex| Tessellation {
+            capture: Part::new(vertex, Role::Capture, root::VERTEX),
+            hull: Part::new(hull.clone(), Role::Usual, root::HULL),
+            constants: Part::new(hull, Role::Patch, root::HULL),
+            patch,
+            captures: Mutex::default(),
+        });
+    }
+    let visibility = if tessellation.is_some() { root::DOMAIN } else { root::VERTEX };
+    let colors = if dual_source { Role::DualSource } else { Role::Usual };
     let work = Graphics {
-        vertex: Part::new(vertex, false, root::VERTEX),
-        pixel: pixel.map(|p| Part::new(p, dual_source, root::PIXEL)),
+        vertex: Part::new(vertex.ok_or(E_INVALIDARG)?, Role::Usual, visibility),
+        tessellation,
+        pixel: pixel.map(|p| Part::new(p, colors, root::PIXEL)),
         geometry,
         attributes: Arc::new(attributes),
         blend: d.blend,
@@ -270,7 +340,8 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc) -> Result<Ref<Pipelin
         sample_mask: d.sample_mask,
         raster,
         depth: depth.object(gpu).ok_or(E_FAIL)?,
-        topology: d.topology as usize,
+        // Patches become triangles.
+        topology: d.topology.min(3) as usize,
         made: Mutex::default(),
     };
 
@@ -314,11 +385,7 @@ pub unsafe extern "win64" fn CreateGraphicsPipelineState(
 unsafe fn compute(device: &Ref<Device>, named: This<RootSignature>, shader: Bytes) -> Result<Ref<Pipeline>, Hresult> {
     let root = root_of(device, named, &[shader])?;
     let code = shader.code(device, Stage::Compute)?;
-    let ahead = code.clone();
-    work::start(false, move || {
-        ahead.compiled(false);
-    });
-    let work = Work::Compute(Part::new(code, false, root::ALL));
+    let work = Work::Compute(Part::new(code, Role::Usual, root::ALL));
     Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), root, work }))
 }
 pub unsafe extern "win64" fn CreateComputePipelineState(

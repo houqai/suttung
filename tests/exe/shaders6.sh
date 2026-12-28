@@ -6,7 +6,7 @@ dxc=$1
 suttung=$(cd "$(dirname "$0")/../.." && pwd)/target/x86_64-apple-darwin/release/suttung
 cd "$(dirname "$0")"
 mkdir -p dxil
-for entry in $(sed -nE 's/^[A-Za-z0-9]+ ([vpc]s_[a-z]+)\(.*/\1/p' shaders6.hlsl); do
+for entry in $(sed -nE 's/^[A-Za-z0-9]+ ([vpchd]s_[a-z]+)\(.*/\1/p' shaders6.hlsl); do
     stage=${entry%%_*}
     [ "$entry" = cs_heap ] ||
     SUTTUNG_HIDDEN=1 "$suttung" "$dxc" -nologo -enable-16bit-types -HV 2018 -T "${stage}_6_2" -E "$entry" -Fo "dxil/$entry.dxil" -Fc "${TMPDIR:-/tmp}/$entry.txt" shaders6.hlsl

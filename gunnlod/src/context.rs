@@ -8,7 +8,7 @@ use crate::dxbc::Stage;
 use crate::format::{self, Kind as Numbers};
 use crate::memory::{Gpu, Memory};
 use crate::metal::{self, ClearColor, Id, Obj, Origin, Pool, Range, Size};
-use crate::msl::Kind;
+use crate::msl::{Kind, Role};
 use crate::once;
 use crate::resource::*;
 use crate::state::*;
@@ -141,6 +141,8 @@ pub struct Recipe {
     pub attributes: Option<Arc<Vec<Attribute>>>,
     pub blend: BlendDesc<TargetBlend>,
     pub dual_source: bool,
+    /// How the hull shader divides surfaces. The vertex shader is the domain shader then.
+    pub patch: Option<crate::dxil::Patch>,
 }
 /// How long the drawing of one frame may wait for pipelines that it could do without.
 pub const PATIENCE: Duration = Duration::from_millis(6);
@@ -1098,6 +1100,7 @@ impl State {
                 attributes: b.layout.as_ref().map(|l| l.attributes.clone()),
                 blend: blend.desc,
                 dual_source: blend.dual_source,
+                patch: None,
             };
             let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
             self.pipelines.insert(key.clone(), Later::new(true, make));
@@ -1166,7 +1169,8 @@ impl State {
     fn bind(&mut self, e: Id, stage: usize) {
         let Some(shader) = self.bound.stages[stage].shader.clone() else { return };
         let dual_source = stage == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
-        let Some(compiled) = shader.code.compiled(dual_source) else { return };
+        let role = if dual_source { Role::DualSource } else { Role::Usual };
+        let Some(compiled) = shader.code.compiled(role) else { return };
         let serial = self.gpu.open.load(SeqCst);
         // In units of 4 bytes, as the shader wants them.
         let mut sizes: Vec<u32> = Vec::new();
@@ -1239,7 +1243,8 @@ impl State {
                 Kind::Sizes => {
                     self.told.numbers(e, stage, index, &sizes);
                 }
-                Kind::Table(_) | Kind::Heap(_) => {} // Direct3D 11 has no shaders of model 6
+                // Direct3D 11 has no shaders of model 6, and no tessellation yet.
+                Kind::Table(_) | Kind::Heap(_) | Kind::Memory(_) => {}
             }
         }
     }
@@ -1287,7 +1292,7 @@ impl State {
 
     fn prepare_compute(&mut self) -> Option<(Id, Size)> {
         let shader = self.bound.stages[COMPUTE].shader.clone()?;
-        let compiled = crate::timed("waiting for a compute shader", || shader.code.compiled(false))?;
+        let compiled = crate::timed("waiting for a compute shader", || shader.code.compiled(Role::Usual))?;
         let e = self.compute();
         msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
         self.bind(e, COMPUTE);
@@ -1580,28 +1585,29 @@ pub fn set_layers(pass: Id, slices: u32) {
     }
 }
 
-pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
-    let Recipe { key, vertex, pixel, geometry, attributes, blend, dual_source } = recipe;
-    let layout = attributes.as_ref();
-    let device = metal::device().ok_or("no graphics card")?;
-    let broken = || String::from("something is not drawn because of its shader");
-    let d = metal::new(c"MTLRenderPipelineDescriptor");
-    let mut function = Obj::retain(vertex.compiled(false).ok_or_else(broken)?.function.0);
-    if let Some(geometry) = geometry {
-        function = Some(vertex.joined(geometry).map_err(|e| format!("something is not drawn: {e}"))?);
+/// Metal wants a limit from 1 to 64 that suits the way of dividing.
+fn most_factor(patch: &crate::dxil::Patch) -> usize {
+    const POWERS: u32 = 2;
+    const ODD: u32 = 3;
+    const EVEN: u32 = 4;
+    let most = patch.most.clamp(1.0, 64.0).ceil() as usize;
+    match patch.partition {
+        POWERS => most.next_power_of_two(),
+        // There is no odd limit, so this may be one more than the shader wants.
+        ODD | EVEN => most.next_multiple_of(2),
+        _ => most,
     }
-    msg!(d.0, "setVertexFunction:", function.ok_or_else(broken)?.0 => Id; ());
-    if let Some(pixel) = pixel {
-        msg!(d.0, "setFragmentFunction:", pixel.compiled(*dual_source).ok_or_else(broken)?.function.0 => Id; ());
-    }
-
-    // --- Vertices ---
-    let v = metal::new(c"MTLVertexDescriptor");
+}
+/// Fills an MTLVertexDescriptor or an MTLStageInputOutputDescriptor. `steps` are the numbers for
+/// buffers that are the same for all, that go on with each vertex, and with each instance.
+pub fn describe_vertices(
+    descriptor: Id, vertex: &Code, layout: &[Attribute], strides: &[u32; VERTEX_BUFFERS], steps: [usize; 3],
+) -> Result<(), String> {
     let mut ends = [0; VERTEX_BUFFERS];
-    let attributes = msg!(v.0, "attributes"; Id);
-    let layouts = msg!(v.0, "layouts"; Id);
+    let attributes = msg!(descriptor, "attributes"; Id);
+    let layouts = msg!(descriptor, "layouts"; Id);
     for input in vertex.inputs.iter().filter(|e| e.system == 0 || e.system == crate::dxbc::system::POSITION) {
-        let Some(a) = layout.iter().flat_map(|l| l.iter()).find(|a| a.is(input)) else {
+        let Some(a) = layout.iter().find(|a| a.is(input)) else {
             return Err(format!("the vertices have no {}{}", input.name, input.index));
         };
         let end = &mut ends[a.slot as usize];
@@ -1611,21 +1617,55 @@ pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
         msg!(m, "setOffset:", a.offset as usize => usize; ());
         msg!(m, "setBufferIndex:", vertex_index(a.slot) => usize; ());
         let l = msg!(layouts, "objectAtIndexedSubscript:", vertex_index(a.slot) => usize; Id);
-        const CONSTANT: usize = 0;
-        const PER_VERTEX: usize = 1;
-        const PER_INSTANCE: usize = 2;
-        let stride = key.strides[a.slot as usize];
+        let stride = strides[a.slot as usize];
         let (function, rate) = match (stride, a.per_instance, a.step) {
-            (0, ..) | (_, true, 0) => (CONSTANT, 0),
-            (_, true, step) => (PER_INSTANCE, step),
-            _ => (PER_VERTEX, 1),
+            (0, ..) | (_, true, 0) => (steps[0], 0),
+            (_, true, step) => (steps[2], step),
+            _ => (steps[1], 1),
         };
         let stride = if stride == 0 { u32::next_multiple_of(*end, 4) } else { stride };
         msg!(l, "setStride:", stride as usize => usize; ());
         msg!(l, "setStepFunction:", function => usize; ());
         msg!(l, "setStepRate:", rate as usize => usize; ());
     }
-    msg!(d.0, "setVertexDescriptor:", v.0 => Id; ());
+    Ok(())
+}
+pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
+    let Recipe { key, vertex, pixel, geometry, attributes, blend, dual_source, patch } = recipe;
+    let layout = attributes.as_ref();
+    let device = metal::device().ok_or("no graphics card")?;
+    let broken = || String::from("something is not drawn because of its shader");
+    let d = metal::new(c"MTLRenderPipelineDescriptor");
+    let mut function = Obj::retain(vertex.compiled(Role::Usual).ok_or_else(broken)?.function.0);
+    if let Some(geometry) = geometry {
+        function = Some(vertex.joined(geometry).map_err(|e| format!("something is not drawn: {e}"))?);
+    }
+    msg!(d.0, "setVertexFunction:", function.ok_or_else(broken)?.0 => Id; ());
+    if let Some(pixel) = pixel {
+        let role = if *dual_source { Role::DualSource } else { Role::Usual };
+        msg!(d.0, "setFragmentFunction:", pixel.compiled(role).ok_or_else(broken)?.function.0 => Id; ());
+    }
+
+    // --- Vertices ---
+    if let Some(patch) = patch {
+        // Whole numbers, powers of 2, odd and even with fractions.
+        const PARTITIONS: [usize; 5] = [1, 1, 0, 2, 3];
+        const PER_PATCH: usize = 1;
+        const CLOCKWISE: u32 = 3;
+        if !matches!(patch.primitive, 3 | 4) {
+            return Err("tessellation into points and lines is not supported".into());
+        }
+        msg!(d.0, "setTessellationPartitionMode:", PARTITIONS[patch.partition.min(4) as usize] => usize; ());
+        msg!(d.0, "setTessellationFactorStepFunction:", PER_PATCH => usize; ());
+        // 1 means counter-clockwise. In a patch, v goes up in Metal and down in Direct3D.
+        msg!(d.0, "setTessellationOutputWindingOrder:", (patch.primitive == CLOCKWISE) as usize => usize; ());
+        msg!(d.0, "setMaxTessellationFactor:", most_factor(patch) => usize; ());
+    } else {
+        // The numbers of Metal: the same for all, for each vertex, and for each instance.
+        let v = metal::new(c"MTLVertexDescriptor");
+        describe_vertices(v.0, vertex, layout.map_or(&[], |l| l), &key.strides, [0, 1, 2])?;
+        msg!(d.0, "setVertexDescriptor:", v.0 => Id; ());
+    }
 
     // --- Targets ---
     let colors = msg!(d.0, "colorAttachments"; Id);

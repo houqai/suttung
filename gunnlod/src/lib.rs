@@ -112,7 +112,7 @@ mod tests {
     fn shaders_from_files() {
         for path in std::env::var("GUNNLOD_SHADERS").unwrap_or_default().split(':').filter(|p| !p.is_empty()) {
             let shader = crate::dxbc::parse(&std::fs::read(path).unwrap()).unwrap();
-            let translated = crate::msl::translate(&shader, false).unwrap();
+            let translated = crate::msl::translate(&shader, crate::msl::Role::Usual).unwrap();
             println!("--- {path}\n{}\n{:?}", translated.source, translated.bindings);
             crate::metal::compile(&translated.source, crate::msl::ENTRY).unwrap();
         }

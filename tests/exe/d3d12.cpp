@@ -813,6 +813,83 @@ static void newer() {
     CHECK(inside == 2 && outside == 5 && edge > 2 && edge < 5);
 }
 
+/// Patches, which hull and domain shaders divide into triangles.
+static void tessellation(const std::string &version) {
+    // Index 0 of both buffers must not be read. Two triangles are followed by a square.
+    float places[11][3] = {{9, 9, 9}, {-1, -1, 0.5}, {-1, 1, 0.5}, {1, -1, 0.5}, {1, 1, 0.5}, {1, -1, 0.5}, {-1, 1, 0.5},
+                           {-1, 1, 0.5}, {1, 1, 0.5}, {-1, -1, 0.5}, {1, -1, 0.5}};
+    uint16_t indices[8] = {9, 0, 1, 2, 3, 4, 5};
+    Resource vertices = upload(places, sizeof(places)), index_buffer = upload(indices, sizeof(indices));
+    RootSignature signature = root({numbers(3, 2)});
+    D3D12_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT};
+    std::string vs = file("vs_patch" + version), ps = file("ps_color" + version);
+    auto make = [&](const char *hull, const char *domain, D3D12_CULL_MODE cull) {
+        std::string hs = file(hull + version), ds = file(domain + version);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}, {ds.data(), ds.size()}, {hs.data(), hs.size()}};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, d.SampleMask = ~0u;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, d.RasterizerState.CullMode = cull;
+        d.InputLayout = {&element, 1};
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+        d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, d.SampleDesc.Count = 1;
+        Pipeline p;
+        CHECK(device->CreateGraphicsPipelineState(&d, OUT(p)) == S_OK);
+        return p;
+    };
+    Pipeline triangles = make("hs_triangle", "ds_triangle", D3D12_CULL_MODE_BACK), quads = make("hs_quad", "ds_quad", D3D12_CULL_MODE_NONE);
+    Resource target = texture(8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    std::vector<uint32_t> pixels;
+    auto draw = [&](ID3D12PipelineState *pipeline, UINT corners, float edge, float inside, const std::function<void(ID3D12GraphicsCommandList *)> &how) {
+        run([&](auto *list) {
+            D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+            float black[4] = {}, factors[2] = {edge, inside};
+            list->ClearRenderTargetView(rt, black, 0, nullptr);
+            list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+            list->SetGraphicsRootSignature(signature);
+            list->SetPipelineState(pipeline);
+            list->SetGraphicsRoot32BitConstants(0, 2, factors, 0);
+            list->IASetPrimitiveTopology((D3D_PRIMITIVE_TOPOLOGY)(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + corners - 1));
+            D3D12_VERTEX_BUFFER_VIEW vb = {vertices->GetGPUVirtualAddress(), sizeof(places), 12};
+            D3D12_INDEX_BUFFER_VIEW ib = {index_buffer->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT};
+            list->IASetVertexBuffers(0, 1, &vb);
+            list->IASetIndexBuffer(&ib);
+            D3D12_VIEWPORT viewport = {0, 0, 8, 8, 0, 1};
+            D3D12_RECT rect = {0, 0, 8, 8};
+            list->RSSetViewports(1, &viewport);
+            list->RSSetScissorRects(1, &rect);
+            how(list);
+        });
+        pixels = read_texture(target);
+    };
+    auto is = [&](UINT x, UINT y, float r, float g, float b) {
+        const float *p = (float *)&pixels[(y * 8 + x) * 4];
+        auto same = [](float a, float b) { return a - b < 0.001f && b - a < 0.001f; };
+        return same(p[0], r) && same(p[1], g) && same(p[2], b);
+    };
+
+    // The colors tell which vertices, points and patches the shaders have seen.
+    draw(triangles, 3, 4, 3, [](auto *list) { list->DrawIndexedInstanced(6, 1, 1, 1, 0); });
+    CHECK(is(1, 6, 22, 1, 0) && is(3, 5, 22, 1, 0) && is(6, 1, 155, 4, 1) && is(5, 3, 155, 4, 1));
+    // The second instance is higher.
+    draw(triangles, 3, 1, 1, [](auto *list) { list->DrawIndexedInstanced(3, 1, 1, 1, 0); });
+    CHECK(is(1, 6, 22, 1, 0) && is(2, 1, 0, 0, 0));
+    draw(triangles, 3, 1, 1, [](auto *list) { list->DrawIndexedInstanced(3, 2, 1, 1, 0); });
+    CHECK(is(1, 6, 22, 1, 0) && is(2, 1, 22, 1, 0));
+    // Nothing is left of a patch with a factor of 0, or of one that shows its back.
+    draw(triangles, 3, 0, 1, [](auto *list) { list->DrawIndexedInstanced(6, 1, 1, 1, 0); });
+    CHECK(is(1, 6, 0, 0, 0));
+    draw(triangles, 3, 2, 2, [](auto *list) { list->DrawInstanced(3, 1, 2, 0); });
+    CHECK(is(6, 1, 0, 0, 0) && is(1, 1, 0, 0, 0) && is(6, 6, 0, 0, 0));
+    draw(quads, 4, 4.5, 2.5, [](auto *list) { list->DrawInstanced(4, 1, 7, 0); });
+    CHECK(is(6, 2, 0.8125, 0.3125, 4.5) && is(0, 7, 0.0625, 0.9375, 4.5) && is(3, 3, 0.4375, 0.4375, 4.5));
+    // Its triangles are counter-clockwise where u goes to the right and v goes down, as it is here.
+    draw(make("hs_quad", "ds_quad", D3D12_CULL_MODE_BACK), 4, 1, 1, [](auto *list) { list->DrawInstanced(4, 1, 7, 0); });
+    CHECK(is(6, 2, 0, 0, 0) && is(0, 7, 0, 0, 0));
+    draw(make("hs_quad", "ds_quad", D3D12_CULL_MODE_FRONT), 4, 1, 1, [](auto *list) { list->DrawInstanced(4, 1, 7, 0); });
+    CHECK(is(6, 2, 0.8125, 0.3125, 1) && is(0, 7, 0.0625, 0.9375, 1));
+}
+
 /// One queue waits for another one, which waits for the program.
 static void queues() {
     D3D12_COMMAND_QUEUE_DESC d = {D3D12_COMMAND_LIST_TYPE_COPY};
@@ -898,7 +975,7 @@ int main(int argc, char **argv) {
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);
     if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) model_6(""), model_6("_66");
     else puts("no shader model 6 before macOS 15");
-    if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) newer();
+    if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) newer(), tessellation(""), tessellation("_66");
     queues();
     swap_chain();
     visible->Release();

@@ -8,7 +8,7 @@
 //! Whole numbers are unsigned everywhere, and converted where the sign matters.
 use crate::bitcode::*;
 use crate::dxbc::{self, Element, Stage};
-use crate::msl::{link_text, Binding, Kind, Shape, Translated, ENTRY, HELPERS};
+use crate::msl::{link_text, Binding, Kind, Memory, Role, Shape, Translated, ENTRY, HELPERS};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 
@@ -102,6 +102,7 @@ struct Parameter {
     interpolation: i64,
     columns: usize,
     register: u32,
+    first_column: u32,
 }
 mod semantic {
     pub const VERTEX_ID: i64 = 1;
@@ -120,6 +121,8 @@ mod semantic {
     pub const DEPTH_LESS_EQUAL: i64 = 18;
     pub const DEPTH_GREATER_EQUAL: i64 = 19;
     pub const STENCIL: i64 = 20;
+    pub const EDGE_FACTOR: i64 = 25;
+    pub const INSIDE_FACTOR: i64 = 26;
 }
 
 pub struct Shader {
@@ -129,9 +132,26 @@ pub struct Shader {
     /// In `Module::functions`.
     main: usize,
     ranges: Vec<Range>,
-    signature: [Vec<Parameter>; 2],
+    /// Inputs, outputs, and what is the same for a whole patch.
+    signature: [Vec<Parameter>; 3],
     threads: [u32; 3],
     early_tests: bool,
+    pub patch: Option<Patch>,
+}
+/// How a hull or a domain shader divides surfaces.
+#[derive(Clone, Copy, Debug)]
+pub struct Patch {
+    /// In `Module::functions`: calculates what is the same for a whole patch. Only in a hull shader.
+    function: Option<usize>,
+    pub inputs: u32,
+    pub outputs: u32,
+    /// 1 for lines, 2 for triangles, 3 for quads.
+    pub domain: u32,
+    /// Whole numbers, powers of 2, odd and even with fractions, from 1 on.
+    pub partition: u32,
+    /// Points, lines, clockwise and counter-clockwise triangles, from 1 on.
+    pub primitive: u32,
+    pub most: f32,
 }
 
 pub fn parse(container: &[u8]) -> Result<Shader> {
@@ -151,13 +171,14 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
     };
     let entry = module.node(list("dx.entryPoints"));
     let [function, _, signatures, resources, properties] = entry[..] else { return Err("the shader has no start".into()) };
-    let main = match function.and_then(|i| module.metadata.get(i)) {
+    let function_of = |node: Option<usize>| match node.and_then(|i| module.metadata.get(i)) {
         Some(Metadata::Value(v)) => match module.values.get(*v) {
-            Some(Value::Function(_, f)) => *f,
-            _ => return Err("the shader has no start".into()),
+            Some(Value::Function(_, f)) => Some(*f),
+            _ => None,
         },
-        _ => return Err("the shader has no start".into()),
+        _ => None,
     };
+    let main = function_of(function).ok_or("the shader has no start")?;
 
     // --- Resources ---
 
@@ -195,13 +216,16 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
                 interpolation: int(5)?,
                 columns: int(7)?.clamp(1, 4) as usize,
                 register: int(8)? as u32,
+                first_column: int(9)?.clamp(0, 3) as u32,
             })
         }).collect()
     };
     let both = module.node(signatures);
-    let signature = [parameters(both.first().copied().flatten())?, parameters(both.get(1).copied().flatten())?];
+    let part = |n: usize| parameters(both.get(n).copied().flatten());
+    let signature = [part(0)?, part(1)?, part(2)?];
     let mut threads = [1; 3];
     let mut early_tests = false;
+    let mut patch = None;
     for pair in module.node(properties).chunks_exact(2) {
         match module.int(pair[0]) {
             Some(0) => early_tests = module.int(pair[1]).unwrap_or(0) & 8 != 0,
@@ -210,11 +234,28 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
                     *n = module.int(*i).unwrap_or(1) as u32;
                 }
             }
+            // Domain and number of points.
+            Some(2) => {
+                let fields = module.node(pair[1]);
+                let int = |n: usize| fields.get(n).and_then(|i| module.int(*i)).unwrap_or(0) as u32;
+                patch = Some(Patch {
+                    function: None, inputs: int(1), outputs: int(1), domain: int(0), partition: 1, primitive: 3, most: 64.0,
+                });
+            }
+            Some(3) => {
+                let fields = module.node(pair[1]);
+                let int = |n: usize| fields.get(n).and_then(|i| module.int(*i)).unwrap_or(0) as u32;
+                let most = fields.get(6).and_then(|i| module.float(*i)).unwrap_or(64.0);
+                patch = Some(Patch {
+                    function: function_of(fields.first().copied().flatten()),
+                    inputs: int(1), outputs: int(2), domain: int(3), partition: int(4), primitive: int(5), most,
+                });
+            }
             _ => {}
         }
     }
     let inputs = dxbc::inputs(container).unwrap_or_default();
-    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, module })
+    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, module })
 }
 
 // --- Writing ---
@@ -271,6 +312,7 @@ struct Around {
 }
 struct Writer<'a> {
     shader: &'a Shader,
+    role: Role,
     module: &'a Module,
     function: &'a Function,
     body: String,
@@ -1263,8 +1305,28 @@ impl Writer<'_> {
         self.builtins.insert(name, (ty, attribute));
         name
     }
+    /// Reads a value that an earlier stage has left in memory for a vertex, a point or a patch.
+    fn stored(&mut self, id: ValueId, signature: usize, memory: &str, stride: &str, owner: &str, a: &[ValueId]) -> Result {
+        let (sig, column) = (self.number(a[0])?, self.number(a[2])? as u32 & 3);
+        let shader = self.shader;
+        let p = shader.signature[signature].iter().find(|p| p.id == sig).ok_or("an unknown input")?;
+        let ty = self.name_of(id)?;
+        let place = format!("({owner}) * {stride} + ({} + {}u) * 4u + {}u", self.plain(a[1])?, p.register, p.first_column + column);
+        self.set(id, &format!("{ty}(as_type<{}>({memory}[{place}]))", p.base.name()))
+    }
     fn input(&mut self, id: ValueId, a: &[ValueId]) -> Result {
         use semantic::*;
+        match self.shader.stage {
+            Stage::Hull => {
+                let owner = format!("first_vertex + {}", self.plain(*a.get(3).ok_or("too few arguments")?)?);
+                return self.stored(id, 0, "vertices", "info[0]", &owner, a);
+            }
+            Stage::Domain => {
+                let owner = format!("in_patch * info[6] + {}", self.plain(*a.get(3).ok_or("too few arguments")?)?);
+                return self.stored(id, 0, "points", "info[5]", &owner, a);
+            }
+            _ => {}
+        }
         let (sig, column) = (self.number(a[0])?, self.number(a[2])? as usize & 3);
         let shader = self.shader;
         let p = shader.signature[0].iter().find(|p| p.id == sig).ok_or("an unknown input")?;
@@ -1273,6 +1335,8 @@ impl Writer<'_> {
         let ty = self.name_of(id)?;
         let value = match p.system {
             // Metal adds the first vertex, Direct3D does not.
+            VERTEX_ID if self.role == Role::Capture => "in_vertex".into(),
+            INSTANCE_ID if self.role == Role::Capture => "in_grid.y".into(),
             VERTEX_ID if is_vertex => {
                 let all = self.builtin("in_vertex", "uint", "vertex_id");
                 format!("{all} - {}", self.builtin("in_base_vertex", "uint", "base_vertex"))
@@ -1305,7 +1369,9 @@ impl Writer<'_> {
         let least = match op {
             59 | 70 | 72 | 216 | 218 => 2,
             68 | 217 => 3,
-            4 | 5 | 57 => 4,
+            4 | 5 | 57 | 103 | 106 => 4,
+            104 => 3,
+            105 => 1,
             139 => 5,
             78 | 79 | 81 => 6,
             66 | 69 => 8,
@@ -1317,10 +1383,26 @@ impl Writer<'_> {
         }
         match op {
             4 => self.input(id, a),
-            5 => {
+            103 if self.shader.stage == Stage::Hull => {
+                let owner = format!("in_patch * info[6] + {}", x(self, 3)?);
+                self.stored(id, 1, "points", "info[5]", &owner, a)
+            }
+            104 if self.shader.stage == Stage::Domain => self.stored(id, 2, "patches", "info[7]", "in_patch", a),
+            105 => {
+                let column = self.number(a[0])? as usize;
+                let is_quad = self.shader.patch.is_some_and(|p| p.domain == 3);
+                let value = match column {
+                    2 if is_quad => "0.0".into(),
+                    _ => format!("in_domain.{}", LETTERS[column.min(2)]),
+                };
+                self.set(id, &value)
+            }
+            107 => self.set(id, "in_grid.x"),
+            108 if matches!(self.shader.stage, Stage::Hull | Stage::Domain) => self.set(id, "in_patch % info[3]"),
+            5 | 106 => {
                 let (sig, column) = (self.number(a[0])?, self.number(a[2])? as usize & 3);
                 let shader = self.shader;
-                let p = shader.signature[1].iter().find(|p| p.id == sig).ok_or("an unknown output")?;
+                let p = shader.signature[if op == 5 { 1 } else { 2 }].iter().find(|p| p.id == sig).ok_or("an unknown output")?;
                 let text = format!("o{sig}[{}].{} = {}({});", x(self, 1)?, LETTERS[column], p.base.name(), x(self, 3)?);
                 self.line(&text);
                 Ok(())
@@ -1706,10 +1788,11 @@ template <typename T> struct Slot { T value; ulong size; device uint* other; ulo
 
 /// Writes the code of a function.
 fn write<'a>(
-    shader: &'a Shader, function: &'a Function, flow: &'a Flow, epilogue: &str, known: &'a BTreeMap<Key, Use>,
+    shader: &'a Shader, role: Role, function: &'a Function, flow: &'a Flow, epilogue: &str, known: &'a BTreeMap<Key, Use>,
 ) -> Result<Writer<'a>> {
     let mut w = Writer {
         shader,
+        role,
         module: &shader.module,
         function,
         body: String::new(),
@@ -1730,13 +1813,24 @@ fn write<'a>(
     Ok(w)
 }
 
-/// With `dual_source`, the second output is mixed with the first one instead of going to a target.
-pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
-    if !matches!(shader.stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
-        return Err(format!("{:?} shaders of model 6 are not supported", shader.stage));
+pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
+    if shader.stage == Stage::Geometry {
+        return Err("geometry shaders of model 6 are not supported".into());
     }
+    let dual_source = role == Role::DualSource;
     let module = &shader.module;
-    let function = &module.functions[shader.main];
+    let patch = match shader.stage {
+        Stage::Hull | Stage::Domain => Some(shader.patch.ok_or("the shader does not describe its patches")?),
+        _ => None,
+    };
+    if patch.is_some_and(|p| !matches!(p.domain, 2 | 3)) {
+        return Err("tessellation of lines is not supported".into());
+    }
+    let main = match (role, patch) {
+        (Role::Patch, Some(p)) => p.function.ok_or("the shader has no function for patches")?,
+        _ => shader.main,
+    };
+    let function = &module.functions[main];
     if function.blocks.is_empty() {
         return Err("the shader has no code".into());
     }
@@ -1752,9 +1846,36 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
         let _ = writeln!(fields, "    {ty} {name} [[{attribute}]];");
         let _ = write!(finish, "out.{name} = {value}; ");
     };
-    for p in &shader.signature[1] {
+    // Outputs that go to memory, and how many numbers each vertex, point or patch has there.
+    let mut stores = String::new();
+    let to_memory = role == Role::Capture || shader.stage == Stage::Hull;
+    let outputs = &shader.signature[if role == Role::Patch { 2 } else { 1 }];
+    let stride = outputs.iter().filter(|p| p.register != u32::MAX).map(|p| (p.register + p.indices.len() as u32) * 4).max().unwrap_or(4);
+    for p in outputs {
         let ty = p.base.name();
         let _ = writeln!(start, "    {ty}4 o{}[{}] = {{}};", p.id, p.indices.len().max(1));
+        if to_memory {
+            let memory = match role {
+                Role::Capture => "vertices",
+                Role::Patch => "patches",
+                _ => "points",
+            };
+            for row in 0..p.indices.len() as u32 {
+                for column in 0..p.columns as u32 {
+                    let place = (p.register + row) * 4 + p.first_column + column;
+                    let _ = write!(stores, "{memory}[at + {place}u] = as_type<uint>(o{}[{row}].{}); ", p.id, LETTERS[column as usize]);
+                }
+                let edges = if patch.is_some_and(|p| p.domain == 3) { 4 } else { 3 };
+                let first = match p.system {
+                    semantic::EDGE_FACTOR => 0,
+                    semantic::INSIDE_FACTOR => edges,
+                    _ => continue,
+                };
+                let all = if edges == 4 { 6 } else { 4 };
+                let _ = write!(stores, "factors[in_patch * {all}u + {}u] = half(o{}[{row}].x); ", first + row, p.id);
+            }
+            continue;
+        }
         for (row, index) in p.indices.iter().enumerate() {
             let value = format!("o{}[{row}]", p.id);
             match p.system {
@@ -1787,19 +1908,23 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
         }
     }
     let has_output = !fields.is_empty();
-    let epilogue = if has_output { format!("{{ Out out; {finish}return out; }}") } else { "return;".into() };
+    let epilogue = match (has_output, to_memory) {
+        (true, _) => format!("{{ Out out; {finish}return out; }}"),
+        (_, true) => format!("{{ {stores}return; }}"),
+        _ => "return;".into(),
+    };
 
     // --- Code ---
 
     // How resources are used is known only at the end, so the code is written twice.
     let mut known = BTreeMap::new();
-    let first = write(shader, function, &flow, &epilogue, &known)?;
+    let first = write(shader, role, function, &flow, &epilogue, &known)?;
     if first.uses.values().any(|u| u.atomic || u.compares) {
         let uses = first.uses.clone();
         drop(first);
         known = uses;
     }
-    let w = write(shader, function, &flow, &epilogue, &known)?;
+    let w = write(shader, role, function, &flow, &epilogue, &known)?;
 
     // --- Resources ---
 
@@ -1856,6 +1981,54 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
         let at = take(&mut buffers, kind, place.unwrap_or((0, 0)));
         parameters.push(format!("constant ulong* h{n} [[buffer({at})]]"));
     }
+    let memory: &[(Memory, &str)] = match (shader.stage, role) {
+        (_, Role::Capture) => &[
+            (Memory::Info, "constant uint* info"), (Memory::Vertices, "device uint* vertices"),
+            (Memory::Indices, "const device ushort* indices"),
+        ],
+        (Stage::Hull, Role::Patch) => &[
+            (Memory::Info, "constant uint* info"), (Memory::Vertices, "const device uint* vertices"),
+            (Memory::Points, "const device uint* points"), (Memory::Patches, "device uint* patches"),
+            (Memory::Factors, "device half* factors"),
+        ],
+        (Stage::Hull, _) => &[
+            (Memory::Info, "constant uint* info"), (Memory::Vertices, "const device uint* vertices"),
+            (Memory::Points, "device uint* points"),
+        ],
+        (Stage::Domain, _) => &[
+            (Memory::Info, "constant uint* info"), (Memory::Points, "const device uint* points"),
+            (Memory::Patches, "const device uint* patches"),
+        ],
+        _ => &[],
+    };
+    for (which, text) in memory {
+        let at = take(&mut buffers, Kind::Memory(*which), (0, 0));
+        parameters.push(format!("{text} [[buffer({at})]]"));
+    }
+    // Where this thread finds its inputs and puts its outputs.
+    const FIRST_VERTEX: &str = "    uint first_vertex = in_patch / info[3] * info[1] + in_patch % info[3] * info[4];\n";
+    match (shader.stage, role) {
+        (_, Role::Capture) => {
+            start.insert_str(0, crate::msl::CAPTURE_START);
+            parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+        }
+        (Stage::Hull, Role::Patch) => {
+            start.insert_str(0, FIRST_VERTEX);
+            start.insert_str(0, "    uint in_patch = in_grid.x, at = in_patch * info[7];\n");
+            parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+        }
+        (Stage::Hull, _) => {
+            start.insert_str(0, FIRST_VERTEX);
+            start.insert_str(0, "    uint in_patch = in_grid.y, at = (in_patch * info[6] + in_grid.x) * info[5];\n");
+            parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+        }
+        (Stage::Domain, _) => {
+            let ty = if patch.is_some_and(|p| p.domain == 3) { "float2" } else { "float3" };
+            parameters.push(format!("{ty} in_domain [[position_in_patch]]"));
+            parameters.push("uint in_patch [[patch_id]]".into());
+        }
+        _ => {}
+    }
     if !sized.is_empty() {
         let at = take(&mut buffers, Kind::Sizes, (0, 0));
         parameters.push(format!("constant uint* sizes [[buffer({at})]]"));
@@ -1867,7 +2040,7 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
     // --- Inputs ---
 
     let mut inputs = String::new();
-    for p in &shader.signature[0] {
+    for p in shader.signature[0].iter().filter(|_| patch.is_none()) {
         let is_vertex = shader.stage == Stage::Vertex;
         let is_own = match p.system {
             semantic::VERTEX_ID | semantic::INSTANCE_ID => !is_vertex,
@@ -1930,16 +2103,22 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
     if w.body.contains("leave = ") {
         start.push_str("    uint leave = 0u; bool again = false;\n");
     }
-    let (kind, result) = match shader.stage {
-        Stage::Vertex => ("vertex", if has_output { "Out" } else { "void" }),
-        Stage::Pixel => ("fragment", if has_output { "Out" } else { "void" }),
-        _ => ("kernel", "void"),
+    let (kind, result): (String, &str) = match shader.stage {
+        _ if to_memory => ("kernel".into(), "void"),
+        Stage::Domain => {
+            let p = patch.expect("it has been read before");
+            let domain = if p.domain == 3 { "quad" } else { "triangle" };
+            (format!("[[patch({domain}, {})]] vertex", p.inputs), if has_output { "Out" } else { "void" })
+        }
+        Stage::Vertex => ("vertex".into(), if has_output { "Out" } else { "void" }),
+        Stage::Pixel => ("fragment".into(), if has_output { "Out" } else { "void" }),
+        _ => ("kernel".into(), "void"),
     };
     let early = if shader.early_tests && shader.stage == Stage::Pixel { "[[early_fragment_tests]] " } else { "" };
     let source = format!(
         "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );
-    Ok(Translated { source, bindings, threads: shader.threads, registers: Some(registers) })
+    Ok(Translated { source, bindings, threads: shader.threads, registers: Some(registers), stride })
 }
 
 #[cfg(test)]
@@ -1957,10 +2136,18 @@ mod tests {
         let mut count = 0;
         for file in std::fs::read_dir(folder).unwrap() {
             let path = file.unwrap().path();
-            let result = parse(&std::fs::read(&path).unwrap()).and_then(|shader| translate(&shader, false)).and_then(|t| {
-                crate::metal::compile(&t.source, ENTRY).map_err(|e| format!("{e}\n{}", t.source))
-            });
-            problems.extend(result.err().map(|e| format!("{path:?}: {e}")));
+            let shader = parse(&std::fs::read(&path).unwrap()).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let roles: &[Role] = match shader.stage {
+                Stage::Vertex => &[Role::Usual, Role::Capture],
+                Stage::Hull => &[Role::Usual, Role::Patch],
+                _ => &[Role::Usual],
+            };
+            for role in roles {
+                let result = translate(&shader, *role).and_then(|t| {
+                    crate::metal::compile(&t.source, ENTRY).map_err(|e| format!("{e}\n{}", t.source))
+                });
+                problems.extend(result.err().map(|e| format!("{path:?} as {role:?}: {e}")));
+            }
             count += 1;
         }
         assert!(problems.is_empty(), "{}", problems.join("\n\n"));

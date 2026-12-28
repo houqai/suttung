@@ -6,6 +6,7 @@ use crate::dxil;
 use crate::format::{format, Format};
 use crate::memory::Memory;
 use crate::metal::{self, Id, Obj, Pool};
+use crate::msl::Role;
 use crate::msl::{self, Binding, Translated};
 use crate::resource::{get_device, HasOwner, ID3D11_DEVICE_CHILD};
 use crate::{once, work};
@@ -80,10 +81,16 @@ impl Program {
             Program::Bitcode(shader) => &shader.inputs,
         }
     }
-    fn translate(&self, dual_source: bool) -> Result<Translated, String> {
+    pub fn patch(&self) -> Option<&dxil::Patch> {
         match self {
-            Program::Tokens(shader) => msl::translate(shader, dual_source),
-            Program::Bitcode(shader) => dxil::translate(shader, dual_source),
+            Program::Tokens(_) => None,
+            Program::Bitcode(shader) => shader.patch.as_ref(),
+        }
+    }
+    fn translate(&self, role: Role) -> Result<Translated, String> {
+        match self {
+            Program::Tokens(shader) => msl::translate(shader, role),
+            Program::Bitcode(shader) => dxil::translate(shader, role),
         }
     }
 }
@@ -91,8 +98,8 @@ impl Program {
 pub struct Code {
     stage: Stage,
     parsed: Option<Program>,
-    /// None if it cannot be used. The second one is for blending with two sources.
-    compiled: [OnceLock<Option<Compiled>>; 2],
+    /// None if it cannot be used. There is one for each `Role`.
+    compiled: [OnceLock<Option<Compiled>>; 4],
     pub inputs: Vec<Element>,
 }
 pub struct Compiled {
@@ -100,8 +107,10 @@ pub struct Compiled {
     pub bindings: Vec<Binding>,
     pub threads: [u32; 3],
     registers: Option<Vec<(u32, u32)>>,
-    /// Of a compute shader.
+    /// Of a compute shader or a hull shader.
     pub pipeline: Option<Obj>,
+    /// The size of the outputs in memory, in units of 4 bytes.
+    pub stride: u32,
 }
 impl Class for Shader {
     fn interfaces(&self) -> &'static [Interface] {
@@ -126,12 +135,16 @@ impl Class for Shader {
     }
 }
 impl Code {
+    /// How a hull shader divides surfaces.
+    pub fn patch(&self) -> Option<dxil::Patch> {
+        self.parsed.as_ref()?.patch().copied()
+    }
     pub fn new(stage: Stage, parsed: Option<Program>) -> Code {
         Code {
             stage,
             inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs().to_vec()),
             parsed,
-            compiled: [OnceLock::new(), OnceLock::new()],
+            compiled: Default::default(),
         }
     }
     /// The register and the space that a slot of the bindings stands for.
@@ -150,34 +163,34 @@ impl Code {
             (Some(_), Some(_)) => return Err("geometry shaders of model 6 are not supported".into()),
             _ => return Err("a shader could not be read".into()),
         };
-        let Translated { source, .. } = msl::translate(&dxbc::join(own, other)?, false)?;
+        let Translated { source, .. } = msl::translate(&dxbc::join(own, other)?, Role::Usual)?;
         if std::env::var_os("GUNNLOD_DUMP").is_some() {
             eprintln!("{source}");
         }
         metal::compile(&source, msl::ENTRY)
     }
     /// Compiles it, or waits for another thread that does so already.
-    pub fn compiled(&self, dual_source: bool) -> Option<&Compiled> {
+    pub fn compiled(&self, role: Role) -> Option<&Compiled> {
         let compile = || crate::timed("a shader", || {
             let parsed = self.parsed.as_ref()?;
-            let result = parsed.translate(dual_source).and_then(|Translated { source, bindings, threads, registers }| {
+            let result = parsed.translate(role).and_then(|Translated { source, bindings, threads, registers, stride }| {
                 if std::env::var_os("GUNNLOD_DUMP").is_some() {
                     eprintln!("{source}");
                 }
                 let function = metal::compile(&source, msl::ENTRY)?;
                 let mut pipeline = None;
-                if self.stage == Stage::Compute {
+                if matches!(self.stage, Stage::Compute | Stage::Hull) {
                     let mut problem: Id = std::ptr::null_mut();
                     let device = metal::device().ok_or("no graphics card")?;
                     let made = Obj::owned(msg!(device, "newComputePipelineStateWithFunction:error:",
                         function.0 => Id, &mut problem => *mut Id; Id));
                     pipeline = Some(made.ok_or_else(|| metal::error(problem))?);
                 }
-                Ok(Compiled { function, bindings, threads, registers, pipeline })
+                Ok(Compiled { function, bindings, threads, registers, pipeline, stride })
             });
             result.map_err(|e| once(format!("a {:?} shader cannot be used: {e}", self.stage))).ok()
         });
-        self.compiled[dual_source as usize].get_or_init(compile).as_ref()
+        self.compiled[role as usize].get_or_init(compile).as_ref()
     }
 }
 /// Reads the bytes of a compiled shader.
@@ -211,7 +224,7 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
     if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
         let code = shader.code.clone();
         work::start(false, move || {
-            code.compiled(false);
+            code.compiled(Role::Usual);
         });
     } else {
         if let (Some(Program::Tokens(p)), true) = (&shader.code.parsed, std::env::var_os("GUNNLOD_DUMP").is_some()) {

@@ -1,4 +1,7 @@
 //! Turns the notes of command lists into commands of Metal.
+mod patches;
+
+use self::patches::{Handed, Vertices};
 use super::descriptors::{Descriptor, DescriptorHeap, Slot, Target, STEP};
 use super::list::{COMPUTE, *};
 use super::memory::{find, update_reachable, Block, Body, Footprint, Place, Sub};
@@ -116,6 +119,9 @@ pub struct Player {
     /// An MTLFence that every encoder passes on to the next one. It exists as soon as a shader
     /// chooses descriptors itself: from then on, Metal does not know what depends on what.
     order: Option<Obj>,
+    handed: Handed,
+    /// Memory for draw commands, how much of it is used, and its size.
+    scratch: Option<(Arc<Block>, usize, usize)>,
     /// What is left of PATIENCE for this frame.
     pub patience: Duration,
 }
@@ -151,6 +157,8 @@ impl Player {
             helpers: HashMap::new(),
             show: Show::default(),
             order: None,
+            handed: Handed::default(),
+            scratch: None,
             patience: PATIENCE,
         })
     }
@@ -276,6 +284,13 @@ impl Player {
                 if *count == 0 || *instances == 0 {
                     return;
                 }
+                if self.has_patches() {
+                    self.draw_patches(Vertices {
+                        count: *count, instances: *instances, first: *first, base: 0, first_instance: *first_instance,
+                        is_indexed: false,
+                    });
+                    return;
+                }
                 let Some((e, primitive)) = self.prepare() else { return };
                 msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", primitive => usize,
                     *first as usize => usize, *count as usize => usize, *instances as usize => usize,
@@ -283,6 +298,13 @@ impl Player {
             }
             Command::DrawIndexed { count, instances, first, base, first_instance } => {
                 if *count == 0 || *instances == 0 {
+                    return;
+                }
+                if self.has_patches() {
+                    self.draw_patches(Vertices {
+                        count: *count, instances: *instances, first: *first, base: *base, first_instance: *first_instance,
+                        is_indexed: true,
+                    });
                     return;
                 }
                 let Some((e, primitive)) = self.prepare() else { return };
@@ -800,17 +822,21 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
         Some(id)
     }
 
+    fn has_patches(&self) -> bool {
+        matches!(self.set.pipeline.as_ref().map(|p| &p.work), Some(Work::Graphics(g)) if g.tessellation.is_some())
+    }
     /// Gets everything ready. Returns the encoder and the MTLPrimitiveType.
     fn prepare(&mut self) -> Option<(Id, usize)> {
+        let pipeline = self.set.pipeline.clone()?;
+        let Work::Graphics(graphics) = &pipeline.work else { return None };
         let primitive = match self.set.topology {
             n @ 1..=5 => n as usize - 1,
+            33..=64 if graphics.tessellation.is_some() => 0, // drawing patches does not need it
             other => {
                 once(format!("primitives of the kind {other} are not supported"));
                 return None;
             }
         };
-        let pipeline = self.set.pipeline.clone()?;
-        let Work::Graphics(graphics) = &pipeline.work else { return None };
         if self.set.viewports.is_empty() || graphics.sample_mask == 0 {
             return None;
         }
@@ -834,11 +860,12 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
         let [red, green, blue, alpha] = set.blend_factor;
         msg!(e, "setBlendColorRed:green:blue:alpha:", red => f32, green => f32, blue => f32, alpha => f32; ());
         set_viewports(e, &set.viewports, Some(&set.scissors), self.pass_size);
-        self.bind(e, VERTEX, &pipeline, &graphics.vertex);
+        self.bind(e, VERTEX, GRAPHICS, &pipeline, &graphics.vertex);
         if let Some(pixel) = &graphics.pixel {
-            self.bind(e, PIXEL, &pipeline, pixel);
+            self.bind(e, PIXEL, GRAPHICS, &pipeline, pixel);
         }
-        for a in graphics.attributes.iter() {
+        // A domain shader does not read the vertices of the program.
+        for a in graphics.attributes.iter().filter(|_| graphics.tessellation.is_none()) {
             let (buffer, offset) = self.set.vertices[a.slot as usize].as_ref()
                 .and_then(|(place, _)| place.body.buffer().map(|(b, start)| (b, start + place.offset)))
                 .unwrap_or((self.zeros.buffer.0, 0));
@@ -894,16 +921,21 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
         }
         let e = self.compute();
         msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
-        self.bind(e, crate::context::COMPUTE, &pipeline, part);
+        self.bind(e, crate::context::COMPUTE, COMPUTE, &pipeline, part);
         let [x, y, z] = compiled.threads;
         Some((e, Size { width: x as usize, height: y as usize, depth: z as usize }))
     }
 
-    /// Hands a shader everything that it uses.
-    fn bind(&mut self, e: Id, stage: usize, pipeline: &Pipeline, part: &Part) {
+    /// Hands a shader everything that it uses. `which` tells whose root signature counts, since
+    /// some stages for drawing run as compute shaders.
+    fn bind(&mut self, e: Id, stage: usize, which: usize, pipeline: &Pipeline, part: &Part) {
         let Some(compiled) = part.compiled() else { return };
         let sources = part.sources(compiled, &pipeline.root);
-        let which = if stage == crate::context::COMPUTE { COMPUTE } else { GRAPHICS };
+        for b in &compiled.bindings {
+            if let Kind::Memory(memory) = b.kind {
+                self.bind_handed(e, stage, b.index as usize, memory);
+            }
+        }
         let arguments = &self.set.roots[which].arguments;
         let zeros = self.zeros.buffer.0;
         // In units of 4 bytes, as the shader wants them.
@@ -969,6 +1001,7 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
                     }
                 }
                 Kind::Sizes => self.told.numbers(e, stage, index, &sizes),
+                Kind::Memory(_) => {}
                 Kind::Table(_) => {
                     let first = match source {
                         Some(Source::Table(parameter, n)) => match argument(*parameter) {
@@ -987,7 +1020,7 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
                 }
             }
             let writes = matches!(b.kind, Kind::UavTexture | Kind::UavBuffer | Kind::Table(Class::Access) | Kind::Heap(_));
-            if which == GRAPHICS && writes {
+            if stage != crate::context::COMPUTE && writes {
                 self.pass_writes = true;
             }
         }
@@ -996,6 +1029,9 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
     // --- Indirect commands ---
 
     fn indirect(&mut self, signature: &Signature, most: u32, arguments: &(Arc<Body>, u64), count: Option<&(Arc<Body>, u64)>) {
+        if signature.kind != Indirect::Dispatch && self.has_patches() {
+            return once("indirect drawing with tessellation is not supported".into());
+        }
         let Some((mut buffer, start)) = arguments.0.buffer() else { return };
         let mut at = start + arguments.1 as usize;
         let stride = signature.stride as usize;

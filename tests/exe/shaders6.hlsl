@@ -72,6 +72,58 @@ void cs_heap(uint3 id : SV_DispatchThreadID) {
 }
 #endif
 
+// --- Tessellation ---
+
+struct Corner { float4 position : SV_Position; float3 color : COLOR; };
+struct Point { float3 position : PLACE; float3 color : COLOR; };
+struct Factors { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; float bump : BUMP; };
+struct QuadFactors { float edges[4] : SV_TessFactor; float inside[2] : SV_InsideTessFactor; };
+cbuffer Tessellation : register(b3) { float edge_factor; float inside_factor; };
+
+Corner vs_patch(float3 position : POSITION, uint i : SV_VertexID, uint instance : SV_InstanceID) {
+    Corner c;
+    c.position = float4(position.xy + float2(0, instance), position.z, 1);
+    c.color = float3(i, instance, 1);
+    return c;
+}
+Factors constants(InputPatch<Corner, 3> patch, OutputPatch<Point, 3> points, uint id : SV_PrimitiveID) {
+    Factors f;
+    for (uint i = 0; i < 3; i++) f.edges[i] = edge_factor;
+    f.inside = inside_factor;
+    f.bump = points[1].color.x + patch[2].color.x * 10 + id * 100;
+    return f;
+}
+[domain("tri")] [partitioning("integer")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)] [patchconstantfunc("constants")]
+Point hs_triangle(InputPatch<Corner, 3> patch, uint i : SV_OutputControlPointID, uint id : SV_PrimitiveID) {
+    Point p;
+    p.position = patch[i].position.xyz;
+    p.color = float3(patch[(i + 1) % 3].color.xy, id);
+    return p;
+}
+[domain("tri")]
+Corner ds_triangle(Factors f, float3 at : SV_DomainLocation, const OutputPatch<Point, 3> points) {
+    Corner c;
+    c.position = float4(points[0].position * at.x + points[1].position * at.y + points[2].position * at.z, 1);
+    c.color = float3(f.bump, points[0].color.x, points[2].color.z);
+    return c;
+}
+QuadFactors quad_constants(InputPatch<Corner, 4> patch) {
+    QuadFactors f;
+    for (uint i = 0; i < 4; i++) f.edges[i] = edge_factor;
+    f.inside[0] = f.inside[1] = inside_factor;
+    return f;
+}
+[domain("quad")] [partitioning("fractional_odd")] [outputtopology("triangle_ccw")] [outputcontrolpoints(4)] [patchconstantfunc("quad_constants")]
+Corner hs_quad(InputPatch<Corner, 4> patch, uint i : SV_OutputControlPointID) { return patch[i]; }
+[domain("quad")]
+Corner ds_quad(QuadFactors f, float2 at : SV_DomainLocation, const OutputPatch<Corner, 4> points) {
+    Corner c;
+    c.position = lerp(lerp(points[0].position, points[1].position, at.x), lerp(points[2].position, points[3].position, at.x), at.y);
+    c.color = float3(at, f.edges[1]);
+    return c;
+}
+float4 ps_color(Corner c) : SV_Target { return float4(c.color, 1); }
+
 // The rest is only given to the compiler of Metal, and not run.
 
 Texture2D<float4> flat_ : register(t0);

@@ -24,7 +24,40 @@ pub enum Kind {
     Table(crate::dxil::Class),
     /// All descriptors of the current heap.
     Heap(crate::dxil::Class),
+    /// What stages hand to each other in memory.
+    Memory(Memory),
 }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Memory {
+    /// Numbers of a draw: the size of a vertex, the vertices of an instance, the kind of indices
+    /// (none, 16 or 32 bits), the patches of an instance, the vertices of a patch, the size of a
+    /// point, the points of a patch, and the size of what is the same for a patch. Sizes are in
+    /// units of 4 bytes.
+    Info,
+    /// Of the program.
+    Indices,
+    Vertices,
+    Points,
+    Patches,
+    /// How finely Metal divides each patch.
+    Factors,
+}
+/// What a shader is translated for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    Usual,
+    /// The second output of a pixel shader is mixed with the first one instead of going to a target.
+    DualSource,
+    /// A vertex shader writes to memory, in the order of the indices.
+    Capture,
+    /// The part of a hull shader that runs once for a patch.
+    Patch,
+}
+/// The start of a vertex shader that writes to memory.
+pub const CAPTURE_START: &str = "\
+    uint at = (in_grid.y * info[1] + in_grid.x) * info[0];
+    uint in_vertex = info[2] == 0u ? in_grid.x : info[2] == 1u ? uint(indices[in_grid.x]) : ((const device uint*)indices)[in_grid.x];
+";
 /// A resource that the shader uses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Binding {
@@ -42,6 +75,8 @@ pub struct Translated {
     pub threads: [u32; 3],
     /// The register and the space of each slot, if the slots have been numbered here.
     pub registers: Option<Vec<(u32, u32)>>,
+    /// The size of the outputs in memory, in units of 4 bytes.
+    pub stride: u32,
 }
 /// The name of the translated function.
 pub const ENTRY: &str = "translated";
@@ -940,8 +975,11 @@ fn to_bits(ty: Type, value: &str, n: usize) -> String {
     if ty == U { value.into() } else { format!("as_type<{}>({value})", U.name(n)) }
 }
 
-/// With `dual_source`, the second output is mixed with the first one instead of going to a target.
-pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
+pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
+    if matches!(role, Role::Capture | Role::Patch) {
+        return Err("tessellation with shaders before model 6 is not supported".into());
+    }
+    let dual_source = role == Role::DualSource;
     let mut w = Writer {
         stage: shader.stage,
         body: String::new(),
@@ -1316,5 +1354,5 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
     let source = format!(
         "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );
-    Ok(Translated { source, bindings, threads, registers: None })
+    Ok(Translated { source, bindings, threads, registers: None, stride: 0 })
 }

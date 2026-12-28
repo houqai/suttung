@@ -611,6 +611,13 @@ impl Module {
             _ => None,
         }
     }
+    pub fn float(&self, id: Option<usize>) -> Option<f32> {
+        let Metadata::Value(v) = self.metadata.get(id?)? else { return None };
+        match self.values.get(*v)? {
+            Value::Constant(_, Constant::Float(bits)) => Some(f32::from_bits(*bits as u32)),
+            _ => None,
+        }
+    }
     pub fn int(&self, id: Option<usize>) -> Option<i64> {
         let Metadata::Value(v) = self.metadata.get(id?)? else { return None };
         match self.values.get(*v)? {

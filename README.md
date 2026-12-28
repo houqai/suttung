@@ -36,9 +36,10 @@ and exits with code 127.
   usual textures and buffers, unordered access views, multisampling, queries, swap chains.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
-  tables, root signatures 1.0 and 1.1, render passes, indirect drawing, queries. Shaders up to model 5.1, and
-  from macOS 15 on also vertex, pixel and compute shaders up to model 6.6 (DXIL), with
-  descriptors chosen by the shader, waves, and numbers of 16 bits.
+  tables, root signatures 1.0 and 1.1, render passes, indirect drawing, queries. Vertex, pixel
+  and compute shaders up to model 5.1. From macOS 15 on also shaders up to model 6.6 (DXIL), with
+  descriptors chosen by the shader, waves, numbers of 16 bits, and tessellation of triangles
+  and quads.
 
 ## What is missing
 
@@ -50,9 +51,10 @@ and exits with code 127.
   functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
   have no effect. What needs one of these is not drawn, and Gunnlod says so once.
 - In shaders of model 6: numbers of type `double`, atomic functions with 64 bits, and geometry shaders.
-- In Direct3D 12: ray tracing, mesh
-  shaders, tessellation, stream output, predication, reserved resources, clearing a part of a target,
-  indirect commands that change arguments, and pipeline libraries.
+- In Direct3D 12: ray tracing, mesh shaders, stream output, predication, reserved resources (which
+  feature level 12.0 should have), clearing a part of a target, indirect commands that change
+  arguments, and pipeline libraries. Tessellation with shaders before model 6, into lines or
+  points, or with indirect drawing.
   Textures in a heap do not share its memory. The debug layer does not exist.
 - OpenGL, and all other versions of Direct3D.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.

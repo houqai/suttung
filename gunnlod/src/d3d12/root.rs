@@ -80,6 +80,8 @@ pub enum Source {
 }
 pub const ALL: u32 = 0;
 pub const VERTEX: u32 = 1;
+pub const HULL: u32 = 2;
+pub const DOMAIN: u32 = 3;
 pub const PIXEL: u32 = 5;
 
 impl Layout {
