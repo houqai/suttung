@@ -1654,14 +1654,14 @@ pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
     if let Some(geometry) = geometry {
         function = Some(vertex.joined(geometry).map_err(|e| format!("something is not drawn: {e}"))?);
     }
-    let function = function.ok_or_else(broken)?.0;
+    let function = function.ok_or_else(broken)?;
     if let Some(object) = mesh {
-        msg!(d.0, "setMeshFunction:", function => Id; ());
+        msg!(d.0, "setMeshFunction:", function.0 => Id; ());
         if let Some(object) = object {
             msg!(d.0, "setObjectFunction:", object.compiled(Role::Usual).ok_or_else(broken)?.function.0 => Id; ());
         }
     } else {
-        msg!(d.0, "setVertexFunction:", function => Id; ());
+        msg!(d.0, "setVertexFunction:", function.0 => Id; ());
     }
     if let Some(pixel) = pixel {
         let role = if *dual_source { Role::DualSource } else { Role::Usual };
