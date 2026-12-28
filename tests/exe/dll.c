@@ -1,0 +1,85 @@
+// Uses first.dll through imports, and the other DLLs through LoadLibrary.
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+
+static int failures;
+#define CHECK(x) ((x) ? (void)0 : (void)(failures++, printf("FAIL line %d: %s\n", __LINE__, #x)))
+
+__declspec(dllimport) int first_count(int what);
+__declspec(dllimport) extern int first_data;
+__declspec(dllimport) HINSTANCE first_module(void);
+__declspec(dllimport) int first_raise(DWORD code);
+
+typedef int (*Function)(void);
+static Function second_local;
+static HANDLE ready, go;
+static volatile LONG seen;
+
+static DWORD WINAPI early(void *arg) {
+    // Runs before second.dll is loaded, but still gets its thread-local variables.
+    SetEvent(ready);
+    WaitForSingleObject(go, INFINITE);
+    InterlockedExchangeAdd(&seen, second_local());
+    return 0;
+}
+static DWORD WINAPI late(void *arg) {
+    InterlockedExchangeAdd(&seen, second_local());
+    return 0;
+}
+static LONG CALLBACK handler(EXCEPTION_POINTERS *p) {
+    if (p->ExceptionRecord->ExceptionCode != 0xe0000001) return EXCEPTION_CONTINUE_SEARCH;
+    void *base = NULL;
+    RtlPcToFileHeader(p->ExceptionRecord->ExceptionAddress, &base);
+    CHECK(base == first_module());
+    seen++;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+int main(void) {
+    char path[MAX_PATH];
+    CHECK(first_count(0) == 1 && first_count(1) == 0 && first_data == 7);
+    HMODULE first = GetModuleHandleA("FIRST");
+    CHECK(first && first == first_module() && first == LoadLibraryA("first.dll"));
+    DWORD n = GetModuleFileNameA(first, path, MAX_PATH);
+    CHECK(n == strlen(path) && !memcmp(path, "Z:\\", 3) && !strcmp(path + n - 10, "\\first.dll"));
+    CHECK(GetModuleHandleA(path) == first && LoadLibraryA(path) == first);
+    CHECK(GetModuleFileNameA(NULL, path, 5) == 5 && strlen(path) == 4 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    HMODULE found = NULL;
+    CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (char *)&first_data, &found));
+
+    CHECK((void *)GetProcAddress(first, "first_count") == (void *)first_count);
+    CHECK(!GetProcAddress(first, "first_coun") && !GetProcAddress(first, "zzz") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    int (*by_number)(int) = (void *)GetProcAddress(first, MAKEINTRESOURCEA(42));
+    CHECK(by_number && by_number(0) == 1);
+    CHECK((void *)GetProcAddress(first, "first_ticks") == (void *)GetProcAddress(GetModuleHandleA("kernel32"), "GetTickCount"));
+
+    ready = CreateEventA(NULL, 0, 0, NULL);
+    go = CreateEventA(NULL, 1, 0, NULL);
+    HANDLE threads[2];
+    threads[0] = CreateThread(NULL, 0, early, NULL, 0, NULL);
+    WaitForSingleObject(ready, INFINITE);
+    CHECK(first_count(1) == 1);
+
+    CHECK(!GetModuleHandleA("second.dll"));
+    HMODULE second = LoadLibraryW(L"second");
+    CHECK(second && ((Function)GetProcAddress(second, "second_sum"))() == 107);
+    second_local = (Function)GetProcAddress(second, "second_local");
+    CHECK(second_local() == 71 && second_local() == 72);
+    SetEvent(go);
+    threads[1] = CreateThread(NULL, 0, late, NULL, 0, NULL);
+    WaitForMultipleObjects(2, threads, TRUE, INFINITE);
+    CHECK(seen == 142 && second_local() == 73);
+    CHECK(first_count(1) == 2 && first_count(2) == 2);
+
+    CHECK(!LoadLibraryA("absent.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
+    CHECK(!LoadLibraryA("refuses.dll") && GetLastError() == ERROR_DLL_INIT_FAILED);
+    CHECK(!GetModuleHandleA("refuses.dll"));
+
+    AddVectoredExceptionHandler(1, handler);
+    seen = 0;
+    first_raise(0xe0000001);
+    CHECK(seen == 1);
+    puts(failures ? "failed" : "done");
+    return failures ? 1 : 42;
+}

@@ -26,6 +26,27 @@ fn build(name: &str, flags: &[&str]) -> PathBuf {
     exe
 }
 
+/// Compiles with clang, which knows `__try` and real thread-local variables, unlike gcc.
+/// It uses the headers of mingw-w64.
+fn compile(dir: &Path, source: &str, flags: &[&str], object: &str) {
+    let root = Command::new("x86_64-w64-mingw32-gcc").arg("-print-sysroot").output().unwrap().stdout;
+    let headers = Path::new(String::from_utf8(root).unwrap().trim()).join("x86_64-w64-mingw32/include");
+    let status = Command::new("clang")
+        .current_dir(dir)
+        .args(["--target=x86_64-w64-windows-gnu", "-fms-extensions", "-O1", "-Wall", "-c", "-isystem"])
+        .arg(headers)
+        .args(flags)
+        .arg(format!("{}/tests/exe/{source}", env!("CARGO_MANIFEST_DIR")))
+        .args(["-o", object])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+fn link(dir: &Path, args: &[&str]) {
+    let status = Command::new("x86_64-w64-mingw32-gcc").current_dir(dir).arg("-static").args(args).status().unwrap();
+    assert!(status.success());
+}
+
 fn suttung(args: &[&str]) -> Output {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(std::thread::current().name().unwrap());
     std::fs::create_dir_all(&dir).unwrap();
@@ -106,22 +127,10 @@ fn cpp_exceptions_and_streams() {
 
 #[test]
 fn structured_exceptions() {
-    // Only clang knows __try. It uses the headers of mingw-w64, and gcc links.
-    let headers = Command::new("x86_64-w64-mingw32-gcc").arg("-print-sysroot").output().unwrap().stdout;
-    let headers = Path::new(String::from_utf8(headers).unwrap().trim()).join("x86_64-w64-mingw32/include");
-    let object = Path::new(env!("CARGO_TARGET_TMPDIR")).join("seh.o");
-    let status = Command::new("clang")
-        .args(["--target=x86_64-w64-windows-gnu", "-fms-extensions", "-O1", "-Wall", "-c", "-isystem"])
-        .arg(headers)
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe/seh.c"))
-        .arg("-o")
-        .arg(&object)
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let exe = object.with_file_name("structured_exceptions.exe");
-    let status = Command::new("x86_64-w64-mingw32-gcc").arg(&object).arg("-static").arg("-o").arg(&exe).status().unwrap();
-    assert!(status.success());
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    compile(dir, "seh.c", &[], "seh.o");
+    link(dir, &["seh.o", "-o", "structured_exceptions.exe"]);
+    let exe = dir.join("structured_exceptions.exe");
 
     let exe_name = exe.to_str().unwrap();
     assert_eq!(run_ok(&exe, 42), "done\n");
@@ -136,6 +145,45 @@ fn structured_exceptions() {
     assert_eq!((out.status.code(), &out.stdout[..]), (Some(5), &b"filter c0000005\n"[..]));
     let out = suttung(&[exe_name, "overflow"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("stack overflow"), "{out:?}");
+}
+
+#[test]
+fn dlls() {
+    let dir = &Path::new(env!("CARGO_TARGET_TMPDIR")).join("dll_files");
+    std::fs::create_dir_all(dir).unwrap();
+    compile(dir, "library.c", &[], "first.o");
+    compile(dir, "library.c", &["-DSECOND"], "second.o");
+    compile(dir, "library.c", &["-DREFUSES"], "refuses.o");
+    compile(dir, "dll.c", &[], "dll.o");
+    let exports = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe/library.def");
+    link(dir, &["-shared", "first.o", exports, "-o", "first.dll", "-Wl,--out-implib,libfirst.a"]);
+    link(dir, &["-shared", "second.o", "libfirst.a", "-o", "second.dll"]);
+    link(dir, &["-shared", "refuses.o", "-o", "refuses.dll"]);
+    link(dir, &["dll.o", "libfirst.a", "-o", "dll.exe"]);
+    let exe = dir.join("dll.exe");
+    for flags in [&[][..], &["--relocate"]] {
+        let out = suttung(&[flags, &[exe.to_str().unwrap()]].concat());
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(text, "done\nsecond detached\nfirst detached\n", "{out:?}");
+        assert_eq!(out.status.code(), Some(42));
+    }
+}
+
+/// The compiler's own DLLs, with exceptions that cross from one to another.
+#[test]
+fn cpp_with_runtime_dlls() {
+    let exe = build("exceptions.cpp", &["-std=c++17"]);
+    for dll in ["libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll"] {
+        let found = Command::new("x86_64-w64-mingw32-gcc").arg(format!("-print-file-name={dll}")).output().unwrap();
+        let mut path = PathBuf::from(String::from_utf8(found.stdout).unwrap().trim());
+        if !path.is_absolute() {
+            // Not in the library path of this installation, but in the bin directory of the target.
+            let root = Command::new("x86_64-w64-mingw32-gcc").arg("-print-sysroot").output().unwrap().stdout;
+            path = Path::new(String::from_utf8(root).unwrap().trim()).join("x86_64-w64-mingw32/bin").join(dll);
+        }
+        std::fs::copy(&path, exe.with_file_name(dll)).unwrap();
+    }
+    assert_eq!(run_ok(&exe, 42), "done\n");
 }
 
 #[test]

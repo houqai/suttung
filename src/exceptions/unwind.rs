@@ -2,7 +2,7 @@
 //!
 //! Not supported: exceptions inside an epilog. They are treated as if in the body.
 use super::context::{Context, RSP};
-use crate::image::MODULE;
+use crate::loader;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -14,15 +14,16 @@ pub struct RuntimeFunction {
 
 /// Finds the table entry of a function. Functions without one do not touch the stack.
 pub fn find_function(pc: usize) -> Option<&'static RuntimeFunction> {
-    let module = MODULE.get()?;
-    let rva = u32::try_from(pc.checked_sub(module.base)?).ok()?;
+    let module = loader::containing(pc)?;
+    let base = module.image.base;
+    let rva = (pc - base) as u32;
     let table: &'static [RuntimeFunction] =
-        unsafe { std::slice::from_raw_parts((module.base + module.functions) as *const _, module.function_count) };
+        unsafe { std::slice::from_raw_parts(module.functions as *const _, module.function_count) };
     let after = table.partition_point(|f| f.begin <= rva);
     let mut found = table[..after].last().filter(|f| rva < f.end)?;
     // With the lowest bit set, the entry points to another one.
     if found.unwind & 1 != 0 {
-        found = unsafe { &*((module.base + (found.unwind & !1) as usize) as *const RuntimeFunction) };
+        found = unsafe { &*((base + (found.unwind & !1) as usize) as *const RuntimeFunction) };
     }
     Some(found)
 }

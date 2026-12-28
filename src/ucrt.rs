@@ -458,7 +458,7 @@ unsafe extern "win64" fn _cexit() {
 }
 unsafe extern "win64" fn exit(code: c_int) {
     _cexit();
-    std::process::exit(code)
+    crate::thread::exit_process(code as u32)
 }
 unsafe extern "win64" fn _exit(code: c_int) {
     c::_exit(code)

@@ -1,0 +1,7 @@
+EXPORTS
+    first_count
+    first_data DATA
+    first_module
+    first_raise
+    by_number = first_count @42 NONAME
+    first_ticks = kernel32.GetTickCount

@@ -2,7 +2,8 @@
 //!
 //! To add a function, write it as `unsafe extern "win64" fn` and list it in `api!`.
 #![allow(non_snake_case)]
-use crate::modules::{api, Handle, Module};
+use crate::loader::{self, Symbol};
+use crate::modules::{api, Handle};
 use crate::{sync, sys, thread};
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -25,7 +26,6 @@ const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_MOD_NOT_FOUND: u32 = 126;
-const ERROR_PROC_NOT_FOUND: u32 = 127;
 const ERROR_INVALID_ADDRESS: u32 = 487;
 const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
 
@@ -34,15 +34,15 @@ api! {
     GetStdHandle CreateFileA CreateFileW ReadFile WriteFile CloseHandle
     DeleteFileA DeleteFileW WriteConsoleA WriteConsoleW
     GetProcessHeap HeapAlloc HeapFree VirtualAlloc VirtualFree VirtualProtect
-    GetModuleHandleA GetModuleHandleW LoadLibraryA LoadLibraryW FreeLibrary GetProcAddress
+    GetModuleHandleA GetModuleHandleW GetModuleHandleExA GetModuleHandleExW GetProcAddress FreeLibrary
+    LoadLibraryA LoadLibraryW LoadLibraryExA LoadLibraryExW GetModuleFileNameA GetModuleFileNameW
+    DisableThreadLibraryCalls
     Sleep GetTickCount64 QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime
     GetCurrentProcessId GetTickCount GetProcessAffinityMask IsDebuggerPresent OutputDebugStringA VirtualQuery
     MultiByteToWideChar WideCharToMultiByte lstrlenA lstrlenW lstrcmpW
 }
 
 struct Process {
-    base: usize,
-    image_size: usize,
     command_line_a: CString,
     command_line_w: Vec<u16>,
     start: Instant,
@@ -54,24 +54,21 @@ static PROCESS: OnceLock<Process> = OnceLock::new();
 /// VirtualAlloc regions: base address to size. VirtualFree is not told the size.
 static REGIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 
-pub fn init(base: usize, image_size: usize, args: &[String]) {
+pub fn init(args: &[String]) {
     // The first use of a lock allocates memory, which `is_program_code` must not do in a signal handler.
     drop(REGIONS.lock());
     let line = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
     let _ = PROCESS.set(Process {
-        base,
-        image_size,
         command_line_w: line.encode_utf16().chain([0]).collect(),
         command_line_a: CString::new(line).expect("arguments cannot contain NUL"),
         start: Instant::now(),
     });
 }
 
-/// Whether an address belongs to the program: its image, or memory it has allocated for code.
+/// Whether an address belongs to the program: an image, or memory it has allocated for code.
 /// Safe to call from a signal handler.
 pub fn is_program_code(at: usize) -> bool {
-    let Some(process) = PROCESS.get() else { return false };
-    if (process.base..process.base + process.image_size).contains(&at) {
+    if loader::containing(at).is_some() {
         return true;
     }
     // If this thread was interrupted while it held the lock, it was in our code. So give up after a while.
@@ -119,6 +116,10 @@ pub fn unix_path(path: &str) -> Option<CString> {
     CString::new(path).ok()
 }
 
+pub fn windows_path(path: &std::path::Path) -> String {
+    format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
+}
+
 /// Sets the last error of the thread and returns `value`.
 pub fn fail<T>(code: u32, value: T) -> T {
     LAST_ERROR.set(code);
@@ -155,7 +156,7 @@ pub fn to_fd(h: Handle) -> Option<i32> {
 // --- Process ---
 
 unsafe extern "win64" fn ExitProcess(code: u32) {
-    std::process::exit(code as i32)
+    thread::exit_process(code)
 }
 unsafe extern "win64" fn GetLastError() -> u32 {
     LAST_ERROR.get()
@@ -458,8 +459,7 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
         let known = REGIONS.lock().unwrap().range(..=base).next_back().map(|(b, n)| (*b, *n));
         info.allocation_base = match known {
             Some((b, n)) if base < b + n => b,
-            _ if base >= process().base && base < process().base + process().image_size => process().base,
-            _ => region.start,
+            _ => loader::containing(base).map_or(region.start, |l| l.image.base),
         };
         info.allocation_protect = protect;
         info.size = region.start + region.size - base;
@@ -473,31 +473,71 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
 
 // --- Modules ---
 
-fn module(name: &str) -> Handle {
-    Module::by_name(name).map(|m| m as Handle).unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0))
-}
 unsafe extern "win64" fn GetModuleHandleA(name: *const i8) -> Handle {
-    if name.is_null() { process().base } else { module(&str_a(name)) }
+    loader::find((!name.is_null()).then(|| str_a(name)).as_deref())
 }
 unsafe extern "win64" fn GetModuleHandleW(name: *const u16) -> Handle {
-    if name.is_null() { process().base } else { module(&str_w(name)) }
+    loader::find((!name.is_null()).then(|| str_w(name)).as_deref())
+}
+/// Returns the module that contains an address, or the one with a name.
+unsafe fn module_ex(flags: u32, address: usize, name: impl FnOnce() -> String, out: *mut Handle) -> Bool {
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4;
+    *out = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
+        loader::containing(address).map_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0), |l| l.image.base)
+    } else {
+        loader::find((address != 0).then(name).as_deref())
+    };
+    (*out != 0) as Bool
+}
+unsafe extern "win64" fn GetModuleHandleExA(flags: u32, name: *const i8, out: *mut Handle) -> Bool {
+    module_ex(flags, name as usize, || str_a(name), out)
+}
+unsafe extern "win64" fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut Handle) -> Bool {
+    module_ex(flags, name as usize, || str_w(name), out)
 }
 unsafe extern "win64" fn LoadLibraryA(name: *const i8) -> Handle {
-    module(&str_a(name))
+    loader::load_library(&str_a(name))
 }
 unsafe extern "win64" fn LoadLibraryW(name: *const u16) -> Handle {
-    module(&str_w(name))
+    loader::load_library(&str_w(name))
 }
+// The flags choose other search paths, or loading only for the resources. Both are ignored.
+unsafe extern "win64" fn LoadLibraryExA(name: *const i8, _file: Handle, _flags: u32) -> Handle {
+    loader::load_library(&str_a(name))
+}
+unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: Handle, _flags: u32) -> Handle {
+    loader::load_library(&str_w(name))
+}
+/// DLLs stay loaded.
 unsafe extern "win64" fn FreeLibrary(_module: Handle) -> Bool {
     1
 }
 unsafe extern "win64" fn GetProcAddress(module: Handle, name: *const i8) -> usize {
-    // A small "pointer" is an ordinal, which we do not support.
-    let found = match Module::by_handle(module) {
-        Some(m) if name as usize >= 0x1_0000 => m.lookup(&str_a(name)),
-        _ => None,
-    };
-    found.unwrap_or_else(|| fail(ERROR_PROC_NOT_FOUND, 0))
+    // A small "pointer" is an ordinal.
+    if (name as usize) < 0x1_0000 {
+        return loader::function(module, Symbol::Ordinal(name as u16));
+    }
+    loader::function(module, Symbol::Name(&str_a(name)))
+}
+unsafe extern "win64" fn DisableThreadLibraryCalls(module: Handle) -> Bool {
+    loader::disable_thread_calls(module) as Bool
+}
+/// Copies text with a NUL. If it does not fit, it is cut off and the result is `room`.
+unsafe fn copy_cut<T: Copy + Default>(text: &[T], out: *mut T, room: u32) -> u32 {
+    let room = room as usize;
+    let len = text.len().min(room.saturating_sub(1));
+    if room > 0 {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), out, len);
+        *out.add(len) = T::default();
+    }
+    if len < text.len() { fail(ERROR_INSUFFICIENT_BUFFER, room as u32) } else { len as u32 }
+}
+unsafe extern "win64" fn GetModuleFileNameA(module: Handle, out: *mut u8, room: u32) -> u32 {
+    loader::path_of(module).map_or(0, |path| copy_cut(path.as_bytes(), out, room))
+}
+unsafe extern "win64" fn GetModuleFileNameW(module: Handle, out: *mut u16, room: u32) -> u32 {
+    let units = |path: String| path.encode_utf16().collect::<Vec<_>>();
+    loader::path_of(module).map_or(0, |path| copy_cut(&units(path), out, room))
 }
 
 // --- Time ---

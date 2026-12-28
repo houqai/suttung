@@ -1,0 +1,420 @@
+//! The program and its DLLs: finding, loading, initializing, and looking up functions.
+//!
+//! Windows DLLs that we replace are in `modules`. All others are loaded from files next to
+//! the program. Once loaded, a DLL stays in memory until the process ends.
+use crate::image::Image;
+use crate::kernel32::{fail, unix_path, windows_path};
+use crate::modules::{Handle, Module};
+use crate::thread::{self, Blocking};
+use crate::{pe, pe::Pe};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Condvar, Mutex, OnceLock};
+
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
+const ERROR_DLL_INIT_FAILED: u32 = 1114;
+
+pub const PROCESS_DETACH: u32 = 0;
+pub const PROCESS_ATTACH: u32 = 1;
+pub const THREAD_ATTACH: u32 = 2;
+pub const THREAD_DETACH: u32 = 3;
+
+/// Thread-local variables of one module: initial data and functions to call.
+pub struct Tls {
+    pub start: usize,
+    pub len: usize,
+    pub zero_fill: usize,
+    pub callbacks: Vec<usize>,
+    /// Where the module wants to find its index.
+    pub index_at: usize,
+}
+
+/// A program or DLL that was loaded from a file.
+pub struct Library {
+    /// The file name in lower case.
+    name: String,
+    path: PathBuf,
+    pub image: Image,
+    /// The address of the entry point, or 0.
+    entry: usize,
+    exports: (usize, usize),
+    /// The table of functions in the .pdata section.
+    pub functions: usize,
+    pub function_count: usize,
+    tls_callbacks: OnceLock<Vec<usize>>,
+    is_dll: bool,
+    initialized: AtomicBool,
+    wants_threads: AtomicBool,
+    /// Set if the DLL could not be loaded completely. It is treated as absent.
+    failed: AtomicBool,
+}
+
+const MAX: usize = 1024;
+/// Entries are never removed, so that signal handlers can read them without a lock.
+/// The program is the first one.
+static LIBRARIES: [AtomicPtr<Library>; MAX] = [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX];
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+/// The order in which the libraries are initialized: dependencies come first.
+static ORDER: Mutex<Vec<&'static Library>> = Mutex::new(Vec::new());
+/// Set by the debug switch that ignores preferred addresses.
+static RELOCATE: AtomicBool = AtomicBool::new(false);
+
+fn all() -> impl Iterator<Item = &'static Library> {
+    LIBRARIES[..COUNT.load(SeqCst)].iter().filter_map(|p| unsafe { p.load(SeqCst).as_ref() })
+}
+pub fn program() -> &'static Library {
+    all().next().expect("no program is loaded")
+}
+/// Finds the library that an address belongs to. Safe to call from a signal handler.
+pub fn containing(at: usize) -> Option<&'static Library> {
+    all().find(|l| (l.image.base..l.image.base + l.image.size).contains(&at))
+}
+fn by_handle(handle: Handle) -> Option<&'static Library> {
+    all().find(|l| l.image.base == handle && !l.failed.load(SeqCst))
+}
+
+// --- The loader lock ---
+
+/// Held while DLLs are loaded and while their entry points run. A thread may take it again.
+struct LoaderLock {
+    owner: Mutex<(u32, u32)>, // thread id, count
+    free: Condvar,
+}
+static LOCK: LoaderLock = LoaderLock { owner: Mutex::new((0, 0)), free: Condvar::new() };
+struct Locked;
+impl LoaderLock {
+    fn try_enter(&self) -> Option<Locked> {
+        let me = thread::current_id();
+        let mut owner = self.owner.lock().unwrap();
+        if owner.1 > 0 && owner.0 != me {
+            return None;
+        }
+        *owner = (me, owner.1 + 1);
+        Some(Locked)
+    }
+    fn enter(&self) -> Locked {
+        if let Some(locked) = self.try_enter() {
+            return locked;
+        }
+        let _blocking = Blocking::enter();
+        let mut owner = self.owner.lock().unwrap();
+        while owner.1 > 0 {
+            owner = self.free.wait(owner).unwrap();
+        }
+        *owner = (thread::current_id(), 1);
+        Locked
+    }
+}
+impl Drop for Locked {
+    fn drop(&mut self) {
+        LOCK.owner.lock().unwrap().1 -= 1;
+        LOCK.free.notify_one();
+    }
+}
+
+// --- Loading ---
+
+/// Loads the program and all DLLs that it needs. Returns the address of its entry point.
+pub fn load_program(path: &str, relocate: bool) -> Result<(usize, usize), String> {
+    RELOCATE.store(relocate, SeqCst);
+    let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let pe = pe::parse(&file)?;
+    if pe.is_dll {
+        return Err("this is a DLL, not an executable".into());
+    }
+    if pe.entry_rva == 0 {
+        return Err("no entry point".into());
+    }
+    let path = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    let library = load(&file, &pe, path)?;
+    Ok((library.entry, pe.stack_size))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().to_lowercase()
+}
+
+fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String> {
+    if pe.entry_rva >= pe.image_size {
+        return Err("bad entry point".into());
+    }
+    let image = Image::map(file, pe, !RELOCATE.load(SeqCst))?;
+    const FUNCTION_ENTRY: usize = 12;
+    let (functions, len) = pe.dirs[pe::DIR_EXCEPTION];
+    if functions.checked_add(len).is_none_or(|end| end > image.size) {
+        return Err("the function table is outside the image".into());
+    }
+    let library: &'static Library = Box::leak(Box::new(Library {
+        name: file_name(&path),
+        path,
+        entry: if pe.entry_rva == 0 { 0 } else { image.base + pe.entry_rva },
+        exports: pe.dirs[pe::DIR_EXPORT],
+        functions: image.base + functions,
+        function_count: len / FUNCTION_ENTRY,
+        tls_callbacks: OnceLock::new(),
+        is_dll: pe.is_dll,
+        initialized: AtomicBool::new(false),
+        wants_threads: AtomicBool::new(true),
+        failed: AtomicBool::new(false),
+        image,
+    }));
+    // It must be known before its imports are bound, because DLLs may need each other.
+    let at = COUNT.load(SeqCst);
+    if at == MAX {
+        return Err("too many DLLs".into());
+    }
+    LIBRARIES[at].store(library as *const _ as *mut _, SeqCst);
+    COUNT.store(at + 1, SeqCst);
+
+    let finish = || {
+        library.image.bind_imports(pe, resolve_import)?;
+        // Writes the index, so it comes before the protection of the pages.
+        if let Some(mut tls) = library.image.tls(pe)? {
+            let _ = library.tls_callbacks.set(std::mem::take(&mut tls.callbacks));
+            thread::add_tls(tls)?;
+        }
+        library.image.protect(pe)
+    };
+    finish().inspect_err(|_| library.failed.store(true, SeqCst))?;
+    ORDER.lock().unwrap().push(library);
+    Ok(library)
+}
+
+/// A function to import or to look up.
+#[derive(Clone, Copy)]
+pub enum Symbol<'a> {
+    Name(&'a str),
+    Ordinal(u16),
+}
+
+/// Finds an imported function, and loads its DLL if that has not happened yet.
+/// A DLL that is broken gets a message here, since a missing import is not an error yet.
+fn resolve_import(dll: &str, symbol: Symbol) -> Option<usize> {
+    if let Some(module) = Module::by_name(dll) {
+        return builtin(module, symbol);
+    }
+    match open(dll) {
+        Ok(library) => library.export(symbol, 0),
+        Err(Failure::Missing) => None,
+        Err(Failure::Broken(e)) => {
+            eprintln!("suttung: {dll}: {e}");
+            None
+        }
+    }
+}
+fn builtin(module: Module, symbol: Symbol) -> Option<usize> {
+    match symbol {
+        Symbol::Name(name) => module.lookup(name),
+        Symbol::Ordinal(_) => None,
+    }
+}
+
+enum Failure {
+    Missing,
+    Broken(String),
+}
+
+/// Loads a DLL without initializing it. `name` is a file name or a path, in Windows form.
+fn open(name: &str) -> Result<&'static Library, Failure> {
+    let mut name = name.replace('\\', "/");
+    let file = name.rsplit('/').next().unwrap_or("").to_owned();
+    if !file.contains('.') {
+        name.push_str(".dll");
+    } else if file.ends_with('.') {
+        name.pop();
+    }
+    let loaded = |matches: &dyn Fn(&Library) -> bool| all().find(|l| !l.failed.load(SeqCst) && matches(l));
+
+    let path = if name.contains('/') {
+        let path = unix_path(&name).ok_or(Failure::Missing)?;
+        PathBuf::from(path.to_string_lossy().into_owned())
+    } else {
+        let lower = name.to_lowercase();
+        if let Some(library) = loaded(&|l| l.name == lower) {
+            return Ok(library);
+        }
+        let beside = program().path.with_file_name(&name);
+        if beside.exists() { beside } else { PathBuf::from(&name) }
+    };
+    let path = std::fs::canonicalize(path).map_err(|_| Failure::Missing)?;
+    if let Some(library) = loaded(&|l| l.path == path) {
+        return Ok(library);
+    }
+    let file = std::fs::read(&path).map_err(|_| Failure::Missing)?;
+    let pe = pe::parse(&file).map_err(Failure::Broken)?;
+    load(&file, &pe, path).map_err(Failure::Broken)
+}
+
+impl Library {
+    /// Looks up an exported function. It may be in yet another DLL.
+    fn export(&self, symbol: Symbol, depth: u32) -> Option<usize> {
+        let (dir, len) = self.exports;
+        if len == 0 || depth > 8 {
+            return None;
+        }
+        let u32_at = |rva: usize| self.image.read::<u32>(rva).ok().map(|v| v as usize);
+        let index = match symbol {
+            Symbol::Ordinal(n) => (n as usize).checked_sub(u32_at(dir + 16)?)?,
+            Symbol::Name(name) => {
+                let (names, ordinals) = (u32_at(dir + 32)?, u32_at(dir + 36)?);
+                let (mut low, mut high) = (0, u32_at(dir + 24)?);
+                // The names are sorted.
+                loop {
+                    if low >= high {
+                        return None;
+                    }
+                    let middle = (low + high) / 2;
+                    let found = self.image.string(u32_at(names + middle * 4)?).ok()?;
+                    match found.as_str().cmp(name) {
+                        std::cmp::Ordering::Equal => break self.image.read::<u16>(ordinals + middle * 2).ok()? as usize,
+                        std::cmp::Ordering::Less => low = middle + 1,
+                        std::cmp::Ordering::Greater => high = middle,
+                    }
+                }
+            }
+        };
+        if index >= u32_at(dir + 20)? {
+            return None;
+        }
+        let rva = u32_at(u32_at(dir + 28)? + index * 4)?;
+        if rva == 0 {
+            return None;
+        }
+        if !(dir..dir + len).contains(&rva) {
+            return Some(self.image.base + rva);
+        }
+        // Not code, but text like "OTHER.Function" or "OTHER.#12".
+        let target = self.image.string(rva).ok()?;
+        let (dll, name) = target.rsplit_once('.')?;
+        let symbol = match name.strip_prefix('#') {
+            Some(n) => Symbol::Ordinal(n.parse().ok()?),
+            None => Symbol::Name(name),
+        };
+        match Module::by_name(dll) {
+            Some(module) => builtin(module, symbol),
+            None => open(dll).ok()?.export(symbol, depth + 1),
+        }
+    }
+
+    /// Calls the TLS callbacks and the entry point of a DLL.
+    fn notify(&self, reason: u32) -> bool {
+        for f in self.tls_callbacks.get().into_iter().flatten() {
+            let f: unsafe extern "win64" fn(usize, u32, usize) = unsafe { std::mem::transmute(*f) };
+            unsafe { f(self.image.base, reason, 0) };
+        }
+        if !self.is_dll || self.entry == 0 {
+            return true;
+        }
+        let f: unsafe extern "win64" fn(usize, u32, usize) -> i32 = unsafe { std::mem::transmute(self.entry) };
+        unsafe { f(self.image.base, reason, 0) != 0 }
+    }
+}
+
+// --- Initializing ---
+
+/// Initializes everything that has been loaded since the last call.
+/// Returns false if a DLL refuses.
+pub fn initialize() -> bool {
+    let _locked = LOCK.enter();
+    let mut ok = true;
+    for i in 0.. {
+        let Some(library) = ORDER.lock().unwrap().get(i).copied() else { break };
+        if !library.initialized.swap(true, SeqCst) && !library.notify(PROCESS_ATTACH) {
+            library.failed.store(true, SeqCst);
+            ok = false;
+        }
+    }
+    ok
+}
+/// Tells all DLLs that the current thread starts or ends.
+pub fn notify_thread(reason: u32) {
+    let _locked = LOCK.enter();
+    let mut list = ORDER.lock().unwrap().clone();
+    if reason == THREAD_DETACH {
+        list.reverse();
+    }
+    let ready = |l: &&Library| l.initialized.load(SeqCst) && !l.failed.load(SeqCst) && l.wants_threads.load(SeqCst);
+    for library in list.into_iter().filter(ready) {
+        library.notify(reason);
+    }
+}
+/// Tells all DLLs that the process ends. Happens only once.
+pub fn finish() {
+    // If another thread is busy loading, it may never get done.
+    let Some(_locked) = LOCK.try_enter() else { return };
+    let list = std::mem::take(&mut *ORDER.lock().unwrap());
+    for library in list.into_iter().rev().filter(|l| l.initialized.load(SeqCst) && !l.failed.load(SeqCst)) {
+        library.notify(PROCESS_DETACH);
+    }
+}
+
+// --- For kernel32 ---
+
+/// Returns the handle of a loaded module. An empty name stands for the program.
+pub fn find(name: Option<&str>) -> Handle {
+    let Some(name) = name else { return program().image.base };
+    if let Some(module) = Module::by_name(name) {
+        return module as Handle;
+    }
+    let mut name = name.replace('\\', "/").to_lowercase();
+    name = name.rsplit('/').next().unwrap_or("").to_owned();
+    if !name.contains('.') {
+        name.push_str(".dll");
+    }
+    let found = all().find(|l| l.name == name && !l.failed.load(SeqCst));
+    found.map_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0), |l| l.image.base)
+}
+pub fn load_library(name: &str) -> Handle {
+    if let Some(module) = Module::by_name(name) {
+        return module as Handle;
+    }
+    let _locked = LOCK.enter();
+    let library = match open(name) {
+        Ok(library) => library,
+        Err(Failure::Missing) => return fail(ERROR_MOD_NOT_FOUND, 0),
+        Err(Failure::Broken(e)) => {
+            eprintln!("suttung: {name}: {e}");
+            return fail(ERROR_BAD_EXE_FORMAT, 0);
+        }
+    };
+    if !initialize() || library.failed.load(SeqCst) {
+        return fail(ERROR_DLL_INIT_FAILED, 0);
+    }
+    library.image.base
+}
+pub fn function(handle: Handle, symbol: Symbol) -> usize {
+    let found = match Module::by_handle(handle) {
+        Some(module) => builtin(module, symbol),
+        None if handle == 0 => program().export(symbol, 0),
+        None => {
+            let _locked = LOCK.enter();
+            let found = by_handle(handle).and_then(|l| l.export(symbol, 0));
+            // A forwarded function may have loaded another DLL.
+            initialize();
+            found
+        }
+    };
+    found.unwrap_or_else(|| fail(ERROR_PROC_NOT_FOUND, 0))
+}
+/// The path of a module in Windows form.
+pub fn path_of(handle: Handle) -> Option<String> {
+    if let Some(module) = Module::by_handle(handle) {
+        return Some(format!("C:\\Windows\\System32\\{}", module.file_name()));
+    }
+    let library = if handle == 0 { Some(program()) } else { by_handle(handle) };
+    match library {
+        Some(library) => Some(windows_path(&library.path)),
+        None => fail(ERROR_MOD_NOT_FOUND, None),
+    }
+}
+pub fn disable_thread_calls(handle: Handle) -> bool {
+    match by_handle(handle) {
+        Some(library) => {
+            library.wants_threads.store(false, SeqCst);
+            true
+        }
+        None => fail(ERROR_MOD_NOT_FOUND, false),
+    }
+}

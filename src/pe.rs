@@ -1,5 +1,6 @@
 //! PE32+ header parsing. Works on the raw file; every read is bounds-checked.
 
+pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
 pub const DIR_EXCEPTION: usize = 3;
 pub const DIR_RELOC: usize = 5;
@@ -20,6 +21,7 @@ pub struct Section {
 
 #[derive(Debug)]
 pub struct Pe {
+    pub is_dll: bool,
     pub image_base: usize,
     pub entry_rva: usize,
     pub image_size: usize,
@@ -55,9 +57,7 @@ pub fn parse(d: &[u8]) -> Result<Pe, String> {
     if machine != 0x8664 {
         return Err(format!("unsupported machine {machine:#x}, only x64 (0x8664) works"));
     }
-    if u16_at(d, nt + 22)? & 0x2000 != 0 {
-        return Err("this is a DLL, not an executable".into());
-    }
+    let is_dll = u16_at(d, nt + 22)? & 0x2000 != 0;
     let opt = nt + 24;
     if u16_at(d, opt)? != 0x20b {
         return Err("not a PE32+ image".into());
@@ -83,6 +83,7 @@ pub fn parse(d: &[u8]) -> Result<Pe, String> {
     }
 
     Ok(Pe {
+        is_dll,
         entry_rva: u32_at(d, opt + 16)?,
         image_base: u64::from_le_bytes(bytes(d, opt + 24)?) as usize,
         image_size: u32_at(d, opt + 56)?,

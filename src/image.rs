@@ -1,33 +1,14 @@
 //! Maps a parsed PE into memory: sections, relocations, imports, page protection.
-use crate::{modules::Module, pe, pe::Pe, sys};
+use crate::loader::{Symbol, Tls};
+use crate::{pe, pe::Pe, sys};
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::sync::OnceLock;
 
 const PAGE: usize = 0x1000;
-
-/// Thread-local variables of the program: initial data and functions to call.
-pub struct Tls {
-    pub module: usize,
-    pub start: usize,
-    pub len: usize,
-    pub zero_fill: usize,
-    pub callbacks: Vec<usize>,
-}
 
 pub struct Image {
     pub base: usize,
     pub size: usize,
 }
-
-/// What exception handling needs to know about the loaded program.
-pub struct ModuleInfo {
-    pub base: usize,
-    pub size: usize,
-    /// The table of functions in the .pdata section, as an RVA.
-    pub functions: usize,
-    pub function_count: usize,
-}
-pub static MODULE: OnceLock<ModuleInfo> = OnceLock::new();
 
 fn page_up(n: usize) -> usize {
     (n + PAGE - 1) & !(PAGE - 1)
@@ -41,13 +22,13 @@ impl Image {
             _ => Err(format!("address {rva:#x} is outside the image")),
         }
     }
-    fn read<T: Copy>(&self, rva: usize) -> Result<T, String> {
+    pub fn read<T: Copy>(&self, rva: usize) -> Result<T, String> {
         self.ptr::<T>(rva).map(|p| unsafe { p.read_unaligned() })
     }
     fn write<T>(&self, rva: usize, v: T) -> Result<(), String> {
         self.ptr::<T>(rva).map(|p| unsafe { p.write_unaligned(v) })
     }
-    fn string(&self, rva: usize) -> Result<String, String> {
+    pub fn string(&self, rva: usize) -> Result<String, String> {
         let start = self.ptr::<u8>(rva)?;
         let rest = unsafe { std::slice::from_raw_parts(start, self.size - rva) };
         CStr::from_bytes_until_nul(rest)
@@ -55,7 +36,8 @@ impl Image {
             .map_err(|_| format!("unterminated string at {rva:#x}"))
     }
 
-    pub fn load(file: &[u8], pe: &Pe, use_preferred_base: bool) -> Result<Image, String> {
+    /// Maps and relocates the image. All pages stay writable until `protect` is called.
+    pub fn map(file: &[u8], pe: &Pe, use_preferred_base: bool) -> Result<Image, String> {
         let size = page_up(pe.image_size);
         if size == 0 {
             return Err("image size is zero".into());
@@ -72,8 +54,6 @@ impl Image {
             img.copy(file, s.file_offset, s.rva, n)?;
         }
         img.relocate(pe)?;
-        img.bind_imports(pe)?;
-        img.protect(pe)?;
         Ok(img)
     }
 
@@ -119,7 +99,7 @@ impl Image {
         Ok(())
     }
 
-    fn bind_imports(&self, pe: &Pe) -> Result<(), String> {
+    pub fn bind_imports(&self, pe: &Pe, resolve: fn(&str, Symbol) -> Option<usize>) -> Result<(), String> {
         let (mut desc, len) = pe.dirs[pe::DIR_IMPORT];
         if len == 0 {
             return Ok(());
@@ -140,15 +120,17 @@ impl Image {
                     break;
                 }
                 let slot = iat + i * 8;
-                let symbol = if entry >> 63 == 1 {
+                let by_ordinal = entry >> 63 == 1;
+                let text = if by_ordinal {
                     format!("#{}", entry as u16)
                 } else {
                     // The name follows a 2-byte hint.
                     self.string((entry as u32 & 0x7fff_ffff) as usize + 2)?
                 };
-                match Module::by_name(&dll).and_then(|m| m.lookup(&symbol)) {
+                let symbol = if by_ordinal { Symbol::Ordinal(entry as u16) } else { Symbol::Name(&text) };
+                match resolve(&dll, symbol) {
                     Some(f) => self.write(slot, f)?,
-                    None => missing.push((slot, format!("{dll}!{symbol}"))),
+                    None => missing.push((slot, format!("{dll}!{text}"))),
                 }
             }
             desc += 20;
@@ -180,7 +162,7 @@ impl Image {
         set_protection(code, size, sys::PROT_READ | sys::PROT_EXEC)
     }
 
-    fn protect(&self, pe: &Pe) -> Result<(), String> {
+    pub fn protect(&self, pe: &Pe) -> Result<(), String> {
         for s in &pe.sections {
             let len = page_up(s.virtual_size.max(s.file_size));
             if len == 0 {
@@ -204,18 +186,7 @@ impl Image {
         Ok(())
     }
 
-    /// Makes the function table known to `MODULE`.
-    pub fn publish(&self, pe: &Pe) -> Result<(), String> {
-        const ENTRY: usize = 12;
-        let (functions, len) = pe.dirs[pe::DIR_EXCEPTION];
-        if functions.checked_add(len).is_none_or(|end| end > self.size) {
-            return Err("the function table is outside the image".into());
-        }
-        let _ = MODULE.set(ModuleInfo { base: self.base, size: self.size, functions, function_count: len / ENTRY });
-        Ok(())
-    }
-
-    /// Reads the TLS directory. The only module of the process gets index 0.
+    /// Reads the TLS directory.
     pub fn tls(&self, pe: &Pe) -> Result<Option<Tls>, String> {
         let (dir, size) = pe.dirs[pe::DIR_TLS];
         if size == 0 {
@@ -233,9 +204,7 @@ impl Image {
         if len > 0 && rva(start).checked_add(len).is_none_or(|end| end > self.size) {
             return Err("TLS data is outside the image".into());
         }
-        if index != 0 {
-            self.write(rva(index), 0u32)?;
-        }
+        self.ptr::<u32>(rva(index))?;
         let mut list = Vec::new();
         while callbacks != 0 {
             match self.read::<usize>(rva(callbacks) + list.len() * 8)? {
@@ -243,7 +212,7 @@ impl Image {
                 f => list.push(f),
             }
         }
-        Ok(Some(Tls { module: self.base, start, len, zero_fill, callbacks: list }))
+        Ok(Some(Tls { start, len, zero_fill, callbacks: list, index_at: index }))
     }
 }
 

@@ -8,15 +8,15 @@
 pub mod returns;
 
 use crate::exceptions::signals::{self, SIGUSR1};
-use crate::image::Tls;
 use crate::kernel32::{fail, Bool};
+use crate::loader::{self, Tls};
 use crate::modules::{api, Handle};
 use crate::sync::{self, objects, Kind, Object};
 use crate::sys;
 use std::arch::asm;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -27,10 +27,6 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_SIGNAL_REFUSED: u32 = 156;
 const STILL_ACTIVE: u32 = 259;
 
-const DLL_PROCESS_ATTACH: u32 = 1;
-const DLL_THREAD_ATTACH: u32 = 2;
-const DLL_THREAD_DETACH: u32 = 3;
-
 api! {
     CreateThread ExitThread GetExitCodeThread GetCurrentThreadId GetThreadId ResumeThread SuspendThread
     SetThreadPriority GetThreadPriority SwitchToThread
@@ -39,7 +35,6 @@ api! {
 
 /// What every new thread needs to know about the program.
 struct Program {
-    tls: Option<Tls>,
     stack_size: usize,
     peb: usize,
 }
@@ -49,15 +44,57 @@ fn program() -> &'static Program {
 }
 
 /// Threads that have not ended. The process ends with the last one.
-static ALIVE: AtomicU32 = AtomicU32::new(1);
+static ALIVE: AtomicU32 = AtomicU32::new(0);
 /// Thread ids are multiples of 4, as on Windows.
-static NEXT_ID: AtomicU32 = AtomicU32::new(4);
+static NEXT_ID: AtomicU32 = AtomicU32::new(MAIN_THREAD);
+const MAIN_THREAD: u32 = 4;
 
 /// Memory that Windows code reaches through GS.
-struct Block {
-    teb: Box<[usize; 0x2000 / 8]>,
-    tls_slots: Box<[usize; 64]>,
-    tls_data: Vec<u128>, // for the alignment
+type Teb = Box<[usize; 0x2000 / 8]>;
+
+/// The thread-local variables of all modules for all threads. A DLL may be loaded while
+/// threads are running, and then each of them needs memory for its variables.
+struct TlsState {
+    modules: Vec<Tls>,
+    threads: Vec<ThreadTls>,
+}
+struct ThreadTls {
+    id: u32,
+    /// Pointers to `data`, by the index of the module. The program reads them without a lock.
+    slots: Box<[AtomicUsize; TLS_MODULES]>,
+    data: Vec<Vec<u128>>, // for the alignment
+}
+const TLS_MODULES: usize = 256;
+static TLS: Mutex<TlsState> = Mutex::new(TlsState { modules: Vec::new(), threads: Vec::new() });
+
+impl ThreadTls {
+    fn add(&mut self, tls: &Tls) {
+        let mut data = vec![0u128; (tls.len + tls.zero_fill).div_ceil(16).max(1)];
+        let start = data.as_mut_ptr() as *mut u8;
+        unsafe { std::ptr::copy_nonoverlapping(tls.start as *const u8, start, tls.len) };
+        self.slots[self.data.len()].store(start as usize, SeqCst);
+        self.data.push(data);
+    }
+}
+/// Gives a new module its index, and all threads the memory for its variables.
+pub fn add_tls(tls: Tls) -> Result<(), String> {
+    let mut state = TLS.lock().unwrap();
+    if state.modules.len() == TLS_MODULES {
+        return Err("too many DLLs with thread-local variables".into());
+    }
+    unsafe { (tls.index_at as *mut u32).write_unaligned(state.modules.len() as u32) };
+    state.threads.iter_mut().for_each(|t| t.add(&tls));
+    state.modules.push(tls);
+    Ok(())
+}
+/// Returns the address of the slots for the current thread.
+fn attach_tls(id: u32) -> usize {
+    let mut state = TLS.lock().unwrap();
+    let mut thread = ThreadTls { id, slots: Box::new([const { AtomicUsize::new(0) }; TLS_MODULES]), data: Vec::new() };
+    state.modules.iter().for_each(|tls| thread.add(tls));
+    let slots = thread.slots.as_ptr() as usize;
+    state.threads.push(thread);
+    slots
 }
 
 thread_local! {
@@ -65,7 +102,7 @@ thread_local! {
     static OBJECT: RefCell<Option<Arc<Object>>> = const { RefCell::new(None) };
     static CONTROL: RefCell<Option<Arc<Control>>> = const { RefCell::new(None) };
     static STACK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-    static BLOCK: RefCell<Option<Block>> = const { RefCell::new(None) };
+    static TEB: RefCell<Option<Teb>> = const { RefCell::new(None) };
 }
 
 pub fn current_id() -> u32 {
@@ -88,62 +125,58 @@ fn new_object(suspended: bool) -> (u32, Arc<Object>, Arc<Control>) {
 
 /// Prepares the current macOS thread to run Windows code.
 /// Waits until nothing suspends it.
-fn attach(id: u32, object: Arc<Object>, control: Arc<Control>, reason: u32) {
-    let program = program();
+fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
     ID.set(id);
     OBJECT.set(Some(object));
     CONTROL.set(Some(control.clone()));
     signals::install_stack();
 
-    let mut block = Block { teb: Box::new([0; 0x2000 / 8]), tls_slots: Box::new([0; 64]), tls_data: Vec::new() };
-    if let Some(tls) = &program.tls {
-        block.tls_data = vec![0; (tls.len + tls.zero_fill).div_ceil(16).max(1)];
-        let data = block.tls_data.as_mut_ptr() as *mut u8;
-        unsafe { std::ptr::copy_nonoverlapping(tls.start as *const u8, data, tls.len) };
-        block.tls_slots[0] = data as usize;
-    }
     let (stack_top, stack_size) = unsafe {
         let t = sys::pthread_self();
         (sys::pthread_get_stackaddr_np(t) as usize, sys::pthread_get_stacksize_np(t))
     };
     STACK.set((stack_top - stack_size, stack_top));
-    let teb = block.teb.as_ptr() as usize;
-    let tls = block.tls_slots.as_ptr() as usize;
-    block.teb[0x08 / 8] = stack_top;
-    block.teb[0x10 / 8] = stack_top - stack_size;
-    block.teb[0x30 / 8] = teb;
-    block.teb[0x40 / 8] = std::process::id() as usize;
-    block.teb[0x48 / 8] = id as usize;
-    block.teb[0x58 / 8] = tls;
-    block.teb[0x60 / 8] = program.peb;
-    BLOCK.set(Some(block));
+    let mut block: Teb = Box::new([0; 0x2000 / 8]);
+    let teb = block.as_ptr() as usize;
+    let tls = attach_tls(id);
+    block[0x08 / 8] = stack_top;
+    block[0x10 / 8] = stack_top - stack_size;
+    block[0x30 / 8] = teb;
+    block[0x40 / 8] = std::process::id() as usize;
+    block[0x48 / 8] = id as usize;
+    block[0x58 / 8] = tls;
+    block[0x60 / 8] = program().peb;
+    TEB.set(Some(block));
     unsafe {
         asm!("mov gs:[0x30], {}", in(reg) teb, options(nostack, preserves_flags));
         asm!("mov gs:[0x58], {}", in(reg) tls, options(nostack, preserves_flags));
     }
     control.start();
-    run_tls_callbacks(reason);
 }
 
-fn run_tls_callbacks(reason: u32) {
-    if let Some(tls) = &program().tls {
-        for f in &tls.callbacks {
-            let f: extern "win64" fn(usize, u32, usize) = unsafe { std::mem::transmute(*f) };
-            f(tls.module, reason, 0);
-        }
-    }
-}
-
-/// Runs the program's entry point on the current thread.
-pub fn start_main(image_base: usize, entry: usize, tls: Option<Tls>, stack_size: usize) -> ! {
+/// Starts the main thread of the program.
+pub fn start_main(entry: usize, stack_size: usize) -> Result<(), String> {
     let peb = Box::leak(Box::new([0usize; 0x1000 / 8]));
-    peb[0x10 / 8] = image_base;
-    let peb = peb.as_ptr() as usize;
-    let _ = PROGRAM.set(Program { tls, stack_size, peb });
-    let (id, object, control) = new_object(false);
-    attach(id, object, control, DLL_PROCESS_ATTACH);
-    let entry: extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(entry) };
-    exit(entry(peb))
+    peb[0x10 / 8] = loader::program().image.base;
+    let _ = PROGRAM.set(Program { stack_size, peb: peb.as_ptr() as usize });
+    let (handle, _) = spawn(0, run_program, entry, false).ok_or("cannot create the main thread")?;
+    sync::close(handle);
+    Ok(())
+}
+unsafe extern "win64" fn run_program(entry: usize) -> u32 {
+    const STATUS_DLL_INIT_FAILED: u32 = 0xc000_0142;
+    if !loader::initialize() {
+        eprintln!("suttung: a DLL could not be initialized");
+        std::process::exit(STATUS_DLL_INIT_FAILED as i32);
+    }
+    let entry: extern "win64" fn(usize) -> u32 = std::mem::transmute(entry);
+    entry(program().peb)
+}
+
+/// Ends the process in the ordinary way.
+pub fn exit_process(code: u32) -> ! {
+    loader::finish();
+    std::process::exit(code as i32)
 }
 
 type Start = unsafe extern "win64" fn(usize) -> u32;
@@ -189,16 +222,19 @@ pub fn spawn(stack_size: usize, start: Start, argument: usize, suspended: bool) 
 
 extern "C" fn run(new: *mut c_void) -> *mut c_void {
     let NewThread { id, object, control, start, argument } = *unsafe { Box::from_raw(new as *mut NewThread) };
-    attach(id, object, control, DLL_THREAD_ATTACH);
+    attach(id, object, control);
+    if id != MAIN_THREAD {
+        loader::notify_thread(loader::THREAD_ATTACH);
+    }
     exit(unsafe { start(argument) })
 }
 
 /// Ends the current thread, and the process if it was the last one.
 pub fn exit(code: u32) -> ! {
     if ALIVE.fetch_sub(1, SeqCst) == 1 {
-        std::process::exit(code as i32);
+        exit_process(code);
     }
-    run_tls_callbacks(DLL_THREAD_DETACH);
+    loader::notify_thread(loader::THREAD_DETACH);
     // From here on the thread cannot be suspended.
     if let Some(control) = CONTROL.take() {
         control.end();
@@ -213,7 +249,8 @@ pub fn exit(code: u32) -> ! {
             objects.wake(&object);
         }
     }
-    drop(BLOCK.take());
+    TLS.lock().unwrap().threads.retain(|t| t.id != current_id());
+    drop(TEB.take());
     signals::remove_stack();
     unsafe { sys::pthread_exit(std::ptr::null_mut()) }
 }

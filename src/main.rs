@@ -4,6 +4,7 @@ compile_error!("suttung must be built for x86_64-apple-darwin");
 mod exceptions;
 mod image;
 mod kernel32;
+mod loader;
 mod locks;
 mod modules;
 mod pe;
@@ -24,19 +25,16 @@ fn run() -> Result<std::convert::Infallible, String> {
     }
     let path = args.first().ok_or("usage: suttung [--relocate] program.exe [args...]")?;
 
-    let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let pe = pe::parse(&file)?;
-    let img = image::Image::load(&file, &pe, !relocate)?;
-    if pe.entry_rva == 0 || pe.entry_rva >= pe.image_size {
-        return Err("bad entry point".into());
-    }
-    kernel32::init(img.base, img.size, &args);
+    kernel32::init(&args);
     ucrt::init(&args);
-
-    img.publish(&pe)?;
     exceptions::signals::install_handlers();
-    let tls = img.tls(&pe)?;
-    thread::start_main(img.base, img.base + pe.entry_rva, tls, pe.stack_size)
+    let (entry, stack_size) = loader::load_program(path, relocate)?;
+    thread::start_main(entry, stack_size)?;
+    // macOS wants all window functions on the first thread of the process, so the program
+    // gets a thread of its own. It ends the process.
+    loop {
+        std::thread::park();
+    }
 }
 
 fn main() {

@@ -15,8 +15,8 @@ pub mod context;
 pub mod signals;
 mod unwind;
 
-use crate::image::MODULE;
 use crate::kernel32::is_program_code;
+use crate::loader;
 use crate::modules::api;
 use crate::thread::{self, returns};
 use context::{restore, with_caller_context, Context, RtlCaptureContext, RAX, RSP};
@@ -138,6 +138,11 @@ pub extern "win64" fn forget_passes_below(sp: u64) {
     BRIDGES.with_borrow_mut(|b| b.retain(|e| e.at >= sp));
 }
 
+/// The start of the program or DLL that contains an address, or 0.
+fn image_base(pc: usize) -> usize {
+    loader::containing(pc).map_or(0, |l| l.image.base)
+}
+
 /// Leaves our code for good and continues the program.
 unsafe fn resume(context: &Context) -> ! {
     forget_passes_below(context.regs[RSP]);
@@ -182,8 +187,8 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
         let Some(scope_index) = next else { break };
         let pc = walk.rip;
         let function = find_function(pc as usize);
-        let base = MODULE.get().map_or(0, |m| m.base);
-        let frame = unwind_frame(HAS_EXCEPTION_HANDLER, base, pc as usize, function, &mut walk, None);
+        let base = image_base(pc as usize);
+        let frame =unwind_frame(HAS_EXCEPTION_HANDLER, base, pc as usize, function, &mut walk, None);
         if frame.handler == 0 {
             continue;
         }
@@ -291,7 +296,7 @@ unsafe extern "win64" fn unwind_to(
     loop {
         let pc = current.rip;
         let function = find_function(pc as usize);
-        let base = MODULE.get().map_or(0, |m| m.base);
+        let base = image_base(pc as usize);
         let mut caller = current;
         let frame = unwind_frame(HAS_UNWIND_HANDLER, base, pc as usize, function, &mut caller, None);
         let last = frame.establisher == target;
@@ -340,13 +345,11 @@ unsafe extern "win64" fn RtlRestoreContext(context: *const Context, _record: *co
 // --- Tables ---
 
 unsafe extern "win64" fn RtlLookupFunctionEntry(pc: usize, base: *mut usize, _history: usize) -> *const RuntimeFunction {
-    let module = MODULE.get().filter(|m| (m.base..m.base + m.size).contains(&pc));
-    *base = module.map_or(0, |m| m.base);
+    *base = image_base(pc);
     find_function(pc).map_or(std::ptr::null(), |f| f)
 }
 unsafe extern "win64" fn RtlPcToFileHeader(pc: usize, base: *mut usize) -> usize {
-    let module = MODULE.get().filter(|m| (m.base..m.base + m.size).contains(&pc));
-    *base = module.map_or(0, |m| m.base);
+    *base = image_base(pc);
     *base
 }
 unsafe extern "win64" fn RtlVirtualUnwind(

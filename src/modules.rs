@@ -44,7 +44,12 @@ pub enum Module {
 impl Module {
     pub fn by_name(dll: &str) -> Option<Module> {
         let dll = dll.to_ascii_lowercase();
-        let dll = dll.strip_suffix(".dll").unwrap_or(&dll);
+        // A path counts only if it points to the Windows directory.
+        let dll = match dll.rsplit_once(['\\', '/']) {
+            Some((dir, file)) if dir.starts_with("c:\\windows") => file,
+            _ => &dll,
+        };
+        let dll = dll.strip_suffix(".dll").unwrap_or(dll);
         match dll {
             "kernel32" | "kernelbase" | "ntdll" => Some(Module::Kernel32),
             "ucrtbase" => Some(Module::Ucrt),
@@ -55,6 +60,12 @@ impl Module {
     }
     pub fn by_handle(h: Handle) -> Option<Module> {
         [Module::Kernel32, Module::Ucrt].into_iter().find(|m| *m as Handle == h)
+    }
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Module::Kernel32 => "kernel32.dll",
+            Module::Ucrt => "ucrtbase.dll",
+        }
     }
     pub fn lookup(self, symbol: &str) -> Option<usize> {
         match self {
