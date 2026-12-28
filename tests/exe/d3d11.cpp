@@ -246,6 +246,27 @@ static void buffers_in_shaders() {
         CHECK(out[g * 2 + 1] == 4 * 11);
     }
 
+    // Atomic functions together with loading and storing, on a buffer of texels.
+    uint32_t texels[4] = {1, 2, 3, 4};
+    Buffer words = buffer(sizeof(texels), D3D11_BIND_UNORDERED_ACCESS, texels);
+    D3D11_UNORDERED_ACCESS_VIEW_DESC wd = {DXGI_FORMAT_R32_UINT, D3D11_UAV_DIMENSION_BUFFER};
+    wd.Buffer = {0, 4, 0};
+    Ptr<ID3D11UnorderedAccessView> view;
+    CHECK(device->CreateUnorderedAccessView(words, &wd, &view) == S_OK);
+    Shader t{COMPUTE};
+    t.uav(0, 1, 4).temps(2).threads(1, 1, 1);
+    t.op(IMM_IADD, {rw(0, "x"), operand(0, UAV, {0}), imm(0), imm(10)});
+    t.op(LD_UAV, {rw(1), imm(3), from(UAV, 0)}).op(BUFINFO, {rw(0, "y"), from(UAV, 0)});
+    t.op(IMAD, {rw(0, "z"), r(1, "w"), imm(100), r(1, "x")}).op(IMAD, {rw(0, "z"), r(0, "y"), imm(1000), r(0, "z")});
+    t.op(STORE_UAV, {to(UAV, 0), imm(1), r(0, "zzzz")}).op(STORE_UAV, {to(UAV, 0), imm(4), r(0, "zzzz")});
+    t.op(LD_UAV, {rw(1), imm(9), from(UAV, 0)}).op(STORE_UAV, {to(UAV, 0), imm(2), r(1, "xxxx")}).op(RET);
+    auto ts = compute_shader(t);
+    context->CSSetShader(ts, nullptr, 0);
+    context->CSSetUnorderedAccessViews(0, 1, &view.p, nullptr);
+    context->Dispatch(1, 1, 1);
+    out = read(words);
+    CHECK(out[0] == 11 && out[1] == 4104 && out[2] == 0 && out[3] == 4);
+
     // Adding elements to a list, with the counter that the view has.
     Buffer list = buffer(64, D3D11_BIND_UNORDERED_ACCESS, nullptr, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, 4);
     D3D11_UNORDERED_ACCESS_VIEW_DESC d = {DXGI_FORMAT_UNKNOWN, D3D11_UAV_DIMENSION_BUFFER};

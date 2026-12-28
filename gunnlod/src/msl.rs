@@ -437,6 +437,10 @@ impl Writer {
         let name = format!("{}{}", if resource.file == File::Uav { "u" } else { "t" }, resource.register());
         let place = self.place(at, shape, i.offset)?;
         let value = match shape {
+            _ if self.is_words(resource) => {
+                let size = self.memory(resource)?.1;
+                format!("{}(as_type<{}>({place} < {size} ? {name}[{place}] : 0u), 0, 0, 1)", ty.name(4), ty.name(1))
+            }
             Buffer => format!("({place} < {name}.get_width() ? {name}.read({place}) : {}(0))", ty.name(4)),
             Multi | MultiArray => {
                 format!("{name}.read({place}, {})", self.source(extra.first().ok_or("too few operands")?, U, &[0])?)
@@ -446,11 +450,24 @@ impl Writer {
         };
         self.texel(i, resource, ty, depth, &value)
     }
+    /// Whether a buffer of texels is used as plain memory, for atomic functions. Direct3D allows
+    /// these only for texels of one 32-bit number.
+    fn is_words(&self, o: &Operand) -> bool {
+        let slot = o.register();
+        o.file == File::Uav && matches!(self.uavs.get(&slot), Some(Resource::Typed { .. }))
+            && self.sizes.contains_key(&(Kind::UavBuffer, slot))
+    }
     fn store_texel(&mut self, i: &Instruction) -> Result {
         let [resource, at, value] = &i.operands[..] else { return Err("wrong number of operands".into()) };
         let (shape, ty, _) = self.typed(resource)?;
         let name = format!("u{}", resource.register());
         let place = self.place(at, shape, [0; 3])?;
+        if self.is_words(resource) {
+            let size = self.memory(resource)?.1;
+            let value = self.source(value, U, &[0])?;
+            self.line(&format!("if ({place} < {size}) {name}[{place}] = {value};"));
+            return Ok(());
+        }
         let mut text = format!("{name}.write({}, {place});", self.source(value, ty, &[0, 1, 2, 3])?);
         if shape == Buffer {
             text = format!("if ({place} < {name}.get_width()) {text}");
@@ -837,6 +854,7 @@ impl Writer {
                 let [dest, buffer] = &i.operands[..] else { return Err("wrong number of operands".into()) };
                 let map = if buffer.file == File::Uav { &self.uavs } else { &self.resources };
                 let count = match map.get(&buffer.register()) {
+                    _ if self.is_words(buffer) => self.memory(buffer)?.1,
                     Some(Resource::Typed { .. }) => {
                         format!("{}{}.get_width()", if buffer.file == File::Uav { "u" } else { "t" }, buffer.register())
                     }
