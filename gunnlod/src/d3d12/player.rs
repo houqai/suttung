@@ -1,5 +1,6 @@
 //! Turns the notes of command lists into commands of Metal.
 mod patches;
+mod structures;
 
 use self::patches::{Handed, Vertices};
 use super::descriptors::{Descriptor, DescriptorHeap, Slot, Target, STEP};
@@ -337,6 +338,10 @@ impl Player {
                 msg!(e, "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
                     groups => Size, object => Size, mesh => Size; ());
             }
+            Command::Build(build) => self.build(build),
+            Command::CopyStructure { to, from, is_compact } => {
+                self.copy_structure(*to, *from, *is_compact);
+            }
             Command::Indirect { signature, most, arguments, count } => self.indirect(signature, *most, arguments, count.as_ref()),
 
             Command::CopyBytes { to, from, len } => self.copy_bytes(to, from, *len as usize),
@@ -544,6 +549,27 @@ kernel void stream(device uint* to [[buffer(0)]], const device uint* from [[buff
     if (s.is_strip && s.corners == 3u && (primitive & 1u) && corner) corner = 3u - corner;
     uint source = instance * s.vertices + (s.is_strip ? primitive + corner : primitive * s.corners + corner);
     to[used / 4u + i] = from[source * s.from_stride + word];
+}
+// Turns descriptions of instances into those of Metal: `FromInstance` is D3D12_RAYTRACING_INSTANCE_DESC.
+struct FromInstance { packed_float4 rows[3]; uint id_and_mask, contribution_and_flags; const device uint2* structure; };
+struct ToInstance { packed_float3 columns[4]; uint options, mask, table, user; uint2 structure; };
+static void instance(device ToInstance& to, device uint& contribution, const device FromInstance& from) {
+    for (uint c = 0u; c < 4u; c++) to.columns[c] = packed_float3(from.rows[0][c], from.rows[1][c], from.rows[2][c]);
+    to.options = from.contribution_and_flags >> 24u;
+    to.table = 0u;
+    to.user = from.id_and_mask & 0xffffffu;
+    contribution = from.contribution_and_flags & 0xffffffu;
+    to.structure = from.structure ? *from.structure : uint2(0u);
+    to.mask = any(to.structure != 0u) ? from.id_and_mask >> 24u : 0u;
+}
+kernel void instances(device ToInstance* to [[buffer(0)]], device uint* contributions [[buffer(1)]],
+                      const device FromInstance* from [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    instance(to[i], contributions[i], from[i]);
+}
+struct Behind { const device FromInstance* instance; };
+kernel void instances_behind(device ToInstance* to [[buffer(0)]], device uint* contributions [[buffer(1)]],
+                             const device Behind* from [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    instance(to[i], contributions[i], *from[i].instance);
 }
 kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(1)]]) {
     // Bytes of a primitive, primitives, and the size of the buffer.
@@ -1033,6 +1059,10 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                             continue;
                         }
                     }
+                    let (buffer, offset, _) = bytes().unwrap_or((zeros, 0, 0));
+                    self.told.buffer(e, stage, index, buffer, offset);
+                }
+                Kind::Scene => {
                     let (buffer, offset, _) = bytes().unwrap_or((zeros, 0, 0));
                     self.told.buffer(e, stage, index, buffer, offset);
                 }

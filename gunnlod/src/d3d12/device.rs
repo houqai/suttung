@@ -1,6 +1,6 @@
 //! The device, which makes all other objects.
 use super::*;
-use super::{descriptors::*, fence::*, list::*, memory::*, newer::*, pipeline::*, queue::*, root::*};
+use super::{descriptors::*, fence::*, list::*, memory::*, newer::*, pipeline::*, queue::*, rays::*, root::*};
 use crate::dxgi::{Adapter, LUID};
 use crate::metal::{self, Obj};
 use crate::state::{Code, SamplerDesc};
@@ -52,7 +52,7 @@ impl Class for Device {
             CreateCommandList1 "CreateProtectedResourceSession" CreateCommittedResource1 CreateHeap1 "CreateReservedResource1"
             GetResourceAllocationInfo1
             "CreateLifetimeTracker" "RemoveDevice" EnumerateMetaCommands "EnumerateMetaCommandParameters" "CreateMetaCommand"
-            "CreateStateObject" "GetRaytracingAccelerationStructurePrebuildInfo" "CheckDriverMatchingIdentifier"
+            "CreateStateObject" GetRaytracingAccelerationStructurePrebuildInfo CheckDriverMatchingIdentifier
             SetBackgroundProcessingMode
             "AddToStateObject" "CreateProtectedResourceSession1"
             GetResourceAllocationInfo2 CreateCommittedResource2 CreatePlacedResource1
@@ -205,7 +205,7 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         (22, _) => &[0],
         // The last one: numbers of 16 bits.
         (23, _) => if has_reachable() { &[0, 0, 1] } else { &[0, 0, 0] },
-        (27, _) => &[0, 0, 0],
+        (27, _) => if has_rays() { &[0, 0, 11] } else { &[0, 0, 0] },
         (30, _) => &[0, 0, 0, 0, 0],
         (32, _) => if has_mesh_shaders() { &[10, 0] } else { &[0, 0] },
         (36, _) => &[1], // sizes of compressed textures that are no multiple of 4

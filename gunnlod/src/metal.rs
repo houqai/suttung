@@ -113,6 +113,26 @@ pub fn device() -> Option<Id> {
     DEVICE.get_or_init(|| Obj::owned(unsafe { MTLCreateSystemDefaultDevice() })).as_ref().map(|d| d.0)
 }
 
+/// MTLAccelerationStructureSizes: of the structure, and of the memory for building and for updating it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StructureSizes {
+    pub structure: usize,
+    pub build: usize,
+    pub update: usize,
+}
+pub fn structure_sizes(device: Id, descriptor: Id) -> StructureSizes {
+    extern "C" {
+        // For structures that are returned in memory.
+        fn objc_msgSend_stret();
+    }
+    const NAME: &CStr = c"accelerationStructureSizesWithDescriptor:";
+    unsafe {
+        let f: unsafe extern "C" fn(Id, Selector, Id) -> StructureSizes = std::mem::transmute(objc_msgSend_stret as *const ());
+        f(device, sel_registerName(NAME.as_ptr()), descriptor)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {

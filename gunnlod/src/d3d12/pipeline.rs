@@ -37,9 +37,10 @@ impl Part {
     pub fn compiled(&self) -> Option<&Compiled> {
         self.code.compiled(self.role)
     }
-    /// Whether the shader chooses descriptors itself, so that Metal does not know what it uses.
+    /// Whether the shader chooses descriptors itself or follows rays, so that Metal does not know
+    /// what it uses.
     pub fn chooses(&self) -> bool {
-        let is_choice = |b: &crate::msl::Binding| matches!(b.kind, Kind::Table(_) | Kind::Heap(_));
+        let is_choice = |b: &crate::msl::Binding| matches!(b.kind, Kind::Table(_) | Kind::Heap(_) | Kind::Scene);
         self.compiled().is_some_and(|c| c.bindings.iter().any(is_choice))
     }
     /// One for each binding of the compiled shader.
@@ -49,7 +50,7 @@ impl Part {
             compiled.bindings.iter().map(|b| {
                 let kind = match b.kind {
                     Kind::Constants => Register::Constants,
-                    Kind::Texture | Kind::Buffer => Register::Resource,
+                    Kind::Texture | Kind::Buffer | Kind::Scene => Register::Resource,
                     Kind::Sampler => Register::Sampler,
                     Kind::UavTexture | Kind::UavBuffer | Kind::Counter => Register::Access,
                     Kind::Table(class) => match class {

@@ -16,6 +16,10 @@ template <class T> struct Ptr {
     T *p = nullptr;
     Ptr() = default;
     Ptr(Ptr &&o) : p(o.p) { o.p = nullptr; }
+    Ptr &operator=(Ptr &&o) {
+        std::swap(p, o.p);
+        return *this;
+    }
     ~Ptr() { if (p) p->Release(); }
     T **operator&() { return &p; }
     T *operator->() { return p; }
@@ -975,6 +979,159 @@ static void meshes(const std::string &version) {
     CHECK(is(0, 3, 0.5, 0, 0.75, 1) && is(4, 3, 0, 0, 0, 0));
 }
 
+// --- Rays ---
+
+/// The memory for a structure, which is as large as the device wants it.
+static Resource structure(ID3D12Device5 *d, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs) {
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info = {};
+    d->GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &info);
+    CHECK(info.ResultDataMaxSizeInBytes >= 256 && info.ScratchDataSizeInBytes > 0);
+    return storage(info.ResultDataMaxSizeInBytes);
+}
+struct Scene {
+    Ptr<ID3D12Device5> device5;
+    Resource vertices, indices, move, boxes, instances, triangles, balls, top, scratch, sizes;
+    D3D12_RAYTRACING_GEOMETRY_DESC geometries[2] = {}, box = {};
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS triangle_inputs = {}, box_inputs = {}, top_inputs = {};
+
+    void build(ID3D12GraphicsCommandList *list, ID3D12Resource *to, const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs, ID3D12Resource *from = nullptr) {
+        Ptr<ID3D12GraphicsCommandList4> list4;
+        CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d = {to->GetGPUVirtualAddress(), inputs, from ? from->GetGPUVirtualAddress() : 0, scratch->GetGPUVirtualAddress()};
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC info = {sizes->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE};
+        list4->BuildRaytracingAccelerationStructure(&d, 1, &info);
+        D3D12_RESOURCE_BARRIER barrier = {D3D12_RESOURCE_BARRIER_TYPE_UAV};
+        barrier.UAV.pResource = to;
+        list->ResourceBarrier(1, &barrier);
+    }
+    void set_instances() {
+        D3D12_RAYTRACING_INSTANCE_DESC all[4] = {
+            {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}, 10, 1, 5, 0, triangles->GetGPUVirtualAddress()},
+            {{{2, 0, 0, 4}, {0, 2, 0, 0}, {0, 0, 1, 2}}, 20, 2, 6, 0, triangles->GetGPUVirtualAddress()},
+            {{{1, 0, 0, 0}, {0, 1, 0, 4}, {0, 0, 1, 0}}, 30, 1, 7, 0, balls->GetGPUVirtualAddress()},
+            {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}, 40, 255, 8, 0, 0},
+        };
+        instances = upload(all, sizeof(all));
+        top_inputs = {D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE, 4, D3D12_ELEMENTS_LAYOUT_ARRAY};
+        top_inputs.InstanceDescs = instances->GetGPUVirtualAddress();
+    }
+    Scene() {
+        CHECK(device->QueryInterface(OUT(device5)) == S_OK);
+        // A square of two triangles. The first geometry has only one of them, and the second one is farther away.
+        float corners[6][3] = {{0, 0, 0}, {0, 2, 0}, {2, 0, 0}, {2, 2, 0}, {2, 0, 0}, {0, 2, 0}};
+        uint16_t order[] = {9, 9, 0, 1, 2};
+        float farther[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 1}};
+        D3D12_RAYTRACING_AABB both[2] = {{5, 5, 5, 6, 6, 6}, {0, 0, 0, 2, 2, 1}};
+        vertices = upload(corners, sizeof(corners)), indices = upload(order, sizeof(order));
+        move = upload(farther, sizeof(farther)), boxes = upload(both, sizeof(both));
+        scratch = storage(65536), sizes = storage(256);
+        auto &a = geometries[0], &b = geometries[1];
+        a.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+        a.Triangles = {0, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32G32B32_FLOAT, 3, 3, indices->GetGPUVirtualAddress() + 4, {vertices->GetGPUVirtualAddress(), 12}};
+        b.Triangles = {move->GetGPUVirtualAddress(), DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R32G32B32_FLOAT, 0, 6, 0, {vertices->GetGPUVirtualAddress(), 12}};
+        box.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+        box.AABBs = {2, {boxes->GetGPUVirtualAddress(), 24}};
+        const auto BOTTOM = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+        triangle_inputs = {BOTTOM, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE, 2, D3D12_ELEMENTS_LAYOUT_ARRAY};
+        triangle_inputs.pGeometryDescs = geometries;
+        box_inputs = {BOTTOM, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION, 1, D3D12_ELEMENTS_LAYOUT_ARRAY};
+        box_inputs.pGeometryDescs = &box;
+        triangles = structure(device5, triangle_inputs), balls = structure(device5, box_inputs);
+        set_instances();
+        top = structure(device5, top_inputs);
+        run([&](auto *list) { build(list, triangles, triangle_inputs), build(list, balls, box_inputs), build(list, top, top_inputs); });
+        CHECK(read(sizes)[0] >= 256 && read(sizes)[1] == 0);
+    }
+};
+/// A shader that follows rays itself.
+static void ray_queries(const std::string &version) {
+    struct Hit {
+        uint32_t status, count, instance, id, geometry, primitive, contribution, front;
+        float t, where[2], origin[3], direction[3], moved[3];
+    };
+    Scene scene;
+    bool has_table = version.empty();
+    D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 2, 0};
+    RootSignature signature = root({numbers(0, 8), has_table ? table(&range, 1) : address(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 2),
+                                    address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 2)});
+    std::string cs = file("cs_rays" + version);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d = {signature, {cs.data(), cs.size()}};
+    Pipeline pipeline;
+    CHECK(device->CreateComputePipelineState(&d, OUT(pipeline)) == S_OK);
+    D3D12_SHADER_RESOURCE_VIEW_DESC view = {DXGI_FORMAT_UNKNOWN, D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    view.RaytracingAccelerationStructure.Location = scene.top->GetGPUVirtualAddress();
+    device->CreateShaderResourceView(nullptr, &view, cpu(0));
+    Resource out = storage(64 * sizeof(Hit));
+    std::vector<uint32_t> results;
+    auto trace = [&](uint32_t flags, uint32_t mask) {
+        run([&](auto *list) {
+            uint32_t constants[8] = {0, 0, 0, 0, 0, flags, mask, 100};
+            list->SetComputeRootSignature(signature);
+            list->SetPipelineState(pipeline);
+            list->SetComputeRoot32BitConstants(0, 8, constants, 0);
+            if (has_table) list->SetComputeRootDescriptorTable(1, gpu(0));
+            else list->SetComputeRootShaderResourceView(1, scene.top->GetGPUVirtualAddress());
+            list->SetComputeRootUnorderedAccessView(2, out->GetGPUVirtualAddress());
+            list->Dispatch(1, 1, 1);
+        });
+        results = read(out);
+    };
+    auto at = [&](int x, int y) { return ((Hit *)results.data())[y * 8 + x]; };
+    auto same = [](const float *a, float x, float y, float z) {
+        float d[3] = {a[0] - x, a[1] - y, a[2] - z};
+        return d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < 1e-6f;
+    };
+    auto is = [](const Hit &h, uint32_t instance, uint32_t id, uint32_t geometry, uint32_t primitive, uint32_t contribution, float t) {
+        return h.instance == instance && h.id == id && h.geometry == geometry && h.primitive == primitive && h.contribution == contribution
+            && h.t > t - 0.001f && h.t < t + 0.001f;
+    };
+
+    trace(0, 1);
+    Hit h = at(0, 0);
+    CHECK(h.status == 1 && h.front == 1 && is(h, 0, 10, 0, 0, 5, 1) && h.where[0] == 0.25 && h.where[1] == 0.25);
+    CHECK(same(h.origin, 0.5, 0.5, -1) && same(h.direction, 0, 0, 1) && same(h.moved, 1, 2, 3));
+    h = at(1, 1);
+    CHECK(h.status == 1 && h.count == 1 && is(h, 0, 10, 1, 1, 5, 2) && h.where[0] == 0.25 && h.where[1] == 0.25);
+    h = at(0, 4);
+    CHECK(h.status == 2 && h.count == 1 && is(h, 2, 30, 0, 1, 7, 2.5) && same(h.origin, 0.5, 0.5, -1) && same(h.moved, 1, 6, 3));
+    h = at(5, 3);
+    CHECK(h.status == 0 && h.count == 0 && h.t == 100);
+    // The other instance is larger. The shader does not take every triangle.
+    trace(0, 2);
+    h = at(4, 0);
+    CHECK(h.status == 1 && is(h, 1, 20, 0, 0, 6, 3) && same(h.origin, 0.25, 0.25, -3) && same(h.moved, 6, 4, 5));
+    h = at(5, 3);
+    CHECK(h.status == 1 && is(h, 1, 20, 1, 1, 6, 4) && h.where[0] == 0.125 && h.where[1] == 0.625);
+    h = at(7, 1);
+    CHECK(h.status == 0 && h.count == 1 && at(0, 0).status == 0);
+    // Rays that treat everything as not opaque, that skip front faces, and that skip boxes.
+    trace(D3D12_RAY_FLAG_FORCE_NON_OPAQUE, 1);
+    CHECK(is(at(0, 0), 0, 10, 1, 0, 5, 2));
+    trace(D3D12_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, 3);
+    CHECK(at(0, 0).status == 0 && at(4, 0).status == 0 && at(0, 4).status == 2);
+    trace(D3D12_RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 3);
+    CHECK(at(0, 0).status == 1 && at(4, 0).status == 1 && at(0, 4).status == 0);
+
+    // The triangles move, and the boxes go somewhere else.
+    float *corners;
+    CHECK(scene.vertices->Map(0, nullptr, (void **)&corners) == S_OK);
+    for (int i = 0; i < 6; i++) corners[i * 3 + 2] += 0.5;
+    Resource old = std::move(scene.balls);
+    scene.balls = structure(scene.device5, scene.box_inputs);
+    run([&](auto *list) {
+        Ptr<ID3D12GraphicsCommandList4> list4;
+        CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+        list4->CopyRaytracingAccelerationStructure(scene.balls->GetGPUVirtualAddress(), old->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+    });
+    old = Resource();
+    scene.set_instances();
+    auto update = scene.triangle_inputs;
+    update.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    run([&](auto *list) { scene.build(list, scene.triangles, update, scene.triangles), scene.build(list, scene.top, scene.top_inputs); });
+    trace(0, 1);
+    CHECK(is(at(0, 0), 0, 10, 0, 0, 5, 1.5) && is(at(1, 1), 0, 10, 1, 1, 5, 2.5) && is(at(0, 4), 2, 30, 0, 1, 7, 2.5));
+}
+
 /// Vertices that go to buffers.
 static void stream_output(const std::string &version) {
     float places[4][3] = {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}, {10, 11, 12}};
@@ -1108,6 +1265,10 @@ int main(int argc, char **argv) {
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7)) == S_OK);
     if (options7.MeshShaderTier == D3D12_MESH_SHADER_TIER_1) meshes(""), meshes("_66");
     else puts("no mesh shaders");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5 = {};
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)) == S_OK);
+    if (options5.RaytracingTier == D3D12_RAYTRACING_TIER_1_1) ray_queries(""), ray_queries("_66");
+    else puts("no ray tracing");
     queues();
     swap_chain();
     visible->Release();

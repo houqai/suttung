@@ -179,6 +179,47 @@ struct Seen { nointerpolation uint id : ID; uint primitive : SV_PrimitiveID; flo
 float4 ps_mesh(Corner c, Seen f) : SV_Target { return float4(c.color.x + f.plain.x, c.color.y, f.id, f.primitive); }
 #endif
 
+// --- Rays in an ordinary shader ---
+
+#if __SHADER_TARGET_MINOR >= 5
+struct Hit {
+    uint status, count, instance, id, geometry, primitive, contribution, front;
+    float t;
+    float2 where;
+    float3 origin, direction, moved;
+};
+RaytracingAccelerationStructure scene : register(t0, space2);
+RWStructuredBuffer<Hit> hits : register(u0, space2);
+
+// One ray for each square of 1, straight ahead. `more` has the flags, the mask, and how far rays go.
+[numthreads(8, 8, 1)]
+void cs_rays(uint3 id : SV_DispatchThreadID) {
+    RayDesc ray = {float3(id.xy + 0.5, -1), 0, float3(0, 0, 1), more.z};
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, more.x, more.y, ray);
+    Hit h = (Hit)0;
+    while (q.Proceed()) {
+        h.count++;
+        if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
+            h.moved = q.CandidateObjectRayOrigin();
+            if (q.CandidatePrimitiveIndex() == 1 && q.CommittedRayT() > 2.5) q.CommitProceduralPrimitiveHit(2.5);
+        } else if (q.CandidateTriangleBarycentrics().x < 0.5 && q.CandidateGeometryIndex() == 1) {
+            q.CommitNonOpaqueTriangleHit();
+        }
+    }
+    h.status = q.CommittedStatus();
+    h.t = q.CommittedRayT();
+    if (h.status != COMMITTED_NOTHING) {
+        h.instance = q.CommittedInstanceIndex(), h.id = q.CommittedInstanceID(), h.geometry = q.CommittedGeometryIndex();
+        h.primitive = q.CommittedPrimitiveIndex(), h.contribution = q.CommittedInstanceContributionToHitGroupIndex();
+        h.origin = q.CommittedObjectRayOrigin(), h.direction = q.CommittedObjectRayDirection();
+        h.moved = mul(q.CommittedObjectToWorld3x4(), float4(1, 2, 3, 1)) + q.WorldRayDirection() * q.RayTMin();
+    }
+    if (h.status == COMMITTED_TRIANGLE_HIT) h.front = q.CommittedTriangleFrontFace(), h.where = q.CommittedTriangleBarycentrics();
+    hits[id.y * 8 + id.x] = h;
+}
+#endif
+
 // The rest is only given to the compiler of Metal, and not run.
 
 Texture2D<float4> flat_ : register(t0);

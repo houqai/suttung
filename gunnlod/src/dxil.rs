@@ -59,6 +59,8 @@ enum What {
     Structured(u32),
     Constants,
     Sampler,
+    /// What rays are tested against.
+    Scene,
 }
 fn what(kind: i64, component: i64, stride: i64) -> Result<What> {
     let shape = match kind {
@@ -76,7 +78,7 @@ fn what(kind: i64, component: i64, stride: i64) -> Result<What> {
         12 => return Ok(What::Structured(stride.max(1) as u32)),
         13 | 15 => return Ok(What::Constants),
         14 => return Ok(What::Sampler),
-        16 => return Err("ray tracing is not supported".into()),
+        16 => return Ok(What::Scene),
         other => return Err(format!("unknown kind of resource {other}")),
     };
     Ok(What::Texture(shape, Base::from_number(component)))
@@ -321,6 +323,8 @@ enum Written {
     Handle(Handle),
     /// Something in memory, with the type that it has there.
     Memory(String, TypeId),
+    /// A `Query` and its `Ray`.
+    Query,
 }
 /// What the shader does with a resource.
 #[derive(Clone, Copy, Default)]
@@ -1369,6 +1373,13 @@ impl Writer<'_> {
 
     // --- Functions of Direct3D ---
 
+    /// The number in the names of a `Query` and its `Ray`.
+    fn query(&self, id: ValueId) -> Result<ValueId> {
+        match self.written.get(&id) {
+            Some(Written::Query) => Ok(id),
+            _ => Err("a query for rays that is chosen in an unknown way".into()),
+        }
+    }
     fn builtin(&mut self, name: &'static str, ty: &'static str, attribute: &'static str) -> &'static str {
         self.builtins.insert(name, (ty, attribute));
         name
@@ -1447,6 +1458,10 @@ impl Writer<'_> {
             168 => 2,
             169 | 173 => 4,
             171 | 172 => 5,
+            179 => 12,
+            180..=182 | 184 | 185 | 190..=192 | 195 | 198..=204 | 207..=210 | 214 | 215 => 1,
+            183 | 193 | 194 | 196 | 197 | 205 | 206 | 211 | 212 => 2,
+            186..=189 => 3,
             _ => 0,
         };
         if a.len() < least {
@@ -1528,6 +1543,97 @@ impl Writer<'_> {
                 self.line("threadgroup_barrier(mem_flags::mem_threadgroup);");
                 self.line(&format!("if ({first} == 0u) {{ payload = {from}; grid.set_threadgroups_per_grid({groups}); }}"));
                 Ok(())
+            }
+
+            // --- Rays that the shader follows itself ---
+
+            178 => {
+                // The flags hold for all rays of it.
+                let text = format!("Query q{id}; Ray r{id}; r{id}.always = {};", x(self, 0)?);
+                self.line(&text);
+                self.written.insert(id, Written::Query);
+                Ok(())
+            }
+            179 => {
+                let query = self.query(a[0])?;
+                let h = self.handle(a[1])?;
+                let scene = self.resource(&h, SCENE, Use::default());
+                let n = a[2..].iter().map(|v| self.plain(*v)).collect::<Result<Vec<_>>>()?;
+                let [flags, mask, ox, oy, oz, least, dx, dy, dz, most] = &n[..] else { return Err("a ray is described badly".into()) };
+                self.line(&format!(
+                    "r{query}.start(q{query}, {scene}, {flags}, {mask}, float3({ox}, {oy}, {oz}), {least}, float3({dx}, {dy}, {dz}), {most});"
+                ));
+                Ok(())
+            }
+            180 => {
+                let value = format!("r{0}.next(q{0})", self.query(a[0])?);
+                self.set(id, &value)
+            }
+            181..=183 => {
+                let query = self.query(a[0])?;
+                let text = match op {
+                    181 => format!("r{query}.stop(q{query});"),
+                    182 => format!("q{query}.commit_triangle_intersection();"),
+                    _ => format!("q{query}.commit_bounding_box_intersection({});", x(self, 1)?),
+                };
+                self.line(&text);
+                Ok(())
+            }
+            184..=212 | 214 | 215 => {
+                let query = self.query(a[0])?;
+                let own = match op {
+                    184 => "status(q)",
+                    185 => "kind(q)",
+                    195 => "flags",
+                    196 => "origin",
+                    197 => "direction",
+                    198 => "least",
+                    200 => "distance(q)",
+                    214 => "contribution(q, false)",
+                    215 => "contribution(q, true)",
+                    _ => "",
+                };
+                let of_metal = match op {
+                    186 => "get_candidate_object_to_world_transform",
+                    187 => "get_candidate_world_to_object_transform",
+                    188 => "get_committed_object_to_world_transform",
+                    189 => "get_committed_world_to_object_transform",
+                    190 => "is_candidate_non_opaque_bounding_box",
+                    191 => "is_candidate_triangle_front_facing",
+                    192 => "is_committed_triangle_front_facing",
+                    193 => "get_candidate_triangle_barycentric_coord",
+                    194 => "get_committed_triangle_barycentric_coord",
+                    199 => "get_candidate_triangle_distance",
+                    201 => "get_candidate_instance_id",
+                    202 => "get_candidate_user_instance_id",
+                    203 => "get_candidate_geometry_id",
+                    204 => "get_candidate_primitive_id",
+                    205 => "get_candidate_ray_origin",
+                    206 => "get_candidate_ray_direction",
+                    207 => "get_committed_instance_id",
+                    208 => "get_committed_user_instance_id",
+                    209 => "get_committed_geometry_id",
+                    210 => "get_committed_primitive_id",
+                    211 => "get_committed_ray_origin",
+                    _ => "get_committed_ray_direction",
+                };
+                let mut value = if own.is_empty() {
+                    format!("q{query}.{of_metal}()")
+                } else {
+                    format!("r{query}.{}", own.replace("(q", &format!("(q{query}")))
+                };
+                match op {
+                    // The columns come first in Metal.
+                    186..=189 => {
+                        let _ = write!(value, "[{}][{}]", x(self, 2)?, x(self, 1)?);
+                    }
+                    193 | 194 | 196 | 197 | 205 | 206 | 211 | 212 => {
+                        let _ = write!(value, "[{}]", x(self, 1)?);
+                    }
+                    _ => {}
+                }
+                let ty = self.name_of(id)?;
+                self.set(id, &format!("{ty}({value})"))
             }
 
             // --- Calculating ---
@@ -1908,6 +2014,54 @@ const SLOT: &str = "\
 template <typename T> struct Slot { T value; ulong size; device uint* other; ulong unused; };
 ";
 
+/// The type of what rays are tested against.
+const SCENE: &str = "const device Scene*";
+/// For shaders with rays. `Scene` is what d3d12/rays.rs leaves at the address of a structure.
+const RAYS: &str = "\
+#include <metal_raytracing>
+struct Scene { raytracing::instance_acceleration_structure structure; const device uint* contributions; };
+static raytracing::intersection_params ray_params(uint flags) {
+    raytracing::intersection_params p;
+    if (flags & 0x1u) p.force_opacity(raytracing::forced_opacity::opaque);
+    if (flags & 0x2u) p.force_opacity(raytracing::forced_opacity::non_opaque);
+    p.accept_any_intersection((flags & 0x4u) != 0u);
+    if (flags & 0x10u) p.set_triangle_cull_mode(raytracing::triangle_cull_mode::back);
+    if (flags & 0x20u) p.set_triangle_cull_mode(raytracing::triangle_cull_mode::front);
+    if (flags & 0x40u) p.set_opacity_cull_mode(raytracing::opacity_cull_mode::opaque);
+    if (flags & 0x80u) p.set_opacity_cull_mode(raytracing::opacity_cull_mode::non_opaque);
+    if (flags & 0x100u) p.set_geometry_cull_mode(raytracing::geometry_cull_mode::triangle);
+    if (flags & 0x200u) p.set_geometry_cull_mode(raytracing::geometry_cull_mode::bounding_box);
+    return p;
+}
+typedef raytracing::intersection_query<raytracing::triangle_data, raytracing::instancing> Query;
+// What Metal does not tell about a query. That one cannot be a part of a structure.
+struct Ray {
+    const device Scene* scene;
+    float3 origin, direction;
+    float least, most;
+    uint always, flags;
+    bool is_on = false;
+    void start(thread Query& q, const device Scene* s, uint f, uint mask, float3 o, float a, float3 d, float b) {
+        scene = s, flags = f | always, origin = o, direction = d, least = a, most = b;
+        // Nothing can be hit without a structure.
+        is_on = s && !raytracing::is_null_instance_acceleration_structure(s->structure);
+        if (is_on) q.reset(raytracing::ray(o, d, a, b), s->structure, mask & 0xffu, ray_params(flags));
+    }
+    bool next(thread Query& q) { return is_on && q.next(); }
+    void stop(thread Query& q) { if (is_on) q.abort(); }
+    uint kind(thread Query& q) { return q.get_candidate_intersection_type() == raytracing::intersection_type::bounding_box ? 1u : 0u; }
+    uint status(thread Query& q) {
+        if (!is_on) return 0u;
+        raytracing::intersection_type t = q.get_committed_intersection_type();
+        return t == raytracing::intersection_type::triangle ? 1u : t == raytracing::intersection_type::bounding_box ? 2u : 0u;
+    }
+    float distance(thread Query& q) { return status(q) == 0u ? most : q.get_committed_distance(); }
+    uint contribution(thread Query& q, bool is_final) {
+        return scene->contributions[is_final ? q.get_committed_instance_id() : q.get_candidate_instance_id()];
+    }
+};
+";
+
 /// The fields of what a stage hands on, and the code that fills them from `o<id>`.
 fn handed_on(parameters: &[Parameter], dual_source: bool) -> (String, String) {
     let (mut fields, mut finish) = (String::new(), String::new());
@@ -2161,6 +2315,10 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
                 let ty = texture_type(shape, base, used.compares, is_access.then_some(*used));
                 parameters.push(format!("{ty} {name} [[texture({at})]]"));
             }
+            What::Scene => {
+                let at = take(&mut buffers, Kind::Scene, (register, space));
+                parameters.push(format!("{SCENE} {name} [[buffer({at})]]"));
+            }
             What::Raw | What::Structured(_) => {} // only its counter is used
         }
     }
@@ -2272,6 +2430,9 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
     // --- Everything together ---
 
     let mut globals = String::from(SLOT);
+    if w.body.contains("Query q") || parameters.iter().any(|p| p.starts_with(SCENE)) {
+        globals.push_str(RAYS);
+    }
     if !inputs.is_empty() {
         let _ = writeln!(globals, "struct In {{\n{inputs}}};");
         parameters.insert(0, "In in [[stage_in]]".into());

@@ -3,6 +3,7 @@
 //! A handle is the address of a slot. This way copying descriptors needs no searching, and
 //! programs that calculate handles get what they expect.
 use super::memory::{find, Block, Body, Resource, Sub};
+use super::rays::SIZE;
 use super::*;
 use crate::context::Attachment;
 use crate::format::{self, format};
@@ -404,6 +405,17 @@ fn shader_resource(body: &Arc<Body>, desc: Option<&ResourceViewDesc>) -> Option<
 pub unsafe extern "win64" fn CreateShaderResourceView(
     _this: This<Device>, resource: This<Resource>, desc: *const ResourceViewDesc, handle: usize,
 ) {
+    const STRUCTURE: u32 = 11;
+    if let Some(d) = desc.as_ref().filter(|d| d.dimension == STRUCTURE) {
+        // Only the address counts. Whatever is built there later belongs to the view.
+        let view = find(u64::from(d.n[0]) | u64::from(d.n[1]) << 32).and_then(|place| {
+            let (buffer, base) = place.body.buffer()?;
+            let mut view = Descriptor::new(&place.body);
+            view.buffer = Some((buffer as usize, base + place.offset, SIZE as usize));
+            Some(Arc::new(view))
+        });
+        return write(handle, view);
+    }
     let view = resource.get().and_then(|r| {
         let view = shader_resource(&r.body, desc.as_ref());
         if view.is_none() {

@@ -51,7 +51,7 @@ and exits with code 127.
   functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
   have no effect. What needs one of these is not drawn, and Gunnlod says so once.
 - In shaders of model 6: numbers of type `double`, atomic functions with 64 bits, and geometry shaders.
-- In Direct3D 12: ray tracing, predication, reserved resources (which feature level
+- In Direct3D 12: pipelines for ray tracing (shaders can follow rays with `RayQuery`), predication, reserved resources (which feature level
   12.0 should have), clearing a part of a target, indirect commands that change arguments, and
   pipeline libraries. Tessellation and stream output with shaders before model 6 or with indirect
   drawing, tessellation into lines or points, and stream output after tessellation.

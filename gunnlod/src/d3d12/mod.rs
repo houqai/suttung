@@ -11,6 +11,7 @@ mod newer;
 mod pipeline;
 mod player;
 mod queue;
+mod rays;
 mod root;
 
 pub use device::{D3D12CreateDevice, D3D12GetDebugInterface, Device};

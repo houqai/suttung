@@ -20,6 +20,8 @@ pub enum Kind {
     Counter,
     /// The sizes of all `Buffer` and `UavBuffer` bindings in their order, in units of 4 bytes.
     Sizes,
+    /// What rays are tested against: a buffer with a `Header` of d3d12/rays.rs.
+    Scene,
     /// Descriptors in memory, from the one for the slot on.
     Table(crate::dxil::Class),
     /// All descriptors of the current heap.

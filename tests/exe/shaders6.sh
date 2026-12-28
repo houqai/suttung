@@ -6,6 +6,10 @@ dxc=$1
 suttung=$(cd "$(dirname "$0")/../.." && pwd)/target/x86_64-apple-darwin/release/suttung
 cd "$(dirname "$0")"
 mkdir -p dxil
+for model in 6_5 6_6; do
+    [ $model = 6_5 ] && name=lib_rays || name=lib_rays_66
+    SUTTUNG_HIDDEN=1 "$suttung" "$dxc" -nologo -HV 2018 -T "lib_$model" -Fo "dxil/$name.dxil" -Fc "${TMPDIR:-/tmp}/$name.txt" rays6.hlsl
+done
 # compile <entry> <model> <name of the files>
 compile() {
     SUTTUNG_HIDDEN=1 "$suttung" "$dxc" -nologo -enable-16bit-types -HV 2018 -T "${1%%_*}_$2" -E "$1" \

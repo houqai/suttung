@@ -47,7 +47,7 @@ struct Region3 {
 
 impl Player {
     /// Memory for one draw command.
-    fn scratch(&mut self, size: usize) -> Option<(Arc<Block>, usize)> {
+    pub(super) fn scratch(&mut self, size: usize) -> Option<(Arc<Block>, usize)> {
         const ALIGNMENT: usize = 256;
         const CHUNK: usize = 4 << 20;
         let size = size.max(4).next_multiple_of(ALIGNMENT);

@@ -2,6 +2,7 @@
 use super::descriptors::{read, Descriptor, DescriptorHeap};
 use super::memory::{Block, Body, Footprint, Resource, Sub};
 use super::pipeline::Pipeline;
+use super::rays::*;
 use super::root::RootSignature;
 use super::*;
 use crate::context::Region;
@@ -45,6 +46,8 @@ pub enum Command {
     DrawIndexed { count: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
     Dispatch([u32; 3]),
     DispatchMesh([u32; 3]),
+    Build(Box<Build>),
+    CopyStructure { to: u64, from: u64, is_compact: bool },
     Indirect { signature: Ref<Signature>, most: u32, arguments: (Arc<Body>, u64), count: Option<(Arc<Body>, u64)> },
     CopyBytes { to: (Arc<Body>, u64), from: (Arc<Body>, u64), len: u64 },
     CopyTexture { to: Location, corner: [u32; 3], from: Location, region: Option<Region> },
@@ -117,8 +120,8 @@ impl Class for List {
                 ResolveSubresourceRegion "SetViewInstanceMask" WriteBufferImmediate
                 SetProtectedResourceSession
                 BeginRenderPass EndRenderPass "InitializeMetaCommand" "ExecuteMetaCommand"
-                "BuildRaytracingAccelerationStructure" "EmitRaytracingAccelerationStructurePostbuildInfo"
-                "CopyRaytracingAccelerationStructure" "SetPipelineState1" "DispatchRays"
+                BuildRaytracingAccelerationStructure EmitRaytracingAccelerationStructurePostbuildInfo
+                CopyRaytracingAccelerationStructure "SetPipelineState1" "DispatchRays"
                 RSSetShadingRate RSSetShadingRateImage
                 DispatchMesh
                 Barrier
@@ -135,7 +138,7 @@ impl List {
     pub fn is_open(&self) -> bool {
         self.is_open.load(SeqCst)
     }
-    fn note(&self, command: Command) {
+    pub fn note(&self, command: Command) {
         self.commands().push(command);
     }
 }

@@ -6,7 +6,7 @@ use crate::metal::{self, Id, Obj, Pool};
 use crate::once;
 use crate::resource::{bind, new_texture, Desc, Dimension};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use super::rays::forget_structures;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 const ID3D12_HEAP: Guid = guid(0x6b3b2502, 0x6e51, 0x45b3, 0x90ee_9884265e8df3);
@@ -166,7 +166,7 @@ pub struct Reached(Id);
 unsafe impl Send for Reached {}
 unsafe impl Sync for Reached {}
 impl Reached {
-    fn new(allocation: Id) -> Reached {
+    pub fn new(allocation: Id) -> Reached {
         reach(allocation, true);
         Reached(allocation)
     }
@@ -187,11 +187,16 @@ pub struct Body {
     pub storage: Storage,
     /// Where it starts for the graphics card. Textures have none.
     pub address: u64,
+    /// The whole heap that a placed buffer is a part of.
+    heap: Option<Arc<Body>>,
+    /// `find` knows it.
+    is_listed: bool,
     /// Views belong to the resource, since programs leave old descriptors behind.
     views: Mutex<HashMap<[usize; 8], Obj>>,
     drawn: Mutex<(u64, u32)>,
 }
 
+/// Buffers with memory of their own, and whole heaps. The buffers in a heap can overlap.
 static BUFFERS: RwLock<BTreeMap<u64, Weak<Body>>> = RwLock::new(BTreeMap::new());
 
 /// A place in a buffer.
@@ -200,7 +205,7 @@ pub struct Place {
     pub body: Arc<Body>,
     pub offset: usize,
 }
-/// Finds the buffer that an address belongs to.
+/// Finds the buffer or the heap that an address belongs to.
 pub fn find(address: u64) -> Option<Place> {
     if address == 0 {
         return None;
@@ -214,22 +219,22 @@ pub fn find(address: u64) -> Option<Place> {
 }
 
 impl Body {
-    fn new(storage: Storage) -> Arc<Body> {
-        const ALIGNMENT: u64 = 0x1_0000;
-        static NEXT: AtomicU64 = AtomicU64::new(0x10_0000_0000);
-        let mut address = 0;
-        if let Storage::Buffer { size, .. } = &storage {
-            address = NEXT.fetch_add((*size as u64).next_multiple_of(ALIGNMENT) + ALIGNMENT, SeqCst);
-        }
-        let body = Arc::new(Body { storage, address, views: Mutex::default(), drawn: Mutex::default() });
-        if address != 0 {
+    fn new(storage: Storage, heap: Option<Arc<Body>>, is_listed: bool) -> Arc<Body> {
+        // The real address, since shaders read addresses that the program has written somewhere.
+        let address = match &storage {
+            Storage::Buffer { block, offset, .. } => msg!(block.buffer.0, "gpuAddress"; u64) + *offset as u64,
+            Storage::Texture { .. } => 0,
+        };
+        let is_listed = is_listed && address != 0;
+        let body = Arc::new(Body { storage, address, heap, is_listed, views: Mutex::default(), drawn: Mutex::default() });
+        if is_listed {
             BUFFERS.write().unwrap().insert(address, Arc::downgrade(&body));
         }
         body
     }
     /// A buffer of our own.
     pub fn hidden(block: Arc<Block>, size: usize) -> Arc<Body> {
-        Body::new(Storage::Buffer { block, offset: 0, size })
+        Body::new(Storage::Buffer { block, offset: 0, size }, None, false)
     }
     /// The size of a buffer, or 0 for a texture.
     pub fn size(&self) -> usize {
@@ -291,8 +296,11 @@ impl Body {
 }
 impl Drop for Body {
     fn drop(&mut self) {
-        if self.address != 0 {
+        if self.is_listed {
             BUFFERS.write().unwrap().remove(&self.address);
+        }
+        if self.is_listed || self.heap.is_some() {
+            forget_structures(self.address, self.size() as u64);
         }
     }
 }
@@ -313,7 +321,7 @@ pub struct HeapDesc {
 pub struct Heap {
     device: Back<Device>,
     desc: HeapDesc,
-    block: OnceLock<Option<Arc<Block>>>,
+    body: OnceLock<Option<Arc<Body>>>,
 }
 impl Child for Heap {
     fn device(&self) -> &Back<Device> {
@@ -343,7 +351,15 @@ pub unsafe extern "win64" fn CreateHeap(this: This<Device>, desc: *const HeapDes
     if desc.alignment == 0 {
         desc.alignment = 0x1_0000;
     }
-    give(Ref::new(Heap { device: Back::new(&this.object()), desc, block: OnceLock::new() }), id, out)
+    give(Ref::new(Heap { device: Back::new(&this.object()), desc, body: OnceLock::new() }), id, out)
+}
+impl Heap {
+    /// All of its memory, which exists only if there are buffers in it.
+    fn body(&self) -> Option<&Arc<Body>> {
+        let size = self.desc.size as usize;
+        let make = || Some(Body::new(Storage::Buffer { block: Block::reachable(size)?, offset: 0, size }, None, true));
+        self.body.get_or_init(make).as_ref()
+    }
 }
 
 // --- Resources ---
@@ -415,6 +431,7 @@ pub fn new_resource(
     if desc.alignment == 0 {
         desc.alignment = if desc.samples[0] > 1 { 0x40_0000 } else { 0x1_0000 };
     }
+    let mut whole = None;
     let storage = if desc.dimension == BUFFER {
         let size = usize::try_from(desc.width).map_err(|_| E_INVALIDARG)?;
         if size == 0 {
@@ -425,7 +442,12 @@ pub fn new_resource(
                 if offset.checked_add(desc.width).is_none_or(|end| end > heap.desc.size) {
                     return Err(E_INVALIDARG);
                 }
-                (heap.block.get_or_init(|| Block::reachable(heap.desc.size as usize)).clone(), offset as usize)
+                whole = heap.body().cloned();
+                let block = whole.as_ref().and_then(|body| match &body.storage {
+                    Storage::Buffer { block, .. } => Some(block.clone()),
+                    Storage::Texture { .. } => None,
+                });
+                (block, offset as usize)
             }
             None => (Block::reachable(size), 0),
         };
@@ -436,7 +458,9 @@ pub fn new_resource(
         let planes = metal::device().and_then(|d| new_texture(d, &texture)).ok_or(E_OUTOFMEMORY)?;
         Storage::Texture { _reached: planes.iter().map(|p| Reached::new(p.0)).collect(), planes, desc: texture }
     };
-    Ok(Ref::new(Resource { device: Back::new(device), desc, properties, heap_flags, body: Body::new(storage) }))
+    let is_alone = whole.is_none();
+    let body = Body::new(storage, whole, is_alone);
+    Ok(Ref::new(Resource { device: Back::new(device), desc, properties, heap_flags, body }))
 }
 unsafe fn give_resource(resource: Result<Ref<Resource>, Hresult>, id: *const Guid, out: *mut usize) -> Hresult {
     match resource {

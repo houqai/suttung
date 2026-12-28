@@ -1258,7 +1258,7 @@ impl State {
                     self.told.numbers(e, stage, index, &sizes);
                 }
                 // Direct3D 11 has no shaders of model 6, and no tessellation yet.
-                Kind::Table(_) | Kind::Heap(_) | Kind::Memory(_) => {}
+                Kind::Table(_) | Kind::Heap(_) | Kind::Memory(_) | Kind::Scene => {}
             }
         }
     }
