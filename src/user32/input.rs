@@ -1,0 +1,1115 @@
+//! Keyboard and mouse.
+//!
+//! The main thread puts what macOS reports into the queue of the window's thread, with
+//! `deliver`. It only becomes a message when the program asks for one, since the capture
+//! and the focus at that moment decide who gets it.
+use super::messages::{own_queue, post_to, Filter, Msg, NativeEvent};
+use super::procedure::send;
+use super::*;
+use crate::kernel32::ticks;
+use std::collections::VecDeque;
+
+const WM_INPUT: u32 = 0xff;
+const WM_KEYDOWN: u32 = 0x100;
+const WM_KEYUP: u32 = 0x101;
+const WM_CHAR: u32 = 0x102;
+const WM_SYSKEYDOWN: u32 = 0x104;
+const WM_SYSKEYUP: u32 = 0x105;
+const WM_SYSCHAR: u32 = 0x106;
+const WM_SYSCOMMAND: u32 = 0x112;
+const WM_SETCURSOR: u32 = 0x20;
+const WM_MOUSEMOVE: u32 = 0x200;
+const WM_LBUTTONDOWN: u32 = 0x201;
+const WM_RBUTTONDOWN: u32 = 0x204;
+const WM_MBUTTONDOWN: u32 = 0x207;
+const WM_MOUSEWHEEL: u32 = 0x20a;
+const WM_XBUTTONDOWN: u32 = 0x20b;
+const WM_MOUSEHWHEEL: u32 = 0x20e;
+const WM_MOUSELEAVE: u32 = 0x2a3;
+
+const VK_SHIFT: u8 = 0x10;
+const VK_CONTROL: u8 = 0x11;
+const VK_MENU: u8 = 0x12;
+const VK_CAPITAL: u8 = 0x14;
+const VK_F10: u8 = 0x79;
+const VK_PACKET: u8 = 0xe7;
+const DOWN: u8 = 0x80;
+const TOGGLED: u8 = 1;
+
+api! {
+    GetKeyState GetAsyncKeyState GetKeyboardState SetKeyboardState SendInput keybd_event mouse_event
+    MapVirtualKeyA MapVirtualKeyW MapVirtualKeyExA MapVirtualKeyExW VkKeyScanA VkKeyScanW GetKeyNameTextA GetKeyNameTextW
+    ToUnicode ToUnicodeEx ToAscii GetKeyboardLayout GetKeyboardType GetKeyboardLayoutList
+    SetCapture ReleaseCapture GetCapture TrackMouseEvent GetDoubleClickTime SwapMouseButton
+    GetCursorPos SetCursorPos ClipCursor GetClipCursor SetCursor GetCursor ShowCursor GetCursorInfo
+    LoadCursorA LoadCursorW CreateCursor DestroyCursor
+    RegisterRawInputDevices GetRawInputData GetRawInputBuffer GetRawInputDeviceList
+    GetRawInputDeviceInfoA GetRawInputDeviceInfoW DefRawInputProc GetRegisteredRawInputDevices
+    BlockInput RegisterTouchWindow
+}
+
+#[derive(Clone, std::marker::Copy, PartialEq, Debug)]
+pub struct Key {
+    /// The virtual key code. For Shift, Control and Alt it tells left and right apart.
+    pub code: u8,
+    pub scan: u8,
+    pub extended: bool,
+}
+#[derive(Clone, std::marker::Copy, PartialEq, Debug)]
+pub enum Button {
+    Left,
+    Right,
+    Middle,
+    X1,
+    X2,
+}
+impl Button {
+    fn key(self) -> u8 {
+        match self {
+            Button::Left => 1,
+            Button::Right => 2,
+            Button::Middle => 4,
+            Button::X1 => 5,
+            Button::X2 => 6,
+        }
+    }
+    /// The message for pressing. The next one is for releasing, then comes the double click.
+    fn message(self) -> u32 {
+        match self {
+            Button::Left => WM_LBUTTONDOWN,
+            Button::Right => WM_RBUTTONDOWN,
+            Button::Middle => WM_MBUTTONDOWN,
+            _ => WM_XBUTTONDOWN,
+        }
+    }
+}
+/// What happened to a top-level window. Positions are those on the screen.
+pub enum Event {
+    Close,
+    /// The client area has a new place.
+    Place(Rect),
+    Active(bool),
+    Minimized(bool),
+    Key { key: Key, down: bool, repeated: bool, text: Option<Vec<u16>> },
+    /// `dx` and `dy` tell the movement even if the cursor is at the edge of the screen.
+    Move { x: i32, y: i32, dx: i32, dy: i32 },
+    Button { x: i32, y: i32, button: Button, down: bool },
+    Wheel { x: i32, y: i32, delta: i32, horizontal: bool },
+    /// The mouse has left the window.
+    Leave,
+}
+
+#[derive(Clone)]
+enum What {
+    Key { key: Key, down: bool, repeated: bool, text: Option<Vec<u16>> },
+    Move,
+    Button { button: Button, down: bool },
+    Wheel { delta: i32, horizontal: bool },
+    Leave,
+    /// WM_INPUT for a window.
+    Raw { data: usize },
+}
+/// An entry of the input queue.
+pub(super) struct Input {
+    /// The top-level window that macOS reported it for.
+    root: Hwnd,
+    what: What,
+    at: Point,
+    time: u32,
+}
+impl Input {
+    pub fn is_key(&self) -> bool {
+        matches!(self.what, What::Key { .. })
+    }
+}
+pub(super) struct Click {
+    hwnd: Hwnd,
+    button: Button,
+    at: Point,
+    time: u32,
+}
+
+/// The state of keyboard and mouse that all threads share.
+pub(super) struct Shared {
+    pub cursor: Point,
+    keys: [u8; 256],
+    clip: Option<Rect>,
+    /// The cursor set by the program, and how often it was shown minus how often it was hidden.
+    shape: usize,
+    shown: i32,
+    /// What macOS was told last.
+    applied: Option<Option<&'static str>>,
+    hidden_shapes: Vec<usize>,
+    raw_mouse: Option<RawTarget>,
+    raw_keyboard: Option<RawTarget>,
+    raw_data: VecDeque<(usize, RawInput)>,
+    raw_created: usize,
+}
+impl Default for Shared {
+    fn default() -> Shared {
+        Shared {
+            cursor: cocoa::cursor_position(),
+            keys: [0; 256],
+            clip: None,
+            shape: CURSORS + ARROW,
+            shown: 0,
+            applied: None,
+            hidden_shapes: Vec::new(),
+            raw_mouse: None,
+            raw_keyboard: None,
+            raw_data: VecDeque::new(),
+            raw_created: 0,
+        }
+    }
+}
+
+/// Updates an array of key states.
+fn set_key(keys: &mut [u8; 256], code: u8, down: bool) {
+    let mut set = |code: u8, down: bool| {
+        let k = &mut keys[code as usize];
+        if down && *k & DOWN == 0 {
+            *k ^= TOGGLED;
+        }
+        *k = if down { *k | DOWN } else { *k & !DOWN };
+    };
+    set(code, down);
+    // The codes without a side are down as long as one of both keys is.
+    if let 0xa0..=0xa5 = code {
+        let other = keys[(code ^ 1) as usize] & DOWN != 0;
+        let mut set = |code: u8, down: bool| {
+            let k = &mut keys[code as usize];
+            *k = if down { *k | DOWN } else { *k & !DOWN };
+        };
+        set(without_side(code), down || other);
+    }
+}
+fn without_side(code: u8) -> u8 {
+    if let 0xa0..=0xa5 = code { VK_SHIFT + (code - 0xa0) / 2 } else { code }
+}
+
+/// Called on the main thread, and by the functions that simulate input.
+pub fn deliver(root: Hwnd, event: Event) {
+    let mut state = state();
+    let Some(thread) = state.windows.get(&root).map(|w| w.thread) else { return };
+    let native = |state: &mut State, event: NativeEvent| {
+        if let Some(queue) = state.queues.get_mut(&thread) {
+            queue.native.push_back((root, event));
+            queue.signal();
+        }
+    };
+    let what = match event {
+        Event::Close => {
+            const SC_CLOSE: usize = 0xf060;
+            if state.windows[&root].style & WS_DISABLED == 0 {
+                post_to(&mut state, thread, root, WM_SYSCOMMAND, SC_CLOSE, 0);
+            }
+            return;
+        }
+        Event::Place(client) => {
+            state.windows.get_mut(&root).unwrap().reported = Some(client);
+            return native(&mut state, NativeEvent::Placed);
+        }
+        Event::Active(on) => {
+            if !on {
+                state.input.keys.iter_mut().for_each(|k| *k &= TOGGLED);
+                state.input.leave();
+            }
+            return native(&mut state, NativeEvent::Active(on));
+        }
+        Event::Minimized(on) => return native(&mut state, NativeEvent::Minimized(on)),
+        Event::Key { key, down, repeated, text } => {
+            set_key(&mut state.input.keys, key.code, down);
+            if let Some(target) = state.input.raw_keyboard {
+                raw_event(&mut state, thread, root, target, RawInput::keyboard(key, down));
+            }
+            const COMMAND: std::ops::RangeInclusive<u8> = 0x5b..=0x5c;
+            if COMMAND.contains(&key.code) && !down {
+                // macOS does not report keys that are released while Command is held.
+                let held: Vec<u8> = (8..=0xfe)
+                    .filter(|c| state.input.keys[*c as usize] & DOWN != 0 && !matches!(c, 0x10..=0x12 | 0xa0..=0xa5 | 0x5b | 0x5c))
+                    .collect();
+                for code in held {
+                    set_key(&mut state.input.keys, code, false);
+                    let what = What::Key { key: cocoa::key_for(code), down: false, repeated: false, text: None };
+                    push(&mut state, thread, root, what);
+                }
+            }
+            What::Key { key, down, repeated, text }
+        }
+        Event::Move { x, y, dx, dy } => {
+            state.input.cursor = (x, y);
+            if let Some(clip) = state.input.clip.filter(|c| !c.contains(x, y)) {
+                let inside = (x.clamp(clip.left, clip.right - 1), y.clamp(clip.top, clip.bottom - 1));
+                state.input.cursor = inside;
+                cocoa::move_cursor(inside.0, inside.1);
+            }
+            if let Some(target) = state.input.raw_mouse {
+                raw_event(&mut state, thread, root, target, RawInput::mouse(dx, dy, 0, 0));
+                if target.replaces {
+                    return;
+                }
+            }
+            What::Move
+        }
+        Event::Button { x, y, button, down } => {
+            state.input.cursor = (x, y);
+            set_key(&mut state.input.keys, button.key(), down);
+            if let Some(target) = state.input.raw_mouse {
+                let (flag, data) = match button {
+                    Button::Left => (1, 0),
+                    Button::Right => (4, 0),
+                    Button::Middle => (0x10, 0),
+                    Button::X1 => (0x40, 1),
+                    Button::X2 => (0x40, 2),
+                };
+                let flag = if down { flag } else { flag << 1 };
+                raw_event(&mut state, thread, root, target, RawInput::mouse(0, 0, flag, data));
+                if target.replaces {
+                    return;
+                }
+            }
+            What::Button { button, down }
+        }
+        Event::Wheel { x, y, delta, horizontal } => {
+            state.input.cursor = (x, y);
+            if let Some(target) = state.input.raw_mouse {
+                let flag = if horizontal { 0x800 } else { 0x400 };
+                raw_event(&mut state, thread, root, target, RawInput::mouse(0, 0, flag, delta as u16));
+                if target.replaces {
+                    return;
+                }
+            }
+            What::Wheel { delta, horizontal }
+        }
+        Event::Leave => {
+            state.input.leave();
+            What::Leave
+        }
+    };
+    push(&mut state, thread, root, what);
+}
+fn push(state: &mut State, thread: u32, root: Hwnd, what: What) {
+    let input = Input { root, what, at: state.input.cursor, time: ticks() as u32 };
+    let Some(queue) = state.queues.get_mut(&thread) else { return };
+    // Only the last of several movements counts.
+    match queue.input.back_mut() {
+        Some(last) if matches!((&last.what, &input.what), (What::Move, What::Move)) && last.root == root => *last = input,
+        _ => queue.input.push_back(input),
+    }
+    queue.signal();
+}
+
+// --- From the queue to messages ---
+
+pub(super) enum Taken {
+    Message(Msg),
+    /// Something else was done first.
+    Again,
+    Nothing,
+}
+pub(super) fn is_mouse(message: u32) -> bool {
+    (WM_MOUSEMOVE..=WM_MOUSEHWHEEL).contains(&message)
+}
+
+pub(super) fn take(state: &mut State, filter: Filter, remove: bool) -> Taken {
+    let mut i = 0;
+    loop {
+        // Taken out for the moment, so that the rest of the state can be used.
+        let queue = own_queue(state);
+        if i >= queue.input.len() {
+            return Taken::Nothing;
+        }
+        let input = queue.input.remove(i).unwrap();
+        let Some(m) = message_for(state, &input) else {
+            if let What::Leave = input.what {
+                let tracked = std::mem::take(&mut own_queue(state).tracked);
+                if tracked != 0 {
+                    post_to(state, thread::current_id(), tracked, WM_MOUSELEAVE, 0, 0);
+                    return Taken::Again;
+                }
+            }
+            if let What::Key { key, down, .. } = input.what {
+                set_key(&mut own_queue(state).keys, key.code, down);
+            } else if let What::Button { button, down } = input.what {
+                set_key(&mut own_queue(state).keys, button.key(), down);
+            }
+            continue; // nobody wants it
+        };
+        if !filter.accepts(state, m.hwnd, m.message) || !remove {
+            let accepted = filter.accepts(state, m.hwnd, m.message);
+            own_queue(state).input.insert(i, input);
+            if accepted {
+                return Taken::Message(m);
+            }
+            i += 1;
+            continue;
+        }
+        removed(state, input, m);
+        return Taken::Message(m);
+    }
+}
+/// Remembers what has to be known for later messages.
+fn removed(state: &mut State, input: Input, m: Msg) {
+    let queue = own_queue(state);
+    match input.what {
+        What::Key { key, down, text, .. } => {
+            set_key(&mut queue.keys, key.code, down);
+            queue.typed = text.filter(|_| down).map(|t| (key.code, t));
+        }
+        What::Button { button, down } => {
+            set_key(&mut queue.keys, button.key(), down);
+            if down {
+                // A third click starts from the beginning.
+                let double = m.message == button.message() + 2;
+                queue.last_click =
+                    (!double).then_some(Click { hwnd: m.hwnd, button, at: input.at, time: input.time });
+            }
+        }
+        What::Move => {
+            let left = queue.tracked;
+            if left != 0 && left != m.hwnd {
+                queue.tracked = 0;
+                post_to(state, thread::current_id(), left, WM_MOUSELEAVE, 0, 0);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The message for an entry of the queue, or None if no window gets it.
+fn message_for(state: &mut State, input: &Input) -> Option<Msg> {
+    let message = |hwnd, message, w, l| Some(Msg { hwnd, message, w, l, time: input.time, at: input.at });
+    let (x, y) = input.at;
+    let queue = own_queue(state);
+    let mut keys = queue.keys;
+    match &input.what {
+        What::Key { key, down, repeated, .. } => {
+            let target = if queue.focus != 0 { queue.focus } else { queue.active };
+            if target == 0 {
+                return None;
+            }
+            let was_down = keys[key.code as usize] & DOWN != 0;
+            set_key(&mut keys, key.code, *down);
+            let code = without_side(key.code);
+            let alt = keys[VK_MENU as usize] & DOWN != 0;
+            let control = keys[VK_CONTROL as usize] & DOWN != 0;
+            let system = alt && !control || code == VK_MENU && !control || code == VK_F10 || queue.focus == 0;
+            let id = match (down, system) {
+                (true, false) => WM_KEYDOWN,
+                (false, false) => WM_KEYUP,
+                (true, true) => WM_SYSKEYDOWN,
+                (false, true) => WM_SYSKEYUP,
+            };
+            let mut l = 1 | u32::from(key.scan) << 16 | u32::from(key.extended) << 24;
+            l |= u32::from(alt) << 29 | u32::from(was_down || *repeated || !down) << 30 | u32::from(!down) << 31;
+            message(target, id, code.into(), l as i32 as isize)
+        }
+        What::Raw { data } => message(input.root, WM_INPUT, 0, *data as isize),
+        What::Leave => None,
+        _ => {
+            let (captured, last_click) = (queue.capture, queue.last_click.take());
+            let hwnd = if captured != 0 { Some(captured) } else { state.window_at(input.root, x, y) };
+            own_queue(state).last_click = last_click;
+            let hwnd = hwnd?;
+            if captured == 0 && state.windows[&hwnd].style & WS_DISABLED != 0 {
+                return None;
+            }
+            let client = state.client_on_screen(hwnd);
+            let l = pack(x - client.left, y - client.top);
+            match &input.what {
+                What::Button { button, down } => {
+                    set_key(&mut keys, button.key(), *down);
+                    let extra = match button {
+                        Button::X1 => 1 << 16,
+                        Button::X2 => 2 << 16,
+                        _ => 0,
+                    };
+                    let mut id = button.message() + !down as u32;
+                    let wants_double = state.class_of(&state.windows[&hwnd]).style & CS_DBLCLKS != 0;
+                    if *down && wants_double && is_double(state, hwnd, *button, input) {
+                        id = button.message() + 2;
+                    }
+                    message(hwnd, id, held_buttons(&keys) | extra, l)
+                }
+                What::Wheel { delta, horizontal } => {
+                    let id = if *horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
+                    let w = held_buttons(&keys) | (*delta as i16 as u16 as usize) << 16;
+                    message(hwnd, id, w, pack(x, y)) // on the screen, unlike the others
+                }
+                _ => message(hwnd, WM_MOUSEMOVE, held_buttons(&keys), l),
+            }
+        }
+    }
+}
+const DOUBLE_CLICK_TIME: u32 = 500;
+fn is_double(state: &State, hwnd: Hwnd, button: Button, input: &Input) -> bool {
+    const DISTANCE: i32 = 4;
+    let queue = &state.queues[&thread::current_id()];
+    queue.last_click.as_ref().is_some_and(|c| {
+        c.hwnd == hwnd
+            && c.button == button
+            && input.time.wrapping_sub(c.time) <= DOUBLE_CLICK_TIME
+            && (c.at.0 - input.at.0).abs() <= DISTANCE
+            && (c.at.1 - input.at.1).abs() <= DISTANCE
+    })
+}
+/// The MK_* flags for mouse messages.
+fn held_buttons(keys: &[u8; 256]) -> usize {
+    [(1, 1), (2, 2), (VK_SHIFT, 4), (VK_CONTROL, 8), (4, 0x10), (5, 0x20), (6, 0x40)]
+        .iter()
+        .filter(|(key, _)| keys[*key as usize] & DOWN != 0)
+        .map(|(_, flag)| flag)
+        .sum()
+}
+
+/// Posts the characters for a key message.
+pub(super) fn translate(m: &Msg) -> bool {
+    if !(WM_KEYDOWN..=WM_SYSKEYUP).contains(&m.message) {
+        return false;
+    }
+    let mut state = state();
+    let unicode = state.windows.get(&m.hwnd).is_none_or(|w| w.unicode);
+    let queue = own_queue(&mut state);
+    let (id, down) = match m.message {
+        WM_KEYDOWN => (WM_CHAR, true),
+        WM_SYSKEYDOWN => (WM_SYSCHAR, true),
+        _ => (0, false),
+    };
+    if !down {
+        return true;
+    }
+    let typed = queue.typed.take().filter(|(code, _)| usize::from(without_side(*code)) == m.w);
+    let text = match typed {
+        Some((_, text)) => text,
+        None => character(m.w as u8, &queue.keys).into_iter().collect(),
+    };
+    let units: Vec<usize> = if unicode {
+        text.iter().map(|u| (*u).into()).collect()
+    } else {
+        String::from_utf16_lossy(&text).bytes().map(|b| b.into()).collect()
+    };
+    for unit in units {
+        post_to(&mut state, thread::current_id(), m.hwnd, id, unit, m.l);
+    }
+    true
+}
+
+// --- The keyboard ---
+
+/// The US layout: what a key types without and with Shift.
+fn on_key_cap(code: u8) -> Option<(u8, u8)> {
+    Some(match code {
+        b'A'..=b'Z' => (code + 32, code),
+        b'0'..=b'9' => (code, b")!@#$%^&*("[(code - b'0') as usize]),
+        0x60..=0x69 => (code - 0x30, code - 0x30),
+        0x6a..=0x6f => {
+            let c = b"*+,-./"[(code - 0x6a) as usize];
+            (c, c)
+        }
+        0x08 | 0x09 | 0x0d | 0x1b | 0x20 => (code, code),
+        0xba => (b';', b':'),
+        0xbb => (b'=', b'+'),
+        0xbc => (b',', b'<'),
+        0xbd => (b'-', b'_'),
+        0xbe => (b'.', b'>'),
+        0xbf => (b'/', b'?'),
+        0xc0 => (b'`', b'~'),
+        0xdb => (b'[', b'{'),
+        0xdc | 0xe2 => (b'\\', b'|'),
+        0xdd => (b']', b'}'),
+        0xde => (b'\'', b'"'),
+        _ => return None,
+    })
+}
+fn character(code: u8, keys: &[u8; 256]) -> Option<u16> {
+    let held = |code: u8| keys[code as usize] & DOWN != 0;
+    let (plain, shifted) = on_key_cap(code)?;
+    if held(VK_CONTROL) && !held(VK_MENU) {
+        return code.is_ascii_uppercase().then(|| u16::from(code - 64));
+    }
+    let caps = code.is_ascii_uppercase() && keys[VK_CAPITAL as usize] & TOGGLED != 0;
+    Some(if held(VK_SHIFT) != caps { shifted } else { plain }.into())
+}
+
+unsafe extern "win64" fn GetKeyState(code: i32) -> i16 {
+    let key = own_queue(&mut state()).keys[code as u8 as usize];
+    ((key & DOWN) as i8 as i16) << 8 | i16::from(key & TOGGLED)
+}
+unsafe extern "win64" fn GetAsyncKeyState(code: i32) -> i16 {
+    let key = state().input.keys[code as u8 as usize];
+    if key & DOWN != 0 { 0x8000u16 as i16 } else { 0 }
+}
+unsafe extern "win64" fn GetKeyboardState(out: *mut [u8; 256]) -> Bool {
+    *out = own_queue(&mut state()).keys;
+    1
+}
+unsafe extern "win64" fn SetKeyboardState(keys: *const [u8; 256]) -> Bool {
+    own_queue(&mut state()).keys = *keys;
+    1
+}
+unsafe extern "win64" fn MapVirtualKeyW(code: u32, how: u32) -> u32 {
+    let from_scan = || cocoa::key_for_scan(code as u8, code >> 8 & 0xff == 0xe0);
+    match how {
+        0 => cocoa::key_for(code as u8).scan.into(),
+        1 => from_scan().map_or(0, |k| without_side(k.code).into()),
+        2 => on_key_cap(code as u8).map_or(0, |(c, _)| c.to_ascii_uppercase().into()),
+        3 => from_scan().map_or(0, |k| k.code.into()),
+        4 => {
+            let key = cocoa::key_for(code as u8);
+            u32::from(key.scan) | if key.extended { 0xe000 } else { 0 }
+        }
+        _ => 0,
+    }
+}
+unsafe extern "win64" fn MapVirtualKeyA(code: u32, how: u32) -> u32 {
+    MapVirtualKeyW(code, how)
+}
+unsafe extern "win64" fn MapVirtualKeyExA(code: u32, how: u32, _layout: usize) -> u32 {
+    MapVirtualKeyW(code, how)
+}
+unsafe extern "win64" fn MapVirtualKeyExW(code: u32, how: u32, _layout: usize) -> u32 {
+    MapVirtualKeyW(code, how)
+}
+unsafe extern "win64" fn VkKeyScanW(c: u16) -> i16 {
+    const NONE: i16 = -1;
+    let find = |code: u8| {
+        let (plain, shifted) = on_key_cap(code)?;
+        let with_shift = u16::from(shifted) == c && plain != shifted;
+        (u16::from(plain) == c || with_shift).then_some(i16::from(code) | i16::from(with_shift) << 8)
+    };
+    (1..=0xfe).find_map(find).unwrap_or(NONE)
+}
+unsafe extern "win64" fn VkKeyScanA(c: u8) -> i16 {
+    VkKeyScanW(c.into())
+}
+fn key_name(l: i32) -> String {
+    let Some(key) = cocoa::key_for_scan((l >> 16) as u8, l >> 24 & 1 != 0) else { return String::new() };
+    let name = match key.code {
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0d => if key.extended { "Num Enter" } else { "Enter" },
+        0x14 => "Caps Lock",
+        0x1b => "Esc",
+        0x20 => "Space",
+        0x21 => "Page Up",
+        0x22 => "Page Down",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x2d => "Insert",
+        0x2e => "Delete",
+        0x5b => "Left Windows",
+        0x5c => "Right Windows",
+        0x90 => "Num Lock",
+        0xa0 => "Shift",
+        0xa1 => "Right Shift",
+        0xa2 => "Ctrl",
+        0xa3 => "Right Ctrl",
+        0xa4 => "Alt",
+        0xa5 => "Right Alt",
+        code @ 0x70..=0x87 => return format!("F{}", code - 0x6f),
+        code @ 0x60..=0x6f => return format!("Num {}", on_key_cap(code).unwrap().0 as char),
+        code => return on_key_cap(code).map_or(String::new(), |(c, _)| c.to_ascii_uppercase().into_string()),
+    };
+    name.into()
+}
+trait IntoString {
+    fn into_string(self) -> String;
+}
+impl IntoString for u8 {
+    fn into_string(self) -> String {
+        (self as char).to_string()
+    }
+}
+unsafe extern "win64" fn GetKeyNameTextA(l: i32, out: *mut u8, room: i32) -> i32 {
+    give_text(key_name(l).as_bytes(), out, room)
+}
+unsafe extern "win64" fn GetKeyNameTextW(l: i32, out: *mut u16, room: i32) -> i32 {
+    give_text(&key_name(l).encode_utf16().collect::<Vec<_>>(), out, room)
+}
+unsafe extern "win64" fn ToUnicode(
+    code: u32, _scan: u32, keys: *const [u8; 256], out: *mut u16, room: i32, _flags: u32,
+) -> i32 {
+    let none = [0; 256];
+    match character(code as u8, keys.as_ref().unwrap_or(&none)) {
+        Some(c) if room > 0 => {
+            *out = c;
+            1
+        }
+        _ => 0,
+    }
+}
+unsafe extern "win64" fn ToUnicodeEx(
+    code: u32, scan: u32, keys: *const [u8; 256], out: *mut u16, room: i32, flags: u32, _layout: usize,
+) -> i32 {
+    ToUnicode(code, scan, keys, out, room, flags)
+}
+unsafe extern "win64" fn ToAscii(code: u32, scan: u32, keys: *const [u8; 256], out: *mut u16, flags: u32) -> i32 {
+    ToUnicode(code, scan, keys, out, 1, flags)
+}
+const US_LAYOUT: usize = 0x0409_0409;
+unsafe extern "win64" fn GetKeyboardLayout(_thread: u32) -> usize {
+    US_LAYOUT
+}
+unsafe extern "win64" fn GetKeyboardLayoutList(room: i32, out: *mut usize) -> i32 {
+    if room > 0 {
+        *out = US_LAYOUT;
+    }
+    1
+}
+unsafe extern "win64" fn GetKeyboardType(what: i32) -> i32 {
+    match what {
+        0 => 4,  // an enhanced keyboard with 101 or 102 keys
+        2 => 12, // function keys
+        _ => 0,
+    }
+}
+
+// --- Simulated input ---
+
+#[repr(C)]
+#[derive(Clone, std::marker::Copy)]
+struct MouseInput {
+    dx: i32,
+    dy: i32,
+    data: u32,
+    flags: u32,
+    time: u32,
+    extra: usize,
+}
+#[repr(C)]
+#[derive(Clone, std::marker::Copy)]
+struct KeyInput {
+    code: u16,
+    scan: u16,
+    flags: u32,
+    time: u32,
+    extra: usize,
+}
+#[repr(C)]
+union InputData {
+    mouse: MouseInput,
+    key: KeyInput,
+}
+#[repr(C)]
+struct SimulatedInput {
+    kind: u32,
+    data: InputData,
+}
+
+/// Only reaches the windows of this process.
+fn simulate_key(k: KeyInput) {
+    const EXTENDED: u32 = 1;
+    const KEY_UP: u32 = 2;
+    const UNICODE: u32 = 4;
+    const SCAN_CODE: u32 = 8;
+    let (target, held) = {
+        let state = state();
+        (state.foreground, state.input.keys)
+    };
+    let down = k.flags & KEY_UP == 0;
+    if k.flags & UNICODE != 0 {
+        let key = Key { code: VK_PACKET, scan: 0, extended: false };
+        return deliver(target, Event::Key { key, down, repeated: false, text: Some(vec![k.scan]) });
+    }
+    let extended = k.flags & EXTENDED != 0;
+    let key = if k.flags & SCAN_CODE != 0 {
+        cocoa::key_for_scan(k.scan as u8, extended)
+    } else {
+        // Without a side, the left one is meant.
+        let code = match k.code as u8 {
+            c @ VK_SHIFT..=VK_MENU => 0xa0 + (c - VK_SHIFT) * 2 + extended as u8,
+            c => c,
+        };
+        Some(cocoa::key_for(code))
+    };
+    if let Some(key) = key {
+        let repeated = down && held[key.code as usize] & DOWN != 0;
+        deliver(target, Event::Key { key, down, repeated, text: None });
+    }
+}
+fn simulate_mouse(m: MouseInput) {
+    const MOVE: u32 = 1;
+    const WHEEL: u32 = 0x800;
+    const H_WHEEL: u32 = 0x1000;
+    const ABSOLUTE: u32 = 0x8000;
+    let (foreground, mut at) = {
+        let state = state();
+        (state.foreground, state.input.cursor)
+    };
+    if m.flags & MOVE != 0 {
+        let screen = cocoa::screen();
+        let old = at;
+        // Absolute positions go from 0 to 65535 over the whole screen.
+        let part = |value: i32, size: i32| ((i64::from(value) * i64::from(size) + 0x8000) >> 16) as i32;
+        at = if m.flags & ABSOLUTE != 0 {
+            (part(m.dx, screen.width()), part(m.dy, screen.height()))
+        } else {
+            (at.0 + m.dx, at.1 + m.dy)
+        };
+        at = (at.0.clamp(screen.left, screen.right - 1), at.1.clamp(screen.top, screen.bottom - 1));
+        cocoa::move_cursor(at.0, at.1);
+        let (dx, dy) = if m.flags & ABSOLUTE != 0 { (at.0 - old.0, at.1 - old.1) } else { (m.dx, m.dy) };
+        deliver(window_under(at, foreground), Event::Move { x: at.0, y: at.1, dx, dy });
+    }
+    let target = window_under(at, foreground);
+    let (x, y) = at;
+    let extra_button = if m.data & 1 != 0 { Button::X1 } else { Button::X2 };
+    for (flag, button) in [(2, Button::Left), (8, Button::Right), (0x20, Button::Middle), (0x80, extra_button)] {
+        for (flag, down) in [(flag, true), (flag << 1, false)] {
+            if m.flags & flag != 0 {
+                deliver(target, Event::Button { x, y, button, down });
+            }
+        }
+    }
+    if m.flags & (WHEEL | H_WHEEL) != 0 {
+        deliver(target, Event::Wheel { x, y, delta: m.data as i32, horizontal: m.flags & H_WHEEL != 0 });
+    }
+}
+/// The top-level window at a point, or `otherwise`.
+fn window_under(at: Point, otherwise: Hwnd) -> Hwnd {
+    let state = state();
+    state.order.iter().copied().find(|h| state.window_at(*h, at.0, at.1).is_some()).unwrap_or(otherwise)
+}
+unsafe extern "win64" fn SendInput(n: u32, list: *const SimulatedInput, _size: i32) -> u32 {
+    for i in 0..n as usize {
+        let input = &*list.add(i);
+        match input.kind {
+            0 => simulate_mouse(input.data.mouse),
+            1 => simulate_key(input.data.key),
+            _ => {}
+        }
+    }
+    n
+}
+unsafe extern "win64" fn keybd_event(code: u8, scan: u8, flags: u32, extra: usize) {
+    simulate_key(KeyInput { code: code.into(), scan: scan.into(), flags, time: 0, extra })
+}
+unsafe extern "win64" fn mouse_event(flags: u32, dx: i32, dy: i32, data: u32, extra: usize) {
+    simulate_mouse(MouseInput { dx, dy, data, flags, time: 0, extra })
+}
+unsafe extern "win64" fn BlockInput(_block: Bool) -> Bool {
+    0
+}
+unsafe extern "win64" fn RegisterTouchWindow(_hwnd: Hwnd, _flags: u32) -> Bool {
+    0
+}
+
+// --- The mouse ---
+
+unsafe extern "win64" fn SetCapture(hwnd: Hwnd) -> Hwnd {
+    if !is_own(hwnd) {
+        return 0;
+    }
+    let previous = std::mem::replace(&mut own_queue(&mut state()).capture, hwnd);
+    if previous != 0 {
+        send(previous, WM_CAPTURECHANGED, 0, hwnd as isize, true);
+    }
+    previous
+}
+unsafe extern "win64" fn ReleaseCapture() -> Bool {
+    let previous = std::mem::take(&mut own_queue(&mut state()).capture);
+    if previous != 0 {
+        send(previous, WM_CAPTURECHANGED, 0, 0, true);
+    }
+    1
+}
+unsafe extern "win64" fn GetCapture() -> Hwnd {
+    own_queue(&mut state()).capture
+}
+#[repr(C)]
+struct TrackMouse {
+    size: u32,
+    flags: u32,
+    hwnd: Hwnd,
+    hover_time: u32,
+}
+/// Hovering is not reported.
+unsafe extern "win64" fn TrackMouseEvent(t: *mut TrackMouse) -> Bool {
+    const TME_LEAVE: u32 = 2;
+    const TME_CANCEL: u32 = 0x8000_0000;
+    let t = &*t;
+    if t.flags & TME_LEAVE != 0 {
+        own_queue(&mut state()).tracked = if t.flags & TME_CANCEL != 0 { 0 } else { t.hwnd };
+    }
+    1
+}
+unsafe extern "win64" fn GetDoubleClickTime() -> u32 {
+    DOUBLE_CLICK_TIME
+}
+unsafe extern "win64" fn SwapMouseButton(_swap: Bool) -> Bool {
+    0
+}
+unsafe extern "win64" fn GetCursorPos(out: *mut Point) -> Bool {
+    if !cocoa::hidden() {
+        *out = cocoa::cursor_position();
+        return 1;
+    }
+    *out = state().input.cursor;
+    1
+}
+unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> Bool {
+    let old = {
+        let mut state = state();
+        std::mem::replace(&mut state.input.cursor, (x, y))
+    };
+    cocoa::move_cursor(x, y);
+    if old != (x, y) {
+        // Windows reports this like any other movement, but not as raw input.
+        let mut state = state();
+        let root = state.foreground;
+        if let Some(thread) = state.windows.get(&root).map(|w| w.thread) {
+            push(&mut state, thread, root, What::Move);
+        }
+    }
+    1
+}
+unsafe extern "win64" fn ClipCursor(r: *const Rect) -> Bool {
+    let clip = r.as_ref().copied().filter(|r| !r.is_empty());
+    let mut at = (0, 0);
+    GetCursorPos(&mut at);
+    let (x, y) = at;
+    state().input.clip = clip;
+    if let Some(clip) = clip.filter(|c| !c.contains(x, y)) {
+        SetCursorPos(x.clamp(clip.left, clip.right - 1), y.clamp(clip.top, clip.bottom - 1));
+    }
+    1
+}
+unsafe extern "win64" fn GetClipCursor(out: *mut Rect) -> Bool {
+    *out = state().input.clip.unwrap_or_else(cocoa::screen);
+    1
+}
+
+// --- The cursor ---
+
+/// Handles of the system's cursors are their numbers plus this.
+const CURSORS: usize = 0x0184_0000;
+const ARROW: usize = 32512;
+
+fn shape(cursor: usize) -> &'static str {
+    match cursor.wrapping_sub(CURSORS) {
+        32513 => "IBeamCursor\0",
+        32515 => "crosshairCursor\0",
+        32644 => "resizeLeftRightCursor\0",
+        32645 => "resizeUpDownCursor\0",
+        32646 => "openHandCursor\0",
+        32648 => "operationNotAllowedCursor\0",
+        32649 => "pointingHandCursor\0",
+        _ => "arrowCursor\0", // also stands for cursors of the program
+    }
+}
+impl Shared {
+    fn apply_cursor(&mut self) {
+        let visible = self.shape != 0 && self.shown >= 0 && !self.hidden_shapes.contains(&self.shape);
+        let wanted = visible.then(|| shape(self.shape));
+        if self.applied != Some(wanted) {
+            self.applied = Some(wanted);
+            cocoa::set_cursor(wanted);
+        }
+    }
+    /// Outside of our windows the cursor is always visible.
+    fn leave(&mut self) {
+        if self.applied == Some(None) {
+            cocoa::set_cursor(Some(shape(CURSORS + ARROW)));
+        }
+        self.applied = None;
+    }
+}
+pub(super) fn set_cursor(cursor: usize) -> usize {
+    let mut state = state();
+    let old = std::mem::replace(&mut state.input.shape, cursor);
+    state.input.apply_cursor();
+    old
+}
+/// Lets the window under the mouse choose the cursor.
+pub(super) fn update_cursor(hwnd: Hwnd, message: u32) {
+    const HTCLIENT: isize = 1;
+    send(hwnd, WM_SETCURSOR, hwnd, HTCLIENT | (message as isize) << 16, true);
+    state().input.apply_cursor();
+}
+unsafe extern "win64" fn SetCursor(cursor: usize) -> usize {
+    set_cursor(cursor)
+}
+unsafe extern "win64" fn GetCursor() -> usize {
+    state().input.shape
+}
+unsafe extern "win64" fn ShowCursor(show: Bool) -> i32 {
+    let mut state = state();
+    state.input.shown += if show != 0 { 1 } else { -1 };
+    state.input.apply_cursor();
+    state.input.shown
+}
+#[repr(C)]
+struct CursorInfo {
+    size: u32,
+    flags: u32,
+    cursor: usize,
+    at: Point,
+}
+unsafe extern "win64" fn GetCursorInfo(out: *mut CursorInfo) -> Bool {
+    let mut at = (0, 0);
+    GetCursorPos(&mut at);
+    let state = state();
+    *out = CursorInfo {
+        size: size_of::<CursorInfo>() as u32, flags: (state.input.shown >= 0) as u32, cursor: state.input.shape, at,
+    };
+    1
+}
+/// Cursors from the resources of the program look like an arrow.
+unsafe extern "win64" fn LoadCursorA(_instance: usize, name: usize) -> usize {
+    CURSORS + if name < 0x1_0000 { name } else { ARROW }
+}
+unsafe extern "win64" fn LoadCursorW(instance: usize, name: usize) -> usize {
+    LoadCursorA(instance, name)
+}
+pub(super) fn load_cursor(name: usize) -> usize {
+    unsafe { LoadCursorA(0, name) }
+}
+/// The picture only matters if it is empty: programs hide the cursor that way.
+unsafe extern "win64" fn CreateCursor(
+    _instance: usize, _x: i32, _y: i32, width: i32, height: i32, and: *const u8, xor: *const u8,
+) -> usize {
+    let bytes = (width.max(0) as usize).div_ceil(16) * 2 * height.max(0) as usize;
+    let empty = (0..bytes).all(|i| *and.add(i) == 0xff && *xor.add(i) == 0);
+    let mut state = state();
+    let handle = CURSORS + 0x1_0000 + state.input.hidden_shapes.len();
+    if !empty {
+        return CURSORS + ARROW;
+    }
+    state.input.hidden_shapes.push(handle);
+    handle
+}
+unsafe extern "win64" fn DestroyCursor(_cursor: usize) -> Bool {
+    1
+}
+
+// --- Raw input ---
+
+#[derive(Clone, std::marker::Copy)]
+struct RawTarget {
+    /// 0 stands for the window with the focus.
+    hwnd: Hwnd,
+    /// Whether the usual messages are left out.
+    replaces: bool,
+}
+#[repr(C)]
+#[derive(Clone, std::marker::Copy)]
+struct RawInput {
+    kind: u32,
+    size: u32,
+    device: Handle,
+    w: usize,
+    data: [u8; 24],
+}
+const RAW_MOUSE: Handle = 0x1_0001;
+const RAW_KEYBOARD: Handle = 0x1_0003;
+const RAW_HEADER: usize = 24;
+impl RawInput {
+    fn mouse(dx: i32, dy: i32, buttons: u16, button_data: u16) -> RawInput {
+        let mut data = [0; 24];
+        data[4..6].copy_from_slice(&buttons.to_le_bytes());
+        data[6..8].copy_from_slice(&button_data.to_le_bytes());
+        data[12..16].copy_from_slice(&dx.to_le_bytes());
+        data[16..20].copy_from_slice(&dy.to_le_bytes());
+        RawInput { kind: 0, size: 48, device: RAW_MOUSE, w: 0, data }
+    }
+    fn keyboard(key: Key, down: bool) -> RawInput {
+        let mut data = [0; 24];
+        data[0] = key.scan;
+        data[2] = !down as u8 | (key.extended as u8) << 1;
+        data[6] = without_side(key.code);
+        data[8..12].copy_from_slice(&if down { WM_KEYDOWN } else { WM_KEYUP }.to_le_bytes());
+        RawInput { kind: 1, size: 40, device: RAW_KEYBOARD, w: 0, data }
+    }
+}
+fn raw_event(state: &mut State, thread: u32, root: Hwnd, target: RawTarget, data: RawInput) {
+    const KEPT: usize = 1024;
+    const FIRST: usize = 0x100;
+    let focus = state.queues.get(&thread).map_or(0, |q| q.focus);
+    let hwnd = [target.hwnd, focus, root].into_iter().find(|h| *h != 0).unwrap();
+    let Some(thread) = state.windows.get(&hwnd).map(|w| w.thread) else { return };
+    state.input.raw_created += 1;
+    let handle = FIRST + state.input.raw_created;
+    state.input.raw_data.push_back((handle, data));
+    if state.input.raw_data.len() > KEPT {
+        state.input.raw_data.pop_front();
+    }
+    push(state, thread, hwnd, What::Raw { data: handle });
+}
+#[repr(C)]
+struct RawDevice {
+    page: u16,
+    usage: u16,
+    flags: u32,
+    hwnd: Hwnd,
+}
+unsafe extern "win64" fn RegisterRawInputDevices(list: *const RawDevice, n: u32, _size: u32) -> Bool {
+    const RIDEV_REMOVE: u32 = 1;
+    const RIDEV_NOLEGACY: u32 = 0x30;
+    const GENERIC: u16 = 1;
+    const MOUSE: u16 = 2;
+    const KEYBOARD: u16 = 6;
+    let mut state = state();
+    for device in std::slice::from_raw_parts(list, n as usize) {
+        let target = (device.flags & RIDEV_REMOVE == 0)
+            .then_some(RawTarget { hwnd: device.hwnd, replaces: device.flags & RIDEV_NOLEGACY == RIDEV_NOLEGACY });
+        match (device.page, device.usage) {
+            (GENERIC, MOUSE) => state.input.raw_mouse = target,
+            (GENERIC, KEYBOARD) => state.input.raw_keyboard = target,
+            _ => {} // game controllers and others never report anything
+        }
+    }
+    1
+}
+unsafe extern "win64" fn GetRawInputData(handle: usize, what: u32, out: *mut u8, size: *mut u32, _header: u32) -> u32 {
+    const RID_HEADER: u32 = 0x1000_0005;
+    let state = state();
+    let Some((_, data)) = state.input.raw_data.iter().find(|(h, _)| *h == handle) else {
+        return fail(ERROR_INVALID_PARAMETER, u32::MAX);
+    };
+    let len = if what == RID_HEADER { RAW_HEADER as u32 } else { data.size };
+    if out.is_null() {
+        *size = len;
+        return 0;
+    }
+    if *size < len {
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        *size = len;
+        return fail(ERROR_INSUFFICIENT_BUFFER, u32::MAX);
+    }
+    std::ptr::copy_nonoverlapping(data as *const RawInput as *const u8, out, len as usize);
+    len
+}
+unsafe extern "win64" fn GetRawInputBuffer(_out: *mut u8, size: *mut u32, _header: u32) -> u32 {
+    *size = 0;
+    0
+}
+unsafe extern "win64" fn GetRawInputDeviceList(out: *mut (Handle, u32), n: *mut u32, _size: u32) -> u32 {
+    const DEVICES: [(Handle, u32); 2] = [(RAW_MOUSE, 0), (RAW_KEYBOARD, 1)];
+    if out.is_null() {
+        *n = 2;
+        return 0;
+    }
+    if *n < 2 {
+        *n = 2;
+        return u32::MAX;
+    }
+    std::ptr::copy_nonoverlapping(DEVICES.as_ptr(), out, 2);
+    2
+}
+unsafe extern "win64" fn GetRawInputDeviceInfoA(_device: Handle, _what: u32, _out: usize, _size: *mut u32) -> u32 {
+    fail(ERROR_INVALID_PARAMETER, u32::MAX)
+}
+unsafe extern "win64" fn GetRawInputDeviceInfoW(_device: Handle, _what: u32, _out: usize, _size: *mut u32) -> u32 {
+    fail(ERROR_INVALID_PARAMETER, u32::MAX)
+}
+unsafe extern "win64" fn GetRegisteredRawInputDevices(_out: usize, n: *mut u32, _size: u32) -> u32 {
+    *n = 0;
+    0
+}
+unsafe extern "win64" fn DefRawInputProc(_list: usize, _n: i32, _header: u32) -> isize {
+    0
+}

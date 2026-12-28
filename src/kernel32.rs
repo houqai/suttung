@@ -39,6 +39,7 @@ api! {
     DisableThreadLibraryCalls
     Sleep GetTickCount64 QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime
     GetCurrentProcessId GetTickCount GetProcessAffinityMask IsDebuggerPresent OutputDebugStringA VirtualQuery
+    timeGetTime timeBeginPeriod timeEndPeriod GetStartupInfoA GetStartupInfoW MulDiv
     MultiByteToWideChar WideCharToMultiByte lstrlenA lstrlenW lstrcmpW
 }
 
@@ -540,6 +541,24 @@ unsafe extern "win64" fn GetModuleFileNameW(module: Handle, out: *mut u16, room:
     loader::path_of(module).map_or(0, |path| copy_cut(&units(path), out, room))
 }
 
+/// Everything has its default value.
+unsafe extern "win64" fn GetStartupInfoA(out: *mut [u32; 26]) {
+    *out = [0; 26];
+    (*out)[0] = size_of::<[u32; 26]>() as u32;
+}
+unsafe extern "win64" fn GetStartupInfoW(out: *mut [u32; 26]) {
+    GetStartupInfoA(out)
+}
+/// Multiplies and divides without overflow, rounded to the nearest number.
+unsafe extern "win64" fn MulDiv(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 {
+        return -1;
+    }
+    let (product, c) = (i64::from(a) * i64::from(b), i64::from(c));
+    let half = if (product < 0) == (c < 0) { c.abs() / 2 } else { -c.abs() / 2 };
+    i32::try_from((product + if c < 0 { -half } else { half }) / c).unwrap_or(-1)
+}
+
 // --- Time ---
 
 unsafe extern "win64" fn Sleep(ms: u32) {
@@ -549,8 +568,22 @@ unsafe extern "win64" fn Sleep(ms: u32) {
 unsafe extern "win64" fn GetTickCount() -> u32 {
     GetTickCount64() as u32
 }
-unsafe extern "win64" fn GetTickCount64() -> u64 {
+/// Milliseconds since the start.
+pub fn ticks() -> u64 {
     process().start.elapsed().as_millis() as u64
+}
+unsafe extern "win64" fn GetTickCount64() -> u64 {
+    ticks()
+}
+// These three belong to winmm.dll. The timers of macOS are always precise.
+unsafe extern "win64" fn timeGetTime() -> u32 {
+    ticks() as u32
+}
+unsafe extern "win64" fn timeBeginPeriod(_ms: u32) -> u32 {
+    0
+}
+unsafe extern "win64" fn timeEndPeriod(_ms: u32) -> u32 {
+    0
 }
 unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> Bool {
     *out = (process().start.elapsed().as_nanos() / 100) as i64;

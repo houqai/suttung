@@ -234,6 +234,7 @@ pub fn exit(code: u32) -> ! {
     if ALIVE.fetch_sub(1, SeqCst) == 1 {
         exit_process(code);
     }
+    crate::user32::thread_ended();
     loader::notify_thread(loader::THREAD_DETACH);
     // From here on the thread cannot be suspended.
     if let Some(control) = CONTROL.take() {

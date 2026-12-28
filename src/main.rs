@@ -1,7 +1,9 @@
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 compile_error!("suttung must be built for x86_64-apple-darwin");
 
+mod cocoa;
 mod exceptions;
+mod gdi32;
 mod image;
 mod kernel32;
 mod loader;
@@ -12,6 +14,7 @@ mod sync;
 mod sys;
 mod thread;
 mod ucrt;
+mod user32;
 
 pub const EXIT_LOADER_ERROR: i32 = 127;
 
@@ -32,9 +35,7 @@ fn run() -> Result<std::convert::Infallible, String> {
     thread::start_main(entry, stack_size)?;
     // macOS wants all window functions on the first thread of the process, so the program
     // gets a thread of its own. It ends the process.
-    loop {
-        std::thread::park();
-    }
+    cocoa::serve()
 }
 
 fn main() {

@@ -1,0 +1,685 @@
+//! Windows, input and dialogs of macOS, through the Objective-C runtime.
+//!
+//! AppKit only works on the first thread of the process. That thread stays in `serve`, and
+//! the threads of the program send it work with `on_main` and `on_main_sync`. It never
+//! waits for them in turn: input goes into the message queues of `user32`.
+//!
+//! All coordinates here are as on Windows, with the origin at the top left of the screen.
+mod keys;
+
+use crate::thread::Blocking;
+use crate::user32::input::{deliver, Button, Event, Key};
+use crate::user32::{Hwnd, Rect};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Condvar, Mutex, OnceLock};
+
+type Id = *mut c_void;
+type Sel = *const c_void;
+type Class = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CgPoint {
+    pub x: f64,
+    pub y: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CgRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[link(name = "AppKit", kind = "framework")]
+#[link(name = "CoreGraphics", kind = "framework")]
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn objc_msgSend();
+    fn objc_msgSend_stret();
+    fn objc_getClass(name: *const c_char) -> Class;
+    fn sel_registerName(name: *const c_char) -> Sel;
+    fn objc_allocateClassPair(parent: Class, name: *const c_char, extra: usize) -> Class;
+    fn objc_registerClassPair(class: Class);
+    fn class_addMethod(class: Class, name: Sel, f: *const c_void, types: *const c_char) -> bool;
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, f: extern "C" fn(*mut c_void));
+    fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, f: extern "C" fn(*mut c_void));
+
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CgRect;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+    fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+    fn CGEventCreate(source: *const c_void) -> *const c_void;
+    fn CGEventGetLocation(event: *const c_void) -> CgPoint;
+    fn CGWarpMouseCursorPosition(at: CgPoint) -> c_int;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: c_int) -> c_int;
+    fn CGColorSpaceCreateDeviceRGB() -> *const c_void;
+    fn CGDataProviderCreateWithCFData(data: *const c_void) -> *const c_void;
+    fn CGImageCreate(
+        width: usize, height: usize, bits: usize, pixel_bits: usize, stride: usize, space: *const c_void, info: u32,
+        provider: *const c_void, decode: *const f64, interpolate: bool, intent: c_int,
+    ) -> *const c_void;
+    fn CFDataCreate(allocator: *const c_void, bytes: *const u8, len: isize) -> *const c_void;
+    pub fn CFRelease(object: *const c_void);
+}
+
+/// Sends an Objective-C message: `send!(object, "name:with:", a: Type, b: Type => Result)`.
+macro_rules! send {
+    ($object:expr, $name:literal $(, $a:expr => $t:ty)*; $r:ty) => {{
+        let f: unsafe extern "C" fn(Id, Sel $(, $t)*) -> $r = std::mem::transmute(objc_msgSend as *const ());
+        f($object, selector(concat!($name, "\0")) $(, $a)*)
+    }};
+    ($object:expr, $name:literal $(, $a:expr => $t:ty)*) => { send!($object, $name $(, $a => $t)*; Id) };
+}
+fn selector(name: &'static str) -> Sel {
+    unsafe { sel_registerName(name.as_ptr() as *const c_char) }
+}
+fn class(name: &CStr) -> Id {
+    unsafe { objc_getClass(name.as_ptr()) }
+}
+unsafe fn string(text: &str) -> Id {
+    let text = CString::new(text.replace('\0', "")).unwrap();
+    send!(class(c"NSString"), "stringWithUTF8String:", text.as_ptr() => *const c_char)
+}
+unsafe fn units(string: Id) -> Vec<u16> {
+    if string.is_null() {
+        return Vec::new();
+    }
+    let text = send!(string, "UTF8String"; *const c_char);
+    if text.is_null() { Vec::new() } else { CStr::from_ptr(text).to_string_lossy().encode_utf16().collect() }
+}
+
+// --- The main thread ---
+
+static WANTED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+/// With this variable set, windows exist but are never shown. Meant for tests.
+pub fn hidden() -> bool {
+    static HIDDEN: OnceLock<bool> = OnceLock::new();
+    *HIDDEN.get_or_init(|| std::env::var_os("SUTTUNG_HIDDEN").is_some())
+}
+
+/// Runs on the first thread of the process for ever. AppKit is only started when it is needed.
+pub fn serve() -> ! {
+    let (lock, changed) = &WANTED;
+    let mut wanted = lock.lock().unwrap();
+    while !*wanted {
+        wanted = changed.wait(wanted).unwrap();
+    }
+    drop(wanted);
+    unsafe {
+        let _pool = objc_autoreleasePoolPush();
+        let app = send!(class(c"NSApplication"), "sharedApplication");
+        const REGULAR: isize = 0;
+        const PROHIBITED: isize = 2;
+        let policy = if hidden() { PROHIBITED } else { REGULAR };
+        send!(app, "setActivationPolicy:", policy => isize; bool);
+        register_classes();
+        if !hidden() {
+            send!(app, "activateIgnoringOtherApps:", true => bool; ());
+        }
+        loop {
+            send!(app, "run"; ());
+        }
+    }
+}
+fn want_main_thread() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        *WANTED.0.lock().unwrap() = true;
+        WANTED.1.notify_all();
+    });
+}
+
+/// Runs a function on the main thread some time later.
+fn on_main<F: FnOnce() + Send + 'static>(f: F) {
+    extern "C" fn call<F: FnOnce()>(context: *mut c_void) {
+        let f = unsafe { Box::from_raw(context as *mut F) };
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        f();
+        unsafe { objc_autoreleasePoolPop(pool) };
+    }
+    want_main_thread();
+    unsafe { dispatch_async_f(&_dispatch_main_q, Box::into_raw(Box::new(f)) as *mut c_void, call::<F>) }
+}
+/// Runs a function on the main thread and waits for its result.
+fn on_main_sync<R, F: FnOnce() -> R>(f: F) -> R {
+    struct Call<R, F>(Option<F>, Option<R>);
+    extern "C" fn call<R, F: FnOnce() -> R>(context: *mut c_void) {
+        let context = unsafe { &mut *(context as *mut Call<R, F>) };
+        let pool = unsafe { objc_autoreleasePoolPush() };
+        context.1 = context.0.take().map(|f| f());
+        unsafe { objc_autoreleasePoolPop(pool) };
+    }
+    want_main_thread();
+    let _blocking = Blocking::enter();
+    let mut context = Call(Some(f), None);
+    unsafe { dispatch_sync_f(&_dispatch_main_q, &mut context as *mut _ as *mut c_void, call::<R, F>) };
+    context.1.unwrap()
+}
+
+// --- Windows ---
+
+/// A macOS window with its view, as addresses. Only the main thread uses the objects.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Native {
+    window: usize,
+    view: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Frame {
+    pub caption: bool,
+    pub resizable: bool,
+    pub minimizable: bool,
+    pub topmost: bool,
+}
+impl Frame {
+    fn mask(self) -> usize {
+        if !self.caption {
+            return 0;
+        }
+        const TITLED_CLOSABLE: usize = 1 | 2;
+        TITLED_CLOSABLE | if self.minimizable { 4 } else { 0 } | if self.resizable { 8 } else { 0 }
+    }
+}
+
+/// Which Windows window a macOS view belongs to.
+static OWNERS: Mutex<Option<HashMap<usize, Hwnd>>> = Mutex::new(None);
+fn owner(view: Id) -> Option<Hwnd> {
+    OWNERS.lock().unwrap().as_ref().and_then(|o| o.get(&(view as usize)).copied())
+}
+
+pub fn screen() -> Rect {
+    let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+    Rect::new(r.x as i32, r.y as i32, (r.x + r.width) as i32, (r.y + r.height) as i32)
+}
+fn to_cocoa(r: Rect) -> CgRect {
+    let height = f64::from(screen().height());
+    CgRect { x: r.left.into(), y: height - f64::from(r.bottom), width: r.width().into(), height: r.height().into() }
+}
+fn from_cocoa(r: CgRect) -> Rect {
+    let top = f64::from(screen().height()) - r.y - r.height;
+    let (x, y) = (r.x.round() as i32, top.round() as i32);
+    Rect::new(x, y, x + r.width.round() as i32, y + r.height.round() as i32)
+}
+/// The screen without the menu bar and the Dock.
+pub fn work_area() -> Rect {
+    on_main_sync(|| unsafe {
+        let f: unsafe extern "C" fn(Id, Sel) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
+        // The first screen is the main one.
+        let screens = send!(class(c"NSScreen"), "screens");
+        if send!(screens, "count"; usize) == 0 {
+            return screen();
+        }
+        from_cocoa(f(send!(screens, "objectAtIndex:", 0 => usize), selector("visibleFrame\0")))
+    })
+}
+/// In images per second.
+pub fn refresh_rate() -> u32 {
+    let rate = unsafe {
+        let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if mode.is_null() {
+            return 60;
+        }
+        let rate = CGDisplayModeGetRefreshRate(mode);
+        CFRelease(mode);
+        rate
+    };
+    // Built-in screens do not tell.
+    if rate > 0.0 { rate.round() as u32 } else { 60 }
+}
+fn is_whole_screen(r: Rect) -> bool {
+    let s = screen();
+    r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom
+}
+
+/// The height of a title bar.
+pub fn caption_height() -> i32 {
+    static HEIGHT: OnceLock<i32> = OnceLock::new();
+    *HEIGHT.get_or_init(|| {
+        on_main_sync(|| unsafe {
+            let f: unsafe extern "C" fn(Id, Sel, CgRect, usize) -> CgRect =
+                std::mem::transmute(objc_msgSend_stret as *const ());
+            let content = CgRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
+            let frame = f(class(c"NSWindow"), selector("frameRectForContentRect:styleMask:\0"), content, 1);
+            (frame.height - content.height).round() as i32
+        })
+    })
+}
+
+/// Creates a hidden window. `client` is the area without the title bar.
+pub fn create(hwnd: Hwnd, client: Rect, frame: Frame, title: String) -> Native {
+    on_main_sync(|| unsafe {
+        const BUFFERED: usize = 2;
+        let rect = to_cocoa(client);
+        let window = send!(class(c"SuttungWindow"), "alloc");
+        let window = send!(window, "initWithContentRect:styleMask:backing:defer:",
+            rect => CgRect, frame.mask() => usize, BUFFERED => usize, false => bool);
+        let view = send!(class(c"SuttungView"), "alloc");
+        let view = send!(view, "initWithFrame:", CgRect { x: 0.0, y: 0.0, ..rect } => CgRect);
+        OWNERS.lock().unwrap().get_or_insert_default().insert(view as usize, hwnd);
+
+        send!(view, "setWantsLayer:", true => bool; ());
+        const NEVER: isize = 0;
+        send!(view, "setLayerContentsRedrawPolicy:", NEVER => isize; ());
+        let layer = send!(view, "layer");
+        // One pixel of the program is one point, and nothing is stretched while the size changes.
+        // The coordinates are flipped, so this is the top left.
+        send!(layer, "setContentsGravity:", string("bottomLeft") => Id; ());
+        send!(layer, "setContentsScale:", 1.0 => f64; ());
+
+        send!(window, "setReleasedWhenClosed:", false => bool; ());
+        send!(window, "setContentView:", view => Id; ());
+        send!(window, "setDelegate:", view => Id; ());
+        send!(window, "makeFirstResponder:", view => Id; bool);
+        send!(window, "setLevel:", level(client, frame) => isize; ());
+        // Movements of the mouse, and when it leaves. The area follows the size of the view.
+        const ENTERED_MOVED_ALWAYS_VISIBLE_RECT: usize = 1 | 2 | 0x80 | 0x200;
+        let none = std::ptr::null_mut();
+        let area = send!(class(c"NSTrackingArea"), "alloc");
+        let area = send!(area, "initWithRect:options:owner:userInfo:", CgRect::default() => CgRect,
+            ENTERED_MOVED_ALWAYS_VISIBLE_RECT => usize, view => Id, none => Id);
+        send!(view, "addTrackingArea:", area => Id; ());
+        send!(area, "release"; ());
+        send!(window, "setTitle:", string(&title) => Id; ());
+        Native { window: window as usize, view: view as usize }
+    })
+}
+pub fn destroy(native: Native) {
+    OWNERS.lock().unwrap().get_or_insert_default().remove(&native.view);
+    if let Some(image) = IMAGES.lock().unwrap().get_or_insert_default().remove(&native) {
+        unsafe { CFRelease(image as *const c_void) };
+    }
+    on_main(move || unsafe {
+        let (window, view) = (native.window as Id, native.view as Id);
+        send!(window, "setDelegate:", std::ptr::null_mut() => Id; ());
+        send!(window, "close"; ());
+        send!(view, "release"; ());
+        send!(window, "release"; ());
+    });
+}
+pub fn set_title(native: Native, title: String) {
+    on_main(move || unsafe { send!(native.window as Id, "setTitle:", string(&title) => Id; ()) });
+}
+pub fn show(native: Native, visible: bool, activate: bool) {
+    if hidden() {
+        return;
+    }
+    on_main(move || unsafe {
+        let window = native.window as Id;
+        let none = std::ptr::null_mut();
+        match (visible, activate) {
+            (true, true) => {
+                let app = send!(class(c"NSApplication"), "sharedApplication");
+                send!(app, "activateIgnoringOtherApps:", true => bool; ());
+                send!(window, "makeKeyAndOrderFront:", none => Id; ());
+            }
+            (true, false) => send!(window, "orderFront:", none => Id; ()),
+            (false, _) => send!(window, "orderOut:", none => Id; ()),
+        }
+    });
+}
+pub fn minimize(native: Native, on: bool) {
+    if hidden() {
+        return;
+    }
+    on_main(move || unsafe {
+        let none = std::ptr::null_mut();
+        if on {
+            send!(native.window as Id, "miniaturize:", none => Id; ())
+        } else {
+            send!(native.window as Id, "deminiaturize:", none => Id; ())
+        }
+    });
+}
+/// How far in front a window is.
+fn level(client: Rect, frame: Frame) -> isize {
+    const FLOATING: isize = 3;
+    // Above the menu bar and the Dock if it covers the screen, as games want.
+    const STATUS: isize = 25;
+    match frame {
+        Frame { caption: false, .. } if is_whole_screen(client) => STATUS,
+        Frame { topmost: true, .. } => FLOATING,
+        _ => 0,
+    }
+}
+/// Brings a visible window in front of the others.
+pub fn raise(native: Native) {
+    if !hidden() {
+        on_main(move || unsafe {
+            if send!(native.window as Id, "isVisible"; bool) {
+                send!(native.window as Id, "orderFront:", std::ptr::null_mut() => Id; ())
+            }
+        });
+    }
+}
+pub fn set_alpha(native: Native, alpha: f64) {
+    on_main(move || unsafe { send!(native.window as Id, "setAlphaValue:", alpha => f64; ()) });
+}
+/// Moves the window, and changes its frame.
+pub fn place(native: Native, client: Rect, frame: Frame) {
+    on_main_sync(|| unsafe {
+        let window = native.window as Id;
+        if send!(window, "styleMask"; usize) != frame.mask() {
+            send!(window, "setStyleMask:", frame.mask() => usize; ());
+            send!(window, "makeFirstResponder:", native.view as Id => Id; bool);
+        }
+        send!(window, "setLevel:", level(client, frame) => isize; ());
+        let f: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
+        let outer = f(window, selector("frameRectForContentRect:\0"), to_cocoa(client));
+        send!(window, "setFrame:display:", outer => CgRect, false => bool; ());
+    });
+}
+
+/// Images that wait to be shown. The main thread takes the latest one for each window.
+static IMAGES: Mutex<Option<HashMap<Native, usize>>> = Mutex::new(None);
+
+/// Shows pixels, given as rows of 0x00RRGGBB values from top to bottom.
+pub fn present(native: Native, width: usize, height: usize, pixels: &[u8]) {
+    if hidden() || width == 0 || height == 0 {
+        return;
+    }
+    let image = unsafe {
+        const NO_ALPHA_FIRST_LITTLE_ENDIAN: u32 = 6 | 2 << 12;
+        static SPACE: OnceLock<usize> = OnceLock::new();
+        let space = *SPACE.get_or_init(|| CGColorSpaceCreateDeviceRGB() as usize) as *const c_void;
+        let data = CFDataCreate(std::ptr::null(), pixels.as_ptr(), pixels.len() as isize);
+        let provider = CGDataProviderCreateWithCFData(data);
+        let image = CGImageCreate(
+            width, height, 8, 32, width * 4, space, NO_ALPHA_FIRST_LITTLE_ENDIAN, provider, std::ptr::null(), false, 0,
+        );
+        CFRelease(provider);
+        CFRelease(data);
+        image as usize
+    };
+    let replaced = IMAGES.lock().unwrap().get_or_insert_default().insert(native, image);
+    if let Some(old) = replaced {
+        // The main thread has not come round to it, and will find the new one.
+        return unsafe { CFRelease(old as *const c_void) };
+    }
+    on_main(move || {
+        let Some(image) = IMAGES.lock().unwrap().get_or_insert_default().remove(&native) else { return };
+        unsafe {
+            let layer = send!(native.view as Id, "layer");
+            send!(layer, "setContents:", image as Id => Id; ());
+            CFRelease(image as *const c_void);
+        }
+    });
+}
+
+// --- Cursor ---
+
+/// The current NSCursor, or 0 if it is hidden.
+static CURSOR: AtomicUsize = AtomicUsize::new(0);
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Sets the cursor to one of the shapes of macOS, or hides it.
+pub fn set_cursor(shape: Option<&'static str>) {
+    if hidden() {
+        return;
+    }
+    on_main(move || unsafe {
+        let hide = shape.is_none();
+        let cursors = class(c"NSCursor");
+        if let Some(shape) = shape {
+            let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+            let cursor = f(cursors, selector(shape));
+            CURSOR.store(cursor as usize, SeqCst);
+            send!(cursor, "set"; ());
+        }
+        // macOS counts these calls, so they must alternate.
+        if CURSOR_HIDDEN.swap(hide, SeqCst) != hide {
+            if hide { send!(cursors, "hide"; ()) } else { send!(cursors, "unhide"; ()) }
+        }
+    });
+}
+pub fn cursor_position() -> (i32, i32) {
+    unsafe {
+        let event = CGEventCreate(std::ptr::null());
+        let at = CGEventGetLocation(event);
+        CFRelease(event);
+        (at.x.floor() as i32, at.y.floor() as i32)
+    }
+}
+pub fn move_cursor(x: i32, y: i32) {
+    if hidden() {
+        return;
+    }
+    unsafe {
+        CGWarpMouseCursorPosition(CgPoint { x: x.into(), y: y.into() });
+        CGAssociateMouseAndMouseCursorPosition(1); // ends the pause that follows
+    }
+}
+
+// --- Dialogs ---
+
+/// Shows a message and returns the index of the chosen button.
+pub fn message(title: String, text: String, buttons: &[&str], default: usize, critical: bool) -> usize {
+    if hidden() {
+        eprintln!("suttung: message \"{title}\": {text}");
+        return default;
+    }
+    on_main_sync(|| unsafe {
+        let alert = send!(send!(class(c"NSAlert"), "alloc"), "init");
+        send!(alert, "setMessageText:", string(&title) => Id; ());
+        send!(alert, "setInformativeText:", string(&text) => Id; ());
+        if critical {
+            send!(alert, "setAlertStyle:", 2 => usize; ());
+        }
+        for (i, name) in buttons.iter().enumerate() {
+            let button = send!(alert, "addButtonWithTitle:", string(name) => Id);
+            let key = if i == default { "\r" } else if *name == "Cancel" { "\x1b" } else { "" };
+            send!(button, "setKeyEquivalent:", string(key) => Id; ());
+        }
+        let app = send!(class(c"NSApplication"), "sharedApplication");
+        send!(app, "activateIgnoringOtherApps:", true => bool; ());
+        const FIRST_BUTTON: isize = 1000;
+        let answer = send!(alert, "runModal"; isize);
+        send!(alert, "release"; ());
+        usize::try_from(answer - FIRST_BUTTON).unwrap_or(default)
+    })
+}
+pub fn beep() {
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        fn NSBeep();
+    }
+    if !hidden() {
+        on_main(|| unsafe { NSBeep() });
+    }
+}
+
+// --- Events ---
+
+unsafe fn register_classes() {
+    let add = |class: Class, name: &'static str, f: *const (), types: &CStr| {
+        class_addMethod(class, selector(name), f as *const c_void, types.as_ptr());
+    };
+    let window = objc_allocateClassPair(class(c"NSWindow"), c"SuttungWindow".as_ptr(), 0);
+    add(window, "canBecomeKeyWindow\0", yes as *const (), c"c@:");
+    add(window, "canBecomeMainWindow\0", yes as *const (), c"c@:");
+    objc_registerClassPair(window);
+
+    let view = objc_allocateClassPair(class(c"NSView"), c"SuttungView".as_ptr(), 0);
+    for name in ["isFlipped\0", "acceptsFirstResponder\0", "wantsUpdateLayer\0"] {
+        add(view, name, yes as *const (), c"c@:");
+    }
+    add(view, "acceptsFirstMouse:\0", yes as *const (), c"c@:@");
+    add(view, "updateLayer\0", nothing as *const (), c"v@:");
+    for name in ["keyDown:\0", "keyUp:\0"] {
+        add(view, name, on_key as *const (), c"v@:@");
+    }
+    add(view, "flagsChanged:\0", on_modifiers as *const (), c"v@:@");
+    for name in [
+        "mouseDown:\0", "mouseUp:\0", "mouseMoved:\0", "mouseDragged:\0", "rightMouseDown:\0", "rightMouseUp:\0",
+        "rightMouseDragged:\0", "otherMouseDown:\0", "otherMouseUp:\0", "otherMouseDragged:\0", "scrollWheel:\0",
+    ] {
+        add(view, name, on_mouse as *const (), c"v@:@");
+    }
+    add(view, "mouseEntered:\0", on_mouse as *const (), c"v@:@");
+    add(view, "mouseExited:\0", on_leave as *const (), c"v@:@");
+    // The view is also the delegate of its window.
+    add(view, "windowShouldClose:\0", on_close as *const (), c"c@:@");
+    add(view, "windowDidResize:\0", on_place as *const (), c"v@:@");
+    add(view, "windowDidMove:\0", on_place as *const (), c"v@:@");
+    add(view, "windowDidBecomeKey:\0", on_activate as *const (), c"v@:@");
+    add(view, "windowDidResignKey:\0", on_deactivate as *const (), c"v@:@");
+    add(view, "windowDidMiniaturize:\0", on_minimize as *const (), c"v@:@");
+    add(view, "windowDidDeminiaturize:\0", on_restore as *const (), c"v@:@");
+    objc_registerClassPair(view);
+}
+
+extern "C" fn yes(_this: Id, _: Sel) -> bool {
+    true
+}
+extern "C" fn nothing(_this: Id, _: Sel) {}
+
+fn report(view: Id, event: Event) {
+    if let Some(hwnd) = owner(view) {
+        deliver(hwnd, event);
+    }
+}
+extern "C" fn on_close(this: Id, _: Sel, _window: Id) -> bool {
+    report(this, Event::Close);
+    false // the program decides
+}
+extern "C" fn on_place(this: Id, _: Sel, _: Id) {
+    unsafe {
+        let window = send!(this, "window");
+        if window.is_null() {
+            return;
+        }
+        let f: unsafe extern "C" fn(Id, Sel) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
+        let outer = f(window, selector("frame\0"));
+        let f: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
+        report(this, Event::Place(from_cocoa(f(window, selector("contentRectForFrameRect:\0"), outer))));
+    }
+}
+extern "C" fn on_activate(this: Id, _: Sel, _: Id) {
+    report(this, Event::Active(true));
+}
+extern "C" fn on_deactivate(this: Id, _: Sel, _: Id) {
+    report(this, Event::Active(false));
+}
+extern "C" fn on_minimize(this: Id, _: Sel, _: Id) {
+    report(this, Event::Minimized(true));
+}
+extern "C" fn on_restore(this: Id, _: Sel, _: Id) {
+    report(this, Event::Minimized(false));
+}
+
+extern "C" fn on_key(this: Id, _: Sel, event: Id) {
+    const KEY_DOWN: usize = 10;
+    const OPTION: usize = 1 << 19;
+    unsafe {
+        let Some(key) = keys::from_mac(send!(event, "keyCode"; u16)) else { return };
+        // With Alt held, macOS types special characters, while Windows wants the plain ones.
+        let flags = send!(event, "modifierFlags"; usize);
+        let text = if flags & OPTION != 0 {
+            send!(event, "charactersIgnoringModifiers")
+        } else {
+            send!(event, "characters")
+        };
+        let down = send!(event, "type"; usize) == KEY_DOWN;
+        let repeated = send!(event, "isARepeat"; bool);
+        // Arrows and function keys have codes in the private area.
+        let mut text: Vec<u16> = units(text).into_iter().filter(|u| !(0xe000..0xf900).contains(u)).collect();
+        const COMMAND: usize = 1 << 20;
+        if flags & COMMAND != 0 && down && matches!(text[..], [q] if q == u16::from(b'q')) {
+            return report(this, Event::Close);
+        }
+        match key.code {
+            0x0d => text = vec![0x0d], // the keypad types something else
+            0x09 => text = vec![0x09], // so does Shift+Tab
+            0x08 => text = vec![0x08],
+            0x2e => text.clear(), // Delete types nothing
+            _ => {}
+        }
+        report(this, Event::Key { key, down, repeated, text: Some(text) });
+    }
+}
+/// Shift, Control, Alt and the like only report that something has changed.
+extern "C" fn on_modifiers(this: Id, _: Sel, event: Id) {
+    unsafe {
+        let code = send!(event, "keyCode"; u16);
+        let flags = send!(event, "modifierFlags"; usize);
+        let Some(key) = keys::from_mac(code) else { return };
+        let bit = match code {
+            56 => 0x2,
+            60 => 0x4,
+            59 => 0x1,
+            62 => 0x2000,
+            58 => 0x20,
+            61 => 0x40,
+            55 => 0x8,
+            54 => 0x10,
+            57 => {
+                // Caps Lock is a press and a release on Windows each time.
+                report(this, Event::Key { key, down: true, repeated: false, text: None });
+                return report(this, Event::Key { key, down: false, repeated: false, text: None });
+            }
+            _ => return,
+        };
+        report(this, Event::Key { key, down: flags & bit != 0, repeated: false, text: None });
+    }
+}
+extern "C" fn on_leave(this: Id, _: Sel, _: Id) {
+    report(this, Event::Leave);
+}
+extern "C" fn on_mouse(this: Id, _: Sel, event: Id) {
+    unsafe {
+        let cursor = CURSOR.load(SeqCst) as Id;
+        if !cursor.is_null() {
+            send!(cursor, "set"; ());
+        }
+        let at = CGEventGetLocation(send!(event, "CGEvent"; *const c_void));
+        let (x, y) = (at.x.floor() as i32, at.y.floor() as i32);
+        let button = |down: bool, button: Button| Event::Button { x, y, button, down };
+        let event = match send!(event, "type"; usize) {
+            1 => button(true, Button::Left),
+            2 => button(false, Button::Left),
+            3 => button(true, Button::Right),
+            4 => button(false, Button::Right),
+            kind @ (25 | 26) => match send!(event, "buttonNumber"; isize) {
+                2 => button(kind == 25, Button::Middle),
+                3 => button(kind == 25, Button::X1),
+                _ => button(kind == 25, Button::X2),
+            },
+            22 => {
+                // A step of a wheel is 120 units on Windows. Trackpads report points instead.
+                let precise = send!(event, "hasPreciseScrollingDeltas"; bool);
+                let unit = if precise { 120.0 / 40.0 } else { 120.0 };
+                let vertical = send!(event, "scrollingDeltaY"; f64) * unit;
+                let horizontal = -send!(event, "scrollingDeltaX"; f64) * unit;
+                if vertical != 0.0 {
+                    report(this, Event::Wheel { x, y, delta: vertical as i32, horizontal: false });
+                }
+                if horizontal != 0.0 {
+                    report(this, Event::Wheel { x, y, delta: horizontal as i32, horizontal: true });
+                }
+                return;
+            }
+            8 => Event::Move { x, y, dx: 0, dy: 0 },
+            _ => {
+                let (dx, dy) = (send!(event, "deltaX"; f64), send!(event, "deltaY"; f64));
+                Event::Move { x, y, dx: dx.round() as i32, dy: dy.round() as i32 }
+            }
+        };
+        report(this, event);
+    }
+}
+
+pub fn key_for(code: u8) -> Key {
+    keys::from_windows(code)
+}
+pub fn key_for_scan(scan: u8, extended: bool) -> Option<Key> {
+    keys::from_scan(scan, extended)
+}

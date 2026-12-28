@@ -1,5 +1,5 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
-use crate::{exceptions, kernel32, locks, sync, thread, ucrt};
+use crate::{exceptions, gdi32, kernel32, locks, sync, thread, ucrt, user32};
 
 pub type Handle = usize;
 
@@ -39,6 +39,9 @@ pub(crate) use api;
 pub enum Module {
     Kernel32 = 0x7ff0_0000,
     Ucrt = 0x7ff1_0000,
+    User32 = 0x7ff2_0000,
+    Gdi32 = 0x7ff3_0000,
+    Winmm = 0x7ff4_0000,
 }
 
 impl Module {
@@ -53,18 +56,24 @@ impl Module {
         match dll {
             "kernel32" | "kernelbase" | "ntdll" => Some(Module::Kernel32),
             "ucrtbase" => Some(Module::Ucrt),
+            "user32" => Some(Module::User32),
+            "gdi32" | "gdi32full" | "msimg32" => Some(Module::Gdi32),
+            "winmm" => Some(Module::Winmm),
             _ if dll.starts_with("api-ms-win-core-") => Some(Module::Kernel32),
             _ if dll.starts_with("api-ms-win-crt-") => Some(Module::Ucrt),
             _ => None,
         }
     }
     pub fn by_handle(h: Handle) -> Option<Module> {
-        [Module::Kernel32, Module::Ucrt].into_iter().find(|m| *m as Handle == h)
+        [Module::Kernel32, Module::Ucrt, Module::User32, Module::Gdi32, Module::Winmm].into_iter().find(|m| *m as Handle == h)
     }
     pub fn file_name(self) -> &'static str {
         match self {
             Module::Kernel32 => "kernel32.dll",
             Module::Ucrt => "ucrtbase.dll",
+            Module::User32 => "user32.dll",
+            Module::Gdi32 => "gdi32.dll",
+            Module::Winmm => "winmm.dll",
         }
     }
     pub fn lookup(self, symbol: &str) -> Option<usize> {
@@ -74,6 +83,9 @@ impl Module {
                 .or_else(|| locks::lookup(symbol))
                 .or_else(|| thread::lookup(symbol))
                 .or_else(|| exceptions::lookup(symbol)),
+            Module::User32 => user32::lookup(symbol),
+            Module::Gdi32 => gdi32::lookup(symbol),
+            Module::Winmm => symbol.starts_with("time").then(|| kernel32::lookup(symbol)).flatten(),
             Module::Ucrt => ucrt::lookup(symbol).or_else(|| exceptions::lookup(symbol)),
         }
     }

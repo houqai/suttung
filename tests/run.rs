@@ -54,6 +54,7 @@ fn suttung(args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("SUTTUNG_TEST", "yes")
+        .env("SUTTUNG_HIDDEN", "yes")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -183,6 +184,13 @@ fn cpp_with_runtime_dlls() {
         }
         std::fs::copy(&path, exe.with_file_name(dll)).unwrap();
     }
+    assert_eq!(run_ok(&exe, 42), "done\n");
+}
+
+/// Nothing is shown on the screen, see `SUTTUNG_HIDDEN`.
+#[test]
+fn windows_drawing_and_input() {
+    let exe = build("window", &["-static", "-lgdi32", "-luser32"]);
     assert_eq!(run_ok(&exe, 42), "done\n");
 }
 

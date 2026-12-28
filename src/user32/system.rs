@@ -1,0 +1,567 @@
+//! The screen, sizes and colours of the system, icons, and message boxes.
+use super::messages::callback;
+use super::*;
+use crate::gdi32::{swap_color, system_color, system_color_brush};
+
+api! {
+    GetSystemMetrics GetSystemMetricsForDpi SystemParametersInfoA SystemParametersInfoW GetSysColor GetSysColorBrush
+    MonitorFromWindow MonitorFromPoint MonitorFromRect GetMonitorInfoA GetMonitorInfoW EnumDisplayMonitors
+    EnumDisplaySettingsA EnumDisplaySettingsW EnumDisplaySettingsExA EnumDisplaySettingsExW
+    ChangeDisplaySettingsA ChangeDisplaySettingsW ChangeDisplaySettingsExA ChangeDisplaySettingsExW
+    EnumDisplayDevicesA EnumDisplayDevicesW
+    SetProcessDPIAware IsProcessDPIAware SetProcessDpiAwarenessContext SetThreadDpiAwarenessContext
+    GetThreadDpiAwarenessContext AreDpiAwarenessContextsEqual IsValidDpiAwarenessContext
+    GetDpiForWindow GetDpiForSystem EnableNonClientDpiScaling
+    MessageBoxA MessageBoxW MessageBoxExA MessageBoxExW MessageBeep
+    LoadIconA LoadIconW LoadImageA LoadImageW DestroyIcon CreateIconIndirect CreateIconFromResourceEx CopyIcon
+    DrawIcon DrawIconEx
+    OpenClipboard CloseClipboard EmptyClipboard IsClipboardFormatAvailable GetClipboardData
+    CreateCaret DestroyCaret ShowCaret HideCaret SetCaretPos GetCaretPos GetCaretBlinkTime
+    GetSystemMenu GetMenu SetMenu DrawMenuBar DeleteMenu RemoveMenu EnableMenuItem DestroyMenu
+    SetWindowsHookExA SetWindowsHookExW UnhookWindowsHookEx CallNextHookEx
+    RegisterDeviceNotificationA RegisterDeviceNotificationW UnregisterDeviceNotification
+    SetRect SetRectEmpty CopyRect IsRectEmpty PtInRect OffsetRect InflateRect IntersectRect UnionRect EqualRect
+    SubtractRect SetProcessDefaultLayout NotifyWinEvent
+    CharUpperA CharUpperW CharLowerA CharLowerW CharUpperBuffW CharLowerBuffW CharNextA CharNextW CharPrevW
+    IsCharAlphaW IsCharAlphaNumericW IsCharUpperW IsCharLowerW
+}
+
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const DPI: u32 = 96;
+
+// --- Metrics ---
+
+unsafe extern "win64" fn GetSystemMetrics(what: i32) -> i32 {
+    let screen = cocoa::screen();
+    match what {
+        0 | 78 => screen.width(),
+        1 | 79 => screen.height(),
+        2 | 3 | 9 | 10 | 20 | 21 => 17, // scroll bars
+        4 => cocoa::caption_height(),
+        11..=14 => 32, // icons and cursors
+        15 => 20,      // a menu bar
+        16 | 61 => cocoa::work_area().width(),
+        17 => cocoa::work_area().height() - cocoa::caption_height(),
+        62 => cocoa::work_area().height(),
+        19 | 75 | 80 | 81 | 91 => 1, // a mouse with wheels, one monitor
+        28 | 34 => 136,
+        29 | 35 => 39,
+        30 | 31 => 36, // buttons in the title bar
+        36 | 37 | 68 | 69 => 4,
+        43 => 5, // mouse buttons
+        45 | 46 => 2,
+        49 | 50 => 16,
+        51 => 23,
+        59 => screen.width(),
+        60 => screen.height(),
+        _ => 0, // windows have no frames
+    }
+}
+unsafe extern "win64" fn GetSystemMetricsForDpi(what: i32, _dpi: u32) -> i32 {
+    GetSystemMetrics(what)
+}
+unsafe extern "win64" fn SystemParametersInfoW(what: u32, _value: u32, out: *mut u8, _flags: u32) -> Bool {
+    let give = |value: u32| (out as *mut u32).write(value);
+    match what {
+        0x30 => (out as *mut Rect).write(cocoa::work_area()),
+        0x03 => (out as *mut [u32; 3]).write([0, 0, 0]), // mouse speed: no acceleration
+        0x68 | 0x6c => give(3),                          // lines and characters per step of the wheel
+        0x70 => give(10),
+        0x10 | 0x26 | 0x38 | 0x4a | 0x5d | 0x100a | 0x1042 | 0x2000 => give(0),
+        // Changes of settings are accepted and ignored.
+        0x02 | 0x04 | 0x11 | 0x0f | 0x33 | 0x35 | 0x37 | 0x3b | 0x71 | 0x2001 => {}
+        _ => return fail(ERROR_INVALID_PARAMETER, 0),
+    }
+    1
+}
+unsafe extern "win64" fn SystemParametersInfoA(what: u32, value: u32, out: *mut u8, flags: u32) -> Bool {
+    SystemParametersInfoW(what, value, out, flags)
+}
+unsafe extern "win64" fn GetSysColor(index: i32) -> u32 {
+    swap_color(system_color(index))
+}
+unsafe extern "win64" fn GetSysColorBrush(index: i32) -> Handle {
+    system_color_brush(index)
+}
+
+// --- Monitors. Only the main one is known. ---
+
+const MONITOR: Handle = 0x1_0001;
+const DEVICE: &str = r"\\.\DISPLAY1";
+fn monitor(inside: bool, flags: u32) -> Handle {
+    if inside || flags != 0 { MONITOR } else { 0 }
+}
+unsafe extern "win64" fn MonitorFromWindow(hwnd: Hwnd, flags: u32) -> Handle {
+    let r = state().on_screen(hwnd);
+    monitor(!r.intersect(cocoa::screen()).is_empty(), flags)
+}
+unsafe extern "win64" fn MonitorFromPoint(p: u64, flags: u32) -> Handle {
+    let (x, y) = unpack_point(p);
+    monitor(cocoa::screen().contains(x, y), flags)
+}
+unsafe extern "win64" fn MonitorFromRect(r: *const Rect, flags: u32) -> Handle {
+    monitor(!(*r).intersect(cocoa::screen()).is_empty(), flags)
+}
+#[repr(C)]
+struct MonitorInfo {
+    size: u32,
+    monitor: Rect,
+    work: Rect,
+    flags: u32,
+}
+unsafe fn monitor_info(out: *mut MonitorInfo) -> bool {
+    const PRIMARY: u32 = 1;
+    let size = (*out).size;
+    *out = MonitorInfo { size, monitor: cocoa::screen(), work: cocoa::work_area(), flags: PRIMARY };
+    size as usize > size_of::<MonitorInfo>()
+}
+unsafe extern "win64" fn GetMonitorInfoA(_monitor: Handle, out: *mut MonitorInfo) -> Bool {
+    if monitor_info(out) {
+        give_text(DEVICE.as_bytes(), out.add(1) as *mut u8, 32);
+    }
+    1
+}
+unsafe extern "win64" fn GetMonitorInfoW(_monitor: Handle, out: *mut MonitorInfo) -> Bool {
+    if monitor_info(out) {
+        give_text(&DEVICE.encode_utf16().collect::<Vec<_>>(), out.add(1) as *mut u16, 32);
+    }
+    1
+}
+unsafe extern "win64" fn EnumDisplayMonitors(_dc: Handle, _clip: *const Rect, f: usize, parameter: usize) -> Bool {
+    let mut screen = cocoa::screen();
+    callback(f, MONITOR, 0, &mut screen as *mut _ as usize, parameter) as Bool
+}
+
+/// Only the current mode exists, since the resolution of the Mac is not changed.
+/// `at` has the offsets of the fields from dmSize to dmDisplayFrequency in DEVMODE.
+unsafe fn display_mode(mode: u32, out: *mut u8, at: [usize; 6], size: u16) -> Bool {
+    const CURRENT: u32 = -1i32 as u32;
+    const REGISTRY: u32 = -2i32 as u32;
+    // Bits per pixel, width, height, flags and frequency.
+    const FIELDS: u32 = 0x4_0000 | 0x8_0000 | 0x10_0000 | 0x20_0000 | 0x40_0000;
+    if !matches!(mode, 0 | CURRENT | REGISTRY) {
+        return 0;
+    }
+    let screen = cocoa::screen();
+    let [size_at, fields, bits, width, height, frequency] = at;
+    (out.add(size_at) as *mut u16).write_unaligned(size);
+    for (at, value) in [
+        (fields, FIELDS),
+        (bits, 32),
+        (width, screen.width() as u32),
+        (height, screen.height() as u32),
+        (frequency, cocoa::refresh_rate()),
+    ] {
+        (out.add(at) as *mut u32).write_unaligned(value);
+    }
+    1
+}
+unsafe extern "win64" fn EnumDisplaySettingsW(_device: usize, mode: u32, out: *mut u8) -> Bool {
+    display_mode(mode, out, [68, 72, 168, 172, 176, 184], 220)
+}
+unsafe extern "win64" fn EnumDisplaySettingsA(_device: usize, mode: u32, out: *mut u8) -> Bool {
+    display_mode(mode, out, [36, 40, 104, 108, 112, 120], 156)
+}
+unsafe extern "win64" fn EnumDisplaySettingsExW(device: usize, mode: u32, out: *mut u8, _flags: u32) -> Bool {
+    EnumDisplaySettingsW(device, mode, out)
+}
+unsafe extern "win64" fn EnumDisplaySettingsExA(device: usize, mode: u32, out: *mut u8, _flags: u32) -> Bool {
+    EnumDisplaySettingsA(device, mode, out)
+}
+unsafe fn change_mode(mode: *const u8, width_at: usize) -> i32 {
+    const DISP_CHANGE_SUCCESSFUL: i32 = 0;
+    const DISP_CHANGE_BADMODE: i32 = -2;
+    let screen = cocoa::screen();
+    if mode.is_null() {
+        return DISP_CHANGE_SUCCESSFUL;
+    }
+    let [width, height] = (mode.add(width_at) as *const [i32; 2]).read_unaligned();
+    if (width, height) == (screen.width(), screen.height()) { DISP_CHANGE_SUCCESSFUL } else { DISP_CHANGE_BADMODE }
+}
+unsafe extern "win64" fn ChangeDisplaySettingsW(mode: *const u8, _flags: u32) -> i32 {
+    change_mode(mode, 172)
+}
+unsafe extern "win64" fn ChangeDisplaySettingsA(mode: *const u8, _flags: u32) -> i32 {
+    change_mode(mode, 108)
+}
+unsafe extern "win64" fn ChangeDisplaySettingsExW(
+    _device: usize, mode: *const u8, _hwnd: Hwnd, _flags: u32, _parameter: usize,
+) -> i32 {
+    change_mode(mode, 172)
+}
+unsafe extern "win64" fn ChangeDisplaySettingsExA(
+    _device: usize, mode: *const u8, _hwnd: Hwnd, _flags: u32, _parameter: usize,
+) -> i32 {
+    change_mode(mode, 108)
+}
+/// DISPLAY_DEVICE: a size, two names of 32 and 128 characters, flags, and more names.
+unsafe fn display_device<T: std::marker::Copy + Default>(index: u32, out: *mut u8, text: fn(&str) -> Vec<T>) -> Bool {
+    const ATTACHED_AND_PRIMARY: u32 = 1 | 4;
+    if index != 0 {
+        return 0;
+    }
+    give_text(&text(DEVICE), out.add(4) as *mut T, 32);
+    give_text(&text("Display"), out.add(4 + 32 * size_of::<T>()) as *mut T, 128);
+    (out.add(4 + 160 * size_of::<T>()) as *mut u32).write(ATTACHED_AND_PRIMARY);
+    1
+}
+unsafe extern "win64" fn EnumDisplayDevicesA(_device: usize, index: u32, out: *mut u8, _flags: u32) -> Bool {
+    display_device(index, out, |s| s.as_bytes().to_vec())
+}
+unsafe extern "win64" fn EnumDisplayDevicesW(_device: usize, index: u32, out: *mut u8, _flags: u32) -> Bool {
+    display_device(index, out, |s| s.encode_utf16().collect::<Vec<u16>>())
+}
+
+unsafe extern "win64" fn SetProcessDPIAware() -> Bool {
+    1
+}
+unsafe extern "win64" fn IsProcessDPIAware() -> Bool {
+    1
+}
+unsafe extern "win64" fn SetProcessDpiAwarenessContext(_context: isize) -> Bool {
+    1
+}
+const SYSTEM_AWARE: isize = -2;
+unsafe extern "win64" fn SetThreadDpiAwarenessContext(_context: isize) -> isize {
+    SYSTEM_AWARE
+}
+unsafe extern "win64" fn GetThreadDpiAwarenessContext() -> isize {
+    SYSTEM_AWARE
+}
+unsafe extern "win64" fn AreDpiAwarenessContextsEqual(a: isize, b: isize) -> Bool {
+    (a == b) as Bool
+}
+unsafe extern "win64" fn IsValidDpiAwarenessContext(context: isize) -> Bool {
+    (-5..=-1).contains(&context) as Bool
+}
+unsafe extern "win64" fn GetDpiForWindow(_hwnd: Hwnd) -> u32 {
+    DPI
+}
+unsafe extern "win64" fn GetDpiForSystem() -> u32 {
+    DPI
+}
+unsafe extern "win64" fn EnableNonClientDpiScaling(_hwnd: Hwnd) -> Bool {
+    1
+}
+
+// --- Message boxes ---
+
+fn message_box(text: String, title: String, flags: u32) -> i32 {
+    const ICON_ERROR: u32 = 0x10;
+    let buttons: &[(&str, i32)] = match flags & 15 {
+        1 => &[("OK", 1), ("Cancel", 2)],
+        2 => &[("Abort", 3), ("Retry", 4), ("Ignore", 5)],
+        3 => &[("Yes", 6), ("No", 7), ("Cancel", 2)],
+        4 => &[("Yes", 6), ("No", 7)],
+        5 => &[("Retry", 4), ("Cancel", 2)],
+        6 => &[("Cancel", 2), ("Try Again", 10), ("Continue", 11)],
+        _ => &[("OK", 1)],
+    };
+    let default = (flags >> 8 & 15) as usize;
+    let names: Vec<&str> = buttons.iter().map(|b| b.0).collect();
+    let default = if default < buttons.len() { default } else { 0 };
+    buttons[cocoa::message(title, text, &names, default, flags & 0xf0 == ICON_ERROR)].1
+}
+unsafe fn title(p: usize, unicode: bool) -> String {
+    if p == 0 { "Error".into() } else { string(p, unicode) }
+}
+unsafe extern "win64" fn MessageBoxA(_owner: Hwnd, text: usize, caption: usize, flags: u32) -> i32 {
+    message_box(string(text, false), title(caption, false), flags)
+}
+unsafe extern "win64" fn MessageBoxW(_owner: Hwnd, text: usize, caption: usize, flags: u32) -> i32 {
+    message_box(string(text, true), title(caption, true), flags)
+}
+unsafe extern "win64" fn MessageBoxExA(owner: Hwnd, text: usize, caption: usize, flags: u32, _language: u16) -> i32 {
+    MessageBoxA(owner, text, caption, flags)
+}
+unsafe extern "win64" fn MessageBoxExW(owner: Hwnd, text: usize, caption: usize, flags: u32, _language: u16) -> i32 {
+    MessageBoxW(owner, text, caption, flags)
+}
+unsafe extern "win64" fn MessageBeep(_kind: u32) -> Bool {
+    cocoa::beep();
+    1
+}
+
+// --- Icons. They are accepted but never drawn. ---
+
+const ICON: Handle = 0x0186_0000;
+unsafe extern "win64" fn LoadIconA(_instance: usize, _name: usize) -> Handle {
+    ICON
+}
+unsafe extern "win64" fn LoadIconW(_instance: usize, _name: usize) -> Handle {
+    ICON
+}
+unsafe fn load_image(name: usize, kind: u32) -> Handle {
+    const IMAGE_ICON: u32 = 1;
+    const IMAGE_CURSOR: u32 = 2;
+    const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
+    match kind {
+        IMAGE_ICON => ICON,
+        IMAGE_CURSOR => input::load_cursor(name),
+        _ => fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0),
+    }
+}
+unsafe extern "win64" fn LoadImageA(_instance: usize, name: usize, kind: u32, _w: i32, _h: i32, _flags: u32) -> Handle {
+    load_image(name, kind)
+}
+unsafe extern "win64" fn LoadImageW(_instance: usize, name: usize, kind: u32, _w: i32, _h: i32, _flags: u32) -> Handle {
+    load_image(name, kind)
+}
+/// An icon, or a cursor, which then looks like an arrow.
+unsafe extern "win64" fn CreateIconIndirect(info: *const Bool) -> Handle {
+    const IDC_ARROW: usize = 32512;
+    if *info != 0 { ICON } else { input::load_cursor(IDC_ARROW) }
+}
+unsafe extern "win64" fn CreateIconFromResourceEx(
+    _data: usize, _size: u32, _icon: Bool, _version: u32, _w: i32, _h: i32, _flags: u32,
+) -> Handle {
+    ICON
+}
+unsafe extern "win64" fn CopyIcon(icon: Handle) -> Handle {
+    icon
+}
+unsafe extern "win64" fn DestroyIcon(_icon: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn DrawIcon(_dc: Handle, _x: i32, _y: i32, _icon: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn DrawIconEx(
+    _dc: Handle, _x: i32, _y: i32, _icon: Handle, _w: i32, _h: i32, _step: u32, _brush: Handle, _flags: u32,
+) -> Bool {
+    1
+}
+
+// --- Not there yet: the clipboard, carets, menus and hooks ---
+
+unsafe extern "win64" fn OpenClipboard(_hwnd: Hwnd) -> Bool {
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+unsafe extern "win64" fn CloseClipboard() -> Bool {
+    0
+}
+unsafe extern "win64" fn EmptyClipboard() -> Bool {
+    0
+}
+unsafe extern "win64" fn IsClipboardFormatAvailable(_format: u32) -> Bool {
+    0
+}
+unsafe extern "win64" fn GetClipboardData(_format: u32) -> Handle {
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+unsafe extern "win64" fn CreateCaret(_hwnd: Hwnd, _bitmap: Handle, _w: i32, _h: i32) -> Bool {
+    1
+}
+unsafe extern "win64" fn DestroyCaret() -> Bool {
+    1
+}
+unsafe extern "win64" fn ShowCaret(_hwnd: Hwnd) -> Bool {
+    1
+}
+unsafe extern "win64" fn HideCaret(_hwnd: Hwnd) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetCaretPos(_x: i32, _y: i32) -> Bool {
+    1
+}
+unsafe extern "win64" fn GetCaretPos(out: *mut Point) -> Bool {
+    *out = (0, 0);
+    1
+}
+unsafe extern "win64" fn GetCaretBlinkTime() -> u32 {
+    530
+}
+unsafe extern "win64" fn GetSystemMenu(_hwnd: Hwnd, _reset: Bool) -> Handle {
+    0
+}
+unsafe extern "win64" fn GetMenu(_hwnd: Hwnd) -> Handle {
+    0
+}
+unsafe extern "win64" fn SetMenu(_hwnd: Hwnd, menu: Handle) -> Bool {
+    (menu == 0) as Bool
+}
+unsafe extern "win64" fn DrawMenuBar(_hwnd: Hwnd) -> Bool {
+    1
+}
+unsafe extern "win64" fn DeleteMenu(_menu: Handle, _item: u32, _flags: u32) -> Bool {
+    0
+}
+unsafe extern "win64" fn RemoveMenu(_menu: Handle, _item: u32, _flags: u32) -> Bool {
+    0
+}
+unsafe extern "win64" fn EnableMenuItem(_menu: Handle, _item: u32, _flags: u32) -> Bool {
+    -1
+}
+unsafe extern "win64" fn DestroyMenu(_menu: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetWindowsHookExA(_kind: i32, _f: usize, _module: usize, _thread: u32) -> Handle {
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+unsafe extern "win64" fn SetWindowsHookExW(_kind: i32, _f: usize, _module: usize, _thread: u32) -> Handle {
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+unsafe extern "win64" fn UnhookWindowsHookEx(_hook: Handle) -> Bool {
+    0
+}
+unsafe extern "win64" fn CallNextHookEx(_hook: Handle, _code: i32, _w: usize, _l: isize) -> isize {
+    0
+}
+unsafe extern "win64" fn RegisterDeviceNotificationA(_target: Handle, _filter: usize, _flags: u32) -> Handle {
+    1 // devices never change
+}
+unsafe extern "win64" fn RegisterDeviceNotificationW(_target: Handle, _filter: usize, _flags: u32) -> Handle {
+    1
+}
+unsafe extern "win64" fn UnregisterDeviceNotification(_handle: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetProcessDefaultLayout(_layout: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn NotifyWinEvent(_event: u32, _hwnd: Hwnd, _object: i32, _child: i32) {}
+
+// --- Rectangles ---
+
+unsafe extern "win64" fn SetRect(r: *mut Rect, left: i32, top: i32, right: i32, bottom: i32) -> Bool {
+    *r = Rect::new(left, top, right, bottom);
+    1
+}
+unsafe extern "win64" fn SetRectEmpty(r: *mut Rect) -> Bool {
+    *r = Rect::default();
+    1
+}
+unsafe extern "win64" fn CopyRect(to: *mut Rect, from: *const Rect) -> Bool {
+    *to = *from;
+    1
+}
+unsafe extern "win64" fn IsRectEmpty(r: *const Rect) -> Bool {
+    r.as_ref().is_none_or(|r| r.is_empty()) as Bool
+}
+unsafe extern "win64" fn PtInRect(r: *const Rect, p: u64) -> Bool {
+    let (x, y) = unpack_point(p);
+    (*r).contains(x, y) as Bool
+}
+unsafe extern "win64" fn OffsetRect(r: *mut Rect, x: i32, y: i32) -> Bool {
+    *r = (*r).offset(x, y);
+    1
+}
+unsafe extern "win64" fn InflateRect(r: *mut Rect, x: i32, y: i32) -> Bool {
+    *r = Rect::new((*r).left - x, (*r).top - y, (*r).right + x, (*r).bottom + y);
+    1
+}
+unsafe extern "win64" fn IntersectRect(out: *mut Rect, a: *const Rect, b: *const Rect) -> Bool {
+    *out = (*a).intersect(*b);
+    !(*out).is_empty() as Bool
+}
+unsafe extern "win64" fn UnionRect(out: *mut Rect, a: *const Rect, b: *const Rect) -> Bool {
+    *out = (*a).union(*b);
+    !(*out).is_empty() as Bool
+}
+unsafe extern "win64" fn EqualRect(a: *const Rect, b: *const Rect) -> Bool {
+    (*a == *b) as Bool
+}
+/// What is left has to be a rectangle too, so often nothing is taken away.
+unsafe extern "win64" fn SubtractRect(out: *mut Rect, a: *const Rect, b: *const Rect) -> Bool {
+    let (a, mut rest) = (*a, Region::from(*a));
+    rest.subtract_rect(*b);
+    *out = match rest.rects() {
+        [] => Rect::default(),
+        [r] => *r,
+        _ => a,
+    };
+    !(*out).is_empty() as Bool
+}
+
+// --- Characters ---
+
+fn change_case(c: char, upper: bool) -> char {
+    // Characters that would become several stay as they are.
+    let single = |mut chars: Box<dyn Iterator<Item = char>>| match (chars.next(), chars.next()) {
+        (Some(new), None) => new,
+        _ => c,
+    };
+    if upper { single(Box::new(c.to_uppercase())) } else { single(Box::new(c.to_lowercase())) }
+}
+unsafe fn change_units(p: *mut u16, len: usize, upper: bool) {
+    for unit in std::slice::from_raw_parts_mut(p, len) {
+        if let Some(c) = char::from_u32((*unit).into()) {
+            *unit = change_case(c, upper) as u16;
+        }
+    }
+}
+/// A small "pointer" is a single character.
+unsafe fn change_w(p: usize, upper: bool) -> usize {
+    if p < 0x1_0000 {
+        let mut unit = p as u16;
+        change_units(&mut unit, 1, upper);
+        return unit.into();
+    }
+    let len = (0..).take_while(|i| *(p as *const u16).add(*i) != 0).count();
+    change_units(p as *mut u16, len, upper);
+    p
+}
+/// Only for ASCII, since the others have several bytes.
+unsafe fn change_a(p: usize, upper: bool) -> usize {
+    let change = |b: u8| if upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() };
+    if p < 0x1_0000 {
+        return change(p as u8).into();
+    }
+    let mut at = p as *mut u8;
+    while *at != 0 {
+        *at = change(*at);
+        at = at.add(1);
+    }
+    p
+}
+unsafe extern "win64" fn CharUpperA(p: usize) -> usize {
+    change_a(p, true)
+}
+unsafe extern "win64" fn CharLowerA(p: usize) -> usize {
+    change_a(p, false)
+}
+unsafe extern "win64" fn CharUpperW(p: usize) -> usize {
+    change_w(p, true)
+}
+unsafe extern "win64" fn CharLowerW(p: usize) -> usize {
+    change_w(p, false)
+}
+unsafe extern "win64" fn CharUpperBuffW(p: *mut u16, len: u32) -> u32 {
+    change_units(p, len as usize, true);
+    len
+}
+unsafe extern "win64" fn CharLowerBuffW(p: *mut u16, len: u32) -> u32 {
+    change_units(p, len as usize, false);
+    len
+}
+unsafe extern "win64" fn CharNextA(p: *const u8) -> *const u8 {
+    let mut next = p;
+    if *p != 0 {
+        next = p.add(1);
+        while *next & 0xc0 == 0x80 {
+            next = next.add(1); // the rest of a UTF-8 character
+        }
+    }
+    next
+}
+unsafe extern "win64" fn CharNextW(p: *const u16) -> *const u16 {
+    if *p == 0 { p } else { p.add(1) }
+}
+unsafe extern "win64" fn CharPrevW(start: *const u16, p: *const u16) -> *const u16 {
+    if p > start { p.sub(1) } else { start }
+}
+fn character(unit: u16) -> char {
+    char::from_u32(unit.into()).unwrap_or('\0')
+}
+unsafe extern "win64" fn IsCharAlphaW(c: u16) -> Bool {
+    character(c).is_alphabetic() as Bool
+}
+unsafe extern "win64" fn IsCharAlphaNumericW(c: u16) -> Bool {
+    character(c).is_alphanumeric() as Bool
+}
+unsafe extern "win64" fn IsCharUpperW(c: u16) -> Bool {
+    character(c).is_uppercase() as Bool
+}
+unsafe extern "win64" fn IsCharLowerW(c: u16) -> Bool {
+    character(c).is_lowercase() as Bool
+}
