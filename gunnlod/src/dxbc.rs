@@ -14,6 +14,8 @@ pub enum Stage {
     /// These two exist only from model 6.5 on.
     Mesh,
     Amplification,
+    /// All kinds for ray tracing. They come in libraries.
+    Rays,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

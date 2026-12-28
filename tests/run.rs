@@ -55,7 +55,6 @@ fn suttung(args: &[&str]) -> Output {
         .current_dir(dir)
         .env("SUTTUNG_TEST", "yes")
         .env("SUTTUNG_HIDDEN", "yes")
-        .env("GUNNLOD_RAYS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

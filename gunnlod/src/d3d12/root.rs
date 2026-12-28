@@ -1,8 +1,10 @@
 //! Root signatures: which arguments a program passes, and what registers of shaders they are for.
 use super::*;
 use crate::dxbc;
-use crate::metal::Obj;
+use crate::dxil::{Class as Chosen, Found, How};
+use crate::metal::{Id, Obj};
 use crate::state::SamplerDesc;
+use std::sync::OnceLock;
 
 const ID3D12_ROOT_SIGNATURE: Guid = guid(0xc54a6b66, 0x72df, 0x4ee8, 0x8be5_a946a1429214);
 
@@ -60,6 +62,19 @@ struct StaticSampler {
     space: u32,
     visibility: u32,
 }
+impl StaticSampler {
+    fn desc(&self) -> SamplerDesc {
+        let border = match self.border {
+            0 | 3 => [0.0; 4],
+            1 | 4 => [0.0, 0.0, 0.0, 1.0],
+            _ => [1.0; 4],
+        };
+        SamplerDesc {
+            filter: self.filter, address: self.address, bias: self.bias, anisotropy: self.anisotropy, compare: self.compare,
+            border, min_lod: self.min_lod, max_lod: self.max_lod,
+        }
+    }
+}
 const SAMPLER_WORDS: usize = size_of::<StaticSampler>() / 4;
 /// Everything that a root signature says.
 #[derive(Clone, Debug, Default)]
@@ -89,6 +104,18 @@ pub const MESH: u32 = 7;
 impl Layout {
     /// `visibility` is that of the stage, or ALL for compute shaders.
     pub fn source(&self, device: &Device, visibility: u32, kind: Register, register: u32, space: u32) -> Option<Source> {
+        self.argument(visibility, kind, register, space).or_else(|| {
+            let i = self.static_sampler(visibility, kind, register, space)?;
+            device.sampler(&self.samplers[i].desc()).map(Source::Sampler)
+        })
+    }
+    fn static_sampler(&self, visibility: u32, kind: Register, register: u32, space: u32) -> Option<usize> {
+        let sees = |v: u32| v == ALL || visibility == ALL || v == visibility;
+        let is_it = |s: &StaticSampler| kind == Register::Sampler && (s.register, s.space) == (register, space) && sees(s.visibility);
+        self.samplers.iter().position(is_it)
+    }
+    /// Where a register is among the arguments.
+    fn argument(&self, visibility: u32, kind: Register, register: u32, space: u32) -> Option<Source> {
         let sees = |v: u32| v == ALL || visibility == ALL || v == visibility;
         for (i, p) in self.parameters.iter().enumerate().filter(|(_, p)| sees(p.visibility)) {
             let i = i as u32;
@@ -113,17 +140,43 @@ impl Layout {
                 _ => {}
             }
         }
-        let is_it = |s: &&StaticSampler| kind == Register::Sampler && (s.register, s.space) == (register, space) && sees(s.visibility);
-        let s = self.samplers.iter().find(is_it)?;
-        let border = match s.border {
-            0 | 3 => [0.0; 4],
-            1 | 4 => [0.0, 0.0, 0.0, 1.0],
-            _ => [1.0; 4],
+        None
+    }
+
+    // --- For ray tracing, where shaders read all arguments from memory ---
+
+    /// Where each argument is if they follow each other as in a shader table, and the size of
+    /// all. The MTLResourceIDs of the static samplers come behind them.
+    pub fn offsets(&self) -> (Vec<u32>, u32) {
+        let mut next = 0u32;
+        let offsets = self.parameters.iter().map(|p| {
+            let (size, alignment) = match p.kind {
+                Kind::Numbers { count, .. } => (count * 4, 4),
+                _ => (8, 8),
+            };
+            let at = next.next_multiple_of(alignment);
+            next = at + size;
+            at
+        }).collect();
+        (offsets, next.next_multiple_of(8))
+    }
+    pub fn found(&self, class: Chosen, register: u32, space: u32, is_local: bool) -> Option<Found> {
+        let kind = match class {
+            Chosen::Resource => Register::Resource,
+            Chosen::Access => Register::Access,
+            Chosen::Constants => Register::Constants,
+            Chosen::Sampler => Register::Sampler,
         };
-        device.sampler(&SamplerDesc {
-            filter: s.filter, address: s.address, bias: s.bias, anisotropy: s.anisotropy, compare: s.compare, border,
-            min_lod: s.min_lod, max_lod: s.max_lod,
-        }).map(Source::Sampler)
+        let (offsets, end) = self.offsets();
+        let (offset, how) = match self.argument(ALL, kind, register, space) {
+            Some(Source::Table(i, n)) => (offsets[i as usize], How::Table(n)),
+            Some(Source::Numbers(i)) => (offsets[i as usize], How::Numbers),
+            Some(Source::Address(i)) => (offsets[i as usize], How::Address),
+            // Shader tables have no room for samplers.
+            _ if is_local => return None,
+            _ => (end + self.static_sampler(ALL, kind, register, space)? as u32 * 8, How::Sampler),
+        };
+        Some(Found { is_local, offset, how })
     }
     pub fn parameters(&self) -> usize {
         self.parameters.len()
@@ -332,6 +385,17 @@ pub unsafe extern "win64" fn D3D12SerializeVersionedRootSignature(
 pub struct RootSignature {
     device: Back<Device>,
     pub layout: Layout,
+    sampler_ids: OnceLock<Vec<u64>>,
+}
+impl RootSignature {
+    /// The MTLResourceIDs of the static samplers. The device keeps the samplers.
+    pub fn sampler_ids(&self) -> &[u64] {
+        self.sampler_ids.get_or_init(|| {
+            let device = self.device.get();
+            let id = |s: Obj| msg!(s.0 as Id, "gpuResourceID"; u64);
+            self.layout.samplers.iter().map(|s| device.sampler(&s.desc()).map_or(0, id)).collect()
+        })
+    }
 }
 impl Child for RootSignature {
     fn device(&self) -> &Back<Device> {
@@ -350,7 +414,7 @@ impl Class for RootSignature {
     }
 }
 pub fn new_root_signature(device: &Ref<Device>, container: &[u8]) -> Option<Ref<RootSignature>> {
-    Some(Ref::new(RootSignature { device: Back::new(device), layout: Layout::read(container)? }))
+    Some(Ref::new(RootSignature { device: Back::new(device), layout: Layout::read(container)?, sampler_ids: OnceLock::new() }))
 }
 pub unsafe extern "win64" fn CreateRootSignature(
     this: This<Device>, _nodes: u32, data: *const u8, len: usize, id: *const Guid, out: *mut usize,

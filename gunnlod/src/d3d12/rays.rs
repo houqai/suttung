@@ -5,6 +5,7 @@
 //! structures start from the address of the header.
 use super::list::{Command, List};
 use super::memory::{has_reachable, Block, Reached};
+use super::state_object::StateObject;
 use super::*;
 use crate::format::format;
 use crate::metal::{self, Id, Obj};
@@ -232,6 +233,24 @@ fn geometry(g: &Geometry) -> Result<Obj, String> {
 }
 
 // --- Functions of the device and of command lists ---
+
+/// D3D12_DISPATCH_RAYS_DESC: the shader tables, and how many rays start.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Default)]
+pub struct RaysDesc {
+    pub tables: [u64; 11],
+    pub size: [u32; 3],
+}
+pub unsafe extern "win64" fn DispatchRays(this: This<List>, desc: *const RaysDesc) {
+    if !desc.is_null() {
+        this.note(Command::DispatchRays(Box::new(*desc)));
+    }
+}
+pub unsafe extern "win64" fn SetPipelineState1(this: This<List>, object: This<StateObject>) {
+    if let Some(object) = object.get() {
+        this.note(Command::RayPipeline(object));
+    }
+}
 
 pub unsafe extern "win64" fn GetRaytracingAccelerationStructurePrebuildInfo(
     _this: This<Device>, _inputs: *const InputsDesc, out: *mut [u64; 3],

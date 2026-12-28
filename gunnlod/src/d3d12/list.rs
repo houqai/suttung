@@ -3,6 +3,7 @@ use super::descriptors::{read, Descriptor, DescriptorHeap};
 use super::memory::{Block, Body, Footprint, Resource, Sub};
 use super::pipeline::Pipeline;
 use super::rays::*;
+use super::state_object::StateObject;
 use super::root::RootSignature;
 use super::*;
 use crate::context::Region;
@@ -46,6 +47,8 @@ pub enum Command {
     DrawIndexed { count: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
     Dispatch([u32; 3]),
     DispatchMesh([u32; 3]),
+    RayPipeline(Ref<StateObject>),
+    DispatchRays(Box<RaysDesc>),
     Build(Box<Build>),
     CopyStructure { to: u64, from: u64, is_compact: bool },
     Indirect { signature: Ref<Signature>, most: u32, arguments: (Arc<Body>, u64), count: Option<(Arc<Body>, u64)> },
@@ -121,7 +124,7 @@ impl Class for List {
                 SetProtectedResourceSession
                 BeginRenderPass EndRenderPass "InitializeMetaCommand" "ExecuteMetaCommand"
                 BuildRaytracingAccelerationStructure EmitRaytracingAccelerationStructurePostbuildInfo
-                CopyRaytracingAccelerationStructure "SetPipelineState1" "DispatchRays"
+                CopyRaytracingAccelerationStructure SetPipelineState1 DispatchRays
                 RSSetShadingRate RSSetShadingRateImage
                 DispatchMesh
                 Barrier
@@ -718,6 +721,7 @@ pub enum Indirect {
     DrawIndexed,
     Dispatch,
     DispatchMesh,
+    DispatchRays,
 }
 pub struct Signature {
     device: Back<Device>,
@@ -762,6 +766,7 @@ pub unsafe extern "win64" fn CreateCommandSignature(
         (1, 0) => Indirect::Draw,
         (1, 1) => Indirect::DrawIndexed,
         (1, 2) => Indirect::Dispatch,
+        (1, 9) => Indirect::DispatchRays,
         (1, 10) => Indirect::DispatchMesh,
         _ => {
             once("indirect commands that also change arguments are not supported".into());

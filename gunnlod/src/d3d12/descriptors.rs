@@ -151,6 +151,10 @@ impl DescriptorHeap {
         const SAMPLERS: u32 = 1;
         self.desc.kind == SAMPLERS
     }
+    /// The handle of the first descriptor.
+    pub fn first(&self) -> usize {
+        self.slots.as_ptr() as usize
+    }
     /// The Metal buffer with all entries.
     pub fn entries(&self) -> Option<Id> {
         self.entries.as_ref().map(|e| e.buffer.0)

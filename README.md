@@ -51,8 +51,9 @@ and exits with code 127.
   functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
   have no effect. What needs one of these is not drawn, and Gunnlod says so once.
 - In shaders of model 6: numbers of type `double`, atomic functions with 64 bits, and geometry shaders.
-- In Direct3D 12: pipelines for ray tracing. Until they exist, programs learn about ray tracing only
-  with `GUNNLOD_RAYS=1`, and can then follow rays with `RayQuery`.
+- In ray tracing: storing acceleration structures in files, root signatures and other descriptions
+  inside of libraries, static samplers in local root signatures, and libraries with functions that
+  are not inlined.
 - In Direct3D 12: predication, reserved resources (which feature level
   12.0 should have), clearing a part of a target, indirect commands that change arguments, and
   pipeline libraries. Tessellation and stream output with shaders before model 6 or with indirect

@@ -3,6 +3,8 @@ mod patches;
 mod structures;
 
 use self::patches::{Handed, Vertices};
+use self::structures::Rays;
+use super::state_object::StateObject;
 use super::descriptors::{Descriptor, DescriptorHeap, Slot, Target, STEP};
 use super::list::{COMPUTE, *};
 use super::memory::{find, has_mesh_shaders, update_reachable, Block, Body, Footprint, Place, Sub};
@@ -56,6 +58,7 @@ type Targets = [Option<Target>; TARGETS + 1];
 /// What a command list has set. The next one starts anew.
 struct Set {
     pipeline: Option<Ref<Pipeline>>,
+    rays: Option<Ref<StateObject>>,
     heaps: Vec<Ref<DescriptorHeap>>,
     /// Buffers that get vertices: address, size, and the address of the number of bytes in it.
     streams: [[u64; 3]; 4],
@@ -76,6 +79,7 @@ impl Default for Set {
     fn default() -> Set {
         Set {
             pipeline: None,
+            rays: None,
             heaps: Vec::new(),
             streams: [[0; 3]; 4],
             roots: Default::default(),
@@ -339,6 +343,12 @@ impl Player {
                 msg!(e, "drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
                     groups => Size, object => Size, mesh => Size; ());
             }
+            Command::RayPipeline(object) => self.set.rays = Some(object.clone()),
+            Command::DispatchRays(desc) => {
+                if let Some(object) = self.set.rays.clone() {
+                    self.dispatch_rays(&object, Rays::Here(desc));
+                }
+            }
             Command::Build(build) => self.build(build),
             Command::CopyStructure { to, from, is_compact } => {
                 self.copy_structure(*to, *from, *is_compact);
@@ -566,6 +576,12 @@ static void instance(device ToInstance& to, device uint& contribution, const dev
 kernel void instances(device ToInstance* to [[buffer(0)]], device uint* contributions [[buffer(1)]],
                       const device FromInstance* from [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     instance(to[i], contributions[i], from[i]);
+}
+// Copies D3D12_DISPATCH_RAYS_DESC, and counts the groups of 8 x 4 threads.
+kernel void ray_counts(device uint* to [[buffer(0)]], device packed_uint3& groups [[buffer(1)]],
+                       const device uint* from [[buffer(2)]]) {
+    for (uint i = 0u; i < 25u; i++) to[i] = from[i];
+    groups = packed_uint3((from[22] + 7u) / 8u, (from[23] + 3u) / 4u, from[24]);
 }
 struct Behind { const device FromInstance* instance; };
 kernel void instances_behind(device ToInstance* to [[buffer(0)]], device uint* contributions [[buffer(1)]],
@@ -1119,10 +1135,11 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
     // --- Indirect commands ---
 
     fn indirect(&mut self, signature: &Signature, most: u32, arguments: &(Arc<Body>, u64), count: Option<&(Arc<Body>, u64)>) {
-        if signature.kind != Indirect::Dispatch && self.captures() {
+        let draws = !matches!(signature.kind, Indirect::Dispatch | Indirect::DispatchRays);
+        if draws && self.captures() {
             return once("indirect drawing with tessellation, or that writes vertices, is not supported".into());
         }
-        if signature.kind != Indirect::Dispatch && self.has_mesh() != (signature.kind == Indirect::DispatchMesh) {
+        if draws && self.has_mesh() != (signature.kind == Indirect::DispatchMesh) {
             return;
         }
         let Some((mut buffer, start)) = arguments.0.buffer() else { return };
@@ -1155,6 +1172,10 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                     let Some((e, [object, mesh])) = self.prepare_mesh() else { return };
                     msg!(e, "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
                         buffer => Id, at => usize, object => Size, mesh => Size; ());
+                }
+                Indirect::DispatchRays => {
+                    let Some(object) = self.set.rays.clone() else { return };
+                    self.dispatch_rays(&object, Rays::There(buffer, at));
                 }
                 Indirect::Dispatch => {
                     let Some((e, threads)) = self.prepare_compute() else { return };

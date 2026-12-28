@@ -306,8 +306,14 @@ pub enum Operation {
     /// The condition comes first.
     Select(ValueId, ValueId, ValueId),
     Extract(ValueId, Vec<u32>),
-    /// Something with vectors, or a change of a part. Shaders have hardly any of these.
-    Vector,
+    /// The vector and the index.
+    ExtractElement(ValueId, ValueId),
+    /// The vector, the new element and the index.
+    InsertElement(ValueId, ValueId, ValueId),
+    /// Two vectors, and which elements of both together make up the new one.
+    Shuffle(ValueId, ValueId, ValueId),
+    /// A change of a part of a structure. Shaders have hardly any of these.
+    InsertValue,
     Phi(Vec<(ValueId, BlockId)>),
     /// Room for this type.
     Allocate(TypeId),
@@ -759,17 +765,22 @@ impl Body<'_> {
                 (Operation::Cast(cast(o.next()?)?, a), ty)
             }
             6 => {
-                let ty = self.typed(o)?.1;
-                (Operation::Vector, self.part(ty, 0)?)
+                let (vector, ty) = self.typed(o)?;
+                (Operation::ExtractElement(vector, self.typed(o)?.0), self.part(ty, 0)?)
             }
-            7 | 27 => (Operation::Vector, self.typed(o)?.1),
+            7 => {
+                let (vector, ty) = self.typed(o)?;
+                let new = self.value(o)?;
+                (Operation::InsertElement(vector, new, self.typed(o)?.0), ty)
+            }
+            27 => (Operation::InsertValue, self.typed(o)?.1),
             8 => {
-                let ty = self.typed(o)?.1;
-                self.value(o)?;
-                let mask_type = self.typed(o)?.1;
+                let (a, ty) = self.typed(o)?;
+                let b = self.value(o)?;
+                let (mask, mask_type) = self.typed(o)?;
                 let Type::Vector(n, _) = self.module.types[mask_type] else { return Err("bad order in bitcode".into()) };
                 let part = self.part(ty, 0)?;
-                (Operation::Vector, self.module.number(Type::Vector(n, part)))
+                (Operation::Shuffle(a, b, mask), self.module.number(Type::Vector(n, part)))
             }
             9 | 28 => {
                 let (a, ty) = self.typed(o)?;

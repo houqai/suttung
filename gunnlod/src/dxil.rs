@@ -11,6 +11,7 @@ use crate::dxbc::{self, Element, Stage};
 use crate::msl::{link_text, Binding, Kind, Memory, Role, Shape, Translated, ENTRY, HELPERS};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
+use std::sync::Arc;
 
 type Result<T = ()> = std::result::Result<T, String>;
 
@@ -85,6 +86,8 @@ fn what(kind: i64, component: i64, stride: i64) -> Result<What> {
 }
 /// A range of registers.
 struct Range {
+    /// In `Module::variables`: what stands for it in the code of a library.
+    variable: Option<usize>,
     class: Class,
     /// Its number in the class.
     id: i64,
@@ -132,16 +135,29 @@ mod semantic {
 pub struct Shader {
     pub stage: Stage,
     pub inputs: Vec<Element>,
-    module: Module,
+    /// The shaders of a library share it.
+    module: Arc<Module>,
     /// In `Module::functions`.
     main: usize,
-    ranges: Vec<Range>,
+    ranges: Arc<Vec<Range>>,
     /// Inputs, outputs, and what is the same for a whole patch or for a primitive of a mesh.
     signature: [Vec<Parameter>; 3],
     threads: [u32; 3],
     early_tests: bool,
     pub patch: Option<Patch>,
     mesh: Option<Mesh>,
+    /// What it does for ray tracing.
+    ray: Option<Ray>,
+}
+/// The kinds of shaders for ray tracing, in the order of DXIL::ShaderKind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Ray {
+    Generation,
+    Intersection,
+    AnyHit,
+    ClosestHit,
+    Miss,
+    Callable,
 }
 /// What a mesh shader makes at most.
 #[derive(Clone, Copy, Debug)]
@@ -167,6 +183,82 @@ pub struct Patch {
     pub most: f32,
 }
 
+/// The function that metadata names.
+fn function_of(module: &Module, node: Option<usize>) -> Option<usize> {
+    match module.metadata.get(node?)? {
+        Metadata::Value(v) => match module.values.get(*v)? {
+            Value::Function(_, f) => Some(*f),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn read_ranges(module: &Module, resources: Option<usize>) -> Result<Vec<Range>> {
+    let mut ranges = Vec::new();
+    for (class, all) in module.node(resources).iter().enumerate() {
+        let class = Class::from_number(class as i64)?;
+        for range in module.node(*all) {
+            let fields = module.node(*range);
+            let int = |n: usize| fields.get(n).and_then(|i| module.int(*i)).ok_or("a resource is described badly");
+            // Pairs of a tag and a value: 0 is the type of an element, 1 is its size.
+            let extra = module.node(*fields.last().ok_or("a resource is described badly")?);
+            let tagged = |tag: i64| extra.chunks_exact(2).find(|c| module.int(c[0]) == Some(tag)).and_then(|c| module.int(c[1]));
+            let what = match class {
+                Class::Resource | Class::Access => what(int(6)?, tagged(0).unwrap_or(9), tagged(1).unwrap_or(4))?,
+                Class::Constants => What::Constants,
+                Class::Sampler => What::Sampler,
+            };
+            let mut variable = None;
+            if let Some(Metadata::Value(v)) = fields.get(1).and_then(|i| module.metadata.get((*i)?)) {
+                let mut value = module.values.get(*v);
+                while let Some(Value::Constant(_, Constant::Cast(_, from))) = value {
+                    value = module.values.get(*from);
+                }
+                if let Some(Value::Variable(_, i)) = value {
+                    variable = Some(*i);
+                }
+            }
+            ranges.push(Range {
+                variable, class, id: int(0)?, space: int(3)? as u32, lower: int(4)? as u32, count: int(5)? as u32, what,
+            });
+        }
+    }
+    Ok(ranges)
+}
+/// The shaders for ray tracing in a library, with their names.
+pub fn parse_library(container: &[u8]) -> Result<Vec<(String, Shader)>> {
+    const SHADER_KIND: i64 = 8;
+    let part = dxbc::part(container, b"DXIL").ok_or("the library has no code")?;
+    let module = Arc::new(Module::read(in_part(part)?)?);
+    let list = |name: &str| module.names.get(name).map_or(&[][..], |ids| &ids[..]);
+    if module.node(list("dx.shaderModel").first().copied()).first().and_then(|i| module.text(*i)) != Some("lib") {
+        return Err("this is not a library".into());
+    }
+    let ranges = Arc::new(read_ranges(&module, list("dx.resources").first().copied())?);
+    let mut all = Vec::new();
+    for entry in list("dx.entryPoints") {
+        // The first one stands for the whole library and has no function.
+        let [function, name, _, _, properties] = module.node(Some(*entry))[..] else { continue };
+        let Some(main) = function_of(&module, function) else { continue };
+        let kind = module.node(properties).chunks_exact(2).find(|p| module.int(p[0]) == Some(SHADER_KIND)).and_then(|p| module.int(p[1]));
+        let ray = match kind {
+            Some(7) => Ray::Generation,
+            Some(8) => Ray::Intersection,
+            Some(9) => Ray::AnyHit,
+            Some(10) => Ray::ClosestHit,
+            Some(11) => Ray::Miss,
+            Some(12) => Ray::Callable,
+            _ => continue,
+        };
+        let name = module.text(name).unwrap_or(&module.functions[main].name).to_string();
+        all.push((name, Shader {
+            stage: Stage::Rays, inputs: Vec::new(), module: module.clone(), main, ranges: ranges.clone(),
+            signature: Default::default(), threads: [1; 3], early_tests: false, patch: None, mesh: None, ray: Some(ray),
+        }));
+    }
+    Ok(all)
+}
+
 pub fn parse(container: &[u8]) -> Result<Shader> {
     let part = dxbc::part(container, b"DXIL").ok_or("the shader has no code")?;
     let module = Module::read(in_part(part)?)?;
@@ -186,34 +278,8 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
     };
     let entry = module.node(list("dx.entryPoints"));
     let [function, _, signatures, resources, properties] = entry[..] else { return Err("the shader has no start".into()) };
-    let function_of = |node: Option<usize>| match node.and_then(|i| module.metadata.get(i)) {
-        Some(Metadata::Value(v)) => match module.values.get(*v) {
-            Some(Value::Function(_, f)) => Some(*f),
-            _ => None,
-        },
-        _ => None,
-    };
-    let main = function_of(function).ok_or("the shader has no start")?;
-
-    // --- Resources ---
-
-    let mut ranges = Vec::new();
-    for (class, all) in module.node(resources).iter().enumerate() {
-        let class = Class::from_number(class as i64)?;
-        for range in module.node(*all) {
-            let fields = module.node(*range);
-            let int = |n: usize| fields.get(n).and_then(|i| module.int(*i)).ok_or("a resource is described badly");
-            // Pairs of a tag and a value: 0 is the type of an element, 1 is its size.
-            let extra = module.node(*fields.last().ok_or("a resource is described badly")?);
-            let tagged = |tag: i64| extra.chunks_exact(2).find(|c| module.int(c[0]) == Some(tag)).and_then(|c| module.int(c[1]));
-            let what = match class {
-                Class::Resource | Class::Access => what(int(6)?, tagged(0).unwrap_or(9), tagged(1).unwrap_or(4))?,
-                Class::Constants => What::Constants,
-                Class::Sampler => What::Sampler,
-            };
-            ranges.push(Range { class, id: int(0)?, space: int(3)? as u32, lower: int(4)? as u32, count: int(5)? as u32, what });
-        }
-    }
+    let main = function_of(&module, function).ok_or("the shader has no start")?;
+    let ranges = Arc::new(read_ranges(&module, resources)?);
 
     // --- Signatures and properties ---
 
@@ -270,7 +336,7 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
                 let int = |n: usize| fields.get(n).and_then(|i| module.int(*i)).unwrap_or(0) as u32;
                 let most = fields.get(6).and_then(|i| module.float(*i)).unwrap_or(64.0);
                 patch = Some(Patch {
-                    function: function_of(fields.first().copied().flatten()),
+                    function: function_of(&module, fields.first().copied().flatten()),
                     inputs: int(1), outputs: int(2), domain: int(3), partition: int(4), primitive: int(5), most,
                 });
             }
@@ -278,7 +344,7 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
         }
     }
     let inputs = dxbc::inputs(container).unwrap_or_default();
-    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, mesh, module })
+    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, mesh, ray: None, module: Arc::new(module) })
 }
 
 impl Shader {
@@ -370,6 +436,8 @@ struct Writer<'a> {
     shares: [bool; 2],
     /// The type of what an amplification shader hands to mesh shaders.
     payload: Option<TypeId>,
+    /// The types of what a shader for ray tracing gets.
+    arguments: Vec<TypeId>,
 }
 
 /// How the blocks of a function belong together.
@@ -587,6 +655,23 @@ impl Writer<'_> {
             debug_assert_eq!(all.len(), count as usize);
             return Ok(format!("{{{}}}", all.join(", ")));
         }
+        if let Type::Vector(n, inner) = self.module.types[ty] {
+            let name = self.scalar(inner)?;
+            let parts = match constant {
+                Constant::Null | Constant::Undefined => return Ok(format!("{name}{n}(0)")),
+                Constant::List(all) => all.iter().map(|id| match self.module.value(self.function, *id)? {
+                    Value::Constant(ty, c) => self.literal(*ty, c),
+                    _ => Err("a list of unknown things".to_string()),
+                }).collect::<Result<Vec<_>>>()?,
+                Constant::Data(all) => {
+                    let is_float = matches!(self.module.types[inner], Type::Float(_));
+                    let one = |v: &u64| if is_float { Constant::Float(*v) } else { Constant::Int(*v as i64) };
+                    all.iter().map(|v| self.literal(inner, &one(v))).collect::<Result<Vec<_>>>()?
+                }
+                _ => return Err("an unknown constant".into()),
+            };
+            return Ok(format!("{name}{n}({})", parts.join(", ")));
+        }
         let name = self.scalar(ty)?;
         Ok(match (constant, name) {
             (Constant::Null | Constant::Undefined, "bool") => "false".into(),
@@ -615,6 +700,56 @@ impl Writer<'_> {
             Value::Constant(ty, c) => self.literal(*ty, c),
             _ => Err("a value is used before it is calculated".into()),
         }
+    }
+    /// The number of elements and their type, if this is a vector.
+    fn vector_type(&self, ty: TypeId) -> Result<Option<(usize, &'static str)>> {
+        match self.module.types[ty] {
+            Type::Vector(n, inner) if (2..=4).contains(&n) => Ok(Some((n as usize, self.scalar(inner)?))),
+            Type::Vector(..) => Err("long vectors are not supported".into()),
+            _ => Ok(None),
+        }
+    }
+    fn vector(&self, id: ValueId) -> Result<String> {
+        match self.written.get(&id) {
+            Some(Written::Vector(name, _)) => Ok(name.clone()),
+            Some(_) => Err("something else is used as a vector".into()),
+            None => match self.module.value(self.function, id)? {
+                Value::Constant(ty, c) => self.literal(*ty, c),
+                _ => Err("a vector is used before it is calculated".into()),
+            },
+        }
+    }
+    /// Gives a vector that is a value of its own a name.
+    fn set_whole(&mut self, id: ValueId, value: &str) -> Result {
+        let (n, ty) = self.vector_type(self.type_of(id)?)?.ok_or("a vector was expected")?;
+        self.line(&format!("{ty}{n} v{id} = {value};"));
+        self.written.insert(id, Written::Vector(format!("v{id}"), n));
+        Ok(())
+    }
+    /// The resource that a variable of a library stands for, or one of an array of them.
+    fn named_resource(&self, id: ValueId) -> Result<Option<Handle>> {
+        if let Some(Written::Handle(handle)) = self.written.get(&id) {
+            return Ok(Some(handle.clone()));
+        }
+        match self.module.value(self.function, id)? {
+            Value::Variable(..) => self.chosen_resource(&[id]),
+            Value::Constant(_, Constant::Address(path)) => self.chosen_resource(path),
+            _ => Ok(None),
+        }
+    }
+    fn chosen_resource(&self, path: &[ValueId]) -> Result<Option<Handle>> {
+        let Value::Variable(_, variable) = self.module.value(self.function, path[0])? else { return Ok(None) };
+        let Some(r) = self.shader.ranges.iter().find(|r| r.variable == Some(*variable)) else { return Ok(None) };
+        // The first index is always 0, and there is one more for each dimension of the array.
+        let place = match path.get(2..).unwrap_or(&[]) {
+            [] => Place::Fixed(r.lower, r.space),
+            [index] => match self.constant(*index) {
+                Some(n) => Place::Fixed(r.lower + n as u32, r.space),
+                None => Place::Table(r.lower, r.space, self.plain(*index)?),
+            },
+            _ => return Err("arrays of arrays of resources are not supported".into()),
+        };
+        Ok(Some(Handle { place, class: r.class, what: r.what }))
     }
     fn as_signed(&self, id: ValueId) -> Result<String> {
         Ok(format!("{}({})", Self::signed(self.name_of(id)?), self.plain(id)?))
@@ -936,17 +1071,36 @@ impl Writer<'_> {
                 Ok(())
             }
             Operation::Address(path) => {
+                if let Some(handle) = self.chosen_resource(path)? {
+                    self.written.insert(id, Written::Handle(handle));
+                    return Ok(());
+                }
                 let (text, ty) = self.inside(path)?;
                 self.written.insert(id, Written::Memory(text, ty));
                 Ok(())
             }
             Operation::Load(from) => {
+                if let Some(handle) = self.named_resource(*from)? {
+                    self.written.insert(id, Written::Handle(handle));
+                    return Ok(());
+                }
                 let (text, ty) = self.memory(*from)?;
+                if let Some((n, name)) = self.vector_type(self.type_of(id)?)? {
+                    let (count, inner) = self.vector_type(ty)?.ok_or("something else is loaded as a vector")?;
+                    let value = Self::convert(&format!("{name}{n}"), &format!("{inner}{count}"), &format!("{inner}{count}({text})"));
+                    return self.set_whole(id, &value);
+                }
                 let value = Self::convert(self.name_of(id)?, self.scalar(ty)?, &text);
                 self.set(id, &value)
             }
             Operation::Store(to, value) => {
                 let (text, ty) = self.memory(*to)?;
+                if let Some((n, name)) = self.vector_type(self.type_of(*value)?)? {
+                    let (count, inner) = self.vector_type(ty)?.ok_or("a vector is stored as something else")?;
+                    let value = Self::convert(&format!("{inner}{count}"), &format!("{name}{n}"), &self.vector(*value)?);
+                    self.line(&format!("{text} = {value};"));
+                    return Ok(());
+                }
                 let value = Self::convert(self.scalar(ty)?, self.name_of(*value)?, &self.plain(*value)?);
                 self.line(&format!("{text} = {value};"));
                 Ok(())
@@ -980,7 +1134,30 @@ impl Writer<'_> {
                 let (op, rest) = arguments.split_first().ok_or("a call without a number")?;
                 self.call(id, self.number(*op)?, rest).map_err(|e| format!("{name}: {e}"))
             }
-            _ => Err("vectors in memory are not supported".into()),
+            Operation::ExtractElement(from, index) => {
+                let (vector, index) = (self.vector(*from)?, self.plain(*index)?);
+                self.set(id, &format!("{vector}[{index}]"))
+            }
+            Operation::InsertElement(from, new, index) => {
+                let (vector, new, index) = (self.vector(*from)?, self.plain(*new)?, self.plain(*index)?);
+                self.set_whole(id, &vector)?;
+                self.line(&format!("v{id}[{index}] = {new};"));
+                Ok(())
+            }
+            Operation::Shuffle(a, b, mask) => {
+                let (n, ty) = self.vector_type(self.type_of(*a)?)?.ok_or("a vector was expected")?;
+                let (first, second) = (self.vector(*a)?, self.vector(*b)?);
+                let places: Vec<usize> = match self.module.value(self.function, *mask)? {
+                    Value::Constant(_, Constant::Data(all)) => all.iter().map(|v| *v as usize).collect(),
+                    Value::Constant(_, Constant::List(all)) => all.iter().map(|v| self.constant(*v).unwrap_or(0) as usize).collect(),
+                    Value::Constant(ty, _) => vec![0; self.vector_type(*ty)?.ok_or("a vector was expected")?.0],
+                    _ => return Err("an unknown order of a vector".into()),
+                };
+                let part = |p: &usize| if *p < n { format!("{first}[{p}]") } else { format!("{second}[{}]", p - n) };
+                let parts: Vec<String> = places.iter().map(part).collect();
+                self.set_whole(id, &format!("{ty}{}({})", parts.len(), parts.join(", ")))
+            }
+            _ => Err("an instruction is not supported".into()),
         }
     }
     /// Returns the old value as `uint`.
@@ -1462,8 +1639,16 @@ impl Writer<'_> {
             180..=182 | 184 | 185 | 190..=192 | 195 | 198..=204 | 207..=210 | 214 | 215 => 1,
             183 | 193 | 194 | 196 | 197 | 205 | 206 | 211 | 212 => 2,
             186..=189 => 3,
+            145..=150 | 160 => 1,
+            151 | 152 | 159 => 2,
+            157 => 15,
+            158 => 3,
             _ => 0,
         };
+        let is_for_libraries = matches!(op, 141..=161 | 213);
+        if is_for_libraries && self.shader.ray.is_none() {
+            return Err("only libraries can do this".into());
+        }
         if a.len() < least {
             return Err("too few arguments".into());
         }
@@ -1636,6 +1821,78 @@ impl Writer<'_> {
                 self.set(id, &format!("{ty}({value})"))
             }
 
+            // --- Shaders for ray tracing ---
+
+            141..=154 | 161 | 213 => {
+                let name = match op {
+                    141 => "id",
+                    142 => "instance",
+                    143 => "kind",
+                    144 => "flags",
+                    145 => "index",
+                    146 => "d->size",
+                    147 => "origin",
+                    148 => "direction",
+                    149 => "object_origin",
+                    150 => "object_direction",
+                    151 => "to_world",
+                    152 => "to_object",
+                    153 => "least",
+                    154 => "t",
+                    161 => "primitive",
+                    _ => "geometry",
+                };
+                let mut value = format!("c.{name}");
+                match op {
+                    // The columns come first in Metal.
+                    151 | 152 => {
+                        let _ = write!(value, "[{}][{}]", x(self, 1)?, x(self, 0)?);
+                    }
+                    145..=150 => {
+                        let _ = write!(value, "[{}]", x(self, 0)?);
+                    }
+                    _ => {}
+                }
+                self.set(id, &value)
+            }
+            155 | 156 => {
+                self.line(&format!("c.answer = {}u; return;", op - 154));
+                Ok(())
+            }
+            157 => {
+                let h = self.handle(a[0])?;
+                let scene = self.resource(&h, SCENE, Use::default());
+                let n = a[1..14].iter().map(|v| self.plain(*v)).collect::<Result<Vec<_>>>()?;
+                let [flags, mask, add, times, miss, ox, oy, oz, least, dx, dy, dz, most] = &n[..] else { unreachable!() };
+                let (payload, _) = self.memory(a[14])?;
+                self.line(&format!(
+                    "trace(c, {scene}, {flags}, {mask}, {add}, {times}, {miss}, float3({ox}, {oy}, {oz}), {least}, \
+                     float3({dx}, {dy}, {dz}), {most}, &{payload});"
+                ));
+                Ok(())
+            }
+            158 => {
+                let (attributes, _) = self.memory(a[2])?;
+                let answer = self.temporary();
+                let text = format!(
+                    "uint {answer} = report(c, {}, {}, (thread uint*)&{attributes}, sizeof({attributes}) / 4u); if ({answer} == 2u) return;",
+                    x(self, 0)?, x(self, 1)?
+                );
+                self.line(&text);
+                self.set(id, &format!("{answer} != 0u"))
+            }
+            159 => {
+                let (parameter, _) = self.memory(a[1])?;
+                let text = format!("call_shader(c, {}, &{parameter});", x(self, 0)?);
+                self.line(&text);
+                Ok(())
+            }
+            160 => {
+                let handle = self.handle(a[0])?;
+                self.written.insert(id, Written::Handle(handle));
+                Ok(())
+            }
+
             // --- Calculating ---
 
             6 => self.set(id, &all(self, "fabs")?),
@@ -1795,7 +2052,7 @@ impl Writer<'_> {
             59 => {
                 let h = self.handle(a[0])?;
                 let name = self.resource(&h, "constant uint4*", Use::default());
-                let row = format!("{name}[{}]", x(self, 1)?);
+                let row = format!("uint4({name}[{}])", x(self, 1)?);
                 match self.part_name(id)? {
                     "uint" => self.set_vector(id, 4, &row),
                     "float" => self.set_vector(id, 4, &format!("as_type<float4>({row})")),
@@ -2179,7 +2436,19 @@ fn write<'a>(
         next: 0,
         shares: shares(&shader.module, function),
         payload: None,
+        arguments: Vec::new(),
     };
+    let arguments: &[&str] = match shader.ray {
+        Some(Ray::AnyHit | Ray::ClosestHit) => &["payload", "attributes"],
+        Some(Ray::Miss | Ray::Callable) => &["payload"],
+        _ => &[],
+    };
+    for (n, name) in arguments.iter().enumerate() {
+        let id = function.parameters + n;
+        let Type::Pointer(ty, _) = w.module.types[w.type_of(id)?] else { return Err("an address was expected".into()) };
+        w.arguments.push(ty);
+        w.written.insert(id, Written::Memory(name.to_string(), ty));
+    }
     w.tree(0)?;
     Ok(w)
 }
@@ -2452,28 +2721,7 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
         Stage::Amplification => parameters.push("mesh_grid_properties grid".into()),
         _ => {}
     }
-    const SHARED: u32 = 3;
-    for (n, v) in module.variables.iter().enumerate() {
-        let name = format!("g{n}");
-        if v.space == SHARED {
-            w.define(v.ty, &mut defined, &mut globals)?;
-            let _ = writeln!(start, "    threadgroup {};", w.declared(v.ty, &name)?);
-            continue;
-        }
-        // The descriptions of resources are variables too, and nothing uses them.
-        let (Some(value), Ok(text)) = (v.value, w.declared(v.ty, &name)) else { continue };
-        let Some(Value::Constant(ty, constant)) = module.values.get(value) else { continue };
-        w.define(v.ty, &mut defined, &mut globals)?;
-        let _ = writeln!(globals, "constant {text} = {};", w.literal(*ty, constant)?);
-    }
-    for i in function.blocks.iter().flatten() {
-        if let Operation::Allocate(ty) = i.operation {
-            w.define(ty, &mut defined, &mut globals)?;
-        }
-    }
-    if w.body.contains("leave = ") {
-        start.push_str("    uint leave = 0u; bool again = false;\n");
-    }
+    declare_variables(&w, &mut defined, &mut globals, &mut start)?;
     let (kind, result): (String, &str) = match shader.stage {
         _ if to_memory => ("kernel".into(), "void"),
         Stage::Domain => {
@@ -2494,9 +2742,305 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
     Ok(Translated { source, bindings, threads: shader.threads, registers: Some(registers), stride })
 }
 
+// --- Libraries ---
+
+/// Where a shader for ray tracing finds something: in the root arguments of the program, or in
+/// those that follow its identifier in a shader table if it `is_local`. Offsets count bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Found {
+    pub is_local: bool,
+    pub offset: u32,
+    pub how: How,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum How {
+    /// The numbers are there.
+    Numbers,
+    /// The address of a buffer is there.
+    Address,
+    /// The handle of a table is there, and this is the place in the table.
+    Table(u32),
+    /// The MTLResourceID of a sampler is there.
+    Sampler,
+}
+/// The name of the kernel in `RAY_KERNEL`.
+pub const RAY_START: &str = "start_rays";
+
+/// What shaders for ray tracing have in common. `Dispatch` is what d3d12/player/structures.rs
+/// writes, and starts like D3D12_DISPATCH_RAYS_DESC. Each identifier in a shader table has three
+/// numbers in front: the places of functions in `shaders`, from 1 on. These are the closest hit,
+/// the any hit and the intersection shader of a hit group, or only the first one for others.
+const LIBRARY: &str = "\
+template <typename T> struct To { T value; };
+struct Context;
+struct Dispatch {
+    const device uchar* generation; ulong generation_size;
+    const device uchar* miss; ulong miss_size, miss_stride;
+    const device uchar* hit; ulong hit_size, hit_stride;
+    const device uchar* callable; ulong callable_size, callable_stride;
+    packed_uint3 size;
+    uint flags;
+    visible_function_table<void(thread Context&)> shaders;
+    constant uchar* resources; ulong resources_start;
+    constant uchar* samplers; ulong samplers_start;
+};
+struct Context {
+    const device Dispatch* d;
+    uint3 index;
+    const device uchar* record;
+    thread void* payload;
+    thread void* attributes;
+    const device Scene* scene;
+    float3 origin, direction, object_origin, object_direction;
+    float4x3 to_world, to_object;
+    float least, t;
+    uint flags, instance, id, geometry, primitive, kind;
+    // What an any hit shader says: 1 to ignore the hit, 2 to end the search.
+    uint answer;
+    // For intersection shaders.
+    bool is_opaque, is_found, ends;
+    uint attributes_now[8], attributes_best[8];
+    uint best_kind;
+};
+static void run(thread Context& c, const device uchar* record, uint which) {
+    uint shader = ((const device uint*)record)[which];
+    if (shader == 0u) return;
+    c.record = record;
+    c.d->shaders[shader - 1u](c);
+}
+static uint report(thread Context& c, float t, uint kind, const thread uint* attributes, uint words) {
+    if (!(t >= c.least && t <= c.t)) return 0u;
+    for (uint i = 0u; i < min(words, 8u); i++) c.attributes_now[i] = attributes[i];
+    float before = c.t;
+    c.t = t, c.kind = kind, c.attributes = c.attributes_now, c.answer = 0u;
+    if (!c.is_opaque) run(c, c.record, 1u);
+    if (c.answer == 1u) { c.t = before; return 0u; }
+    for (uint i = 0u; i < 8u; i++) c.attributes_best[i] = c.attributes_now[i];
+    c.best_kind = kind, c.is_found = true;
+    c.ends = c.answer == 2u || (c.flags & 4u) != 0u;
+    return c.ends ? 2u : 1u;
+}
+static void call_shader(thread Context& from, uint index, thread void* parameter) {
+    if (!from.d->callable) return;
+    Context c;
+    c.d = from.d, c.index = from.index, c.payload = parameter;
+    run(c, c.d->callable + c.d->callable_stride * index, 0u);
+}
+static void trace(thread Context& from, const device Scene* scene, uint flags, uint mask, uint add, uint times, uint miss,
+                  float3 origin, float least, float3 direction, float most, thread void* payload) {
+    using namespace raytracing;
+    Context c;
+    flags |= from.d->flags;
+    c.d = from.d, c.index = from.index, c.payload = payload, c.scene = scene, c.flags = flags;
+    c.origin = origin, c.direction = direction, c.least = least, c.t = most;
+    c.object_origin = origin, c.object_direction = direction;
+    const device uchar* hits = c.d->hit;
+    if (scene && !is_null_instance_acceleration_structure(scene->structure)) {
+        Query q;
+        q.reset(ray(origin, direction, least, most), scene->structure, mask & 0xffu, ray_params(flags));
+        float far = most;
+        while (q.next()) {
+            c.instance = q.get_candidate_instance_id(), c.id = q.get_candidate_user_instance_id();
+            c.geometry = q.get_candidate_geometry_id(), c.primitive = q.get_candidate_primitive_id();
+            c.object_origin = q.get_candidate_ray_origin(), c.object_direction = q.get_candidate_ray_direction();
+            c.to_world = q.get_candidate_object_to_world_transform(), c.to_object = q.get_candidate_world_to_object_transform();
+            const device uchar* record = hits + c.d->hit_stride * ((add & 15u) + (times & 15u) * c.geometry + scene->contributions[c.instance]);
+            if (q.get_candidate_intersection_type() == intersection_type::triangle) {
+                float2 where = q.get_candidate_triangle_barycentric_coord();
+                c.t = q.get_candidate_triangle_distance();
+                c.kind = q.is_candidate_triangle_front_facing() ? 0xfeu : 0xffu;
+                c.attributes = &where, c.answer = 0u;
+                if (hits) run(c, record, 1u);
+                if (c.answer == 1u) continue;
+                far = c.t;
+                q.commit_triangle_intersection();
+                if (c.answer == 2u) { q.abort(); break; }
+            } else if (hits) {
+                if (q.get_committed_intersection_type() != intersection_type::none) far = q.get_committed_distance();
+                c.t = far, c.is_found = false, c.ends = false;
+                c.is_opaque = (flags & 1u) != 0u || ((flags & 2u) == 0u && !q.is_candidate_non_opaque_bounding_box());
+                run(c, record, 2u);
+                if (c.is_found) q.commit_bounding_box_intersection(c.t);
+                if (c.ends) { q.abort(); break; }
+            }
+        }
+        intersection_type type = q.get_committed_intersection_type();
+        if (type != intersection_type::none) {
+            if (!hits || (flags & 8u) != 0u) return;
+            c.instance = q.get_committed_instance_id(), c.id = q.get_committed_user_instance_id();
+            c.geometry = q.get_committed_geometry_id(), c.primitive = q.get_committed_primitive_id();
+            c.object_origin = q.get_committed_ray_origin(), c.object_direction = q.get_committed_ray_direction();
+            c.to_world = q.get_committed_object_to_world_transform(), c.to_object = q.get_committed_world_to_object_transform();
+            c.t = q.get_committed_distance();
+            float2 where;
+            if (type == intersection_type::triangle) {
+                where = q.get_committed_triangle_barycentric_coord();
+                c.kind = q.is_committed_triangle_front_facing() ? 0xfeu : 0xffu;
+                c.attributes = &where;
+            } else {
+                c.kind = c.best_kind;
+                c.attributes = c.attributes_best;
+            }
+            run(c, hits + c.d->hit_stride * ((add & 15u) + (times & 15u) * c.geometry + scene->contributions[c.instance]), 0u);
+            return;
+        }
+    }
+    c.t = most;
+    if (c.d->miss) run(c, c.d->miss + c.d->miss_stride * (miss & 0xffffu), 0u);
+}
+";
+/// Starts the first shader of each ray.
+const RAY_KERNEL: &str = "\
+kernel void start_rays(const device Dispatch& d [[buffer(0)]], uint3 at [[thread_position_in_grid]]) {
+    if (any(at >= uint3(d.size))) return;
+    Context c;
+    c.d = &d, c.index = at;
+    run(c, d.generation, 0u);
+}
+";
+pub fn ray_kernel() -> String {
+    format!("{HELPERS}{SLOT}{RAYS}{LIBRARY}{RAY_KERNEL}")
+}
+
+/// Writes a shader for ray tracing as a function with this name, which other ones can call.
+pub fn translate_ray(shader: &Shader, name: &str, find: &dyn Fn(Class, u32, u32) -> Option<Found>) -> Result<String> {
+    let module = &shader.module;
+    let function = &module.functions[shader.main];
+    if function.blocks.is_empty() {
+        return Err("the shader has no code".into());
+    }
+    let flow = Flow::new(&function.blocks)?;
+    let known = write(shader, Role::Usual, function, &flow, "return;", &BTreeMap::new())?.uses;
+    let mut w = write(shader, Role::Usual, function, &flow, "return;", &known)?;
+    if let Some(name) = w.builtins.keys().next() {
+        return Err(format!("{name} does not exist for rays"));
+    }
+
+    // --- Resources ---
+
+    let mut start = String::from(
+        "    const device uchar* arguments = (const device uchar*)(c.d + 1);\n    const device uchar* own = c.record + 32;\n"
+    );
+    let found = |class: Class, register: u32, space: u32| {
+        find(class, register, space).ok_or_else(|| format!("{} is in no root signature", fixed_name((class, register, space))))
+    };
+    let place = |f: &Found| format!("({} + {}u)", if f.is_local { "own" } else { "arguments" }, f.offset);
+    // Handles are places in an array of `descriptors::Slot`, which are half as large as entries.
+    let table = |f: &Found, class: Class| {
+        let heap = if class == Class::Sampler { "samplers" } else { "resources" };
+        format!("(c.d->{heap} + (*(const device ulong*){} - c.d->{heap}_start) * 2ul)", place(f))
+    };
+    let slot = |f: &Found, class: Class, n: u32, ty: &str| format!("((constant Slot<{ty}>*){})[{n}u]", table(f, class));
+    let mut sizes = Vec::new();
+    for key in &w.sizes {
+        sizes.push(match found(key.0, key.1, key.2)? {
+            f @ Found { how: How::Table(n), .. } => format!("uint({}.size)", slot(&f, key.0, n, "ulong")),
+            // Nobody knows the size.
+            _ => "0x3fffffffu".into(),
+        });
+    }
+    if !sizes.is_empty() {
+        let _ = writeln!(start, "    uint sizes[] = {{{}}};", sizes.join(", "));
+    }
+    for (key, used) in &w.uses {
+        let (class, register, space) = *key;
+        let (name, f) = (fixed_name(*key), found(class, register, space)?);
+        let is_access = class == Class::Access;
+        if used.counts {
+            let How::Table(n) = f.how else { return Err("a counter without a descriptor".into()) };
+            let _ = writeln!(start, "    device uint* c{register}_{space} = {}.other;", slot(&f, class, n, "ulong"));
+        }
+        let what = w.whats[key];
+        let is_words = w.sizes.contains(key);
+        let ty = match what {
+            _ if is_words => if is_access { "device uint*" } else { "const device uint*" }.into(),
+            What::Constants if matches!(f.how, How::Table(_)) => "constant uint4*".into(),
+            What::Constants => "const device packed_uint4*".into(),
+            What::Sampler => "sampler".into(),
+            What::Texture(shape, base) => texture_type(shape, base, used.compares, is_access.then_some(*used)),
+            What::Scene => SCENE.to_string(),
+            What::Raw | What::Structured(_) => continue, // only its counter is used
+        };
+        let value = match f.how {
+            How::Table(n) if is_words && matches!(what, What::Texture(..)) => format!("{}.other", slot(&f, class, n, &ty)),
+            How::Table(n) => format!("{}.value", slot(&f, class, n, &ty)),
+            How::Numbers => format!("({ty}){}", place(&f)),
+            How::Address | How::Sampler => format!("((const device To<{ty}>*){})->value", place(&f)),
+        };
+        let _ = writeln!(start, "    {ty} {name} = {value};");
+    }
+    for (n, (class, first)) in w.tables.iter().enumerate() {
+        let text = match first {
+            Some((register, space)) => {
+                let f = found(*class, *register, *space)?;
+                let How::Table(at) = f.how else { return Err("an index without a table".into()) };
+                format!("({} + {}ul)", table(&f, *class), at * 32)
+            }
+            None if *class == Class::Sampler => "c.d->samplers".into(),
+            None => "c.d->resources".into(),
+        };
+        let _ = writeln!(start, "    constant ulong* h{n} = (constant ulong*){text};");
+    }
+
+    // --- Everything together ---
+
+    let mut globals = format!("{SLOT}{RAYS}{LIBRARY}");
+    let mut defined = BTreeSet::new();
+    for (ty, name) in w.arguments.iter().zip(["payload", "attributes"]) {
+        w.define(*ty, &mut defined, &mut globals)?;
+        let text = w.declared(*ty, "")?;
+        let text = text.trim();
+        let _ = writeln!(start, "    thread {text}& {name} = *(thread {text}*)c.{name};");
+    }
+    declare_variables(&w, &mut defined, &mut globals, &mut start)?;
+    let body = std::mem::take(&mut w.body);
+    Ok(format!("{HELPERS}{globals}[[visible]] void {name}(thread Context& c) {{\n{start}{body}}}\n"))
+}
+/// Writes the variables of a module, and the types of everything in memory.
+fn declare_variables(w: &Writer, defined: &mut BTreeSet<TypeId>, globals: &mut String, start: &mut String) -> Result {
+    const SHARED: u32 = 3;
+    for (n, v) in w.module.variables.iter().enumerate() {
+        let name = format!("g{n}");
+        if v.space == SHARED {
+            w.define(v.ty, defined, globals)?;
+            let _ = writeln!(start, "    threadgroup {};", w.declared(v.ty, &name)?);
+            continue;
+        }
+        // The descriptions of resources are variables too, and nothing uses them.
+        let (Some(value), Ok(text)) = (v.value, w.declared(v.ty, &name)) else { continue };
+        let Some(Value::Constant(ty, constant)) = w.module.values.get(value) else { continue };
+        w.define(v.ty, defined, globals)?;
+        let _ = writeln!(globals, "constant {text} = {};", w.literal(*ty, constant)?);
+    }
+    for i in w.function.blocks.iter().flatten() {
+        if let Operation::Allocate(ty) = i.operation {
+            w.define(ty, defined, globals)?;
+        }
+    }
+    if w.body.contains("leave = ") {
+        start.push_str("    uint leave = 0u; bool again = false;\n");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same for all shaders of a library, with everything in tables.
+    fn compile_library(container: &[u8]) -> Result<usize> {
+        crate::metal::compile(&ray_kernel(), RAY_START)?;
+        let all = parse_library(container)?;
+        for (name, shader) in &all {
+            let find = |class, register, space| {
+                let how = if class == Class::Constants { How::Numbers } else { How::Table(register) };
+                Some(Found { is_local: space == 3, offset: 16, how })
+            };
+            let source = translate_ray(shader, "tested", &find).map_err(|e| format!("{name}: {e}"))?;
+            crate::metal::compile(&source, "tested").map_err(|e| format!("{name}: {e}\n{source}"))?;
+        }
+        Ok(all.len())
+    }
 
     /// Metal must accept what comes out for all shaders in tests/exe/dxil.
     #[test]
@@ -2509,7 +3053,16 @@ mod tests {
         let mut count = 0;
         for file in std::fs::read_dir(folder).unwrap() {
             let path = file.unwrap().path();
-            let shader = parse(&std::fs::read(&path).unwrap()).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+            let container = std::fs::read(&path).unwrap();
+            count += 1;
+            if path.file_name().unwrap().to_string_lossy().starts_with("lib_") {
+                match compile_library(&container) {
+                    Ok(shaders) => assert_eq!(shaders, 8),
+                    Err(e) => problems.push(format!("{path:?}: {e}")),
+                }
+                continue;
+            }
+            let shader = parse(&container).unwrap_or_else(|e| panic!("{path:?}: {e}"));
             let roles: &[Role] = match shader.stage {
                 Stage::Vertex => &[Role::Usual, Role::Capture],
                 Stage::Hull => &[Role::Usual, Role::Patch],
@@ -2521,7 +3074,6 @@ mod tests {
                 });
                 problems.extend(result.err().map(|e| format!("{path:?} as {role:?}: {e}")));
             }
-            count += 1;
         }
         assert!(problems.is_empty(), "{}", problems.join("\n\n"));
         assert!(count >= 17);

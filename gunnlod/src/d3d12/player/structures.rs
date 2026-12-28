@@ -1,8 +1,97 @@
-//! Building acceleration structures.
+//! Building acceleration structures, and following rays.
 use super::*;
-use crate::d3d12::rays::{descriptor, put_structure, structure, Build, Header, Inputs, Structure, INSTANCE};
+use crate::d3d12::state_object::StateObject;
+use crate::d3d12::rays::{descriptor, put_structure, structure, Build, Header, Inputs, RaysDesc, Structure, INSTANCE};
+
+/// `Dispatch` in dxil.rs. The root arguments follow it.
+#[repr(C)]
+struct Dispatch {
+    desc: RaysDesc,
+    flags: u32,
+    shaders: u64,
+    /// The entries of the heap for resources, and the address of its first slot. The same for samplers.
+    heaps: [[u64; 2]; 2],
+}
+/// Where the description of a call is.
+pub(super) enum Rays<'a> {
+    Here(&'a RaysDesc),
+    /// A Metal buffer and the place in it.
+    There(Id, usize),
+}
 
 impl Player {
+    pub(super) fn dispatch_rays(&mut self, object: &StateObject, rays: Rays) -> Option<()> {
+        const GROUP: Size = Size { width: 8, height: 4, depth: 1 };
+        let pipeline = object.pipeline.as_ref()?;
+        if self.order.is_none() {
+            self.keep_order()?;
+        }
+        let mut heaps = [[0; 2]; 2];
+        for h in &self.set.heaps {
+            if let Some(entries) = h.entries() {
+                heaps[h.is_for_samplers() as usize] = [msg!(entries, "gpuAddress"; u64), h.first() as u64];
+            }
+        }
+        let arguments = self.ray_arguments(heaps);
+        let (block, at) = self.scratch(size_of::<Dispatch>() + arguments.len() * 4)?;
+        let desc = if let Rays::Here(desc) = rays { *desc } else { RaysDesc::default() };
+        unsafe {
+            let to = (block.contents + at) as *mut Dispatch;
+            let shaders = msg!(pipeline.table.0, "gpuResourceID"; u64);
+            to.write(Dispatch { desc, flags: pipeline.flags, shaders, heaps });
+            std::ptr::copy_nonoverlapping(arguments.as_ptr(), to.add(1) as *mut u32, arguments.len());
+        }
+        let mut groups = None;
+        if let Rays::There(buffer, offset) = rays {
+            let counts = self.scratch(12)?;
+            self.run_helper("ray_counts", &[(block.buffer.0, at), (counts.0.buffer.0, counts.1), (buffer, offset)], &[], 1);
+            groups = Some(counts);
+        }
+        let e = self.compute();
+        msg!(e, "setComputePipelineState:", pipeline.object.0 => Id; ());
+        msg!(e, "setBuffer:offset:atIndex:", block.buffer.0 => Id, at => usize, 0 => usize; ());
+        match groups {
+            Some((counts, at)) => {
+                msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+                    counts.buffer.0 => Id, at => usize, GROUP => Size; ());
+            }
+            None => {
+                let [width, height, depth] = desc.size.map(|n| n as usize);
+                if width * height * depth > 0 {
+                    msg!(e, "dispatchThreads:threadsPerThreadgroup:", Size { width, height, depth } => Size, GROUP => Size; ());
+                }
+            }
+        }
+        self.told = Told::default();
+        self.changed = true;
+        Some(())
+    }
+    /// The root arguments as words, in the order of `Layout::offsets`.
+    fn ray_arguments(&self, heaps: [[u64; 2]; 2]) -> Vec<u32> {
+        let root = &self.set.roots[COMPUTE];
+        let Some(signature) = &root.signature else { return Vec::new() };
+        let (offsets, end) = signature.layout.offsets();
+        let mut words = vec![0; end as usize / 4];
+        for (offset, argument) in offsets.iter().zip(&root.arguments) {
+            let to = &mut words[*offset as usize / 4..];
+            let long = match argument {
+                Bound::Numbers(numbers) => {
+                    let n = numbers.len().min(to.len());
+                    to[..n].copy_from_slice(&numbers[..n]);
+                    continue;
+                }
+                Bound::Table(first) => *first as u64,
+                Bound::Address(Some(place)) => place.body.address + place.offset as u64,
+                // Shaders must not read from anywhere.
+                Bound::Address(None) => msg!(self.zeros.buffer.0, "gpuAddress"; u64),
+                Bound::None => heaps[0][1],
+            };
+            to[..2].copy_from_slice(&[long as u32, (long >> 32) as u32]);
+        }
+        words.extend(signature.sampler_ids().iter().flat_map(|id| [*id as u32, (id >> 32) as u32]));
+        words
+    }
+
     pub(super) fn build(&mut self, build: &Build) {
         if let Err(e) = self.try_build(build) {
             once(format!("something for ray tracing is not built: {e}"));

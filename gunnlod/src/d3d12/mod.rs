@@ -13,6 +13,7 @@ mod player;
 mod queue;
 mod rays;
 mod root;
+mod state_object;
 
 pub use device::{D3D12CreateDevice, D3D12GetDebugInterface, Device};
 pub use memory::Resource;

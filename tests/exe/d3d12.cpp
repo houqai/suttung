@@ -1132,6 +1132,168 @@ static void ray_queries(const std::string &version) {
     CHECK(is(at(0, 0), 0, 10, 0, 0, 5, 1.5) && is(at(1, 1), 0, 10, 1, 1, 5, 2.5) && is(at(0, 4), 2, 30, 0, 1, 7, 2.5));
 }
 
+/// Shaders for ray tracing, which call each other through tables.
+static void ray_pipelines(const std::string &version) {
+    using Object = Ptr<ID3D12StateObject>;
+    Scene scene;
+    bool is_new = !version.empty();
+    // Numbers, the structure, the image, all pictures, and what comes from the shader tables.
+    D3D12_DESCRIPTOR_RANGE pictures = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 1};
+    D3D12_DESCRIPTOR_RANGE both[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 5}};
+    D3D12_STATIC_SAMPLER_DESC sampler = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP};
+    sampler.MaxLOD = 100;
+    RootSignature global = is_new
+        ? root({numbers(0, 4), table(both, 2), table(&pictures, 1)}, &sampler)
+        : root({numbers(0, 4), address(D3D12_ROOT_PARAMETER_TYPE_SRV, 0), table(&pictures, 1), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)}, &sampler);
+    D3D12_ROOT_PARAMETER own[] = {numbers(0, 4, 3), address(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 3)};
+    D3D12_ROOT_SIGNATURE_DESC local_desc = {2, own, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE};
+    Ptr<ID3DBlob> blob, error;
+    CHECK(D3D12SerializeRootSignature(&local_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error) == S_OK);
+    RootSignature local;
+    CHECK(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), OUT(local)) == S_OK);
+
+    // The pipeline.
+    std::string code = file("lib_rays" + version);
+    D3D12_EXPORT_DESC renamed[] = {{L"start", L"rg_main"}, {L"ms_sky"}, {L"ms_light"}, {L"ch_triangle"}, {L"ah_triangle"}, {L"is_ball"}, {L"ch_ball"}, {L"ca_sum"}};
+    D3D12_DXIL_LIBRARY_DESC library = {{code.data(), code.size()}, is_new ? 8u : 0u, is_new ? renamed : nullptr};
+    D3D12_HIT_GROUP_DESC triangles = {L"Triangles", D3D12_HIT_GROUP_TYPE_TRIANGLES, L"ah_triangle", L"ch_triangle"};
+    D3D12_HIT_GROUP_DESC balls = {L"Balls", D3D12_HIT_GROUP_TYPE_PROCEDURAL_PRIMITIVE, nullptr, L"ch_ball", L"is_ball"};
+    D3D12_RAYTRACING_SHADER_CONFIG sizes = {24, 12};
+    D3D12_RAYTRACING_PIPELINE_CONFIG config = {2};
+    D3D12_GLOBAL_ROOT_SIGNATURE global_part = {global};
+    D3D12_LOCAL_ROOT_SIGNATURE local_part = {local};
+    const WCHAR *owners[] = {L"ms_sky", L"Triangles", L"Balls", L"ca_sum"};
+    D3D12_STATE_SUBOBJECT parts[9] = {
+        {D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE, &local_part},
+        {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library},
+        {D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &triangles},
+        {D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP, &balls},
+    };
+    D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION association = {&parts[0], 4, owners};
+    parts[4] = {D3D12_STATE_SUBOBJECT_TYPE_SUBOBJECT_TO_EXPORTS_ASSOCIATION, &association};
+    parts[5] = {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG, &sizes};
+    parts[6] = {D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG, &config};
+    parts[7] = {D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE, &global_part};
+    Object collection, object;
+    if (is_new) {
+        // First without the global root signature and the configuration.
+        D3D12_STATE_OBJECT_DESC first = {D3D12_STATE_OBJECT_TYPE_COLLECTION, 5, parts};
+        CHECK(scene.device5->CreateStateObject(&first, OUT(collection)) == S_OK);
+        D3D12_EXISTING_COLLECTION_DESC existing = {collection};
+        parts[8] = {D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &existing};
+        D3D12_STATE_OBJECT_DESC second = {D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 4, parts + 5};
+        CHECK(scene.device5->CreateStateObject(&second, OUT(object)) == S_OK);
+    } else {
+        D3D12_STATE_OBJECT_DESC all = {D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 8, parts};
+        CHECK(scene.device5->CreateStateObject(&all, OUT(object)) == S_OK);
+    }
+    if (!object.p) return;
+    Ptr<ID3D12StateObjectProperties> properties;
+    CHECK(object->QueryInterface(OUT(properties)) == S_OK);
+    CHECK(!properties->GetShaderIdentifier(L"nothing") && properties->GetShaderIdentifier(L"\1?ms_sky@@YAXUPayload@@@Z"));
+
+    // The shader tables: one record for each shader, with its own arguments.
+    struct Record {
+        uint8_t id[32];
+        float tint[3];
+        uint32_t picture;
+        D3D12_GPU_VIRTUAL_ADDRESS own;
+        uint64_t unused;
+    } records[16] = {};
+    static_assert(sizeof(Record) == 64);
+    float own_data[] = {7, 0.5};
+    Resource own_buffer = upload(own_data, sizeof(own_data));
+    auto set = [&](int i, const WCHAR *name, float x, float y, float z) {
+        const void *id = properties->GetShaderIdentifier(name);
+        CHECK(id != nullptr);
+        if (id) memcpy(records[i].id, id, 32);
+        records[i].tint[0] = x, records[i].tint[1] = y, records[i].tint[2] = z;
+        records[i].picture = 1, records[i].own = own_buffer->GetGPUVirtualAddress();
+    };
+    set(0, is_new ? L"start" : L"rg_main", 0, 0, 0);
+    set(1, L"ms_sky", 6, 0, 0), set(2, L"ms_light", 0, 0, 0), set(3, L"ca_sum", 0.125, 0, 0);
+    // From here on for hits: 5 to 7 are for the instances.
+    const int HITS = 4;
+    set(HITS + 5, L"Triangles", 0, 3, 0), set(HITS + 6, L"Triangles", 0, 8, 0), set(HITS + 7, L"Balls", 2, 0, 0);
+    set(HITS + 9, L"Triangles", 0, 5, 9);
+    Resource tables = upload(records, sizeof(records));
+    auto start = tables->GetGPUVirtualAddress();
+    D3D12_DISPATCH_RAYS_DESC rays = {{start, 64}, {start + 64, 128, 64}, {start + HITS * 64, 640, 64}, {start + 192, 64, 64}, 8, 8, 1};
+    Resource rays_buffer = upload(&rays, sizeof(rays));
+
+    // The second picture is the one that the hit groups want.
+    Resource picture = texture(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    float color[64] = {2, 4, 0.5, 1};
+    Resource texel = upload(color, sizeof(color));
+    device->CreateShaderResourceView(picture, nullptr, cpu(2));
+    Resource out = storage(64 * 16);
+    D3D12_SHADER_RESOURCE_VIEW_DESC view = {DXGI_FORMAT_UNKNOWN, D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    view.RaytracingAccelerationStructure.Location = scene.top->GetGPUVirtualAddress();
+    device->CreateShaderResourceView(nullptr, &view, cpu(0));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC image = {DXGI_FORMAT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER};
+    image.Buffer = {0, 64, 16};
+    device->CreateUnorderedAccessView(out, nullptr, &image, cpu(5));
+    run([&](auto *list) {
+        D3D12_TEXTURE_COPY_LOCATION to = {picture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, from = {texel, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        from.PlacedFootprint = {0, {DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 256}};
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    });
+
+    D3D12_INDIRECT_ARGUMENT_DESC argument = {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS};
+    D3D12_COMMAND_SIGNATURE_DESC signature_desc = {sizeof(rays), 1, &argument};
+    Ptr<ID3D12CommandSignature> signature;
+    CHECK(device->CreateCommandSignature(&signature_desc, nullptr, OUT(signature)) == S_OK);
+    std::vector<uint32_t> results;
+    auto trace = [&](uint32_t flags, uint32_t mask, uint32_t add, uint32_t times) {
+        run([&](auto *list) {
+            Ptr<ID3D12GraphicsCommandList4> list4;
+            CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+            uint32_t constants[] = {flags, mask, add, times};
+            list->SetComputeRootSignature(global);
+            list->SetComputeRoot32BitConstants(0, 4, constants, 0);
+            list->SetComputeRootDescriptorTable(2, gpu(0));
+            if (is_new) {
+                list->SetComputeRootDescriptorTable(1, gpu(0));
+            } else {
+                list->SetComputeRootShaderResourceView(1, scene.top->GetGPUVirtualAddress());
+                list->SetComputeRootUnorderedAccessView(3, out->GetGPUVirtualAddress());
+            }
+            list4->SetPipelineState1(object);
+            if (is_new) list->ExecuteIndirect(signature, 1, rays_buffer, 0, nullptr, 0);
+            else list4->DispatchRays(&rays);
+        });
+        results = read(out);
+    };
+    auto is = [&](int x, int y, float r, float g, float b, float a) {
+        const float *p = (const float *)&results[(y * 8 + x) * 4], wanted[] = {r, g, b, a};
+        bool same = true;
+        for (int i = 0; i < 4; i++) same &= p[i] > wanted[i] - 0.001f && p[i] < wanted[i] + 0.001f;
+        if (!same) printf("%d, %d: %g %g %g %g\n", x, y, p[0], p[1], p[2], p[3]);
+        return same;
+    };
+
+    // The colors of triangles are multiplied with (2, 4, 0.5). 1000 is for light, and 100 for
+    // each time that a shader was asked whether the ray hits.
+    trace(D3D12_RAY_FLAG_CULL_NON_OPAQUE, 1, 0, 0);
+    CHECK(is(0, 0, 0.5 + 0.5, 1, 1.5, 1010.125));
+    CHECK(is(1, 1, 0.5, 6, 100, 0.125));
+    trace(0, 3, 0, 0);
+    CHECK(is(1, 1, 0.5 + 1.5, 1, 2, 1110.125));
+    CHECK(is(5, 3, 0.25 + 1.5, 2.5, 4.5, 1120.375));
+    CHECK(is(7, 1, 0.5, 6, 100, 100.125));
+    CHECK(is(0, 4, -1, -1, -1.41421, 7.125));
+    CHECK(is(5, 7, 0.5, 6, 100, 0.125));
+    // The geometry chooses another record, and something is in the way of the light.
+    trace(D3D12_RAY_FLAG_CULL_OPAQUE, 1, 0, 1);
+    CHECK(is(1, 1, 0.5 + 1.5, 1, 4.5, 1110.125));
+    trace(D3D12_RAY_FLAG_CULL_OPAQUE, 2, 0, 0);
+    CHECK(is(4, 0, 0.25 + 1.5, 0.5, 4, 120.375));
+    // The first hit ends the search.
+    trace(D3D12_RAY_FLAG_FORCE_NON_OPAQUE, 1, 4, 0);
+    const float *first = (const float *)results.data();
+    CHECK(first[2] == 2.5 && first[3] == 1110.125);
+}
+
 /// Vertices that go to buffers.
 static void stream_output(const std::string &version) {
     float places[4][3] = {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}, {10, 11, 12}};
@@ -1267,7 +1429,7 @@ int main(int argc, char **argv) {
     else puts("no mesh shaders");
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5 = {};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)) == S_OK);
-    if (options5.RaytracingTier == D3D12_RAYTRACING_TIER_1_1) ray_queries(""), ray_queries("_66");
+    if (options5.RaytracingTier == D3D12_RAYTRACING_TIER_1_1) ray_queries(""), ray_queries("_66"), ray_pipelines(""), ray_pipelines("_66");
     else puts("no ray tracing");
     queues();
     swap_chain();
