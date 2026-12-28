@@ -235,6 +235,7 @@ impl Player {
         self.finish_clears();
         let Some(commands) = self.commands.take() else { return };
         update_reachable();
+        crate::hud::watch(commands.0);
         msg!(commands.0, "commit"; ());
         const ERROR: usize = 5;
         if let Some(last) = self.last.replace(commands) {
@@ -924,6 +925,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
             Encoder::Render(e) if self.pass == self.set.targets => e.0,
             _ => self.begin_pass()?,
         };
+        crate::hud::count_draw();
         if !self.changed {
             return Some((e, primitive));
         }

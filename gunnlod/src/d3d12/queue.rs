@@ -142,7 +142,7 @@ impl Queue {
     /// be `latency` frames ahead of the screen.
     pub fn present(&self, source: &Ref<Resource>, layer: Option<Id>, interval: u32, latency: usize) {
         let _pool = Pool::new();
-        crate::time_frame();
+        crate::time_frame("Direct3D 12");
         let Some(desc) = source.body.desc() else { return };
         let drawable = layer.map(|l| next_drawable(l, desc.width, desc.height, interval)).filter(|d| !d.is_null());
         let frame = SHOWN.fetch_add(1, SeqCst) + 1;

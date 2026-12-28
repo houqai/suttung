@@ -205,7 +205,8 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         (22, _) => &[0],
         // The last one: numbers of 16 bits.
         (23, _) => if has_reachable() { &[0, 0, 1] } else { &[0, 0, 0] },
-        (27, _) => if has_rays() { &[0, 0, 11] } else { &[0, 0, 0] },
+        // Programs that see ray tracing here also want pipelines for it, which do not exist yet.
+        (27, _) => if has_rays() && std::env::var_os("GUNNLOD_RAYS").is_some() { &[0, 0, 11] } else { &[0, 0, 0] },
         (30, _) => &[0, 0, 0, 0, 0],
         (32, _) => if has_mesh_shaders() { &[10, 0] } else { &[0, 0] },
         (36, _) => &[1], // sizes of compressed textures that are no multiple of 4

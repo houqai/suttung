@@ -500,7 +500,7 @@ impl Context {
     /// Shows a texture in a layer. Without a layer it only finishes the frame.
     pub fn present(&self, source: &Ref<Resource>, layer: Option<Id>, interval: u32) {
         let _pool = Pool::new();
-        crate::time_frame();
+        crate::time_frame("Direct3D 11");
         let mut drawable: Id = std::ptr::null_mut();
         if let Some(layer) = layer {
             drawable = next_drawable(layer, source.desc.width, source.desc.height, interval);
@@ -642,6 +642,7 @@ impl State {
         let serial = self.gpu.open.load(SeqCst);
         let commands = self.commands();
         msg!(commands, "encodeSignalEvent:value:", self.gpu.event.0 => Id, serial => u64; ());
+        crate::hud::watch(commands);
         msg!(commands, "commit"; ());
         self.commands = None;
         self.counts = None;
@@ -1070,6 +1071,7 @@ impl State {
             Encoder::Render(e) if !self.targets_changed => e.0,
             _ => self.begin_pass()?,
         };
+        crate::hud::count_draw();
         if !self.changed {
             return Some((e, primitive));
         }
@@ -1372,6 +1374,8 @@ impl Show {
         msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
         msg!(e, "setFragmentTexture:atIndex:", raw.0 => Id, 0 => usize; ());
         msg!(e, "drawPrimitives:vertexStart:vertexCount:", 3 => usize, 0 => usize, 3 => usize; ());
+        let shown = msg!(drawable, "texture"; Id);
+        crate::hud::draw(e, msg!(shown, "width"; usize), msg!(shown, "height"; usize));
         msg!(e, "endEncoding"; ());
         msg!(commands, "presentDrawable:", drawable => Id; ());
     }

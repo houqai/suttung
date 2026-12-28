@@ -1,0 +1,471 @@
+//! Numbers about the running program in a corner of its picture: how fast frames come, and what
+//! they cost. Frames are always counted, so that the numbers are there as soon as it is shown.
+use crate::metal::{self, Id, Obj};
+use crate::once;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+static IS_ON: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(std::env::var_os("GUNNLOD_HUD").is_some()));
+static DRAWS: AtomicU64 = AtomicU64::new(0);
+static SHADERS: AtomicU64 = AtomicU64::new(0);
+static STATE: Mutex<State> = Mutex::new(State::new());
+
+/// How many frames the slowest ones are looked for in: about a minute.
+const KEPT: usize = 4000;
+/// Longer pauses are loading, or a window that nobody sees.
+const PAUSE: Duration = Duration::from_secs(1);
+/// How often the text changes.
+const PERIOD: Duration = Duration::from_millis(250);
+/// The frames in the diagram.
+const BARS: usize = 120;
+
+type Color = [f32; 4];
+const WHITE: Color = [1.0, 1.0, 1.0, 1.0];
+const GRAY: Color = [0.68, 0.72, 0.78, 1.0];
+const GREEN: Color = [0.45, 0.9, 0.5, 1.0];
+const YELLOW: Color = [1.0, 0.82, 0.3, 1.0];
+const RED: Color = [1.0, 0.42, 0.38, 1.0];
+const BACKGROUND: Color = [0.03, 0.04, 0.06, 0.72];
+
+struct State {
+    api: &'static str,
+    last: Option<Instant>,
+    /// Milliseconds of each frame.
+    times: VecDeque<f32>,
+    /// Commands that the graphics card may still be working on.
+    watched: VecDeque<Obj>,
+    /// When it worked, in seconds.
+    busy: Vec<(f64, f64)>,
+    busy_until: f64,
+    period: Option<Period>,
+    lines: Vec<Line>,
+    pipeline: Option<Option<Obj>>,
+    letters: Option<Letters>,
+}
+/// What the counters were when the text changed last.
+struct Period {
+    start: Instant,
+    frames: u32,
+    draws: u64,
+    cpu: f64,
+}
+struct Line {
+    label: &'static str,
+    value: String,
+    color: Color,
+}
+
+pub fn is_on() -> bool {
+    IS_ON.load(Relaxed)
+}
+/// Shows it or takes it away. Returns whether it is there now.
+pub fn toggle_hud() -> bool {
+    !IS_ON.fetch_xor(true, Relaxed)
+}
+pub fn count_draw() {
+    DRAWS.fetch_add(1, Relaxed);
+}
+pub fn count_shader() {
+    SHADERS.fetch_add(1, Relaxed);
+}
+/// For commands that are about to be sent off, to learn how long they take.
+pub fn watch(commands: Id) {
+    const MOST: usize = 256;
+    if is_on() {
+        let mut state = state();
+        if state.watched.len() < MOST {
+            state.watched.extend(Obj::retain(commands));
+        }
+    }
+}
+fn state() -> MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// Called for each frame.
+pub fn frame(api: &'static str) {
+    let mut state = state();
+    state.api = api;
+    let now = Instant::now();
+    if let Some(time) = state.last.replace(now).map(|last| now - last).filter(|t| *t < PAUSE) {
+        state.note(time.as_secs_f32() * 1000.0);
+    }
+    if !is_on() {
+        state.watched.clear();
+        state.period = None;
+    }
+}
+/// The time until now does not belong to a frame.
+pub fn skip_time() {
+    state().last = Some(Instant::now());
+}
+
+/// Frames per second for the slowest frames: one of `part`. They are taken together, so that one
+/// long frame counts more than a few that are slightly late.
+fn low(sorted: &[f32], part: usize) -> Option<f32> {
+    let count = sorted.len() / part;
+    let slowest = &sorted[sorted.len() - count..];
+    (count > 0).then(|| 1000.0 * count as f32 / slowest.iter().sum::<f32>())
+}
+/// The seconds that intervals cover, without counting any time twice.
+fn covered(intervals: &mut Vec<(f64, f64)>, until: &mut f64) -> f64 {
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut sum = 0.0;
+    for (start, end) in intervals.drain(..) {
+        sum += (end - start.max(*until)).max(0.0);
+        *until = until.max(end);
+    }
+    sum
+}
+
+impl State {
+    const fn new() -> State {
+        State {
+            api: "", last: None, times: VecDeque::new(), watched: VecDeque::new(), busy: Vec::new(), busy_until: 0.0,
+            period: None, lines: Vec::new(), pipeline: None, letters: None,
+        }
+    }
+    fn note(&mut self, ms: f32) {
+        if self.times.len() == KEPT {
+            self.times.pop_front();
+        }
+        self.times.push_back(ms);
+        if let Some(period) = &mut self.period {
+            period.frames += 1;
+        }
+    }
+    fn look_at_commands(&mut self) {
+        const COMPLETED: usize = 4;
+        let busy = &mut self.busy;
+        self.watched.retain(|c| {
+            let status = msg!(c.0, "status"; usize);
+            if status == COMPLETED {
+                busy.push((msg!(c.0, "GPUStartTime"; f64), msg!(c.0, "GPUEndTime"; f64)));
+            }
+            status < COMPLETED
+        });
+    }
+    /// Writes the text anew if it is time for that.
+    fn update(&mut self, width: usize, height: usize) {
+        self.look_at_commands();
+        let now = Instant::now();
+        if self.period.as_ref().is_some_and(|p| now - p.start < PERIOD) {
+            return;
+        }
+        let next = Period { start: now, frames: 0, draws: DRAWS.load(Relaxed), cpu: processor_seconds() };
+        let gpu = covered(&mut self.busy, &mut self.busy_until);
+        let last = self.period.replace(next);
+
+        let mut sorted: Vec<f32> = self.times.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let average = (!sorted.is_empty()).then(|| 1000.0 * sorted.len() as f32 / sorted.iter().sum::<f32>());
+        let rate = |fps: Option<f32>| match fps {
+            Some(fps) => (format!("{fps:.1}"), if fps >= 55.0 { GREEN } else if fps >= 29.0 { YELLOW } else { RED }),
+            None => ("-".into(), GRAY),
+        };
+        let mut lines = Vec::new();
+        let mut line = |label, (value, color): (String, Color)| lines.push(Line { label, value, color });
+        let plain = |text: String| (text, WHITE);
+
+        line(self.api, plain(format!("{width}x{height}")));
+        // The first text has no period yet.
+        let period = last.filter(|p| p.frames > 0).map(|p| {
+            let seconds = (now - p.start).as_secs_f64();
+            (seconds, f64::from(p.frames), p.draws, p.cpu)
+        });
+        line("FPS", rate(period.map(|(seconds, frames, ..)| (frames / seconds) as f32)));
+        line("Average", rate(average));
+        line("1% low", rate(low(&sorted, 100)));
+        line("0.1% low", rate(low(&sorted, 1000)));
+        let or_none = |text: Option<String>| plain(text.unwrap_or_else(|| "-".into()));
+        line("Frame", or_none(period.map(|(seconds, frames, ..)| format!("{:.1} ms", seconds * 1000.0 / frames))));
+        line("GPU", or_none(period.map(|(seconds, frames, ..)| {
+            format!("{:.1} ms {:3.0}%", gpu * 1000.0 / frames, (gpu / seconds * 100.0).min(100.0))
+        })));
+        // More than 100% means more than one core.
+        line("CPU", or_none(period.map(|(seconds, _, _, cpu)| format!("{:.0}%", (processor_seconds() - cpu) / seconds * 100.0))));
+        let gigabytes = |bytes: u64| format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64);
+        line("Memory", plain(gigabytes(memory())));
+        let textures = metal::device().map_or(0, |d| msg!(d, "currentAllocatedSize"; usize));
+        line("of it GPU", plain(gigabytes(textures as u64)));
+        let draws = DRAWS.load(Relaxed);
+        line("Draws", or_none(period.map(|(_, frames, before, _)| format!("{:.0}", (draws - before) as f64 / frames))));
+        line("Shaders", plain(SHADERS.load(Relaxed).to_string()));
+        self.lines = lines;
+    }
+
+    /// Everything as rectangles.
+    fn quads(&self, letters: &Letters) -> Vec<Quad> {
+        const COLUMNS: usize = 24;
+        let (w, h) = (letters.width as f32, letters.height as f32);
+        let margin = (h * 0.6).round();
+        let inner = w * COLUMNS as f32;
+        let diagram = (h * 2.5).round();
+        let text_height = h * self.lines.len() as f32;
+        let mut quads = vec![Quad {
+            place: [margin, margin, inner + margin * 2.0, text_height + diagram + margin * 3.0],
+            from: [0.0; 4],
+            color: BACKGROUND,
+        }];
+        let left = margin * 2.0;
+        for (i, line) in self.lines.iter().enumerate() {
+            let y = margin * 2.0 + h * i as f32;
+            letters.write(&mut quads, line.label, left, y, GRAY);
+            let x = left + w * COLUMNS.saturating_sub(line.value.len()) as f32;
+            letters.write(&mut quads, &line.value, x, y, line.color);
+        }
+        // The newest frame is on the right. The top is 50 ms.
+        let bottom = margin * 3.0 + text_height + diagram;
+        let bar = inner / BARS as f32;
+        for (i, ms) in self.times.iter().rev().take(BARS).enumerate() {
+            let tall = (ms / 50.0 * diagram).clamp(1.0, diagram);
+            let color = if *ms < 18.5 { GREEN } else if *ms < 35.0 { YELLOW } else { RED };
+            quads.push(Quad { place: [left + inner - bar * (i + 1) as f32, bottom - tall, bar, tall], from: [0.0; 4], color });
+        }
+        quads
+    }
+    fn draw(&mut self, e: Id, width: usize, height: usize) -> Result<(), String> {
+        let device = metal::device().ok_or("no graphics card")?;
+        self.update(width, height);
+        let size = (height as f64 / 1080.0 * 20.0).clamp(12.0, 60.0).round();
+        if self.letters.as_ref().is_none_or(|l| l.size != size) {
+            self.letters = Some(Letters::new(device, size)?);
+        }
+        let pipeline = self.pipeline.get_or_insert_with(|| pipeline(device).map_err(once).ok());
+        let Some(pipeline) = pipeline.clone() else { return Ok(()) };
+        let letters = self.letters.as_ref().ok_or("no letters")?;
+        let quads = self.quads(letters);
+        let bytes = std::mem::size_of_val(&quads[..]);
+        let buffer = msg!(device, "newBufferWithBytes:length:options:", quads.as_ptr() => *const Quad, bytes => usize, 0 => usize; Id);
+        let buffer = Obj::owned(buffer).ok_or("no memory")?;
+        let screen = [width as f32, height as f32];
+        msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
+        msg!(e, "setVertexBuffer:offset:atIndex:", buffer.0 => Id, 0 => usize, 0 => usize; ());
+        msg!(e, "setVertexBytes:length:atIndex:", screen.as_ptr() => *const f32, 8 => usize, 1 => usize; ());
+        msg!(e, "setFragmentTexture:atIndex:", letters.texture.0 => Id, 0 => usize; ());
+        const TRIANGLE_STRIP: usize = 4;
+        msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:", TRIANGLE_STRIP => usize, 0 => usize, 4 => usize,
+            quads.len() => usize; ());
+        Ok(())
+    }
+}
+/// Draws it over a picture of this size, if it is wanted.
+pub fn draw(e: Id, width: usize, height: usize) {
+    if is_on() {
+        if let Err(problem) = state().draw(e, width, height) {
+            once(format!("the numbers cannot be shown: {problem}"));
+        }
+    }
+}
+
+// --- Drawing ---
+
+/// A rectangle in pixels: left, top, width and height. It is filled if it is from nowhere.
+#[repr(C)]
+struct Quad {
+    place: [f32; 4],
+    from: [f32; 4],
+    color: Color,
+}
+const SOURCE: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+struct Quad { float4 place, from, color; };
+struct Out { float4 position [[position]]; float2 from; float4 color [[flat]]; bool is_letter [[flat]]; };
+vertex Out hud_corner(const device Quad* quads [[buffer(0)]], constant float2& screen [[buffer(1)]],
+                      uint i [[vertex_id]], uint n [[instance_id]]) {
+    Quad q = quads[n];
+    float2 corner(i & 1u, i >> 1u);
+    float2 at = (q.place.xy + corner * q.place.zw) / screen;
+    return { float4(at.x * 2 - 1, 1 - at.y * 2, 0, 1), q.from.xy + corner * q.from.zw, q.color, q.from.z > 0 };
+}
+fragment float4 hud_color(Out in [[stage_in]], texture2d<float> letters [[texture(0)]]) {
+    float a = in.is_letter ? letters.read(uint2(in.from)).r : 1;
+    return float4(in.color.rgb, in.color.a * a);
+}
+";
+fn pipeline(device: Id) -> Result<Obj, String> {
+    const SOURCE_ALPHA: usize = 4;
+    const ONE_MINUS_SOURCE_ALPHA: usize = 5;
+    let d = metal::new(c"MTLRenderPipelineDescriptor");
+    msg!(d.0, "setVertexFunction:", metal::compile(SOURCE, "hud_corner")?.0 => Id; ());
+    msg!(d.0, "setFragmentFunction:", metal::compile(SOURCE, "hud_color")?.0 => Id; ());
+    let c = msg!(msg!(d.0, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+    msg!(c, "setPixelFormat:", crate::context::LAYER_FORMAT => usize; ());
+    msg!(c, "setBlendingEnabled:", true => bool; ());
+    msg!(c, "setSourceRGBBlendFactor:", SOURCE_ALPHA => usize; ());
+    msg!(c, "setDestinationRGBBlendFactor:", ONE_MINUS_SOURCE_ALPHA => usize; ());
+    msg!(c, "setSourceAlphaBlendFactor:", 0 => usize; ());
+    let mut problem: Id = std::ptr::null_mut();
+    Obj::owned(msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id))
+        .ok_or_else(|| metal::error(problem))
+}
+
+/// A texture with all letters of ASCII, which have the same size.
+struct Letters {
+    size: f64,
+    width: usize,
+    height: usize,
+    texture: Obj,
+}
+const FIRST: u8 = b' ';
+const COUNT: usize = 95;
+const IN_ROW: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+#[link(name = "CoreText", kind = "framework")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CTFontCreateWithName(name: Id, size: f64, matrix: *const f64) -> Id;
+    fn CTFontGetGlyphsForCharacters(font: Id, characters: *const u16, glyphs: *mut u16, count: isize) -> bool;
+    fn CTFontGetAdvancesForGlyphs(font: Id, orientation: u32, glyphs: *const u16, advances: *mut Point, count: isize) -> f64;
+    fn CTFontGetAscent(font: Id) -> f64;
+    fn CTFontGetDescent(font: Id) -> f64;
+    fn CTFontDrawGlyphs(font: Id, glyphs: *const u16, places: *const Point, count: usize, context: Id);
+    fn CGColorSpaceCreateDeviceGray() -> Id;
+    fn CGBitmapContextCreate(data: *mut u8, width: usize, height: usize, bits: usize, row: usize, space: Id, info: u32) -> Id;
+    fn CGContextSetGrayFillColor(context: Id, gray: f64, alpha: f64);
+}
+impl Letters {
+    fn new(device: Id, size: f64) -> Result<Letters, String> {
+        const ROWS: usize = COUNT.div_ceil(IN_ROW);
+        const R8_UNORM: usize = 10;
+        let (mut pixels, width, height);
+        // Objects of these libraries are released like those of Objective-C.
+        unsafe {
+            let font = Obj::owned(CTFontCreateWithName(metal::string("Menlo-Bold"), size, std::ptr::null())).ok_or("no font")?;
+            let characters: Vec<u16> = (0..COUNT as u16).map(|i| u16::from(FIRST) + i).collect();
+            let mut glyphs = [0; COUNT];
+            CTFontGetGlyphsForCharacters(font.0, characters.as_ptr(), glyphs.as_mut_ptr(), COUNT as isize);
+            let (ascent, descent) = (CTFontGetAscent(font.0).ceil(), CTFontGetDescent(font.0).ceil());
+            width = CTFontGetAdvancesForGlyphs(font.0, 0, &glyphs[1], std::ptr::null_mut(), 1).ceil() as usize;
+            height = (ascent + descent) as usize + 2;
+            pixels = vec![0u8; width * IN_ROW * height * ROWS];
+            let space = Obj::owned(CGColorSpaceCreateDeviceGray()).ok_or("no colors")?;
+            let context = CGBitmapContextCreate(pixels.as_mut_ptr(), width * IN_ROW, height * ROWS, 8, width * IN_ROW, space.0, 0);
+            let context = Obj::owned(context).ok_or("no picture")?;
+            CGContextSetGrayFillColor(context.0, 1.0, 1.0);
+            // Here the first row is at the bottom.
+            let place = |i: usize| Point {
+                x: (i % IN_ROW * width) as f64,
+                y: ((ROWS - 1 - i / IN_ROW) * height) as f64 + descent + 1.0,
+            };
+            let places: Vec<Point> = (0..COUNT).map(place).collect();
+            CTFontDrawGlyphs(font.0, glyphs.as_ptr(), places.as_ptr(), COUNT, context.0);
+        }
+        let (w, h) = (width * IN_ROW, height * ROWS);
+        let d = msg!(metal::class(c"MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            R8_UNORM => usize, w => usize, h => usize, false => bool; Id);
+        let texture = Obj::owned(msg!(device, "newTextureWithDescriptor:", d => Id; Id)).ok_or("no memory")?;
+        msg!(texture.0, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", [0, 0, 0, w, h, 1] => [usize; 6],
+            0 => usize, pixels.as_ptr() => *const u8, w => usize; ());
+        Ok(Letters { size, width, height, texture })
+    }
+    fn write(&self, quads: &mut Vec<Quad>, text: &str, x: f32, y: f32, color: Color) {
+        let (w, h) = (self.width as f32, self.height as f32);
+        for (i, c) in text.bytes().enumerate() {
+            let n = c.wrapping_sub(FIRST) as usize;
+            if n > 0 && n < COUNT {
+                quads.push(Quad {
+                    place: [(x + i as f32 * w).round(), y.round(), w, h],
+                    from: [(n % IN_ROW) as f32 * w, (n / IN_ROW) as f32 * h, w, h],
+                    color,
+                });
+            }
+        }
+    }
+}
+
+// --- What the system knows about this process ---
+
+extern "C" {
+    fn getrusage(who: i32, out: *mut [i64; 18]) -> i32;
+    fn getpid() -> i32;
+    fn proc_pid_rusage(process: i32, version: i32, out: *mut [u64; 12]) -> i32;
+}
+/// The time that all threads have worked.
+fn processor_seconds() -> f64 {
+    let mut all = [0; 18];
+    if unsafe { getrusage(0, &mut all) } != 0 {
+        return 0.0;
+    }
+    // Seconds and microseconds, for the program and for the system. Only 4 bytes of the latter count.
+    let seconds = |i: usize| all[i] as f64 + f64::from(all[i + 1] as i32) / 1e6;
+    seconds(0) + seconds(2)
+}
+/// Bytes, as Activity Monitor counts them.
+fn memory() -> u64 {
+    const FOOTPRINT: usize = 9;
+    let mut all = [0; 12];
+    if unsafe { proc_pid_rusage(getpid(), 0, &mut all) } != 0 { 0 } else { all[FOOTPRINT] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_frames() {
+        let mut times = vec![10.0; 990];
+        times.extend([20.0; 9]);
+        times.push(100.0);
+        assert_eq!(low(&times, 1000), Some(10.0));
+        assert_eq!(low(&times, 100), Some(1000.0 * 10.0 / 280.0));
+        assert_eq!(low(&times[..50], 100), None);
+    }
+    #[test]
+    fn overlapping_work() {
+        let mut until = 1.0;
+        assert_eq!(covered(&mut vec![(4.0, 5.0), (0.0, 2.0), (1.5, 3.0), (2.0, 2.5)], &mut until), 3.0);
+        assert_eq!(until, 5.0);
+    }
+    /// Draws it into a texture. GUNNLOD_HUD_PICTURE names a file for looking at it.
+    #[test]
+    fn picture() {
+        const W: usize = 1280;
+        const H: usize = 720;
+        let _pool = metal::Pool::new();
+        let device = metal::device().unwrap();
+        let mut state = State::new();
+        state.api = "Direct3D 12";
+        for i in 0..1500 {
+            state.note(if i % 40 == 0 { 45.0 } else if i % 9 == 0 { 25.0 } else { 16.6 });
+        }
+        state.period = Some(Period { start: Instant::now() - PERIOD, frames: 15, draws: 0, cpu: 0.0 });
+        let d = msg!(metal::class(c"MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            crate::context::LAYER_FORMAT => usize, W => usize, H => usize, false => bool; Id);
+        const RENDER_TARGET: usize = 4;
+        msg!(d, "setUsage:", RENDER_TARGET => usize; ());
+        msg!(d, "setStorageMode:", 0 => usize; ());
+        let texture = Obj::owned(msg!(device, "newTextureWithDescriptor:", d => Id; Id)).unwrap();
+        let queue = Obj::owned(msg!(device, "newCommandQueue"; Id)).unwrap();
+        let commands = msg!(queue.0, "commandBuffer"; Id);
+        let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+        let c = msg!(msg!(pass, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+        msg!(c, "setTexture:", texture.0 => Id; ());
+        msg!(c, "setLoadAction:", 2 => usize; ());
+        msg!(c, "setStoreAction:", 1 => usize; ());
+        let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+        state.draw(e, W, H).unwrap();
+        msg!(e, "endEncoding"; ());
+        msg!(commands, "commit"; ());
+        msg!(commands, "waitUntilCompleted"; ());
+        let mut pixels = vec![0u8; W * H * 4];
+        msg!(texture.0, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", pixels.as_mut_ptr() => *mut u8, W * 4 => usize,
+            [0, 0, 0, W, H, 1] => [usize; 6], 0 => usize; ());
+        let is_like = |p: &[u8], c: Color| (0..3).all(|i| (f32::from(p[2 - i]) - c[i] * 255.0).abs() < 2.0);
+        let count = |c: Color| pixels.chunks(4).filter(|p| is_like(p, c)).count();
+        assert!(count(WHITE) > 200 && count(GRAY) > 200 && count(GREEN) > 200 && count(RED) > 50);
+        if let Some(file) = std::env::var_os("GUNNLOD_HUD_PICTURE") {
+            let mut out = format!("P6 {W} {H} 255\n").into_bytes();
+            out.extend(pixels.chunks(4).flat_map(|p| [p[2], p[1], p[0]]));
+            std::fs::write(file, out).unwrap();
+        }
+    }
+}

@@ -51,7 +51,9 @@ and exits with code 127.
   functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
   have no effect. What needs one of these is not drawn, and Gunnlod says so once.
 - In shaders of model 6: numbers of type `double`, atomic functions with 64 bits, and geometry shaders.
-- In Direct3D 12: pipelines for ray tracing (shaders can follow rays with `RayQuery`), predication, reserved resources (which feature level
+- In Direct3D 12: pipelines for ray tracing. Until they exist, programs learn about ray tracing only
+  with `GUNNLOD_RAYS=1`, and can then follow rays with `RayQuery`.
+- In Direct3D 12: predication, reserved resources (which feature level
   12.0 should have), clearing a part of a target, indirect commands that change arguments, and
   pipeline libraries. Tessellation and stream output with shaders before model 6 or with indirect
   drawing, tessellation into lines or points, and stream output after tessellation.
@@ -79,6 +81,12 @@ which keeps all windows off the screen, mutes the sound and leaves the clipboard
 
 SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.32.10, 297 pass, 8
 are disabled by SDL, and 3 fail: they need DirectSound or DirectInput.
+
+Option+Command+1 shows numbers about the running program over its picture, and takes them away
+again: frames per second, the same for the slowest 1% and 0.1% of the last 4000 frames, the time
+and the load of the graphics card, the load of the processor, memory, draw commands per frame,
+compiled shaders, and a diagram of the last 120 frames. Pauses of more than a second do not count
+as frames. `GUNNLOD_HUD=1` shows them from the start.
 
 `GUNNLOD_DUMP=1` prints every shader after its translation. `GUNNLOD_FRAMES=folder` saves one
 picture of each second there. `GUNNLOD_TIMES=1` reports late frames and what they waited for, and

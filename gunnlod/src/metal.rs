@@ -195,5 +195,6 @@ pub fn compile(source: &str, name: &str) -> Result<Obj, String> {
     let library = Obj::owned(msg!(device, "newLibraryWithSource:options:error:",
         string(source) => Id, options.0 => Id, &mut problem => *mut Id; Id));
     let library = library.ok_or_else(|| error(problem))?;
+    crate::hud::count_shader();
     Obj::owned(msg!(library.0, "newFunctionWithName:", string(name) => Id; Id)).ok_or_else(|| "no such function".into())
 }

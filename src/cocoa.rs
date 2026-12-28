@@ -658,7 +658,17 @@ extern "C" fn on_restore(this: Id, _: Sel, _: Id) {
 extern "C" fn on_key(this: Id, _: Sel, event: Id) {
     const KEY_DOWN: usize = 10;
     const OPTION: usize = 1 << 19;
+    const COMMAND: usize = 1 << 20;
     unsafe {
+        // Option+Command+1 is for Gunnlod. The key is the same one in every keyboard layout.
+        const ONE: u16 = 18;
+        const BOTH: usize = OPTION | COMMAND;
+        if send!(event, "keyCode"; u16) == ONE && send!(event, "modifierFlags"; usize) & BOTH == BOTH {
+            if send!(event, "type"; usize) == KEY_DOWN && !send!(event, "isARepeat"; bool) {
+                gunnlod::toggle_hud();
+            }
+            return;
+        }
         let Some(key) = keys::from_mac(send!(event, "keyCode"; u16)) else { return };
         // With Alt held, macOS types special characters, while Windows wants the plain ones.
         let flags = send!(event, "modifierFlags"; usize);
@@ -671,7 +681,6 @@ extern "C" fn on_key(this: Id, _: Sel, event: Id) {
         let repeated = send!(event, "isARepeat"; bool);
         // Arrows and function keys have codes in the private area.
         let mut text: Vec<u16> = units(text).into_iter().filter(|u| !(0xe000..0xf900).contains(u)).collect();
-        const COMMAND: usize = 1 << 20;
         if flags & COMMAND != 0 && down && matches!(text[..], [q] if q == u16::from(b'q')) {
             return report(this, Event::Close);
         }
@@ -761,4 +770,29 @@ pub fn key_for(code: u8) -> Key {
 }
 pub fn key_for_scan(scan: u8, extended: bool) -> Option<Key> {
     keys::from_scan(scan, extended)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_command_1_shows_numbers() {
+        const DOWN: usize = 10;
+        const UP: usize = 11;
+        const OPTION_COMMAND: usize = 1 << 19 | 1 << 20;
+        let press = |kind: usize, repeated: bool| unsafe {
+            let event = send!(class(c"NSEvent"),
+                "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:",
+                kind => usize, CgPoint { x: 0.0, y: 0.0 } => CgPoint, OPTION_COMMAND => usize, 0.0 => f64, 0 => isize,
+                std::ptr::null_mut() => Id, string("¡") => Id, string("1") => Id, repeated => bool, 18 => u16);
+            assert!(!event.is_null());
+            on_key(std::ptr::null_mut(), std::ptr::null(), event);
+        };
+        press(DOWN, false);
+        press(DOWN, true);
+        press(UP, false);
+        // It was there, so that this takes it away.
+        assert!(!gunnlod::toggle_hud());
+    }
 }

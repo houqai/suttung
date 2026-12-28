@@ -17,6 +17,7 @@ mod dxbc;
 mod dxgi;
 mod dxil;
 mod format;
+mod hud;
 mod memory;
 mod msl;
 mod op;
@@ -29,6 +30,7 @@ pub use d3d12::{
 };
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
 pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2};
+pub use hud::toggle_hud;
 
 /// What Gunnlod needs from the rest of the system. Windows are handles as numbers.
 pub struct Host {
@@ -75,10 +77,12 @@ fn reports_times() -> bool {
 }
 static LAST_FRAME: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 fn restart_frame_time() {
+    hud::skip_time();
     *LAST_FRAME.lock().unwrap() = Some(std::time::Instant::now());
 }
 /// Called for each frame. Reports those that come late.
-fn time_frame() {
+fn time_frame(api: &'static str) {
+    hud::frame(api);
     if !reports_times() {
         return;
     }
