@@ -209,6 +209,14 @@ fn direct3d_11() {
 }
 
 #[test]
+fn movies() {
+    let flags = ["-static", "-municode", "-std=c++17", "-lmfplat", "-lmf", "-lmfuuid", "-lole32", "-luuid"];
+    let exe = build("movie.cpp", &flags);
+    let out = suttung(&[exe.to_str().unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe/movie.mp4")]);
+    assert_eq!(out.status.code(), Some(42), "{out:?}");
+}
+
+#[test]
 fn suspend_and_low_level_files() {
     let exe = build("suspend", &["-static"]);
     assert_eq!(run_ok(&exe, 42), "done\n");

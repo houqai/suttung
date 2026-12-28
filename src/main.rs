@@ -9,6 +9,7 @@ mod image;
 mod kernel32;
 mod loader;
 mod locks;
+mod media;
 mod modules;
 mod net;
 mod ole32;

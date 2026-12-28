@@ -4,7 +4,7 @@
 #![allow(non_snake_case)]
 pub mod files;
 mod locale;
-mod pool;
+pub mod pool;
 pub mod process;
 pub mod system;
 

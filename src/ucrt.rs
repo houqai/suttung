@@ -47,7 +47,7 @@ pub fn lookup(name: &str) -> Option<usize> {
 
 api! { lookup_here:
     __p__acmdln __p__wcmdln raise
-    __p___argc __p___argv __p___wargv __p__environ __p__commode __p__fmode _errno
+    __p__wenviron _get_initial_wide_environment __p___argc __p___argv __p___wargv __p__environ __p__commode __p__fmode _errno
     _configure_narrow_argv _configure_wide_argv _initialize_narrow_environment _initialize_wide_environment
     _get_initial_narrow_environment _set_app_type _set_new_mode _set_fmode _configthreadlocale __setusermatherr
     _set_invalid_parameter_handler _initterm _initterm_e
@@ -301,6 +301,7 @@ struct Globals {
     argv: usize,
     wargv: usize,
     environ: usize,
+    wide_environ: usize,
     env: Vec<(String, CString)>,
 }
 static GLOBALS: OnceLock<Globals> = OnceLock::new();
@@ -317,6 +318,7 @@ pub fn init(args: &[String]) {
         argv: pointers(args.iter().map(|a| narrow(a)).chain([0]).collect()),
         wargv: pointers(args.iter().map(wide).chain([0]).collect()),
         environ: pointers(vars.iter().map(|(k, v)| narrow(&format!("{k}={v}"))).chain([0]).collect()),
+        wide_environ: pointers(vars.iter().map(|(k, v)| pointers_u16(&format!("{k}={v}"))).chain([0]).collect()),
         env: vars.into_iter().filter_map(|(k, v)| Some((k, CString::new(v).ok()?))).collect(),
     });
 }
@@ -351,6 +353,12 @@ unsafe extern "win64" fn __p__environ() -> *const usize {
 }
 unsafe extern "win64" fn _get_initial_narrow_environment() -> usize {
     globals().environ
+}
+unsafe extern "win64" fn __p__wenviron() -> *const usize {
+    &globals().wide_environ
+}
+unsafe extern "win64" fn _get_initial_wide_environment() -> usize {
+    globals().wide_environ
 }
 /// Names are not case-sensitive on Windows.
 unsafe extern "win64" fn getenv(name: Str) -> Str {

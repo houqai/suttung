@@ -37,6 +37,15 @@ pub const OLEAUT32_ORDINALS: &[(u16, &str)] = &[
 
 type Guid = [u8; 16];
 
+// Kinds of values in a PROPVARIANT that own something.
+const VT_BSTR: u16 = 8;
+const VT_UNKNOWN: u16 = 13;
+const VT_LPSTR: u16 = 30;
+const VT_LPWSTR: u16 = 31;
+const VT_BLOB: u16 = 65;
+const VT_CLSID: u16 = 72;
+const VT_BYTES: u16 = 0x1011;
+
 thread_local! {
     /// How often this thread was initialized, and with which kind of apartment.
     static APARTMENT: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
@@ -100,30 +109,30 @@ unsafe extern "win64" fn CoTaskMemRealloc(p: *mut c_void, n: usize) -> *mut c_vo
 unsafe extern "win64" fn CoTaskMemFree(p: *mut c_void) {
     sys::free(p)
 }
-/// Frees the texts. Other kinds that own something cannot be made without COM classes.
+/// Frees what a value owns.
 unsafe extern "win64" fn PropVariantClear(value: *mut [usize; 3]) -> u32 {
-    const VT_BSTR: u16 = 8;
-    const VT_LPSTR: u16 = 30;
-    const VT_LPWSTR: u16 = 31;
-    const VT_BLOB: u16 = 65;
     if value.is_null() {
         return S_OK;
     }
     match (*value)[0] as u16 {
         VT_BSTR => SysFreeString((*value)[1] as *mut u16),
         VT_LPSTR | VT_LPWSTR => CoTaskMemFree((*value)[1] as *mut c_void),
-        VT_BLOB => CoTaskMemFree((*value)[2] as *mut c_void), // the size is in front of it
+        VT_CLSID => CoTaskMemFree((*value)[1] as *mut c_void),
+        VT_BLOB | VT_BYTES => CoTaskMemFree((*value)[2] as *mut c_void), // the size is in front of it
+        VT_UNKNOWN if (*value)[1] != 0 => drop(com::Unknown((*value)[1])),
         _ => {}
     }
     *value = [0; 3];
     S_OK
 }
+pub unsafe fn clear(value: *mut [usize; 3]) {
+    PropVariantClear(value);
+}
+pub unsafe fn copy(out: *mut [usize; 3], value: *const [usize; 3]) -> u32 {
+    PropVariantCopy(out, value)
+}
 
 unsafe extern "win64" fn PropVariantCopy(out: *mut [usize; 3], value: *const [usize; 3]) -> u32 {
-    const VT_BSTR: u16 = 8;
-    const VT_LPSTR: u16 = 30;
-    const VT_LPWSTR: u16 = 31;
-    const VT_BLOB: u16 = 65;
     let copy = |p: usize, len: usize| {
         let new = CoTaskMemAlloc(len);
         std::ptr::copy_nonoverlapping(p as *const u8, new as *mut u8, len);
@@ -134,7 +143,9 @@ unsafe extern "win64" fn PropVariantCopy(out: *mut [usize; 3], value: *const [us
         VT_BSTR => new[1] = SysAllocStringLen(new[1] as *const u16, SysStringLen(new[1] as *const u16)) as usize,
         VT_LPSTR => new[1] = copy(new[1], CStr::from_ptr(new[1] as *const i8).to_bytes_with_nul().len()),
         VT_LPWSTR => new[1] = copy(new[1], ((0..).take_while(|&i| *(new[1] as *const u16).add(i) != 0).count() + 1) * 2),
-        VT_BLOB => new[2] = copy(new[2], new[1] as u32 as usize),
+        VT_CLSID => new[1] = copy(new[1], size_of::<Guid>()),
+        VT_BLOB | VT_BYTES => new[2] = copy(new[2], new[1] as u32 as usize),
+        VT_UNKNOWN => std::mem::forget(com::Unknown::new(new[1])),
         _ => {}
     }
     *out = new;

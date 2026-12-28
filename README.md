@@ -5,7 +5,7 @@ Runs Windows x64 programs on macOS. Written from scratch in Rust, without depend
 Early stage: programs built with mingw-w64 work, on the console and with simple windows of
 their own. SDL2 works, and draws through the first version of Direct3D 11 on Metal. That part is
 called Gunnlod. The first real game runs too: Severed Steel, made with Unreal Engine 4, gets into
-its first level with `-dx11`. Its movies stay black and have to be skipped in the pause menu.
+its first level with `-dx11`, and its movies play.
 
 ## Usage
 
@@ -13,7 +13,7 @@ its first level with `-dx11`. Its movies stay black and have to be skipped in th
 cargo run --release -- program.exe [arguments]
 ```
 
-Suttung is an x86-64 program. On Apple silicon it runs under Rosetta 2, together with the
+Suttung needs macOS 13. It is an x86-64 program. On Apple silicon it runs under Rosetta 2, together with the
 Windows code. Rust needs the target once: `rustup target add x86_64-apple-darwin`.
 
 If a program calls a Windows function that does not exist here yet, Suttung prints its name
@@ -31,13 +31,16 @@ and exits with code 127.
 - Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.
 - Visual C++ runtime DLLs that a program brings along.
+- Movies through media sessions and sample grabbers of Media Foundation, decoded by macOS.
 - Direct3D 11 with feature level 11.0: vertex, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, multisampling, queries, swap chains.
 
 ## What is missing
 
 - Our own Visual C++ runtime, for programs that do not bring one along.
-- The network: programs are told that there is none. Media Foundation, so no movies.
+- The network: programs are told that there is none.
+- In Media Foundation: sinks that belong to the program, its own sound output, the source reader,
+  recording, and cameras.
 - In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output, deferred contexts, atomic
   functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
   have no effect. What needs one of these is not drawn, and Gunnlod says so once.
@@ -84,6 +87,7 @@ checks of Metal itself.
 | `src/winmm.rs`, `src/wasapi.rs` | Sound |
 | `src/graphics.rs` | The connection to Gunnlod |
 | `src/ole32.rs`, `src/shell.rs`, `src/small.rs` | COM basics, and small parts of other system DLLs |
+| `src/media.rs` | Movies: Media Foundation on top of AVFoundation |
 | `src/net.rs` | Network functions, which all fail |
 | `src/cocoa.rs` | The connection to the windows and the clipboard of macOS |
 | `gunnlod/src/com.rs` | COM objects written in Rust |

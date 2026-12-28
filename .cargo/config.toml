@@ -2,3 +2,7 @@
 # On Apple Silicon it runs under Rosetta 2.
 [build]
 target = "x86_64-apple-darwin"
+
+# With an older version, the linker wants a separate Swift library for CoreMedia.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"

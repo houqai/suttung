@@ -18,7 +18,7 @@ api! {
 const ERROR_IO_PENDING: u32 = 997;
 
 /// Runs a function in a new thread of the program.
-fn in_thread(f: impl FnOnce() + 'static) -> bool {
+pub fn in_thread(f: impl FnOnce() + 'static) -> bool {
     type Work = Box<dyn FnOnce()>;
     unsafe extern "win64" fn start(work: usize) -> u32 {
         Box::from_raw(work as *mut Work)();
