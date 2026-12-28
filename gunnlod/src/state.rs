@@ -1,0 +1,688 @@
+//! Shaders, input layouts, the fixed states of the pipeline, and queries.
+use crate::com::*;
+use crate::device::{Device, Owner};
+use crate::dxbc::{self, Element, Stage};
+use crate::format::{format, Format};
+use crate::memory::Memory;
+use crate::metal::{self, Id, Obj, Pool};
+use crate::msl::{self, Binding, Translated};
+use crate::resource::{get_device, HasOwner, ID3D11_DEVICE_CHILD};
+use crate::once;
+use std::ffi::{c_char, CStr};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Mutex, OnceLock};
+
+const ID3D11_VERTEX_SHADER: Guid = guid(0x3b301d64, 0xd678, 0x4289, 0x8897_22f8928b72f3);
+const ID3D11_PIXEL_SHADER: Guid = guid(0xea82e40d, 0x51dc, 0x4f33, 0x93d4_db7c9125ae8c);
+const ID3D11_GEOMETRY_SHADER: Guid = guid(0x38325b96, 0xeffb, 0x4022, 0xba02_2e795b70275c);
+const ID3D11_HULL_SHADER: Guid = guid(0x8e5c6061, 0x628a, 0x4c8e, 0x8264_bbe45cb3d5dd);
+const ID3D11_DOMAIN_SHADER: Guid = guid(0xf582c508, 0x0f36, 0x490c, 0x9977_31eece268cfa);
+const ID3D11_COMPUTE_SHADER: Guid = guid(0x4f5b196e, 0xc2bd, 0x495e, 0xbd01_1fded38e4969);
+const ID3D11_INPUT_LAYOUT: Guid = guid(0xe4819ddc, 0x4cf0, 0x4025, 0xbd26_5de82a3e07b7);
+const ID3D11_BLEND_STATE: Guid = guid(0x75b68faa, 0x347d, 0x4159, 0x8f45_a0640f01cd9a);
+const ID3D11_BLEND_STATE1: Guid = guid(0xcc86fabe, 0xda55, 0x401d, 0x85e7_e3c9de2877e9);
+const ID3D11_DEPTH_STENCIL_STATE: Guid = guid(0x03823efb, 0x8d8f, 0x4e1c, 0x9aa2_f64bb2cbfdf1);
+const ID3D11_RASTERIZER_STATE: Guid = guid(0x9bb4ab81, 0xab1a, 0x4d8f, 0xb506_fc04200b6ee7);
+const ID3D11_RASTERIZER_STATE1: Guid = guid(0x1217d7a6, 0x5039, 0x418c, 0xb042_9cbe256afd6e);
+const ID3D11_SAMPLER_STATE: Guid = guid(0xda6fea51, 0x564c, 0x4487, 0x9810_f0d0f9b4e3a5);
+const ID3D11_ASYNCHRONOUS: Guid = guid(0x4b35d0cd, 0x1e15, 0x4258, 0x9c98_1b1333f6dd3b);
+const ID3D11_QUERY: Guid = guid(0xd6c00747, 0x87b7, 0x425e, 0xb84d_44d108560afd);
+const ID3D11_PREDICATE: Guid = guid(0x9eb576dd, 0x9f77, 0x4d86, 0x81aa_8bab5fe490e2);
+
+/// A number that no other object gets.
+fn new_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, SeqCst)
+}
+
+macro_rules! owners {
+    ($($t:ident),*) => {$(
+        impl HasOwner for $t {
+            fn owner(&self) -> &Owner {
+                &self.owner
+            }
+        }
+    )*};
+}
+owners!(Shader, InputLayout, Depth, Raster, Sampler, Query);
+
+// --- Shaders ---
+
+pub struct Shader {
+    owner: Owner,
+    pub id: u64,
+    pub stage: Stage,
+    parsed: Option<dxbc::Shader>,
+    /// None if it cannot be used. The second one is for blending with two sources.
+    compiled: [OnceLock<Option<Compiled>>; 2],
+    pub inputs: Vec<Element>,
+}
+pub struct Compiled {
+    pub function: Obj,
+    pub bindings: Vec<Binding>,
+    pub threads: [u32; 3],
+    /// Of a compute shader.
+    pub pipeline: Option<Obj>,
+}
+impl Class for Shader {
+    fn interfaces(&self) -> &'static [Interface] {
+        macro_rules! shader {
+            ($name:literal, $id:ident) => {
+                interfaces!(Shader, $name; [$id, ID3D11_DEVICE_CHILD] {
+                    (get_device::<Shader>) (get_private::<Shader>) (set_private::<Shader>) (set_private_interface::<Shader>)
+                })
+            };
+        }
+        match self.stage {
+            Stage::Vertex => shader!("ID3D11VertexShader", ID3D11_VERTEX_SHADER),
+            Stage::Pixel => shader!("ID3D11PixelShader", ID3D11_PIXEL_SHADER),
+            Stage::Geometry => shader!("ID3D11GeometryShader", ID3D11_GEOMETRY_SHADER),
+            Stage::Hull => shader!("ID3D11HullShader", ID3D11_HULL_SHADER),
+            Stage::Domain => shader!("ID3D11DomainShader", ID3D11_DOMAIN_SHADER),
+            Stage::Compute => shader!("ID3D11ComputeShader", ID3D11_COMPUTE_SHADER),
+        }
+    }
+    fn used(&self, yes: bool) {
+        self.owner.used(yes);
+    }
+}
+impl Shader {
+    pub fn compiled(&self, dual_source: bool) -> Option<&Compiled> {
+        let compile = || {
+            let parsed = self.parsed.as_ref()?;
+            let result = msl::translate(parsed, dual_source).and_then(|Translated { source, bindings, threads }| {
+                if std::env::var_os("GUNNLOD_DUMP").is_some() {
+                    eprintln!("{source}");
+                }
+                let function = metal::compile(&source, msl::ENTRY)?;
+                let mut pipeline = None;
+                if self.stage == Stage::Compute {
+                    let mut problem: Id = std::ptr::null_mut();
+                    let device = self.owner.device().gpu.device;
+                    let made = Obj::owned(msg!(device, "newComputePipelineStateWithFunction:error:",
+                        function.0 => Id, &mut problem => *mut Id; Id));
+                    pipeline = Some(made.ok_or_else(|| metal::error(problem))?);
+                }
+                Ok(Compiled { function, bindings, threads, pipeline })
+            });
+            result.map_err(|e| once(format!("a {:?} shader cannot be used: {e}", self.stage))).ok()
+        };
+        self.compiled[dual_source as usize].get_or_init(compile).as_ref()
+    }
+}
+/// Reads the bytes of a compiled shader.
+unsafe fn code(p: *const u8, len: usize) -> Option<&'static [u8]> {
+    if p.is_null() || len < 32 {
+        return None;
+    }
+    let size = dxbc::container_size(std::slice::from_raw_parts(p, 32)).ok()?;
+    (size <= len).then(|| std::slice::from_raw_parts(p, size))
+}
+unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usize, out: *mut usize) -> Hresult {
+    let Some(code) = code(p, len) else { return E_INVALIDARG };
+    let parsed = match dxbc::parse(code) {
+        Ok(shader) if shader.stage == stage => Some(shader),
+        Ok(_) => return E_INVALIDARG,
+        Err(e) => {
+            once(format!("a {stage:?} shader cannot be read: {e}"));
+            None
+        }
+    };
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let shader = Ref::new(Shader {
+        owner: Owner::new(&this.object()),
+        id: new_id(),
+        stage,
+        inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs.clone()),
+        parsed,
+        compiled: [OnceLock::new(), OnceLock::new()],
+    });
+    // Games make shaders while they load, so this is the time for the slow part.
+    if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
+        let _pool = Pool::new();
+        shader.compiled(false);
+    } else {
+        once(format!("{stage:?} shaders are not supported, what they draw is missing"));
+    }
+    shader.give_to(out);
+    S_OK
+}
+macro_rules! create_shaders {
+    ($($name:ident $stage:ident),*) => {$(
+        pub unsafe extern "win64" fn $name(
+            this: This<Device>, code: *const u8, len: usize, _linkage: usize, out: *mut usize,
+        ) -> Hresult {
+            create_shader(this, Stage::$stage, code, len, out)
+        }
+    )*};
+}
+create_shaders!(CreateVertexShader Vertex, CreatePixelShader Pixel, CreateGeometryShader Geometry, CreateHullShader Hull,
+    CreateDomainShader Domain, CreateComputeShader Compute);
+
+// --- Input layouts ---
+
+#[derive(Clone, Debug)]
+pub struct Attribute {
+    name: String,
+    index: u32,
+    pub format: Format,
+    pub slot: u32,
+    pub offset: u32,
+    pub per_instance: bool,
+    pub step: u32,
+}
+pub struct InputLayout {
+    owner: Owner,
+    pub id: u64,
+    pub attributes: Vec<Attribute>,
+}
+impl Class for InputLayout {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(InputLayout, "ID3D11InputLayout"; [ID3D11_INPUT_LAYOUT, ID3D11_DEVICE_CHILD] {
+            (get_device::<InputLayout>) (get_private::<InputLayout>) (set_private::<InputLayout>)
+            (set_private_interface::<InputLayout>)
+        })
+    }
+    fn used(&self, yes: bool) {
+        self.owner.used(yes);
+    }
+}
+impl InputLayout {
+    pub fn find(&self, e: &Element) -> Option<&Attribute> {
+        self.attributes.iter().find(|a| a.name == e.name && a.index == e.index)
+    }
+}
+/// D3D11_INPUT_ELEMENT_DESC
+#[repr(C)]
+pub struct InputElement {
+    name: *const c_char,
+    index: u32,
+    format: u32,
+    slot: u32,
+    offset: u32,
+    per_instance: u32,
+    step: u32,
+}
+pub unsafe extern "win64" fn CreateInputLayout(
+    this: This<Device>, elements: *const InputElement, count: u32, code_: *const u8, len: usize, out: *mut usize,
+) -> Hresult {
+    let Some(code) = code(code_, len) else { return E_INVALIDARG };
+    let Ok(inputs) = dxbc::inputs(code) else { return E_INVALIDARG };
+    let mut ends = [0; 32];
+    let mut attributes = Vec::new();
+    for i in 0..count as usize {
+        let e = &*elements.add(i);
+        let Some(format) = format(e.format).filter(|f| f.vertex != 0) else {
+            once(format!("vertices with the format {} are not supported", e.format));
+            return E_INVALIDARG;
+        };
+        if e.name.is_null() || e.slot >= 32 {
+            return E_INVALIDARG;
+        }
+        const APPEND: u32 = u32::MAX;
+        let end = &mut ends[e.slot as usize];
+        let offset = if e.offset == APPEND { u32::next_multiple_of(*end, format.bytes.min(4)) } else { e.offset };
+        *end = offset + format.bytes;
+        attributes.push(Attribute {
+            name: CStr::from_ptr(e.name).to_string_lossy().to_uppercase(),
+            index: e.index,
+            format,
+            slot: e.slot,
+            offset,
+            per_instance: e.per_instance != 0,
+            step: e.step,
+        });
+    }
+    let layout = InputLayout { owner: Owner::new(&this.object()), id: new_id(), attributes };
+    let is_complete = inputs.iter().all(|e| e.system != 0 || layout.find(e).is_some());
+    if !is_complete {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    Ref::new(layout).give_to(out);
+    S_OK
+}
+
+// --- Blending ---
+
+/// D3D11_RENDER_TARGET_BLEND_DESC1
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TargetBlend {
+    pub enabled: i32,
+    pub logic: i32,
+    /// Source, target and operation, for colors and for alpha.
+    pub color: [u32; 3],
+    pub alpha: [u32; 3],
+    pub logic_op: u32,
+    pub mask: u8,
+}
+impl TargetBlend {
+    const DEFAULT: TargetBlend =
+        TargetBlend { enabled: 0, logic: 0, color: [2, 1, 1], alpha: [2, 1, 1], logic_op: 5, mask: 15 };
+}
+/// D3D11_RENDER_TARGET_BLEND_DESC
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TargetBlend0 {
+    enabled: i32,
+    color: [u32; 3],
+    alpha: [u32; 3],
+    mask: u8,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlendDesc<T> {
+    pub alpha_to_coverage: i32,
+    pub independent: i32,
+    pub targets: [T; 8],
+}
+pub struct Blend {
+    owner: Option<Owner>,
+    pub id: u64,
+    pub desc: BlendDesc<TargetBlend>,
+    /// The second output of the pixel shader takes part.
+    pub dual_source: bool,
+}
+impl HasOwner for Blend {
+    fn owner(&self) -> &Owner {
+        self.owner.as_ref().unwrap()
+    }
+}
+impl Class for Blend {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Blend, "ID3D11BlendState"; [ID3D11_BLEND_STATE, ID3D11_BLEND_STATE1, ID3D11_DEVICE_CHILD] {
+            (get_device::<Blend>) (get_private::<Blend>) (set_private::<Blend>) (set_private_interface::<Blend>)
+            GetBlendDesc GetBlendDesc1
+        })
+    }
+    fn used(&self, yes: bool) {
+        self.owner().used(yes);
+    }
+}
+impl Blend {
+    fn new(owner: Option<Owner>, desc: BlendDesc<TargetBlend>) -> Blend {
+        const SECOND_SOURCE: std::ops::RangeInclusive<u32> = 16..=19;
+        let first = &desc.targets[0];
+        let factors = [first.color[0], first.color[1], first.alpha[0], first.alpha[1]];
+        let dual_source = first.enabled != 0 && factors.iter().any(|f| SECOND_SOURCE.contains(f));
+        Blend { owner, id: new_id(), desc, dual_source }
+    }
+    /// What counts if the program has set none.
+    pub fn default() -> &'static Blend {
+        static DEFAULT: OnceLock<Blend> = OnceLock::new();
+        DEFAULT.get_or_init(|| {
+            Blend::new(None, BlendDesc { alpha_to_coverage: 0, independent: 0, targets: [TargetBlend::DEFAULT; 8] })
+        })
+    }
+    pub fn target(&self, i: usize) -> &TargetBlend {
+        &self.desc.targets[if self.desc.independent != 0 { i } else { 0 }]
+    }
+}
+unsafe extern "win64" fn GetBlendDesc(this: This<Blend>, out: *mut BlendDesc<TargetBlend0>) {
+    let d = &this.desc;
+    let targets = d.targets.map(|t| TargetBlend0 { enabled: t.enabled, color: t.color, alpha: t.alpha, mask: t.mask });
+    out.write(BlendDesc { alpha_to_coverage: d.alpha_to_coverage, independent: d.independent, targets });
+}
+unsafe extern "win64" fn GetBlendDesc1(this: This<Blend>, out: *mut BlendDesc<TargetBlend>) {
+    out.write(this.desc);
+}
+pub unsafe extern "win64" fn CreateBlendState1(
+    this: This<Device>, desc: *const BlendDesc<TargetBlend>, out: *mut usize,
+) -> Hresult {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let desc = *desc;
+    if desc.targets[0].logic != 0 {
+        once("logical operations of blending are not supported".into());
+        return E_INVALIDARG;
+    }
+    let bad = |t: &TargetBlend| {
+        let factor = |f: u32| (1..=19).contains(&f) && !(12..=13).contains(&f);
+        let part = |p: &[u32; 3]| factor(p[0]) && factor(p[1]) && (1..=5).contains(&p[2]);
+        t.enabled != 0 && !(part(&t.color) && part(&t.alpha))
+    };
+    if desc.targets[..if desc.independent != 0 { 8 } else { 1 }].iter().any(bad) {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    Ref::new(Blend::new(Some(Owner::new(&this.object())), desc)).give_to(out);
+    S_OK
+}
+pub unsafe extern "win64" fn CreateBlendState(this: This<Device>, desc: *const u32, out: *mut usize) -> Hresult {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let d = &*(desc as *const BlendDesc<TargetBlend0>);
+    // Without independent blending the program may leave the rest uninitialized, which is fine for numbers.
+    let targets = d.targets.map(|t| TargetBlend {
+        enabled: t.enabled, color: t.color, alpha: t.alpha, mask: t.mask, ..TargetBlend::DEFAULT
+    });
+    let all = BlendDesc { alpha_to_coverage: d.alpha_to_coverage, independent: d.independent, targets };
+    CreateBlendState1(this, &all, out)
+}
+
+// --- Depth and stencil ---
+
+/// D3D11_DEPTH_STENCIL_DESC
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DepthDesc {
+    enabled: i32,
+    writes: u32,
+    compare: u32,
+    stencil: i32,
+    read_mask: u8,
+    write_mask: u8,
+    /// Operations for fail, depth fail and pass, and the comparison. Front faces come first.
+    faces: [[u32; 4]; 2],
+}
+pub struct Depth {
+    owner: Owner,
+    desc: DepthDesc,
+    pub object: Obj,
+}
+impl Class for Depth {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Depth, "ID3D11DepthStencilState"; [ID3D11_DEPTH_STENCIL_STATE, ID3D11_DEVICE_CHILD] {
+            (get_device::<Depth>) (get_private::<Depth>) (set_private::<Depth>) (set_private_interface::<Depth>)
+            GetDepthDesc
+        })
+    }
+    fn used(&self, yes: bool) {
+        self.owner.used(yes);
+    }
+}
+unsafe extern "win64" fn GetDepthDesc(this: This<Depth>, out: *mut DepthDesc) {
+    out.write(this.desc);
+}
+impl DepthDesc {
+    pub const DEFAULT: DepthDesc = DepthDesc {
+        enabled: 1, writes: 1, compare: 2, stencil: 0, read_mask: 255, write_mask: 255, faces: [[1, 1, 1, 8]; 2],
+    };
+    /// Neither tests nor writes.
+    pub const OFF: DepthDesc = DepthDesc { enabled: 0, ..DepthDesc::DEFAULT };
+    /// The numbers of Metal are the same, but start from 0.
+    pub fn object(&self, device: Id) -> Option<Obj> {
+        let _pool = Pool::new();
+        let d = metal::new(c"MTLDepthStencilDescriptor");
+        if self.enabled != 0 {
+            msg!(d.0, "setDepthCompareFunction:", self.compare as usize - 1 => usize; ());
+            msg!(d.0, "setDepthWriteEnabled:", self.writes != 0 => bool; ());
+        }
+        if self.stencil != 0 {
+            for (i, face) in self.faces.iter().enumerate() {
+                let s = metal::new(c"MTLStencilDescriptor");
+                msg!(s.0, "setStencilFailureOperation:", face[0] as usize - 1 => usize; ());
+                msg!(s.0, "setDepthFailureOperation:", face[1] as usize - 1 => usize; ());
+                msg!(s.0, "setDepthStencilPassOperation:", face[2] as usize - 1 => usize; ());
+                msg!(s.0, "setStencilCompareFunction:", face[3] as usize - 1 => usize; ());
+                msg!(s.0, "setReadMask:", self.read_mask.into() => u32; ());
+                msg!(s.0, "setWriteMask:", self.write_mask.into() => u32; ());
+                if i == 0 {
+                    msg!(d.0, "setFrontFaceStencil:", s.0 => Id; ());
+                } else {
+                    msg!(d.0, "setBackFaceStencil:", s.0 => Id; ());
+                }
+            }
+        }
+        Obj::owned(msg!(device, "newDepthStencilStateWithDescriptor:", d.0 => Id; Id))
+    }
+}
+pub unsafe extern "win64" fn CreateDepthStencilState(this: This<Device>, desc: *const DepthDesc, out: *mut usize) -> Hresult {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let desc = *desc;
+    let ok = |n: u32| (1..=8).contains(&n);
+    if (desc.enabled != 0 && !ok(desc.compare)) || (desc.stencil != 0 && !desc.faces.as_flattened().iter().all(|n| ok(*n))) {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let device = this.object();
+    let Some(object) = desc.object(device.gpu.device) else { return E_FAIL };
+    Ref::new(Depth { owner: Owner::new(&device), desc, object }).give_to(out);
+    S_OK
+}
+
+// --- Rasterizer ---
+
+/// D3D11_RASTERIZER_DESC1, which has one more field than the older one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RasterDesc {
+    pub fill: u32,
+    pub cull: u32,
+    pub front_counter_clockwise: i32,
+    pub bias: i32,
+    pub bias_clamp: f32,
+    pub slope_bias: f32,
+    pub depth_clip: i32,
+    pub scissor: i32,
+    pub multisample: i32,
+    pub smooth_lines: i32,
+    pub forced_samples: u32,
+}
+impl RasterDesc {
+    pub const DEFAULT: RasterDesc = RasterDesc {
+        fill: 3, cull: 3, front_counter_clockwise: 0, bias: 0, bias_clamp: 0.0, slope_bias: 0.0, depth_clip: 1,
+        scissor: 0, multisample: 0, smooth_lines: 0, forced_samples: 0,
+    };
+}
+pub struct Raster {
+    owner: Owner,
+    pub desc: RasterDesc,
+}
+impl Class for Raster {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Raster, "ID3D11RasterizerState"; [ID3D11_RASTERIZER_STATE, ID3D11_RASTERIZER_STATE1, ID3D11_DEVICE_CHILD] {
+            (get_device::<Raster>) (get_private::<Raster>) (set_private::<Raster>) (set_private_interface::<Raster>)
+            GetRasterDesc GetRasterDesc1
+        })
+    }
+    fn used(&self, yes: bool) {
+        self.owner.used(yes);
+    }
+}
+unsafe extern "win64" fn GetRasterDesc(this: This<Raster>, out: *mut u8) {
+    std::ptr::copy_nonoverlapping(&this.desc as *const _ as *const u8, out, size_of::<RasterDesc>() - 4);
+}
+unsafe extern "win64" fn GetRasterDesc1(this: This<Raster>, out: *mut RasterDesc) {
+    out.write(this.desc);
+}
+pub unsafe extern "win64" fn CreateRasterizerState1(this: This<Device>, desc: *const RasterDesc, out: *mut usize) -> Hresult {
+    if desc.is_null() || !(2..=3).contains(&(*desc).fill) || !(1..=3).contains(&(*desc).cull) {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    Ref::new(Raster { owner: Owner::new(&this.object()), desc: *desc }).give_to(out);
+    S_OK
+}
+pub unsafe extern "win64" fn CreateRasterizerState(this: This<Device>, desc: *const u8, out: *mut usize) -> Hresult {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut all = RasterDesc::DEFAULT;
+    std::ptr::copy_nonoverlapping(desc, &mut all as *mut _ as *mut u8, size_of::<RasterDesc>() - 4);
+    CreateRasterizerState1(this, &all, out)
+}
+
+// --- Samplers ---
+
+/// D3D11_SAMPLER_DESC
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SamplerDesc {
+    filter: u32,
+    address: [u32; 3],
+    bias: f32,
+    anisotropy: u32,
+    compare: u32,
+    border: [f32; 4],
+    min_lod: f32,
+    max_lod: f32,
+}
+pub struct Sampler {
+    owner: Owner,
+    desc: SamplerDesc,
+    pub object: Obj,
+}
+impl Class for Sampler {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Sampler, "ID3D11SamplerState"; [ID3D11_SAMPLER_STATE, ID3D11_DEVICE_CHILD] {
+            (get_device::<Sampler>) (get_private::<Sampler>) (set_private::<Sampler>) (set_private_interface::<Sampler>)
+            GetSamplerDesc
+        })
+    }
+    fn used(&self, yes: bool) {
+        self.owner.used(yes);
+    }
+}
+unsafe extern "win64" fn GetSamplerDesc(this: This<Sampler>, out: *mut SamplerDesc) {
+    out.write(this.desc);
+}
+impl SamplerDesc {
+    pub const DEFAULT: SamplerDesc = SamplerDesc {
+        filter: 0x15, address: [3; 3], bias: 0.0, anisotropy: 1, compare: 1, border: [1.0; 4],
+        min_lod: -f32::MAX, max_lod: f32::MAX,
+    };
+    pub fn object(&self, device: Id) -> Option<Obj> {
+        let _pool = Pool::new();
+        const ANISOTROPIC: u32 = 0x40;
+        const COMPARES: u32 = 0x80;
+        const LINEAR: usize = 1;
+        let has = |bit: u32| (self.filter & bit != 0) as usize * LINEAR;
+        let d = metal::new(c"MTLSamplerDescriptor");
+        msg!(d.0, "setMinFilter:", has(0x10) => usize; ());
+        msg!(d.0, "setMagFilter:", has(4) => usize; ());
+        msg!(d.0, "setMipFilter:", 1 + has(1) => usize; ());
+        if self.filter & ANISOTROPIC != 0 {
+            msg!(d.0, "setMaxAnisotropy:", self.anisotropy.clamp(1, 16) as usize => usize; ());
+        }
+        // Wrap, mirror, clamp, border, mirror once.
+        let address = self.address.map(|a| [2, 3, 0, 5, 1][a as usize - 1]);
+        msg!(d.0, "setSAddressMode:", address[0] => usize; ());
+        msg!(d.0, "setTAddressMode:", address[1] => usize; ());
+        msg!(d.0, "setRAddressMode:", address[2] => usize; ());
+        // Metal only has transparent black, black and white.
+        let border = match self.border {
+            [r, g, b, _] if r + g + b > 1.5 => 2,
+            [.., a] if a > 0.5 => 1,
+            _ => 0,
+        };
+        msg!(d.0, "setBorderColor:", border => usize; ());
+        if self.filter & COMPARES != 0 {
+            msg!(d.0, "setCompareFunction:", self.compare as usize - 1 => usize; ());
+        }
+        let lod = |x: f32| x.clamp(0.0, 1000.0);
+        msg!(d.0, "setLodMinClamp:", lod(self.min_lod) => f32; ());
+        msg!(d.0, "setLodMaxClamp:", lod(self.max_lod).max(lod(self.min_lod)) => f32; ());
+        if self.bias != 0.0 {
+            // Older versions of macOS cannot do it.
+            let selector = unsafe { metal::sel_registerName(c"setLodBias:".as_ptr()) };
+            if msg!(d.0, "respondsToSelector:", selector => *const std::ffi::c_void; bool) {
+                msg!(d.0, "setLodBias:", self.bias => f32; ());
+            }
+        }
+        Obj::owned(msg!(device, "newSamplerStateWithDescriptor:", d.0 => Id; Id))
+    }
+}
+pub unsafe extern "win64" fn CreateSamplerState(this: This<Device>, desc: *const SamplerDesc, out: *mut usize) -> Hresult {
+    const COMPARES: u32 = 0x80;
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let desc = *desc;
+    if !desc.address.iter().all(|a| (1..=5).contains(a)) || (desc.filter & COMPARES != 0 && !(1..=8).contains(&desc.compare)) {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let device = this.object();
+    let Some(object) = desc.object(device.gpu.device) else { return E_FAIL };
+    Ref::new(Sampler { owner: Owner::new(&device), desc, object }).give_to(out);
+    S_OK
+}
+
+// --- Queries ---
+
+pub mod query_kind {
+    pub const EVENT: u32 = 0;
+    pub const OCCLUSION: u32 = 1;
+    pub const TIMESTAMP: u32 = 2;
+    pub const TIMESTAMP_DISJOINT: u32 = 3;
+    pub const OCCLUSION_PREDICATE: u32 = 5;
+}
+#[derive(Default)]
+pub struct Answer {
+    /// The command buffer to wait for, or 0 if the query has not ended.
+    pub serial: u64,
+    /// Where the graphics card writes the number of samples of each render pass.
+    pub counts: Vec<Memory>,
+    /// The command buffer, for its time.
+    pub commands: Option<Obj>,
+}
+pub struct Query {
+    owner: Owner,
+    pub kind: u32,
+    flags: u32,
+    pub answer: Mutex<Answer>,
+}
+impl Class for Query {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Query, "ID3D11Query"; [ID3D11_QUERY, ID3D11_PREDICATE, ID3D11_ASYNCHRONOUS, ID3D11_DEVICE_CHILD] {
+            (get_device::<Query>) (get_private::<Query>) (set_private::<Query>) (set_private_interface::<Query>)
+            GetDataSize GetQueryDesc
+        })
+    }
+    fn used(&self, yes: bool) {
+        self.owner.used(yes);
+    }
+}
+impl Query {
+    pub fn size(&self) -> u32 {
+        use query_kind::*;
+        match self.kind {
+            EVENT | OCCLUSION_PREDICATE => 4,
+            OCCLUSION | TIMESTAMP => 8,
+            TIMESTAMP_DISJOINT => 16,
+            _ => 88,
+        }
+    }
+    pub fn counts_samples(&self) -> bool {
+        matches!(self.kind, query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE)
+    }
+}
+unsafe extern "win64" fn GetDataSize(this: This<Query>) -> u32 {
+    this.size()
+}
+unsafe extern "win64" fn GetQueryDesc(this: This<Query>, out: *mut [u32; 2]) {
+    *out = [this.kind, this.flags];
+}
+pub unsafe extern "win64" fn CreateQuery(this: This<Device>, desc: *const [u32; 2], out: *mut usize) -> Hresult {
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let [kind, flags] = *desc;
+    if kind > query_kind::OCCLUSION_PREDICATE {
+        once(format!("queries of the kind {kind} are not supported"));
+        return if kind > 15 { E_INVALIDARG } else { E_NOTIMPL };
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    Ref::new(Query { owner: Owner::new(&this.object()), kind, flags, answer: Mutex::default() }).give_to(out);
+    S_OK
+}

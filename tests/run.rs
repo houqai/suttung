@@ -200,6 +200,14 @@ fn clipboard_sound_and_system() {
     assert_eq!(run_ok(&exe, 42), "done\n");
 }
 
+/// The result is 43 on computers without a graphics card, such as virtual machines.
+#[test]
+fn direct3d_11() {
+    let exe = build("d3d11.cpp", &["-static", "-std=c++17", "-ld3d11", "-ldxgi", "-lgdi32", "-luser32", "-luuid"]);
+    let out = suttung(&[exe.to_str().unwrap()]);
+    assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
+}
+
 #[test]
 fn suspend_and_low_level_files() {
     let exe = build("suspend", &["-static"]);

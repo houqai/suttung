@@ -55,15 +55,15 @@ const IN_QUEUE: u32 = 0x10;
 // --- Audio queues ---
 
 #[repr(C)]
-struct StreamFormat {
-    rate: f64,
+pub struct StreamFormat {
+    pub rate: f64,
     format: u32,
     flags: u32,
     packet_bytes: u32,
     packet_frames: u32,
-    frame_bytes: u32,
+    pub frame_bytes: u32,
     channels: u32,
-    bits: u32,
+    pub bits: u32,
     reserved: u32,
 }
 #[repr(C)]
@@ -272,7 +272,7 @@ unsafe extern "win64" fn waveOutGetErrorTextW(code: u32, out: *mut u16, room: u3
 }
 
 /// Reads WAVEFORMATEX. Returns None for compressed and other unknown formats.
-unsafe fn stream_format(p: *const u8) -> Option<StreamFormat> {
+pub unsafe fn stream_format(p: *const u8) -> Option<StreamFormat> {
     const PCM: u16 = 1;
     const FLOAT: u16 = 3;
     const EXTENSIBLE: u16 = 0xfffe;

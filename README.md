@@ -3,8 +3,8 @@
 Runs Windows x64 programs on macOS. Written from scratch in Rust, without dependencies.
 
 Early stage: programs built with mingw-w64 work, on the console and with simple windows of
-their own. SDL2 works with its software renderer. There is no Direct3D or OpenGL yet, so most
-games do not run.
+their own. SDL2 works, and draws through the first version of Direct3D 11 on Metal. That part is
+called Gunnlod. Ready-made games are untested.
 
 ## Usage
 
@@ -27,13 +27,18 @@ and exits with code 127.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, message boxes.
 - Drawing with GDI: shapes, bitmaps, text, regions.
-- Sound output through `waveOut`, and texts on the clipboard, shared with macOS.
+- Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
+- Direct3D 11 with feature level 11.0: vertex, pixel and compute shaders of models 4 and 5, all
+  usual textures and buffers, unordered access views, multisampling, queries, swap chains.
 
 ## What is missing
 
 - `msvcrt.dll` and the Visual C++ runtime. Programs that bring the latter along are untested.
-- OpenGL and Direct3D. The latter will be a separate part, Gunnlod.
-- WASAPI, DirectSound and sound recording. COM has no classes at all.
+- In Direct3D 11: geometry shaders, tessellation, stream output, deferred contexts, atomic
+  functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
+  have no effect. What needs one of these is not drawn, and Gunnlod says so once.
+- OpenGL, and all other versions of Direct3D.
+- DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
 - The registry (it is always empty), resources, and asynchronous file access.
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
   cursors with a picture, hooks, dropping files, input methods, and game controllers.
@@ -47,14 +52,17 @@ and exits with code 127.
 
 ```sh
 brew install mingw-w64
-cargo test
+cargo test --workspace
 ```
 
 The tests build real Windows programs from `tests/exe` and run them. They set `SUTTUNG_HIDDEN`,
 which keeps all windows off the screen, mutes the sound and leaves the clipboard alone.
 
-SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.32.10, 291 pass, 8
-are disabled by SDL, and 9 fail: they need WASAPI, DirectSound, DirectInput or a graphics card.
+SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.32.10, 296 pass, 8
+are disabled by SDL, and 4 fail: they need DirectSound or DirectInput.
+
+`GUNNLOD_DUMP=1` prints every shader after its translation. `MTL_DEBUG_LAYER=1` turns on the
+checks of Metal itself.
 
 ## Source
 
@@ -68,9 +76,15 @@ are disabled by SDL, and 9 fail: they need WASAPI, DirectSound, DirectInput or a
 | `src/ucrt.rs` | The C runtime |
 | `src/user32.rs` | Windows, messages, input |
 | `src/gdi32.rs` | Drawing |
-| `src/winmm.rs` | Sound |
+| `src/winmm.rs`, `src/wasapi.rs` | Sound |
+| `src/graphics.rs` | The connection to Gunnlod |
 | `src/ole32.rs`, `src/shell.rs` | COM basics, and small parts of other system DLLs |
 | `src/cocoa.rs` | The connection to the windows and the clipboard of macOS |
+| `gunnlod/src/com.rs` | COM objects written in Rust |
+| `gunnlod/src/dxbc.rs`, `gunnlod/src/msl.rs` | Reading shaders, and translating them for Metal |
+| `gunnlod/src/device.rs`, `resource.rs`, `state.rs` | The device and the objects that it makes |
+| `gunnlod/src/calls.rs`, `context.rs` | Drawing |
+| `gunnlod/src/dxgi.rs` | The graphics card, the screen and swap chains |
 
 ## License
 

@@ -1,0 +1,72 @@
+//! Gunnlod: Direct3D 11 on top of Metal, and the COM objects that Suttung uses elsewhere too.
+#![allow(clippy::missing_safety_doc, non_snake_case)]
+use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Mutex, OnceLock};
+
+#[macro_use]
+pub mod com;
+#[macro_use]
+pub mod metal;
+mod calls;
+mod context;
+mod device;
+mod dxbc;
+mod dxgi;
+mod format;
+mod memory;
+mod msl;
+mod op;
+mod resource;
+mod state;
+
+pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
+pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2};
+
+/// What Gunnlod needs from the rest of the system. Windows are handles as numbers.
+pub struct Host {
+    /// Windows are never shown.
+    pub hidden: fn() -> bool,
+    /// Puts a CAMetalLayer over the client area of a window.
+    pub layer: fn(window: usize) -> Option<metal::Obj>,
+    /// Moves the layer if its window has changed since the last call. The number belongs to the layer.
+    pub place_layer: fn(window: usize, layer: &metal::Obj, seen: &AtomicUsize),
+    pub remove_layer: fn(layer: metal::Obj),
+    pub client_size: fn(window: usize) -> (u32, u32),
+    /// Changes the size of the client area.
+    pub resize: fn(window: usize, width: u32, height: u32),
+    pub set_fullscreen: fn(window: usize, on: bool),
+    /// Width, height and refresh rate.
+    pub screen: fn() -> (u32, u32, u32),
+    pub monitor: usize,
+    /// Makes an event object that stays set.
+    pub set_event: fn() -> usize,
+    /// Runs something that waits.
+    pub blocking: fn(&mut dyn FnMut()),
+}
+static HOST: OnceLock<Host> = OnceLock::new();
+pub fn init(host: Host) {
+    let _ = HOST.set(host);
+}
+
+/// Reports something that is missing, but only the first time.
+fn once(text: String) {
+    static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    if SEEN.lock().unwrap().get_or_insert_default().insert(text.clone()) {
+        eprintln!("gunnlod: {text}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Translates the compiled shaders that GUNNLOD_SHADERS lists, separated by colons.
+    #[test]
+    fn shaders_from_files() {
+        for path in std::env::var("GUNNLOD_SHADERS").unwrap_or_default().split(':').filter(|p| !p.is_empty()) {
+            let shader = crate::dxbc::parse(&std::fs::read(path).unwrap()).unwrap();
+            let translated = crate::msl::translate(&shader, false).unwrap();
+            println!("--- {path}\n{}\n{:?}", translated.source, translated.bindings);
+            crate::metal::compile(&translated.source, crate::msl::ENTRY).unwrap();
+        }
+    }
+}

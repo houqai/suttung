@@ -1,0 +1,1499 @@
+//! The immediate context: turns the calls of Direct3D into commands of Metal.
+//!
+//! Metal wants commands grouped by kind, and drawing also by target. So an encoder stays open
+//! until something else is needed, and clearing waits for the next drawing to the same target.
+use crate::com::*;
+use crate::device::{Device, Owner};
+use crate::format::{self, Kind as Numbers};
+use crate::memory::{Gpu, Memory};
+use crate::metal::{self, ClearColor, Id, Obj, Origin, Pool, Range, Size};
+use crate::msl::Kind;
+use crate::once;
+use crate::resource::*;
+use crate::state::*;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+const DXGI_ERROR_WAS_STILL_DRAWING: Hresult = 0x887a_000a;
+
+pub const STAGES: usize = 6;
+pub const VERTEX: usize = 0;
+pub const PIXEL: usize = 1;
+pub const COMPUTE: usize = 5;
+pub const TARGETS: usize = 8;
+pub const VERTEX_BUFFERS: usize = 32;
+
+pub struct Context {
+    pub owner: Owner,
+    pub gpu: Arc<Gpu>,
+    state: Mutex<State>,
+}
+
+/// A part of a buffer with constants, in units of 16 bytes.
+#[derive(Clone)]
+pub struct Constants {
+    pub buffer: Ref<Resource>,
+    pub first: u32,
+    pub count: u32,
+}
+/// What the program has set for one kind of shader.
+pub struct StageState {
+    pub shader: Option<Ref<Shader>>,
+    pub constants: [Option<Constants>; 14],
+    pub views: [Option<Ref<View>>; 128],
+    pub samplers: [Option<Ref<Sampler>>; 16],
+}
+#[derive(Clone)]
+pub struct VertexBuffer {
+    pub buffer: Ref<Resource>,
+    pub stride: u32,
+    pub offset: u32,
+}
+/// Everything that the program can set.
+pub struct Bound {
+    pub stages: [StageState; STAGES],
+    pub layout: Option<Ref<InputLayout>>,
+    pub vertices: [Option<VertexBuffer>; VERTEX_BUFFERS],
+    /// The buffer, the format and the offset.
+    pub indices: Option<(Ref<Resource>, u32, u32)>,
+    pub topology: u32,
+    pub targets: [Option<Ref<View>>; TARGETS],
+    pub depth_target: Option<Ref<View>>,
+    /// For pixel shaders, and for compute shaders.
+    pub uavs: [[Option<Ref<View>>; TARGETS]; 2],
+    pub blend: Option<Ref<Blend>>,
+    pub blend_factor: [f32; 4],
+    pub sample_mask: u32,
+    pub depth: Option<Ref<Depth>>,
+    pub stencil_reference: u32,
+    pub raster: Option<Ref<Raster>>,
+    pub viewports: Vec<[f32; 6]>,
+    pub scissors: Vec<[i32; 4]>,
+    pub predicate: Option<Ref<Query>>,
+    pub predicate_value: i32,
+}
+impl Default for Bound {
+    fn default() -> Bound {
+        Bound {
+            stages: std::array::from_fn(|_| StageState {
+                shader: None,
+                constants: [const { None }; 14],
+                views: [const { None }; 128],
+                samplers: [const { None }; 16],
+            }),
+            layout: None,
+            vertices: [const { None }; VERTEX_BUFFERS],
+            indices: None,
+            topology: 0,
+            targets: [const { None }; TARGETS],
+            depth_target: None,
+            uavs: [const { [const { None }; TARGETS] }; 2],
+            blend: None,
+            blend_factor: [1.0; 4],
+            sample_mask: u32::MAX,
+            depth: None,
+            stencil_reference: 0,
+            raster: None,
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            predicate: None,
+            predicate_value: 0,
+        }
+    }
+}
+
+enum Encoder {
+    None,
+    Render(Obj),
+    Compute(Obj),
+    Blit(Obj),
+}
+struct Clear {
+    view: Ref<View>,
+    color: [f32; 4],
+    depth: Option<f32>,
+    stencil: Option<u8>,
+}
+/// What decides about a render pipeline.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PipelineKey {
+    shaders: [u64; 2],
+    layout: u64,
+    blend: u64,
+    strides: [u32; VERTEX_BUFFERS],
+    colors: [u32; TARGETS],
+    depth: u32,
+    samples: u32,
+    /// MTLPrimitiveTopologyClass
+    topology: usize,
+}
+/// What has already been told to the current encoder, so that it is not told again.
+struct Told {
+    buffers: [[(usize, usize); 31]; 2],
+    textures: [[usize; 128]; 2],
+    samplers: [[usize; 16]; 2],
+}
+impl Default for Told {
+    fn default() -> Told {
+        Told { buffers: [[(0, 0); 31]; 2], textures: [[0; 128]; 2], samplers: [[0; 16]; 2] }
+    }
+}
+
+pub struct State {
+    gpu: Arc<Gpu>,
+    pub bound: Bound,
+    commands: Option<Obj>,
+    encoder: Encoder,
+    clears: Vec<Clear>,
+    /// The program has set something since the last drawing.
+    changed: bool,
+    targets_changed: bool,
+    told: Told,
+    pipelines: HashMap<PipelineKey, Option<Obj>>,
+    current_pipeline: Option<PipelineKey>,
+    /// The size and the number of samples of the current targets.
+    target_size: (u32, u32),
+    default_depth: [Obj; 2],
+    default_sampler: Obj,
+    /// Takes the place of buffers that are missing.
+    zeros: Memory,
+    /// Queries that count samples, and where the current command buffer writes the numbers.
+    counting: Vec<Ref<Query>>,
+    counts: Option<(Memory, usize)>,
+    pass_counts: bool,
+    clear_shaders: HashMap<(usize, u8), Option<Obj>>,
+    present_shaders: HashMap<(bool, bool), Option<Obj>>,
+    frames: VecDeque<u64>,
+}
+
+/// D3D11_MAPPED_SUBRESOURCE
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Mapped {
+    pub memory: *mut u8,
+    pub row: u32,
+    pub slice: u32,
+}
+impl Default for Mapped {
+    fn default() -> Mapped {
+        Mapped { memory: std::ptr::null_mut(), row: 0, slice: 0 }
+    }
+}
+/// D3D11_BOX, with the ends not included.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub left: u32,
+    pub top: u32,
+    pub front: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub back: u32,
+}
+impl Region {
+    fn whole(place: &Place) -> Region {
+        Region { left: 0, top: 0, front: 0, right: place.width, bottom: place.height, back: place.depth }
+    }
+    fn is_empty(&self) -> bool {
+        self.left >= self.right || self.top >= self.bottom || self.front >= self.back
+    }
+    fn size(&self) -> Size {
+        Size {
+            width: (self.right - self.left) as usize,
+            height: (self.bottom - self.top) as usize,
+            depth: (self.back - self.front) as usize,
+        }
+    }
+    fn origin(&self) -> Origin {
+        Origin { x: self.left as usize, y: self.top as usize, z: self.front as usize }
+    }
+    /// The same part of the second plane, which has half the width and height.
+    fn plane(&self, plane: usize) -> Region {
+        if plane == 0 {
+            return *self;
+        }
+        Region {
+            left: self.left / 2, top: self.top / 2, right: self.right.div_ceil(2), bottom: self.bottom.div_ceil(2), ..*self
+        }
+    }
+}
+
+impl Context {
+    pub fn new(owner: Owner, device: &Device) -> Option<Context> {
+        let gpu = device.gpu.clone();
+        const ZEROS: usize = 65536;
+        let zeros = gpu.allocate(ZEROS)?;
+        unsafe { zeros.contents().write_bytes(0, ZEROS) };
+        let state = State {
+            bound: Bound::default(),
+            commands: None,
+            encoder: Encoder::None,
+            clears: Vec::new(),
+            changed: true,
+            targets_changed: true,
+            told: Told::default(),
+            pipelines: HashMap::new(),
+            current_pipeline: None,
+            target_size: (0, 0),
+            default_depth: [DepthDesc::DEFAULT.object(gpu.device)?, DepthDesc::OFF.object(gpu.device)?],
+            default_sampler: SamplerDesc::DEFAULT.object(gpu.device)?,
+            zeros,
+            counting: Vec::new(),
+            counts: None,
+            pass_counts: false,
+            clear_shaders: HashMap::new(),
+            present_shaders: HashMap::new(),
+            frames: VecDeque::new(),
+            gpu: gpu.clone(),
+        };
+        Some(Context { owner, gpu, state: Mutex::new(state) })
+    }
+    /// For changing what is bound.
+    pub fn change(&self) -> MutexGuard<'_, State> {
+        let mut state = self.state.lock().unwrap();
+        state.changed = true;
+        state
+    }
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    /// Waits until commands that use a resource are done. The lock must be free.
+    fn wait(&self, serial: u64, can_wait: bool) -> bool {
+        if serial <= self.gpu.finished() {
+            return true;
+        }
+        {
+            let _pool = Pool::new();
+            let mut state = self.lock();
+            if serial >= self.gpu.open.load(SeqCst) {
+                state.commit();
+            }
+        }
+        if can_wait {
+            self.gpu.wait(serial);
+        }
+        can_wait
+    }
+
+    pub fn map(&self, r: &Ref<Resource>, sub: u32, how: u32, flags: u32, out: &mut Mapped) -> Hresult {
+        const READ: u32 = 1;
+        const WRITE: u32 = 2;
+        const READ_WRITE: u32 = 3;
+        const WRITE_DISCARD: u32 = 4;
+        const WRITE_NO_OVERWRITE: u32 = 5;
+        const DO_NOT_WAIT: u32 = 0x10_0000;
+        let desc = &r.desc;
+        if sub >= desc.mips * desc.array || !(READ..=WRITE_NO_OVERWRITE).contains(&how) {
+            return E_INVALIDARG;
+        }
+        let serial = match how {
+            READ => r.last_write.load(SeqCst),
+            WRITE | READ_WRITE => r.last_use.load(SeqCst),
+            _ => 0,
+        };
+        if !self.wait(serial, flags & DO_NOT_WAIT == 0) {
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+        match &r.storage {
+            Storage::Buffer(memory) => {
+                if how == WRITE_DISCARD && r.last_use.load(SeqCst) > self.gpu.finished() {
+                    let Some(new) = self.gpu.allocate_short(desc.width as usize) else { return E_OUTOFMEMORY };
+                    *memory.lock().unwrap() = new;
+                    r.last_use.store(0, SeqCst);
+                    self.lock().changed = true;
+                }
+                let memory = memory.lock().unwrap().contents();
+                *out = Mapped { memory, row: desc.width, slice: desc.width };
+            }
+            Storage::Linear(memory) => {
+                let place = desc.place(sub, 0);
+                let memory = unsafe { memory.contents().add(place.offset) };
+                *out = Mapped { memory, row: place.row as u32, slice: place.slice as u32 };
+            }
+            Storage::Texture(_) => {
+                if matches!(how, READ | READ_WRITE) || desc.usage != usage::DYNAMIC {
+                    return E_INVALIDARG;
+                }
+                let place = desc.place(sub, 0);
+                let end = desc.place(sub, desc.planes() - 1);
+                let size = end.offset - place.offset + end.slice * end.depth as usize;
+                let Some(memory) = self.gpu.allocate_short(size) else { return E_OUTOFMEMORY };
+                *out = Mapped { memory: memory.contents(), row: place.row as u32, slice: place.slice as u32 };
+                r.mapped.lock().unwrap().push((sub, memory));
+            }
+        }
+        S_OK
+    }
+    pub fn unmap(&self, r: &Ref<Resource>, sub: u32) {
+        let memory = {
+            let mut mapped = r.mapped.lock().unwrap();
+            let Some(i) = mapped.iter().position(|(s, _)| *s == sub) else { return };
+            mapped.swap_remove(i).1
+        };
+        let _pool = Pool::new();
+        let mut state = self.lock();
+        let first = r.desc.place(sub, 0);
+        for plane in 0..r.desc.planes() {
+            let mut place = r.desc.place(sub, plane);
+            place.offset -= first.offset;
+            state.upload(r, sub, plane, &memory, &place, &Region::whole(&place));
+        }
+    }
+
+    pub unsafe fn update(
+        &self, r: &Ref<Resource>, sub: u32, region: Option<Region>, data: *const u8, row: u32, slice: u32,
+    ) {
+        let desc = &r.desc;
+        if data.is_null() || sub >= desc.mips * desc.array {
+            return;
+        }
+        if let Storage::Buffer(memory) = &r.storage {
+            let (start, end) = region.map_or((0, desc.width), |b| (b.left, b.right.min(desc.width)));
+            if start >= end {
+                return;
+            }
+            let len = (end - start) as usize;
+            let is_idle = || r.last_use.load(SeqCst) <= self.gpu.finished();
+            if !is_idle() {
+                if len == desc.width as usize {
+                    let Some(new) = self.gpu.allocate_short(len) else { return };
+                    std::ptr::copy_nonoverlapping(data, new.contents(), len);
+                    *memory.lock().unwrap() = new;
+                    r.last_use.store(0, SeqCst);
+                    self.lock().changed = true;
+                    return;
+                }
+                if (start | end) % 4 == 0 {
+                    let Some(new) = self.gpu.allocate_short(len) else { return };
+                    std::ptr::copy_nonoverlapping(data, new.contents(), len);
+                    let _pool = Pool::new();
+                    let mut state = self.lock();
+                    let target = memory.lock().unwrap().clone();
+                    state.copy_bytes(&new, 0, &target, start as usize, len);
+                    r.note_use(self.gpu.open.load(SeqCst), true);
+                    return;
+                }
+                self.wait(r.last_use.load(SeqCst), true);
+            }
+            let target = memory.lock().unwrap().clone();
+            return std::ptr::copy_nonoverlapping(data, target.contents().add(start as usize), len);
+        }
+
+        for plane in 0..desc.planes() {
+            let f = desc.plane_format(plane);
+            let place = desc.place(sub, plane);
+            let mut region = region.map_or(Region::whole(&place), |b| b.plane(plane));
+            region.right = region.right.min(place.width.next_multiple_of(f.block));
+            region.bottom = region.bottom.min(place.height.next_multiple_of(f.block));
+            region.back = region.back.min(place.depth);
+            if region.is_empty() {
+                continue;
+            }
+            let size = region.size();
+            let len = row_bytes(&f, size.width as u32);
+            let rows = size.height.div_ceil(f.block as usize);
+            let from = if plane == 1 { data.add(row as usize * desc.height as usize) } else { data };
+            if let Storage::Linear(memory) = &r.storage {
+                self.wait(r.last_use.load(SeqCst), true);
+                for z in 0..size.depth {
+                    let to = at(&place, &f, region.left, region.top, region.front + z as u32);
+                    copy_rows(from.add(z * slice as usize), row as usize, memory.contents().add(to), place.row, len, rows);
+                }
+                continue;
+            }
+            let packed = Place { offset: 0, row: len, slice: len * rows, rows, ..place };
+            let Some(memory) = self.gpu.allocate_short(packed.slice * size.depth) else { return };
+            for z in 0..size.depth {
+                let to = memory.contents().add(z * packed.slice);
+                copy_rows(from.add(z * slice as usize), row as usize, to, len, len, rows);
+            }
+            let _pool = Pool::new();
+            self.lock().upload(r, sub, plane, &memory, &packed, &region);
+        }
+    }
+
+    /// Shows a texture in a layer. Without a layer it only finishes the frame.
+    pub fn present(&self, source: &Ref<Resource>, layer: Option<Id>, interval: u32) {
+        let _pool = Pool::new();
+        let mut drawable: Id = std::ptr::null_mut();
+        if let Some(layer) = layer {
+            let size = metal::LayerSize { width: source.desc.width as f64, height: source.desc.height as f64 };
+            if msg!(layer, "drawableSize"; metal::LayerSize) != size {
+                msg!(layer, "setDrawableSize:", size => metal::LayerSize; ());
+            }
+            if msg!(layer, "displaySyncEnabled"; bool) != (interval != 0) {
+                msg!(layer, "setDisplaySyncEnabled:", interval != 0 => bool; ());
+            }
+            // Waits until the screen has taken an earlier picture.
+            (crate::HOST.get().unwrap().blocking)(&mut || drawable = msg!(layer, "nextDrawable"; Id));
+        }
+        let latency = self.owner.device().latency.load(SeqCst) as usize;
+        let wait_for = {
+            let mut state = self.lock();
+            state.show(source, drawable);
+            let serial = state.gpu.open.load(SeqCst);
+            state.commit();
+            state.frames.push_back(serial);
+            if state.frames.len() > latency { state.frames.pop_front() } else { None }
+        };
+        if let Some(serial) = wait_for {
+            self.gpu.wait(serial);
+        }
+    }
+
+    pub fn end_query(&self, q: &Ref<Query>) {
+        let _pool = Pool::new();
+        let mut state = self.lock();
+        if q.counts_samples() {
+            state.counting.retain(|c| c != q);
+            state.count_samples();
+        }
+        let commands = Obj::retain(state.commands());
+        let mut answer = q.answer.lock().unwrap();
+        answer.serial = self.gpu.open.load(SeqCst);
+        answer.commands = commands;
+    }
+    pub fn begin_query(&self, q: &Ref<Query>) {
+        if !q.counts_samples() {
+            return;
+        }
+        let _pool = Pool::new();
+        let mut state = self.lock();
+        *q.answer.lock().unwrap() = Answer::default();
+        if !state.counting.contains(q) {
+            state.counting.push(q.clone());
+        }
+        state.count_samples();
+    }
+    /// The bytes of the answer, or None if the graphics card is not done.
+    pub fn answer(&self, q: &Ref<Query>, flush: bool) -> Option<[u64; 11]> {
+        let answer = q.answer.lock().unwrap();
+        if answer.serial > self.gpu.finished() {
+            let serial = answer.serial;
+            drop(answer);
+            if flush {
+                self.wait(serial, false);
+            }
+            return None;
+        }
+        let mut out = [0; 11];
+        match q.kind {
+            query_kind::EVENT => out[0] = 1,
+            query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE => {
+                out[0] = answer.counts.iter().map(|m| unsafe { (m.contents() as *const u64).read_volatile() }).sum();
+                if q.kind == query_kind::OCCLUSION_PREDICATE {
+                    out[0] = (out[0] != 0) as u64;
+                }
+            }
+            query_kind::TIMESTAMP => {
+                if let Some(commands) = &answer.commands {
+                    // The time is only known a moment after the event.
+                    msg!(commands.0, "waitUntilCompleted"; ());
+                    out[0] = (msg!(commands.0, "GPUEndTime"; f64) * 1e9) as u64;
+                }
+            }
+            query_kind::TIMESTAMP_DISJOINT => out[0] = 1_000_000_000,
+            _ => once("the statistics of the pipeline are always zero".into()),
+        }
+        Some(out)
+    }
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        let _pool = Pool::new();
+        if let Ok(state) = self.state.get_mut() {
+            state.commit();
+        }
+    }
+}
+
+/// The byte where a texel is.
+fn at(place: &Place, f: &format::Format, x: u32, y: u32, z: u32) -> usize {
+    place.offset
+        + z as usize * place.slice
+        + (y / f.block) as usize * place.row
+        + (x / f.block * f.bytes) as usize
+}
+
+// --- Encoders ---
+
+impl State {
+    fn commands(&mut self) -> Id {
+        if self.commands.is_none() {
+            self.commands = Obj::retain(msg!(self.gpu.queue.0, "commandBuffer"; Id));
+        }
+        self.commands.as_ref().expect("Metal makes no command buffer").0
+    }
+    fn end_encoder(&mut self) {
+        match std::mem::replace(&mut self.encoder, Encoder::None) {
+            Encoder::None => {}
+            Encoder::Render(e) | Encoder::Compute(e) | Encoder::Blit(e) => msg!(e.0, "endEncoding"; ()),
+        }
+        self.current_pipeline = None;
+        self.changed = true;
+        self.targets_changed = true;
+        self.pass_counts = false;
+    }
+    /// Sends off everything so far.
+    pub fn commit(&mut self) {
+        self.end_encoder();
+        self.finish_clears();
+        let serial = self.gpu.open.load(SeqCst);
+        let commands = self.commands();
+        msg!(commands, "encodeSignalEvent:value:", self.gpu.event.0 => Id, serial => u64; ());
+        msg!(commands, "commit"; ());
+        self.commands = None;
+        self.counts = None;
+        self.gpu.open.store(serial + 1, SeqCst);
+    }
+    pub fn flush(&mut self) {
+        if self.commands.is_some() || !self.clears.is_empty() {
+            self.commit();
+        }
+    }
+    /// The next drawing needs a new pass.
+    pub fn targets_change(&mut self) {
+        self.targets_changed = true;
+    }
+    fn blit(&mut self) -> Id {
+        if let Encoder::Blit(e) = &self.encoder {
+            return e.0;
+        }
+        self.end_encoder();
+        self.finish_clears();
+        let commands = self.commands();
+        let e = Obj::retain(msg!(commands, "blitCommandEncoder"; Id)).expect("Metal makes no encoder");
+        let id = e.0;
+        self.encoder = Encoder::Blit(e);
+        id
+    }
+    fn compute(&mut self) -> Id {
+        if let Encoder::Compute(e) = &self.encoder {
+            return e.0;
+        }
+        self.end_encoder();
+        self.finish_clears();
+        self.told = Told::default();
+        let commands = self.commands();
+        let e = Obj::retain(msg!(commands, "computeCommandEncoder"; Id)).expect("Metal makes no encoder");
+        let id = e.0;
+        self.encoder = Encoder::Compute(e);
+        id
+    }
+
+    // --- Clearing ---
+
+    pub fn clear(&mut self, view: Ref<View>, color: [f32; 4], mut depth: Option<f32>, mut stencil: Option<u8>) {
+        // Drawing that came before has to stay before.
+        if let Encoder::Render(_) = self.encoder {
+            self.end_encoder();
+        }
+        if let Some(i) = self.clears.iter().position(|c| same_target(&c.view, &view)) {
+            let old = self.clears.remove(i);
+            depth = depth.or(old.depth);
+            stencil = stencil.or(old.stencil);
+        }
+        self.clears.push(Clear { view, color, depth, stencil });
+    }
+    /// Clears in passes of their own.
+    fn finish_clears(&mut self) {
+        for clear in std::mem::take(&mut self.clears) {
+            let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+            let is_depth = clear.view.kind == ViewKind::DepthStencil;
+            if is_depth {
+                attach_depth(pass, &clear.view, Some(&clear));
+            } else {
+                attach_color(pass, 0, &clear.view, Some(&clear));
+            }
+            set_layers(pass, clear.view.slices);
+            clear.view.resource.note_use(self.gpu.open.load(SeqCst), true);
+            let commands = self.commands();
+            let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+            msg!(e, "endEncoding"; ());
+        }
+    }
+
+    // --- Copying ---
+
+    fn copy_bytes(&mut self, from: &Memory, from_offset: usize, to: &Memory, to_offset: usize, len: usize) {
+        let blit = self.blit();
+        msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+            from.buffer() => Id, from.offset + from_offset => usize, to.buffer() => Id, to.offset + to_offset => usize,
+            len => usize; ());
+    }
+    /// Copies memory to a region of a texture. `place` tells where the region starts in memory,
+    /// the length of its rows, and the size of the mip level.
+    fn upload(&mut self, r: &Ref<Resource>, sub: u32, plane: usize, memory: &Memory, place: &Place, region: &Region) {
+        let Some(texture) = r.texture(plane) else { return };
+        let mut size = region.size();
+        // Compressed blocks at the edge of small levels reach over it.
+        size.width = size.width.min((place.width - region.left) as usize);
+        size.height = size.height.min((place.height - region.top) as usize);
+        if format::has_stencil(msg!(texture, "pixelFormat"; usize) as u32) {
+            return once("copying to a depth buffer with a stencil is not supported".into());
+        }
+        let blit = self.blit();
+        msg!(blit,
+            "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+            memory.buffer() => Id, memory.offset + place.offset => usize, place.row => usize, place.slice => usize, size => Size,
+            texture => Id, (sub / r.desc.mips) as usize => usize, (sub % r.desc.mips) as usize => usize,
+            region.origin() => Origin; ());
+        r.note_use(self.gpu.open.load(SeqCst), true);
+    }
+    /// The other way round.
+    fn download(&mut self, r: &Ref<Resource>, sub: u32, plane: usize, memory: &Memory, place: &Place, region: &Region) {
+        let Some(texture) = r.texture(plane) else { return };
+        if format::has_stencil(msg!(texture, "pixelFormat"; usize) as u32) {
+            return once("reading a depth buffer with a stencil is not supported".into());
+        }
+        let blit = self.blit();
+        msg!(blit,
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+            texture => Id, (sub / r.desc.mips) as usize => usize, (sub % r.desc.mips) as usize => usize,
+            region.origin() => Origin, region.size() => Size, memory.buffer() => Id, memory.offset + place.offset => usize,
+            place.row => usize, place.slice => usize; ());
+        r.note_use(self.gpu.open.load(SeqCst), false);
+    }
+
+    pub fn copy(
+        &mut self, to: &Ref<Resource>, to_sub: u32, corner: [u32; 3], from: &Ref<Resource>, from_sub: u32, region: Option<Region>,
+    ) {
+        let (d, s) = (&to.desc, &from.desc);
+        if to_sub >= d.mips * d.array || from_sub >= s.mips * s.array {
+            return;
+        }
+        let serial = self.gpu.open.load(SeqCst);
+        if d.dimension == Dimension::Buffer || s.dimension == Dimension::Buffer {
+            let (Storage::Buffer(a), Storage::Buffer(b)) = (&to.storage, &from.storage) else { return };
+            let (start, end) = region.map_or((0, s.width), |b| (b.left, b.right.min(s.width)));
+            let len = end.saturating_sub(start).min(d.width.saturating_sub(corner[0]));
+            if len == 0 {
+                return;
+            }
+            if (start | corner[0] | len) % 4 != 0 {
+                once("copying parts of buffers that do not start at a multiple of 4 is not supported".into());
+            }
+            let (a, b) = (a.lock().unwrap().clone(), b.lock().unwrap().clone());
+            let len = len.next_multiple_of(4) as usize;
+            self.copy_bytes(&b, start as usize & !3, &a, corner[0] as usize & !3, len);
+            to.note_use(serial, true);
+            from.note_use(serial, false);
+            return;
+        }
+
+        for plane in 0..d.planes().min(s.planes()) {
+            let (df, sf) = (d.plane_format(plane), s.plane_format(plane));
+            if df.bytes != sf.bytes {
+                return once("copying between formats of different size".into());
+            }
+            let (dp, sp) = (d.place(to_sub, plane), s.place(from_sub, plane));
+            let half = |n: u32| if plane == 1 { n / 2 } else { n };
+            let [x, y, z] = [half(corner[0]), half(corner[1]), corner[2]];
+            let mut region = region.map_or(Region::whole(&sp), |b| b.plane(plane));
+            // Nothing outside of either texture. Compressed textures count in blocks.
+            region.right = region.right.min(sp.width);
+            region.bottom = region.bottom.min(sp.height);
+            region.back = region.back.min(sp.depth);
+            if region.is_empty() || x >= dp.width || y >= dp.height || z >= dp.depth {
+                continue;
+            }
+            let blocks = |pixels: u32, from: u32, to: u32| pixels.div_ceil(from) * to;
+            let across = |n: u32| if df.block == sf.block { n } else { blocks(n, sf.block, df.block) };
+            let target = Region {
+                left: x, top: y, front: z,
+                right: (x + across(region.right - region.left)).min(dp.width),
+                bottom: (y + across(region.bottom - region.top)).min(dp.height),
+                back: (z + region.back - region.front).min(dp.depth),
+            };
+            if df.block == sf.block {
+                region.right = region.left + target.right - target.left;
+                region.bottom = region.top + target.bottom - target.top;
+            }
+            region.back = region.front + target.back - target.front;
+
+            let from_at = at(&sp, &sf, region.left, region.top, region.front);
+            let to_at = at(&dp, &df, x, y, z);
+            match (&to.storage, &from.storage) {
+                (Storage::Texture(a), Storage::Texture(b)) => {
+                    let (a, b) = (a[plane].0, b[plane].0);
+                    if msg!(a, "pixelFormat"; usize) == msg!(b, "pixelFormat"; usize) {
+                        let blit = self.blit();
+                        msg!(blit,
+                            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                            b => Id, (from_sub / s.mips) as usize => usize, (from_sub % s.mips) as usize => usize,
+                            region.origin() => Origin, region.size() => Size,
+                            a => Id, (to_sub / d.mips) as usize => usize, (to_sub % d.mips) as usize => usize,
+                            target.origin() => Origin; ());
+                    } else if d.samples == 1 {
+                        // Metal only copies between equal formats, but memory has none.
+                        let size = region.size();
+                        let row = row_bytes(&sf, size.width as u32);
+                        let rows = size.height.div_ceil(sf.block as usize);
+                        let packed = Place { offset: 0, row, slice: row * rows, rows, ..dp };
+                        let Some(memory) = self.gpu.allocate_short(packed.slice * size.depth) else { return };
+                        self.download(from, from_sub, plane, &memory, &packed, &region);
+                        self.upload(to, to_sub, plane, &memory, &packed, &target);
+                    }
+                }
+                (Storage::Linear(memory), Storage::Texture(_)) => {
+                    self.download(from, from_sub, plane, memory, &Place { offset: to_at, ..dp }, &region);
+                }
+                (Storage::Texture(_), Storage::Linear(memory)) => {
+                    let place = Place { offset: from_at, width: dp.width, height: dp.height, ..sp };
+                    self.upload(to, to_sub, plane, memory, &place, &target);
+                }
+                (Storage::Linear(a), Storage::Linear(b)) => {
+                    let size = region.size();
+                    let len = row_bytes(&sf, size.width as u32);
+                    let blit = self.blit();
+                    for z in 0..size.depth {
+                        for row in 0..size.height.div_ceil(sf.block as usize) {
+                            msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+                                b.buffer() => Id, b.offset + from_at + z * sp.slice + row * sp.row => usize,
+                                a.buffer() => Id, a.offset + to_at + z * dp.slice + row * dp.row => usize, len => usize; ());
+                        }
+                    }
+                }
+                _ => return,
+            }
+            to.note_use(serial, true);
+            from.note_use(serial, false);
+        }
+    }
+
+    pub fn resolve(&mut self, to: &Ref<Resource>, to_sub: u32, from: &Ref<Resource>, from_sub: u32) {
+        if from.desc.samples == 1 {
+            return self.copy(to, to_sub, [0; 3], from, from_sub, None);
+        }
+        let (Some(a), Some(b)) = (to.texture(0), from.texture(0)) else { return };
+        if msg!(a, "pixelFormat"; usize) != msg!(b, "pixelFormat"; usize) || format::is_depth(msg!(a, "pixelFormat"; usize) as u32) {
+            return once("resolving between these formats is not supported".into());
+        }
+        self.end_encoder();
+        self.finish_clears();
+        const LOAD: usize = 1;
+        const STORE_AND_RESOLVE: usize = 3;
+        let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+        let c = msg!(msg!(pass, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+        msg!(c, "setTexture:", b => Id; ());
+        msg!(c, "setSlice:", from_sub as usize => usize; ());
+        msg!(c, "setResolveTexture:", a => Id; ());
+        msg!(c, "setResolveSlice:", (to_sub / to.desc.mips) as usize => usize; ());
+        msg!(c, "setResolveLevel:", (to_sub % to.desc.mips) as usize => usize; ());
+        msg!(c, "setLoadAction:", LOAD => usize; ());
+        msg!(c, "setStoreAction:", STORE_AND_RESOLVE => usize; ());
+        let commands = self.commands();
+        let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+        msg!(e, "endEncoding"; ());
+        let serial = self.gpu.open.load(SeqCst);
+        to.note_use(serial, true);
+        from.note_use(serial, false);
+    }
+    pub fn generate_mips(&mut self, view: &Ref<View>) {
+        let Some(texture) = &view.texture else { return };
+        if view.levels < 2 || view.resource.desc.bind & bind::RENDER_TARGET == 0 {
+            return;
+        }
+        let blit = self.blit();
+        msg!(blit, "generateMipmapsForTexture:", texture.0 => Id; ());
+        view.resource.note_use(self.gpu.open.load(SeqCst), true);
+    }
+    pub fn copy_count(&mut self, to: &Ref<Resource>, offset: u32, view: &Ref<View>) {
+        let Some(counter) = view.counter.lock().unwrap().clone() else { return };
+        let Some(target) = to.memory() else { return };
+        self.copy_bytes(&counter, 0, &target, offset as usize, 4);
+        to.note_use(self.gpu.open.load(SeqCst), true);
+    }
+
+    /// Fills an unordered access view. The bits of the values are those of floating-point
+    /// numbers if `is_float`.
+    pub fn clear_uav(&mut self, view: &Ref<View>, values: [u32; 4], is_float: bool) {
+        let serial = self.gpu.open.load(SeqCst);
+        let Some(f) = (match view.bytes {
+            Some(bytes) if bytes.is_raw => {
+                let Some(target) = view.resource.memory() else { return };
+                let [value, ..] = values;
+                let byte = value as u8;
+                if value == u32::from_ne_bytes([byte; 4]) {
+                    let blit = self.blit();
+                    let range = Range { start: target.offset + bytes.start, len: bytes.len & !3 };
+                    msg!(blit, "fillBuffer:range:value:", target.buffer() => Id, range => Range, byte => u8; ());
+                } else {
+                    let Some(source) = self.gpu.allocate_short(bytes.len) else { return };
+                    unsafe { std::slice::from_raw_parts_mut(source.contents() as *mut u32, bytes.len / 4).fill(value) };
+                    self.copy_bytes(&source, 0, &target, bytes.start, bytes.len & !3);
+                }
+                return view.resource.note_use(serial, true);
+            }
+            _ => format::format(view.format),
+        }) else {
+            return;
+        };
+        let (texture, metal_type) = match &view.texture {
+            Some(texture) => (texture.0, msg!(texture.0, "textureType"; usize)),
+            None => {
+                let Some(texture) = view.resource.memory().and_then(|m| view.texels(&m)) else { return };
+                (texture, 9)
+            }
+        };
+        let ty = match f.kind {
+            Numbers::Float => "float",
+            Numbers::Uint => "uint",
+            Numbers::Sint => "int",
+        };
+        let device = self.gpu.device;
+        let pipeline = self.clear_shaders.entry((metal_type, f.kind as u8)).or_insert_with(|| {
+            let (name, place) = match metal_type {
+                2 => ("2d", "at.xy"),
+                3 => ("2d_array", "at.xy, at.z"),
+                7 => ("3d", "at"),
+                9 => ("_buffer", "at.x"),
+                _ => return None,
+            };
+            let source = format!(
+                "#include <metal_stdlib>\nusing namespace metal;\n\
+                 kernel void clear(texture{name}<{ty}, access::write> t [[texture(0)]], constant {ty}4& value [[buffer(0)]], \
+                 uint3 at [[thread_position_in_grid]]) {{ t.write(value, {place}); }}"
+            );
+            let function = metal::compile(&source, "clear").map_err(once).ok()?;
+            let null = std::ptr::null_mut::<Id>();
+            Obj::owned(msg!(device, "newComputePipelineStateWithFunction:error:", function.0 => Id, null => *mut Id; Id))
+        });
+        let Some(pipeline) = pipeline.clone() else { return };
+        let mut values = values;
+        if is_float && f.kind != Numbers::Float {
+            values = values.map(|v| f32::from_bits(v) as i32 as u32);
+        }
+        let width = msg!(texture, "width"; usize);
+        let height = msg!(texture, "height"; usize);
+        let layers = msg!(texture, "depth"; usize) * msg!(texture, "arrayLength"; usize);
+        let e = self.compute();
+        msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
+        msg!(e, "setTexture:atIndex:", texture => Id, 0 => usize; ());
+        msg!(e, "setBytes:length:atIndex:", values.as_ptr() => *const u32, 16 => usize, 0 => usize; ());
+        msg!(e, "dispatchThreads:threadsPerThreadgroup:", Size { width, height, depth: layers } => Size,
+            Size { width: 32, height: 1, depth: 1 } => Size; ());
+        self.told = Told::default();
+        self.changed = true;
+        view.resource.note_use(serial, true);
+    }
+
+    // --- Counting samples ---
+
+    /// Called when queries start or end, and with each new pass.
+    fn count_samples(&mut self) {
+        const DISABLED: usize = 0;
+        const COUNTING: usize = 2;
+        const ROOM: usize = 65536;
+        let Encoder::Render(e) = &self.encoder else { return };
+        if self.counting.is_empty() {
+            if self.pass_counts {
+                msg!(e.0, "setVisibilityResultMode:offset:", DISABLED => usize, 0 => usize; ());
+            }
+            return;
+        }
+        match &mut self.counts {
+            Some((memory, used)) if self.pass_counts && *used + 8 <= ROOM => {
+                msg!(e.0, "setVisibilityResultMode:offset:", COUNTING => usize, *used => usize; ());
+                let slot = memory.at(*used);
+                *used += 8;
+                for q in &self.counting {
+                    q.answer.lock().unwrap().counts.push(slot.clone());
+                }
+            }
+            // The pass has no memory for it. The next one gets some.
+            _ => self.end_encoder(),
+        }
+    }
+    fn memory_for_counts(&mut self, pass: Id) {
+        const ROOM: usize = 65536;
+        const RESERVE: usize = 1024;
+        if self.counting.is_empty() {
+            return;
+        }
+        if self.counts.as_ref().is_none_or(|(_, used)| used + RESERVE > ROOM) {
+            let Some(memory) = self.gpu.allocate(ROOM) else { return };
+            unsafe { memory.contents().write_bytes(0, ROOM) };
+            self.counts = Some((memory, 0));
+        }
+        let buffer = self.counts.as_ref().unwrap().0.buffer();
+        msg!(pass, "setVisibilityResultBuffer:", buffer => Id; ());
+        self.pass_counts = true;
+    }
+
+    // --- Drawing ---
+
+    fn begin_pass(&mut self) -> Option<Id> {
+        self.end_encoder();
+        // Clears of other targets cannot be a part of this pass.
+        let is_bound = |b: &Bound, c: &Clear| {
+            b.targets.iter().chain([&b.depth_target]).flatten().any(|v| same_target(v, &c.view))
+        };
+        let (mine, others) = std::mem::take(&mut self.clears).into_iter().partition(|c| is_bound(&self.bound, c));
+        self.clears = others;
+        self.finish_clears();
+        let clears: Vec<Clear> = mine;
+        let find = |v: &Ref<View>| clears.iter().find(|c| same_target(&c.view, v));
+
+        let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+        let serial = self.gpu.open.load(SeqCst);
+        let (mut width, mut height, mut slices) = (u32::MAX, u32::MAX, u32::MAX);
+        for (i, view) in self.bound.targets.iter().chain([&self.bound.depth_target]).enumerate() {
+            let Some(view) = view else { continue };
+            if i < TARGETS {
+                attach_color(pass, i, view, find(view));
+            } else {
+                attach_depth(pass, view, find(view));
+            }
+            view.resource.note_use(serial, true);
+            let (w, h, _) = view.resource.desc.size(view.first_level);
+            (width, height, slices) = (width.min(w), height.min(h), slices.min(view.slices));
+        }
+        if width == u32::MAX {
+            // Only writes to unordered access views.
+            let [_, _, w, h, ..] = *self.bound.viewports.first()?;
+            (width, height, slices) = ((w as u32).clamp(1, 16384), (h as u32).clamp(1, 16384), 1);
+            msg!(pass, "setRenderTargetWidth:", width as usize => usize; ());
+            msg!(pass, "setRenderTargetHeight:", height as usize => usize; ());
+            msg!(pass, "setDefaultRasterSampleCount:", 1 => usize; ());
+        }
+        set_layers(pass, slices);
+        self.memory_for_counts(pass);
+        let commands = self.commands();
+        let e = Obj::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id))?;
+        let id = e.0;
+        self.encoder = Encoder::Render(e);
+        self.told = Told::default();
+        self.target_size = (width, height);
+        self.targets_changed = false;
+        self.count_samples();
+        Some(id)
+    }
+
+    /// Gets everything ready. Returns the encoder and the MTLPrimitiveType.
+    fn prepare(&mut self) -> Option<(Id, usize)> {
+        let (primitive, class) = match self.bound.topology {
+            1 => (0, 1),
+            2 => (1, 2),
+            3 => (2, 2),
+            4 => (3, 3),
+            5 => (4, 3),
+            other => {
+                once(format!("primitives of the kind {other} are not supported"));
+                return None;
+            }
+        };
+        if self.bound.stages[2..COMPUTE].iter().any(|s| s.shader.is_some()) {
+            return None; // geometry shaders and tessellation
+        }
+        if self.bound.viewports.is_empty() || self.bound.sample_mask == 0 {
+            return None;
+        }
+        let e = match &self.encoder {
+            Encoder::Render(e) if !self.targets_changed => e.0,
+            _ => self.begin_pass()?,
+        };
+        if !self.changed {
+            return Some((e, primitive));
+        }
+        self.set_pipeline(e, class)?;
+        self.set_fixed(e);
+        self.bind(e, VERTEX);
+        self.bind(e, PIXEL);
+        self.bind_vertices(e);
+        self.changed = false;
+        Some((e, primitive))
+    }
+
+    fn set_pipeline(&mut self, e: Id, topology: usize) -> Option<()> {
+        let b = &self.bound;
+        let vertex = b.stages[VERTEX].shader.as_ref()?;
+        let pixel = b.stages[PIXEL].shader.as_ref();
+        let blend: &Blend = b.blend.as_deref().unwrap_or(Blend::default());
+        let mut key = PipelineKey {
+            shaders: [vertex.id, pixel.map_or(0, |p| p.id)],
+            layout: b.layout.as_ref().map_or(0, |l| l.id),
+            blend: blend.id,
+            strides: [0; VERTEX_BUFFERS],
+            colors: std::array::from_fn(|i| b.targets[i].as_ref().map_or(0, |t| t.pixel)),
+            depth: b.depth_target.as_ref().map_or(0, |t| t.pixel),
+            samples: b.targets.iter().chain([&b.depth_target]).flatten().next().map_or(1, |t| t.resource.desc.samples),
+            topology,
+        };
+        for a in b.layout.iter().flat_map(|l| &l.attributes) {
+            key.strides[a.slot as usize] = b.vertices[a.slot as usize].as_ref().map_or(0, |v| v.stride);
+        }
+        if self.current_pipeline.as_ref() == Some(&key) {
+            return Some(());
+        }
+        if !self.pipelines.contains_key(&key) {
+            let pipeline = new_pipeline(self.gpu.device, &key, vertex, pixel, b.layout.as_deref(), blend);
+            self.pipelines.insert(key.clone(), pipeline.map_err(once).ok());
+        }
+        let pipeline = self.pipelines[&key].as_ref()?;
+        msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
+        self.current_pipeline = Some(key);
+        Some(())
+    }
+
+    fn set_fixed(&mut self, e: Id) {
+        let b = &self.bound;
+        let raster = b.raster.as_ref().map_or(RasterDesc::DEFAULT, |r| r.desc);
+        msg!(e, "setCullMode:", raster.cull as usize - 1 => usize; ());
+        msg!(e, "setFrontFacingWinding:", (raster.front_counter_clockwise != 0) as usize => usize; ());
+        msg!(e, "setTriangleFillMode:", (raster.fill == 2) as usize => usize; ());
+        msg!(e, "setDepthClipMode:", (raster.depth_clip == 0) as usize => usize; ());
+        msg!(e, "setDepthBias:slopeScale:clamp:", raster.bias as f32 => f32, raster.slope_bias => f32,
+            raster.bias_clamp => f32; ());
+        let depth = match (&b.depth_target, &b.depth) {
+            (None, _) => self.default_depth[1].0,
+            (_, Some(d)) => d.object.0,
+            _ => self.default_depth[0].0,
+        };
+        msg!(e, "setDepthStencilState:", depth => Id; ());
+        msg!(e, "setStencilReferenceValue:", b.stencil_reference => u32; ());
+        let [red, green, blue, alpha] = b.blend_factor;
+        msg!(e, "setBlendColorRed:green:blue:alpha:", red => f32, green => f32, blue => f32, alpha => f32; ());
+
+        let viewports: Vec<metal::Viewport> = b.viewports.iter()
+            .map(|v| v.map(f64::from))
+            .map(|[x, y, width, height, near, far]| metal::Viewport { x, y, width, height, near, far })
+            .collect();
+        msg!(e, "setViewports:count:", viewports.as_ptr() => *const metal::Viewport, viewports.len() => usize; ());
+        // Metal does not allow them to reach out of the targets.
+        let (width, height) = (self.target_size.0 as i32, self.target_size.1 as i32);
+        let scissors: Vec<metal::ScissorRect> = (0..viewports.len())
+            .map(|i| {
+                let whole = [0, 0, width, height];
+                let [l, t, r, b] = if raster.scissor != 0 { b.scissors.get(i).copied().unwrap_or([0; 4]) } else { whole };
+                let (l, t) = (l.clamp(0, width), t.clamp(0, height));
+                let (r, b) = (r.clamp(l, width), b.clamp(t, height));
+                metal::ScissorRect { x: l as usize, y: t as usize, width: (r - l) as usize, height: (b - t) as usize }
+            })
+            .collect();
+        msg!(e, "setScissorRects:count:", scissors.as_ptr() => *const metal::ScissorRect, scissors.len() => usize; ());
+    }
+
+    fn bind_vertices(&mut self, e: Id) {
+        let Some(layout) = self.bound.layout.clone() else { return };
+        let mut done = 0u32;
+        for a in &layout.attributes {
+            if done & 1 << a.slot != 0 {
+                continue;
+            }
+            done |= 1 << a.slot;
+            let (memory, offset) = match &self.bound.vertices[a.slot as usize] {
+                Some(v) => {
+                    v.buffer.note_use(self.gpu.open.load(SeqCst), false);
+                    (v.buffer.memory().unwrap_or(self.zeros.clone()), v.offset as usize)
+                }
+                None => (self.zeros.clone(), 0),
+            };
+            self.tell_buffer(e, VERTEX, vertex_index(a.slot), &memory, offset);
+        }
+    }
+
+    // --- Resources of shaders ---
+
+    fn tell_buffer(&mut self, e: Id, stage: usize, index: usize, memory: &Memory, offset: usize) {
+        let new = (memory.buffer() as usize, memory.offset + offset);
+        let old = std::mem::replace(&mut self.told.buffers[stage & 1][index], new);
+        if old == new {
+            return;
+        }
+        let (buffer, offset) = (memory.buffer(), new.1);
+        match stage {
+            VERTEX => msg!(e, "setVertexBuffer:offset:atIndex:", buffer => Id, offset => usize, index => usize; ()),
+            PIXEL => msg!(e, "setFragmentBuffer:offset:atIndex:", buffer => Id, offset => usize, index => usize; ()),
+            _ => msg!(e, "setBuffer:offset:atIndex:", buffer => Id, offset => usize, index => usize; ()),
+        }
+    }
+    fn tell_texture(&mut self, e: Id, stage: usize, index: usize, texture: Id) {
+        // Zero stands for not known, so that a missing texture is always told.
+        let old = std::mem::replace(&mut self.told.textures[stage & 1][index], texture as usize);
+        if old == texture as usize && old != 0 {
+            return;
+        }
+        match stage {
+            VERTEX => msg!(e, "setVertexTexture:atIndex:", texture => Id, index => usize; ()),
+            PIXEL => msg!(e, "setFragmentTexture:atIndex:", texture => Id, index => usize; ()),
+            _ => msg!(e, "setTexture:atIndex:", texture => Id, index => usize; ()),
+        }
+    }
+    fn tell_sampler(&mut self, e: Id, stage: usize, index: usize, sampler: Id) {
+        if std::mem::replace(&mut self.told.samplers[stage & 1][index], sampler as usize) == sampler as usize {
+            return;
+        }
+        match stage {
+            VERTEX => msg!(e, "setVertexSamplerState:atIndex:", sampler => Id, index => usize; ()),
+            PIXEL => msg!(e, "setFragmentSamplerState:atIndex:", sampler => Id, index => usize; ()),
+            _ => msg!(e, "setSamplerState:atIndex:", sampler => Id, index => usize; ()),
+        }
+    }
+
+    /// Hands a shader everything that it uses.
+    fn bind(&mut self, e: Id, stage: usize) {
+        let Some(shader) = self.bound.stages[stage].shader.clone() else { return };
+        let dual_source = stage == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
+        let Some(compiled) = shader.compiled(dual_source) else { return };
+        let serial = self.gpu.open.load(SeqCst);
+        // In units of 4 bytes, as the shader wants them.
+        let mut sizes: Vec<u32> = Vec::new();
+        for b in &compiled.bindings {
+            let (slot, index) = (b.slot as usize, b.index as usize);
+            let uav = || self.bound.uavs[(stage == COMPUTE) as usize].get(slot).and_then(Option::clone);
+            match b.kind {
+                Kind::Constants => {
+                    let (memory, offset) = match self.bound.stages[stage].constants.get(slot) {
+                        Some(Some(c)) => {
+                            c.buffer.note_use(serial, false);
+                            (c.buffer.memory(), c.first as usize * 16)
+                        }
+                        _ => (None, 0),
+                    };
+                    let memory = memory.unwrap_or(self.zeros.clone());
+                    self.tell_buffer(e, stage, index, &memory, offset);
+                }
+                Kind::Texture => {
+                    let mut texture = std::ptr::null_mut();
+                    if let Some(view) = self.bound.stages[stage].views.get(slot).and_then(Option::as_ref) {
+                        // Direct3D takes textures away from shaders while they are drawn to.
+                        let is_target = stage != COMPUTE && {
+                            let depth = self.bound.depth_target.iter().filter(|d| !d.read_only);
+                            self.bound.targets.iter().flatten().chain(depth).any(|t| t.overlaps(view))
+                        };
+                        if !is_target {
+                            texture = texture_of(view);
+                            view.resource.note_use(serial, false);
+                        }
+                    }
+                    self.tell_texture(e, stage, index, texture);
+                }
+                Kind::Sampler => {
+                    let sampler = self.bound.stages[stage].samplers.get(slot).and_then(Option::as_ref);
+                    let sampler = sampler.map_or(self.default_sampler.0, |s| s.object.0);
+                    self.tell_sampler(e, stage, index, sampler);
+                }
+                Kind::UavTexture => {
+                    let view = uav();
+                    let texture = view.as_ref().map_or(std::ptr::null_mut(), |v| texture_of(v));
+                    if let Some(view) = &view {
+                        view.resource.note_use(serial, true);
+                    }
+                    self.tell_texture(e, stage, index, texture);
+                }
+                Kind::Buffer | Kind::UavBuffer => {
+                    let is_uav = b.kind == Kind::UavBuffer;
+                    let view = if is_uav { uav() } else { self.bound.stages[stage].views.get(slot).and_then(Option::clone) };
+                    let part = view.as_ref().and_then(|v| Some((v.resource.memory()?, v.bytes?)));
+                    match (part, &view) {
+                        (Some((memory, bytes)), Some(view)) => {
+                            view.resource.note_use(serial, is_uav);
+                            sizes.push(bytes.len as u32 / 4);
+                            self.tell_buffer(e, stage, index, &memory, bytes.start);
+                        }
+                        _ => {
+                            sizes.push(0);
+                            let zeros = self.zeros.clone();
+                            self.tell_buffer(e, stage, index, &zeros, 0);
+                        }
+                    }
+                }
+                Kind::Counter => {
+                    let counter = uav().and_then(|v| v.counter.lock().unwrap().clone());
+                    // Whatever is counted without a counter goes nowhere.
+                    let Some(counter) = counter.or_else(|| self.gpu.allocate_short(4)) else { return };
+                    self.tell_buffer(e, stage, index, &counter, 0);
+                }
+                Kind::Sizes => {
+                    self.told.buffers[stage & 1][index] = (0, 0);
+                    let (p, len) = (sizes.as_ptr(), sizes.len() * 4);
+                    match stage {
+                        VERTEX => msg!(e, "setVertexBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
+                        PIXEL => msg!(e, "setFragmentBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
+                        _ => msg!(e, "setBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn draw(&mut self, count: u32, first: u32, instances: u32, first_instance: u32) {
+        if count == 0 || instances == 0 {
+            return;
+        }
+        let Some((e, primitive)) = self.prepare() else { return };
+        msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", primitive => usize,
+            first as usize => usize, count as usize => usize, instances as usize => usize, first_instance as usize => usize; ());
+    }
+    /// The index buffer, its offset in bytes and MTLIndexType.
+    fn indices(&self) -> Option<(Memory, usize, usize)> {
+        let (buffer, format, offset) = self.bound.indices.as_ref()?;
+        buffer.note_use(self.gpu.open.load(SeqCst), false);
+        Some((buffer.memory()?, *offset as usize, (*format == format::R32_UINT) as usize))
+    }
+    pub fn draw_indexed(&mut self, count: u32, first: u32, base: i32, instances: u32, first_instance: u32) {
+        if count == 0 || instances == 0 {
+            return;
+        }
+        let Some((e, primitive)) = self.prepare() else { return };
+        let Some((memory, offset, kind)) = self.indices() else { return };
+        let offset = memory.offset + offset + first as usize * (2 << kind);
+        msg!(e,
+            "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+            primitive => usize, count as usize => usize, kind => usize, memory.buffer() => Id, offset => usize,
+            instances as usize => usize, base as isize => isize, first_instance as usize => usize; ());
+    }
+    pub fn draw_indirect(&mut self, arguments: &Ref<Resource>, at: u32, indexed: bool) {
+        let Some(source) = arguments.memory() else { return };
+        let Some((e, primitive)) = self.prepare() else { return };
+        arguments.note_use(self.gpu.open.load(SeqCst), false);
+        let at = source.offset + at as usize;
+        if !indexed {
+            return msg!(e, "drawPrimitives:indirectBuffer:indirectBufferOffset:", primitive => usize,
+                source.buffer() => Id, at => usize; ());
+        }
+        let Some((memory, offset, kind)) = self.indices() else { return };
+        msg!(e, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
+            primitive => usize, kind => usize, memory.buffer() => Id, memory.offset + offset => usize,
+            source.buffer() => Id, at => usize; ());
+    }
+
+    fn prepare_compute(&mut self) -> Option<(Id, Size)> {
+        let shader = self.bound.stages[COMPUTE].shader.clone()?;
+        let compiled = shader.compiled(false)?;
+        let e = self.compute();
+        msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
+        self.bind(e, COMPUTE);
+        let [x, y, z] = compiled.threads;
+        Some((e, Size { width: x as usize, height: y as usize, depth: z as usize }))
+    }
+    pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        if x == 0 || y == 0 || z == 0 {
+            return;
+        }
+        let Some((e, threads)) = self.prepare_compute() else { return };
+        msg!(e, "dispatchThreadgroups:threadsPerThreadgroup:",
+            Size { width: x as usize, height: y as usize, depth: z as usize } => Size, threads => Size; ());
+    }
+    pub fn dispatch_indirect(&mut self, arguments: &Ref<Resource>, at: u32) {
+        let Some(source) = arguments.memory() else { return };
+        let Some((e, threads)) = self.prepare_compute() else { return };
+        arguments.note_use(self.gpu.open.load(SeqCst), false);
+        msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+            source.buffer() => Id, source.offset + at as usize => usize, threads => Size; ());
+    }
+
+    // --- Showing a frame ---
+
+    fn show(&mut self, source: &Ref<Resource>, drawable: Id) {
+        self.end_encoder();
+        self.finish_clears();
+        if drawable.is_null() {
+            return;
+        }
+        let Some(texture) = source.texture(0) else { return };
+        let is_multi = source.desc.samples > 1;
+        let is_linear = source.desc.format == format::R16G16B16A16_FLOAT;
+        let device = self.gpu.device;
+        let pipeline = self.present_shaders.entry((is_multi, is_linear)).or_insert_with(|| {
+            present_pipeline(device, is_multi, is_linear).map_err(once).ok()
+        });
+        let Some(pipeline) = pipeline.clone() else { return };
+        // The numbers go to the screen as they are, so they must not be decoded.
+        let pixel = msg!(texture, "pixelFormat"; usize);
+        let raw = if format::is_srgb(pixel as u32) {
+            Obj::owned(msg!(texture, "newTextureViewWithPixelFormat:", pixel - 1 => usize; Id))
+        } else {
+            Obj::retain(texture)
+        };
+        let Some(raw) = raw else { return };
+        const DONT_CARE: usize = 0;
+        const STORE: usize = 1;
+        let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+        let c = msg!(msg!(pass, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+        msg!(c, "setTexture:", msg!(drawable, "texture"; Id) => Id; ());
+        msg!(c, "setLoadAction:", DONT_CARE => usize; ());
+        msg!(c, "setStoreAction:", STORE => usize; ());
+        let commands = self.commands();
+        let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+        msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
+        msg!(e, "setFragmentTexture:atIndex:", raw.0 => Id, 0 => usize; ());
+        msg!(e, "drawPrimitives:vertexStart:vertexCount:", 3 => usize, 0 => usize, 3 => usize; ());
+        msg!(e, "endEncoding"; ());
+        msg!(commands, "presentDrawable:", drawable => Id; ());
+    }
+}
+
+/// The format of the layers that frames are shown in.
+pub const LAYER_FORMAT: usize = 80;
+fn present_pipeline(device: Id, is_multi: bool, is_linear: bool) -> Result<Obj, String> {
+    let texture = if is_multi { "texture2d_ms" } else { "texture2d" };
+    let read = if is_multi {
+        "float4 c = 0; for (uint i = 0; i < t.get_num_samples(); i++) c += t.read(uint2(at.xy), i); c /= t.get_num_samples();"
+    } else {
+        "float4 c = t.read(uint2(at.xy));"
+    };
+    let encode = if is_linear {
+        "c = saturate(c); c = select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c < 0.0031308);"
+    } else {
+        ""
+    };
+    let source = format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n\
+         vertex float4 corner(uint i [[vertex_id]]) {{ return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }}\n\
+         fragment float4 color({texture}<float> t [[texture(0)]], float4 at [[position]]) {{ {read} {encode} return float4(c.rgb, 1); }}"
+    );
+    let d = metal::new(c"MTLRenderPipelineDescriptor");
+    msg!(d.0, "setVertexFunction:", metal::compile(&source, "corner")?.0 => Id; ());
+    msg!(d.0, "setFragmentFunction:", metal::compile(&source, "color")?.0 => Id; ());
+    let c = msg!(msg!(d.0, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+    msg!(c, "setPixelFormat:", LAYER_FORMAT => usize; ());
+    let mut problem: Id = std::ptr::null_mut();
+    Obj::owned(msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id))
+        .ok_or_else(|| metal::error(problem))
+}
+
+fn texture_of(view: &Ref<View>) -> Id {
+    match &view.texture {
+        Some(texture) => texture.0,
+        None => view.resource.memory().and_then(|m| view.texels(&m)).unwrap_or(std::ptr::null_mut()),
+    }
+}
+fn same_target(a: &Ref<View>, b: &Ref<View>) -> bool {
+    a == b
+        || (a.kind == b.kind
+            && a.resource == b.resource
+            && (a.first_level, a.first_slice, a.slices, a.pixel) == (b.first_level, b.first_slice, b.slices, b.pixel))
+}
+/// Shaders use the first places for buffers, so vertices come from the other end.
+fn vertex_index(slot: u32) -> usize {
+    30 - slot.min(30) as usize
+}
+
+// --- Render passes and pipelines ---
+
+const LOAD: usize = 1;
+const CLEAR: usize = 2;
+const STORE: usize = 1;
+
+/// The texture, the level and the slice of an attachment.
+fn attach(attachment: Id, view: &View) {
+    let Some(texture) = &view.texture else { return };
+    msg!(attachment, "setTexture:", texture.0 => Id; ());
+    msg!(attachment, "setLevel:", view.first_level as usize => usize; ());
+    if view.resource.desc.dimension == Dimension::D3 {
+        msg!(attachment, "setDepthPlane:", view.first_slice as usize => usize; ());
+    } else {
+        msg!(attachment, "setSlice:", view.first_slice as usize => usize; ());
+    }
+    msg!(attachment, "setStoreAction:", STORE => usize; ());
+}
+fn attach_color(pass: Id, i: usize, view: &View, clear: Option<&Clear>) {
+    let c = msg!(msg!(pass, "colorAttachments"; Id), "objectAtIndexedSubscript:", i => usize; Id);
+    attach(c, view);
+    msg!(c, "setLoadAction:", if clear.is_some() { CLEAR } else { LOAD } => usize; ());
+    if let Some(clear) = clear {
+        msg!(c, "setClearColor:", ClearColor(clear.color.map(f64::from)) => ClearColor; ());
+    }
+}
+fn attach_depth(pass: Id, view: &View, clear: Option<&Clear>) {
+    let d = msg!(pass, "depthAttachment"; Id);
+    attach(d, view);
+    let depth = clear.and_then(|c| c.depth);
+    msg!(d, "setLoadAction:", if depth.is_some() { CLEAR } else { LOAD } => usize; ());
+    msg!(d, "setClearDepth:", depth.unwrap_or(1.0).into() => f64; ());
+    if format::has_stencil(view.pixel) {
+        let s = msg!(pass, "stencilAttachment"; Id);
+        attach(s, view);
+        let stencil = clear.and_then(|c| c.stencil);
+        msg!(s, "setLoadAction:", if stencil.is_some() { CLEAR } else { LOAD } => usize; ());
+        msg!(s, "setClearStencil:", stencil.unwrap_or(0).into() => u32; ());
+    }
+}
+fn set_layers(pass: Id, slices: u32) {
+    if slices > 1 && slices != u32::MAX {
+        msg!(pass, "setRenderTargetArrayLength:", slices as usize => usize; ());
+    }
+}
+
+fn new_pipeline(
+    device: Id, key: &PipelineKey, vertex: &Shader, pixel: Option<&Ref<Shader>>, layout: Option<&InputLayout>, blend: &Blend,
+) -> Result<Obj, String> {
+    let broken = || String::from("something is not drawn because of its shader");
+    let d = metal::new(c"MTLRenderPipelineDescriptor");
+    let compiled = vertex.compiled(false).ok_or_else(broken)?;
+    msg!(d.0, "setVertexFunction:", compiled.function.0 => Id; ());
+    if let Some(pixel) = pixel {
+        msg!(d.0, "setFragmentFunction:", pixel.compiled(blend.dual_source).ok_or_else(broken)?.function.0 => Id; ());
+    }
+
+    // --- Vertices ---
+    let v = metal::new(c"MTLVertexDescriptor");
+    let mut ends = [0; VERTEX_BUFFERS];
+    let attributes = msg!(v.0, "attributes"; Id);
+    let layouts = msg!(v.0, "layouts"; Id);
+    for input in vertex.inputs.iter().filter(|e| e.system == 0 || e.system == crate::dxbc::system::POSITION) {
+        let Some(a) = layout.and_then(|l| l.find(input)) else {
+            return Err(format!("the vertices have no {}{}", input.name, input.index));
+        };
+        let end = &mut ends[a.slot as usize];
+        *end = (a.offset + a.format.bytes).max(*end);
+        let m = msg!(attributes, "objectAtIndexedSubscript:", input.register as usize => usize; Id);
+        msg!(m, "setFormat:", a.format.vertex as usize => usize; ());
+        msg!(m, "setOffset:", a.offset as usize => usize; ());
+        msg!(m, "setBufferIndex:", vertex_index(a.slot) => usize; ());
+        let l = msg!(layouts, "objectAtIndexedSubscript:", vertex_index(a.slot) => usize; Id);
+        const CONSTANT: usize = 0;
+        const PER_VERTEX: usize = 1;
+        const PER_INSTANCE: usize = 2;
+        let stride = key.strides[a.slot as usize];
+        let (function, rate) = match (stride, a.per_instance, a.step) {
+            (0, ..) | (_, true, 0) => (CONSTANT, 0),
+            (_, true, step) => (PER_INSTANCE, step),
+            _ => (PER_VERTEX, 1),
+        };
+        let stride = if stride == 0 { u32::next_multiple_of(*end, 4) } else { stride };
+        msg!(l, "setStride:", stride as usize => usize; ());
+        msg!(l, "setStepFunction:", function => usize; ());
+        msg!(l, "setStepRate:", rate as usize => usize; ());
+    }
+    msg!(d.0, "setVertexDescriptor:", v.0 => Id; ());
+
+    // --- Targets ---
+    let colors = msg!(d.0, "colorAttachments"; Id);
+    for (i, pixel) in key.colors.iter().enumerate().filter(|(_, p)| **p != 0) {
+        let c = msg!(colors, "objectAtIndexedSubscript:", i => usize; Id);
+        msg!(c, "setPixelFormat:", *pixel as usize => usize; ());
+        let t = blend.target(i);
+        // Red is the lowest bit in Direct3D and the highest one in Metal.
+        let mask = (t.mask as usize & 15).reverse_bits() >> (usize::BITS - 4);
+        msg!(c, "setWriteMask:", mask => usize; ());
+        if t.enabled == 0 {
+            continue;
+        }
+        const FACTORS: [usize; 20] = [0, 0, 1, 2, 3, 4, 5, 8, 9, 6, 7, 10, 0, 0, 11, 12, 15, 16, 17, 18];
+        let factor = |n: u32| FACTORS[n as usize];
+        msg!(c, "setBlendingEnabled:", true => bool; ());
+        msg!(c, "setSourceRGBBlendFactor:", factor(t.color[0]) => usize; ());
+        msg!(c, "setDestinationRGBBlendFactor:", factor(t.color[1]) => usize; ());
+        msg!(c, "setRgbBlendOperation:", t.color[2] as usize - 1 => usize; ());
+        msg!(c, "setSourceAlphaBlendFactor:", factor(t.alpha[0]) => usize; ());
+        msg!(c, "setDestinationAlphaBlendFactor:", factor(t.alpha[1]) => usize; ());
+        msg!(c, "setAlphaBlendOperation:", t.alpha[2] as usize - 1 => usize; ());
+    }
+    if key.depth != 0 {
+        msg!(d.0, "setDepthAttachmentPixelFormat:", key.depth as usize => usize; ());
+        if format::has_stencil(key.depth) {
+            msg!(d.0, "setStencilAttachmentPixelFormat:", key.depth as usize => usize; ());
+        }
+    }
+    msg!(d.0, "setRasterSampleCount:", key.samples as usize => usize; ());
+    msg!(d.0, "setInputPrimitiveTopology:", key.topology => usize; ());
+    msg!(d.0, "setAlphaToCoverageEnabled:", blend.desc.alpha_to_coverage != 0 => bool; ());
+    let mut problem: Id = std::ptr::null_mut();
+    Obj::owned(msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id))
+        .ok_or_else(|| format!("Metal cannot make a pipeline: {}", metal::error(problem)))
+}

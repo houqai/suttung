@@ -596,8 +596,11 @@ unsafe extern "win64" fn timeEndPeriod(_ms: u32) -> u32 {
     0
 }
 unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> Bool {
-    *out = (process().start.elapsed().as_nanos() / 100) as i64;
+    *out = performance_counter() as i64;
     1
+}
+pub fn performance_counter() -> u64 {
+    (process().start.elapsed().as_nanos() / 100) as u64
 }
 unsafe extern "win64" fn QueryPerformanceFrequency(out: *mut i64) -> Bool {
     *out = 10_000_000;

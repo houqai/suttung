@@ -1,0 +1,741 @@
+//! DXGI: the graphics card, the screen, and swap chains, which show frames in windows.
+use crate::com::*;
+use crate::context::LAYER_FORMAT;
+use crate::device::{Device, Owner};
+use crate::format;
+use crate::metal::{self, Id, Obj, Pool};
+use crate::resource::{bind, create, create_view, Desc, Dimension, GetSubObjectDevice, HasOwner, Resource, View, ViewKind};
+use crate::HOST;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::Mutex;
+
+pub const IDXGI_OBJECT: Guid = guid(0xaec22fb8, 0x76f3, 0x4639, 0x9be0_28eb43a67a2e);
+pub const IDXGI_DEVICE_SUB_OBJECT: Guid = guid(0x3d3e0379, 0xf9de, 0x4d58, 0xbb6c_18d62992f1a6);
+pub const IDXGI_DEVICE: Guid = guid(0x54ec77fa, 0x1377, 0x44e6, 0x8c32_88fd5f44c84c);
+pub const IDXGI_DEVICE1: Guid = guid(0x77db970f, 0x6276, 0x48ba, 0xba28_070143b4392c);
+pub const IDXGI_DEVICE2: Guid = guid(0x05008617, 0xfbfd, 0x4051, 0xa790_144884b4f6a9);
+pub const IDXGI_DEVICE3: Guid = guid(0x6007896c, 0x3244, 0x4afd, 0xbf18_a6d3beda5023);
+pub const IDXGI_SURFACE: Guid = guid(0xcafcb56c, 0x6ac3, 0x4889, 0xbf47_9e23bbd260ec);
+pub const IDXGI_SURFACE1: Guid = guid(0x4ae63092, 0x6327, 0x4c1b, 0x80ae_bfe12ea32b86);
+const IDXGI_ADAPTER: Guid = guid(0x2411e7e1, 0x12ac, 0x4ccf, 0xbd14_9798e8534dc0);
+const IDXGI_ADAPTER1: Guid = guid(0x29038f61, 0x3839, 0x4626, 0x91fd_086879011a05);
+const IDXGI_ADAPTER2: Guid = guid(0x0aa1ae0a, 0xfa0e, 0x4b84, 0x8644_e05ff8e5acb5);
+const IDXGI_ADAPTER3: Guid = guid(0x645967a4, 0x1392, 0x4310, 0xa798_8053ce3e93fd);
+const IDXGI_ADAPTER4: Guid = guid(0x3c8d99d1, 0x4fbf, 0x4181, 0xa82c_af66bf7bd24e);
+const IDXGI_FACTORY: Guid = guid(0x7b7166ec, 0x21c7, 0x44ae, 0xb21a_c9ae321ae369);
+const IDXGI_FACTORY1: Guid = guid(0x770aae78, 0xf26f, 0x4dba, 0xa829_253c83d1b387);
+const IDXGI_FACTORY2: Guid = guid(0x50c83a1c, 0xe072, 0x4c48, 0x87b0_3630fa36a6d0);
+const IDXGI_FACTORY3: Guid = guid(0x25483823, 0xcd46, 0x4c7d, 0x86ca_47aa95b837bd);
+const IDXGI_FACTORY4: Guid = guid(0x1bc6ea02, 0xef36, 0x464f, 0xbf0c_21ca39e5168a);
+const IDXGI_FACTORY5: Guid = guid(0x7632e1f5, 0xee65, 0x4dca, 0x87fd_84cd75f8838d);
+const IDXGI_FACTORY6: Guid = guid(0xc1b6694f, 0xff09, 0x44a9, 0xb03c_77900a0a1d17);
+const IDXGI_OUTPUT: Guid = guid(0xae02eedb, 0xc735, 0x4690, 0x8d52_5a8dc20213aa);
+const IDXGI_OUTPUT1: Guid = guid(0x00cddea8, 0x939b, 0x4b83, 0xa340_a685226666cc);
+const IDXGI_SWAP_CHAIN: Guid = guid(0x310d36a0, 0xd2e7, 0x4c0a, 0xaa04_6a9d23b8886a);
+const IDXGI_SWAP_CHAIN1: Guid = guid(0x790a45f7, 0x0d42, 0x4876, 0x983a_0a55cfe6f4aa);
+const IDXGI_SWAP_CHAIN2: Guid = guid(0xa8be2ac4, 0x199f, 0x4946, 0xb331_79599fb98de7);
+const IDXGI_SWAP_CHAIN3: Guid = guid(0x94d99bdb, 0xf1f8, 0x4ab0, 0xb236_7da0170edab1);
+
+const DXGI_ERROR_INVALID_CALL: Hresult = 0x887a_0001;
+const DXGI_ERROR_NOT_FOUND: Hresult = 0x887a_0002;
+const DXGI_ERROR_MORE_DATA: Hresult = 0x887a_0003;
+const DXGI_ERROR_FRAME_STATISTICS_DISJOINT: Hresult = 0x887a_000b;
+const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: Hresult = 0x887a_0022;
+
+// --- The factory ---
+
+pub struct Factory {
+    /// The window that MakeWindowAssociation has named.
+    window: AtomicU64,
+    flags: u32,
+}
+impl Class for Factory {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Factory, "IDXGIFactory";
+            [IDXGI_FACTORY, IDXGI_FACTORY1, IDXGI_FACTORY2, IDXGI_FACTORY3, IDXGI_FACTORY4, IDXGI_FACTORY5, IDXGI_FACTORY6,
+             IDXGI_OBJECT] {
+                (set_private::<Factory>) (set_private_interface::<Factory>) (get_private::<Factory>) NoParent
+                EnumAdapters MakeWindowAssociation GetWindowAssociation CreateSwapChain "CreateSoftwareAdapter"
+                EnumAdapters IsCurrent IsWindowedStereoEnabled CreateSwapChainForHwnd "CreateSwapChainForCoreWindow"
+                GetSharedResourceAdapterLuid "RegisterStereoStatusWindow" "RegisterStereoStatusEvent" Unregister
+                RegisterStatus RegisterStatus Unregister "CreateSwapChainForComposition" GetCreationFlags
+                EnumAdapterByLuid "EnumWarpAdapter" CheckFeatureSupport EnumAdapterByGpuPreference
+            })
+    }
+}
+unsafe extern "win64" fn NoParent(_this: This<Factory>, _id: *const Guid, out: *mut usize) -> Hresult {
+    *out = 0;
+    E_NOINTERFACE
+}
+unsafe extern "win64" fn EnumAdapters(_this: This<Factory>, index: u32, out: *mut usize) -> Hresult {
+    if out.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    *out = 0;
+    if index > 0 || metal::device().is_none() {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    default_adapter().give_to(out);
+    S_OK
+}
+unsafe extern "win64" fn EnumAdapterByGpuPreference(
+    _this: This<Factory>, index: u32, _preference: u32, id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if index > 0 || metal::device().is_none() {
+        *out = 0;
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    query(from_address::<Adapter>(default_adapter().address()), id, out)
+}
+unsafe extern "win64" fn EnumAdapterByLuid(_this: This<Factory>, luid: u64, id: *const Guid, out: *mut usize) -> Hresult {
+    if luid != LUID {
+        *out = 0;
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    query(from_address::<Adapter>(default_adapter().address()), id, out)
+}
+unsafe extern "win64" fn MakeWindowAssociation(this: This<Factory>, window: u64, _flags: u32) -> Hresult {
+    this.window.store(window, SeqCst);
+    S_OK
+}
+unsafe extern "win64" fn GetWindowAssociation(this: This<Factory>, out: *mut u64) -> Hresult {
+    *out = this.window.load(SeqCst);
+    S_OK
+}
+unsafe extern "win64" fn IsCurrent(_this: This<Factory>) -> i32 {
+    1
+}
+unsafe extern "win64" fn IsWindowedStereoEnabled(_this: This<Factory>) -> i32 {
+    0
+}
+unsafe extern "win64" fn GetSharedResourceAdapterLuid(_this: This<Factory>, _handle: usize, out: *mut u64) -> Hresult {
+    *out = LUID;
+    S_OK
+}
+// Windows are never reported as covered, so there is nothing to tell.
+unsafe extern "win64" fn RegisterStatus(_this: This<Factory>, _a: usize, _b: usize, _c: usize) -> Hresult {
+    S_OK
+}
+unsafe extern "win64" fn Unregister(_this: This<Factory>, _cookie: u32) {}
+unsafe extern "win64" fn GetCreationFlags(this: This<Factory>) -> u32 {
+    this.flags
+}
+unsafe extern "win64" fn CheckFeatureSupport(_this: This<Factory>, feature: u32, out: *mut u32, len: u32) -> Hresult {
+    const ALLOW_TEARING: u32 = 0;
+    if feature != ALLOW_TEARING || len != 4 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    *out = 1;
+    S_OK
+}
+
+fn new_factory(flags: u32) -> Ref<Factory> {
+    Ref::new(Factory { window: AtomicU64::new(0), flags })
+}
+pub unsafe extern "win64" fn CreateDXGIFactory2(flags: u32, id: *const Guid, out: *mut usize) -> Hresult {
+    query(from_address::<Factory>(new_factory(flags).address()), id, out)
+}
+pub unsafe extern "win64" fn CreateDXGIFactory(id: *const Guid, out: *mut usize) -> Hresult {
+    CreateDXGIFactory2(0, id, out)
+}
+
+// --- The graphics card ---
+
+const LUID: u64 = 0x5a7e;
+pub struct Adapter;
+pub fn default_adapter() -> Ref<Adapter> {
+    Ref::new(Adapter)
+}
+impl Class for Adapter {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Adapter, "IDXGIAdapter";
+            [IDXGI_ADAPTER, IDXGI_ADAPTER1, IDXGI_ADAPTER2, IDXGI_ADAPTER3, IDXGI_ADAPTER4, IDXGI_OBJECT] {
+                (set_private::<Adapter>) (set_private_interface::<Adapter>) (get_private::<Adapter>) GetAdapterParent
+                EnumOutputs (GetAdapterDesc::<304>) CheckInterfaceSupport (GetAdapterDesc::<312>) (GetAdapterDesc::<320>)
+                "RegisterHardwareContentProtectionTeardownStatusEvent" "UnregisterHardwareContentProtectionTeardownStatus"
+                QueryVideoMemoryInfo SetVideoMemoryReservation "RegisterVideoMemoryBudgetChangeNotificationEvent"
+                "UnregisterVideoMemoryBudgetChangeNotification" (GetAdapterDesc::<320>)
+            })
+    }
+}
+/// DXGI_ADAPTER_DESC3. The older ones are shorter.
+#[repr(C)]
+struct AdapterDesc {
+    name: [u16; 128],
+    vendor: u32,
+    device: u32,
+    subsystem: u32,
+    revision: u32,
+    video_memory: usize,
+    system_memory: usize,
+    shared_memory: usize,
+    luid: u64,
+    flags: u32,
+    preemption: [u32; 2],
+}
+fn video_memory() -> usize {
+    metal::device().map_or(0, |d| msg!(d, "recommendedMaxWorkingSetSize"; u64)) as usize
+}
+unsafe extern "win64" fn GetAdapterDesc<const LEN: usize>(_this: This<Adapter>, out: *mut u8) -> Hresult {
+    const APPLE: u32 = 0x106b;
+    let _pool = Pool::new();
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut desc = AdapterDesc {
+        name: [0; 128], vendor: APPLE, device: 1, subsystem: 0, revision: 0, video_memory: video_memory(), system_memory: 0,
+        shared_memory: video_memory(), luid: LUID, flags: 0, preemption: [0; 2],
+    };
+    let name = metal::device().map_or(String::new(), |d| metal::text(msg!(d, "name"; Id)));
+    for (to, from) in desc.name[..127].iter_mut().zip(name.encode_utf16()) {
+        *to = from;
+    }
+    std::ptr::copy_nonoverlapping(&desc as *const _ as *const u8, out, LEN);
+    S_OK
+}
+unsafe extern "win64" fn GetAdapterParent(_this: This<Adapter>, id: *const Guid, out: *mut usize) -> Hresult {
+    CreateDXGIFactory(id, out)
+}
+unsafe extern "win64" fn EnumOutputs(_this: This<Adapter>, index: u32, out: *mut usize) -> Hresult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    *out = 0;
+    if index > 0 {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    Ref::new(Output).give_to(out);
+    S_OK
+}
+unsafe extern "win64" fn CheckInterfaceSupport(_this: This<Adapter>, _id: *const Guid, version: *mut u64) -> Hresult {
+    if !version.is_null() {
+        *version = 31 << 48 | 15 << 16 | 5000;
+    }
+    S_OK
+}
+unsafe extern "win64" fn QueryVideoMemoryInfo(_this: This<Adapter>, _node: u32, group: u32, out: *mut [u64; 4]) -> Hresult {
+    const LOCAL: u32 = 0;
+    let used = metal::device().map_or(0, |d| msg!(d, "currentAllocatedSize"; usize)) as u64;
+    let budget = video_memory() as u64;
+    *out = if group == LOCAL { [budget, used, budget / 2, 0] } else { [0; 4] };
+    S_OK
+}
+unsafe extern "win64" fn SetVideoMemoryReservation(_this: This<Adapter>, _node: u32, _group: u32, _size: u64) -> Hresult {
+    S_OK
+}
+
+// --- The screen ---
+
+struct Output;
+impl Class for Output {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Output, "IDXGIOutput"; [IDXGI_OUTPUT, IDXGI_OUTPUT1, IDXGI_OBJECT] {
+            (set_private::<Output>) (set_private_interface::<Output>) (get_private::<Output>) GetOutputParent
+            GetOutputDesc (GetDisplayModeList::<7>) (FindClosestMatchingMode::<7>) WaitForVBlank TakeOwnership ReleaseOwnership
+            "GetGammaControlCapabilities" SetGammaControl "GetGammaControl" "SetDisplaySurface" "GetDisplaySurfaceData"
+            GetOutputStatistics (GetDisplayModeList::<8>) (FindClosestMatchingMode::<8>) "GetDisplaySurfaceData1"
+            "DuplicateOutput"
+        })
+    }
+}
+/// Width, height, refresh rate as a fraction, format, scanline order and scaling. The newer
+/// one also tells about stereo.
+type Mode<const N: usize> = [u32; N];
+
+fn screen() -> (u32, u32, u32) {
+    (HOST.get().unwrap().screen)()
+}
+fn modes() -> Vec<(u32, u32)> {
+    const COMMON: [(u32, u32); 14] = [
+        (640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 720), (1280, 800), (1280, 1024), (1366, 768), (1440, 900),
+        (1600, 900), (1680, 1050), (1920, 1080), (1920, 1200), (2560, 1440),
+    ];
+    let (width, height, _) = screen();
+    let mut all: Vec<_> = COMMON.into_iter().filter(|(w, h)| *w <= width && *h <= height).collect();
+    if !all.contains(&(width, height)) {
+        all.push((width, height));
+    }
+    all
+}
+fn mode<const N: usize>(width: u32, height: u32, format: u32) -> Mode<N> {
+    const PROGRESSIVE: u32 = 1;
+    let mut mode = [0; N];
+    mode[..7].copy_from_slice(&[width, height, screen().2, 1, format, PROGRESSIVE, 0]);
+    mode
+}
+unsafe extern "win64" fn GetOutputParent(_this: This<Output>, id: *const Guid, out: *mut usize) -> Hresult {
+    query(from_address::<Adapter>(default_adapter().address()), id, out)
+}
+/// DXGI_OUTPUT_DESC
+#[repr(C)]
+struct OutputDesc {
+    name: [u16; 32],
+    place: [i32; 4],
+    attached: i32,
+    rotation: u32,
+    monitor: usize,
+}
+unsafe extern "win64" fn GetOutputDesc(_this: This<Output>, out: *mut OutputDesc) -> Hresult {
+    const NOT_ROTATED: u32 = 1;
+    let (width, height, _) = screen();
+    let mut name = [0; 32];
+    for (to, from) in name.iter_mut().zip(r"\\.\DISPLAY1".encode_utf16()) {
+        *to = from;
+    }
+    let place = [0, 0, width as i32, height as i32];
+    out.write(OutputDesc { name, place, attached: 1, rotation: NOT_ROTATED, monitor: HOST.get().unwrap().monitor });
+    S_OK
+}
+unsafe extern "win64" fn GetDisplayModeList<const N: usize>(
+    _this: This<Output>, format: u32, _flags: u32, count: *mut u32, out: *mut Mode<N>,
+) -> Hresult {
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
+    let modes = if matches!(format, 10 | 24 | 28 | 29 | 87 | 91) { modes() } else { Vec::new() };
+    let room = std::mem::replace(&mut *count, modes.len() as u32);
+    if out.is_null() {
+        return S_OK;
+    }
+    if (room as usize) < modes.len() {
+        *count = room;
+        return DXGI_ERROR_MORE_DATA;
+    }
+    for (i, (width, height)) in modes.into_iter().enumerate() {
+        *out.add(i) = mode(width, height, format);
+    }
+    S_OK
+}
+unsafe extern "win64" fn FindClosestMatchingMode<const N: usize>(
+    _this: This<Output>, wanted: *const Mode<N>, out: *mut Mode<N>, _device: usize,
+) -> Hresult {
+    let wanted = &*wanted;
+    let (mut width, mut height, _) = screen();
+    if wanted[0] != 0 && wanted[1] != 0 {
+        let distance = |m: &(u32, u32)| m.0.abs_diff(wanted[0]) + m.1.abs_diff(wanted[1]);
+        (width, height) = modes().into_iter().min_by_key(distance).unwrap();
+    }
+    *out = mode(width, height, if wanted[4] == 0 { format::R8G8B8A8_UNORM } else { wanted[4] });
+    S_OK
+}
+unsafe extern "win64" fn WaitForVBlank(_this: This<Output>) -> Hresult {
+    let time = std::time::Duration::from_nanos(1_000_000_000 / u64::from(screen().2.max(1)));
+    (HOST.get().unwrap().blocking)(&mut || std::thread::sleep(time));
+    S_OK
+}
+unsafe extern "win64" fn TakeOwnership(_this: This<Output>, _device: usize, _exclusive: i32) -> Hresult {
+    S_OK
+}
+unsafe extern "win64" fn ReleaseOwnership(_this: This<Output>) {}
+unsafe extern "win64" fn SetGammaControl(_this: This<Output>, _gamma: usize) -> Hresult {
+    S_OK
+}
+unsafe extern "win64" fn GetOutputStatistics(_this: This<Output>, _out: usize) -> Hresult {
+    DXGI_ERROR_FRAME_STATISTICS_DISJOINT
+}
+
+// --- Swap chains ---
+
+/// DXGI_SWAP_CHAIN_DESC
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SwapDesc {
+    mode: Mode<7>,
+    samples: [u32; 2],
+    usage: u32,
+    count: u32,
+    window: usize,
+    windowed: i32,
+    effect: u32,
+    flags: u32,
+}
+/// DXGI_SWAP_CHAIN_DESC1
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SwapDesc1 {
+    width: u32,
+    height: u32,
+    format: u32,
+    stereo: i32,
+    samples: [u32; 2],
+    usage: u32,
+    count: u32,
+    scaling: u32,
+    effect: u32,
+    alpha: u32,
+    flags: u32,
+}
+pub struct Chain {
+    owner: Owner,
+    device: Ref<Device>,
+    window: usize,
+    /// Where the frames go. None if the window is not shown.
+    layer: Option<Obj>,
+    layer_place: AtomicUsize,
+    state: Mutex<ChainState>,
+}
+impl Drop for Chain {
+    fn drop(&mut self) {
+        if let Some(layer) = self.layer.take() {
+            (HOST.get().unwrap().remove_layer)(layer);
+        }
+    }
+}
+struct ChainState {
+    desc: SwapDesc1,
+    refresh: [u32; 2],
+    /// There is only one, which keeps its contents. Metal has the others.
+    buffer: Ref<Resource>,
+    fullscreen: bool,
+    presents: u32,
+    rotation: u32,
+    latency: u32,
+    background: [f32; 4],
+}
+impl HasOwner for Chain {
+    fn owner(&self) -> &Owner {
+        &self.owner
+    }
+}
+impl Class for Chain {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Chain, "IDXGISwapChain";
+            [IDXGI_SWAP_CHAIN, IDXGI_SWAP_CHAIN1, IDXGI_SWAP_CHAIN2, IDXGI_SWAP_CHAIN3, IDXGI_DEVICE_SUB_OBJECT, IDXGI_OBJECT] {
+                (set_private::<Chain>) (set_private_interface::<Chain>) (get_private::<Chain>) GetChainParent
+                (GetSubObjectDevice::<Chain>) Present GetBuffer SetFullscreenState GetFullscreenState GetDesc ResizeBuffers
+                ResizeTarget GetContainingOutput GetFrameStatistics GetLastPresentCount GetDesc1 GetFullscreenDesc GetHwnd
+                "GetCoreWindow" Present1 IsTemporaryMonoSupported GetRestrictToOutput SetBackgroundColor GetBackgroundColor
+                SetRotation GetRotation "SetSourceSize" GetSourceSize SetChainLatency GetChainLatency
+                GetFrameLatencyWaitableObject "SetMatrixTransform" "GetMatrixTransform" GetCurrentBackBufferIndex
+                CheckColorSpaceSupport SetColorSpace1 ResizeBuffers1
+            })
+    }
+}
+
+/// Makes a back buffer. A size of zero stands for that of the window.
+unsafe fn new_buffer(device: &Ref<Device>, window: usize, desc: &mut SwapDesc1) -> Result<Ref<Resource>, Hresult> {
+    if desc.width == 0 || desc.height == 0 {
+        let (width, height) = (HOST.get().unwrap().client_size)(window);
+        if desc.width == 0 {
+            desc.width = width.max(8);
+        }
+        if desc.height == 0 {
+            desc.height = height.max(8);
+        }
+    }
+    const SHADER_INPUT: u32 = 0x10;
+    const UNORDERED_ACCESS: u32 = 0x400;
+    const SHADER_RESOURCE: u32 = 8;
+    let mut flags = bind::RENDER_TARGET;
+    if desc.usage & SHADER_INPUT != 0 {
+        flags |= SHADER_RESOURCE;
+    }
+    if desc.usage & UNORDERED_ACCESS != 0 {
+        flags |= bind::UNORDERED_ACCESS;
+    }
+    let texture = Desc {
+        dimension: Dimension::D2, width: desc.width, height: desc.height, depth: 1, mips: 1, array: 1, format: desc.format,
+        samples: desc.samples[0].max(1), quality: desc.samples[1], usage: 0, bind: flags, cpu: 0, misc: 0, stride: 0,
+    };
+    let mut out = 0;
+    match create(device, texture, std::ptr::null(), &mut out) {
+        S_OK => {
+            let buffer = from_address::<Resource>(out);
+            let own = buffer.object();
+            // Its contents are not defined, but black is expected.
+            let mut view = 0;
+            create_view(device, ViewKind::RenderTarget, buffer, std::ptr::null(), &mut view);
+            if view != 0 {
+                let _pool = Pool::new();
+                let view = from_address::<View>(view);
+                device.context().lock().clear(view.object(), [0.0; 4], None, None);
+                release(view);
+            }
+            release(buffer);
+            Ok(own)
+        }
+        e => Err(e),
+    }
+}
+
+unsafe fn new_chain(device: &Ref<Device>, window: usize, mut desc: SwapDesc1, refresh: [u32; 2]) -> Result<Ref<Chain>, Hresult> {
+    const LAST_EFFECT: u32 = 4;
+    let host = HOST.get().unwrap();
+    if window == 0 || desc.effect > LAST_EFFECT || desc.count > 16 || desc.stereo != 0 {
+        return Err(DXGI_ERROR_INVALID_CALL);
+    }
+    let _pool = Pool::new();
+    let buffer = new_buffer(device, window, &mut desc)?;
+    let layer = if (host.hidden)() { None } else { (host.layer)(window) };
+    if let Some(layer) = &layer {
+        msg!(layer.0, "setDevice:", device.gpu.device => Id; ());
+        msg!(layer.0, "setPixelFormat:", LAYER_FORMAT => usize; ());
+    }
+    let state = ChainState {
+        desc, refresh, buffer, fullscreen: false, presents: 0, rotation: 1, latency: 1, background: [0.0; 4],
+    };
+    Ok(Ref::new(Chain {
+        owner: Owner::new(device),
+        device: device.clone(),
+        window,
+        layer,
+        layer_place: AtomicUsize::new(0),
+        state: Mutex::new(state),
+    }))
+}
+pub unsafe fn new_swap_chain(device: &Ref<Device>, desc: &SwapDesc) -> Result<Ref<Chain>, Hresult> {
+    let [width, height, rate, base, format, ..] = desc.mode;
+    let desc1 = SwapDesc1 {
+        width, height, format, stereo: 0, samples: desc.samples, usage: desc.usage, count: desc.count, scaling: 0,
+        effect: desc.effect, alpha: 0, flags: desc.flags,
+    };
+    let chain = new_chain(device, desc.window, desc1, [rate, base])?;
+    if desc.windowed == 0 {
+        SetFullscreenState(from_address(chain.address()), 1, 0);
+    }
+    Ok(chain)
+}
+/// The device from any of its interfaces.
+unsafe fn device_of(object: usize) -> Option<Ref<Device>> {
+    if object == 0 {
+        return None;
+    }
+    // A program may pass a device of another API, so ask for something only ours has.
+    let device = Unknown::new(object)?;
+    let methods = *(device.0 as *const *const usize);
+    let ask: unsafe extern "win64" fn(usize, *const Guid, *mut usize) -> Hresult = std::mem::transmute(*methods);
+    let mut out = 0;
+    if ask(object, &IDXGI_DEVICE, &mut out) != S_OK {
+        return None;
+    }
+    let device = from_address::<Device>(out);
+    let own = device.object();
+    release(device);
+    Some(own)
+}
+unsafe extern "win64" fn CreateSwapChain(_this: This<Factory>, device: usize, desc: *const SwapDesc, out: *mut usize) -> Hresult {
+    if desc.is_null() || out.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    *out = 0;
+    let Some(device) = device_of(device) else { return DXGI_ERROR_INVALID_CALL };
+    match new_swap_chain(&device, &*desc) {
+        Ok(chain) => {
+            chain.give_to(out);
+            S_OK
+        }
+        Err(e) => e,
+    }
+}
+unsafe extern "win64" fn CreateSwapChainForHwnd(
+    _this: This<Factory>, device: usize, window: usize, desc: *const SwapDesc1, fullscreen: *const [u32; 5], _output: usize,
+    out: *mut usize,
+) -> Hresult {
+    if desc.is_null() || out.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    *out = 0;
+    let Some(device) = device_of(device) else { return DXGI_ERROR_INVALID_CALL };
+    let refresh = fullscreen.as_ref().map_or([0, 1], |f| [f[0], f[1]]);
+    match new_chain(&device, window, *desc, refresh) {
+        Ok(chain) => {
+            if fullscreen.as_ref().is_some_and(|f| f[4] == 0) {
+                SetFullscreenState(from_address(chain.address()), 1, 0);
+            }
+            chain.give_to(out);
+            S_OK
+        }
+        Err(e) => e,
+    }
+}
+
+unsafe extern "win64" fn GetChainParent(_this: This<Chain>, id: *const Guid, out: *mut usize) -> Hresult {
+    CreateDXGIFactory(id, out)
+}
+unsafe extern "win64" fn Present(this: This<Chain>, interval: u32, flags: u32) -> Hresult {
+    const TEST: u32 = 1;
+    if interval > 4 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    if flags & TEST != 0 {
+        return S_OK;
+    }
+    let buffer = {
+        let mut state = this.state.lock().unwrap();
+        state.presents += 1;
+        state.buffer.clone()
+    };
+    if let Some(layer) = &this.layer {
+        (HOST.get().unwrap().place_layer)(this.window, layer, &this.layer_place);
+    }
+    this.device.context().present(&buffer, this.layer.as_ref().map(|l| l.0), interval);
+    S_OK
+}
+unsafe extern "win64" fn Present1(this: This<Chain>, interval: u32, flags: u32, _parameters: usize) -> Hresult {
+    Present(this, interval, flags)
+}
+unsafe extern "win64" fn GetBuffer(this: This<Chain>, index: u32, id: *const Guid, out: *mut usize) -> Hresult {
+    let state = this.state.lock().unwrap();
+    if index >= state.desc.count.max(1) {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    let buffer = state.buffer.clone();
+    drop(state);
+    query(from_address::<Resource>(buffer.address()), id, out)
+}
+unsafe extern "win64" fn ResizeBuffers(this: This<Chain>, count: u32, width: u32, height: u32, format: u32, flags: u32) -> Hresult {
+    let mut desc = this.state.lock().unwrap().desc;
+    (desc.width, desc.height, desc.flags) = (width, height, flags);
+    if format != 0 {
+        desc.format = format;
+    }
+    if count != 0 {
+        desc.count = count;
+    }
+    let buffer = match new_buffer(&this.device, this.window, &mut desc) {
+        Ok(buffer) => buffer,
+        Err(e) => return e,
+    };
+    let mut state = this.state.lock().unwrap();
+    state.desc = desc;
+    let old = std::mem::replace(&mut state.buffer, buffer);
+    drop(state);
+    drop(old);
+    S_OK
+}
+unsafe extern "win64" fn ResizeBuffers1(
+    this: This<Chain>, count: u32, width: u32, height: u32, format: u32, flags: u32, _nodes: usize, _queues: usize,
+) -> Hresult {
+    ResizeBuffers(this, count, width, height, format, flags)
+}
+unsafe extern "win64" fn ResizeTarget(this: This<Chain>, mode: *const Mode<7>) -> Hresult {
+    if mode.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    let [width, height, ..] = *mode;
+    // The screen always keeps its mode, and frames are stretched to it.
+    if width != 0 && height != 0 && !this.state.lock().unwrap().fullscreen {
+        (HOST.get().unwrap().resize)(this.window, width, height);
+    }
+    S_OK
+}
+unsafe extern "win64" fn SetFullscreenState(this: This<Chain>, on: i32, target: usize) -> Hresult {
+    let on = on != 0;
+    if !on && target != 0 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    // The program gets messages about it, so the lock must be free.
+    if std::mem::replace(&mut this.state.lock().unwrap().fullscreen, on) != on {
+        (HOST.get().unwrap().set_fullscreen)(this.window, on);
+    }
+    S_OK
+}
+unsafe extern "win64" fn GetFullscreenState(this: This<Chain>, on: *mut i32, target: *mut usize) -> Hresult {
+    let fullscreen = this.state.lock().unwrap().fullscreen;
+    if !on.is_null() {
+        *on = fullscreen as i32;
+    }
+    if !target.is_null() {
+        *target = if fullscreen { Ref::new(Output).give() } else { 0 };
+    }
+    S_OK
+}
+unsafe extern "win64" fn GetDesc(this: This<Chain>, out: *mut SwapDesc) -> Hresult {
+    let state = this.state.lock().unwrap();
+    let d = &state.desc;
+    out.write(SwapDesc {
+        mode: [d.width, d.height, state.refresh[0], state.refresh[1], d.format, 0, 0],
+        samples: d.samples,
+        usage: d.usage,
+        count: d.count,
+        window: this.window,
+        windowed: !state.fullscreen as i32,
+        effect: d.effect,
+        flags: d.flags,
+    });
+    S_OK
+}
+unsafe extern "win64" fn GetDesc1(this: This<Chain>, out: *mut SwapDesc1) -> Hresult {
+    out.write(this.state.lock().unwrap().desc);
+    S_OK
+}
+unsafe extern "win64" fn GetFullscreenDesc(this: This<Chain>, out: *mut [u32; 5]) -> Hresult {
+    let state = this.state.lock().unwrap();
+    *out = [state.refresh[0], state.refresh[1], 0, 0, !state.fullscreen as u32];
+    S_OK
+}
+unsafe extern "win64" fn GetContainingOutput(_this: This<Chain>, out: *mut usize) -> Hresult {
+    Ref::new(Output).give_to(out);
+    S_OK
+}
+unsafe extern "win64" fn GetFrameStatistics(_this: This<Chain>, _out: usize) -> Hresult {
+    DXGI_ERROR_FRAME_STATISTICS_DISJOINT
+}
+unsafe extern "win64" fn GetLastPresentCount(this: This<Chain>, out: *mut u32) -> Hresult {
+    *out = this.state.lock().unwrap().presents;
+    S_OK
+}
+unsafe extern "win64" fn GetHwnd(this: This<Chain>, out: *mut usize) -> Hresult {
+    *out = this.window;
+    S_OK
+}
+unsafe extern "win64" fn IsTemporaryMonoSupported(_this: This<Chain>) -> i32 {
+    0
+}
+unsafe extern "win64" fn GetRestrictToOutput(_this: This<Chain>, out: *mut usize) -> Hresult {
+    *out = 0;
+    S_OK
+}
+unsafe extern "win64" fn SetBackgroundColor(this: This<Chain>, color: *const [f32; 4]) -> Hresult {
+    this.state.lock().unwrap().background = *color;
+    S_OK
+}
+unsafe extern "win64" fn GetBackgroundColor(this: This<Chain>, out: *mut [f32; 4]) -> Hresult {
+    *out = this.state.lock().unwrap().background;
+    S_OK
+}
+unsafe extern "win64" fn SetRotation(this: This<Chain>, rotation: u32) -> Hresult {
+    const NOT_ROTATED: u32 = 1;
+    if rotation > NOT_ROTATED {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    this.state.lock().unwrap().rotation = rotation;
+    S_OK
+}
+unsafe extern "win64" fn GetRotation(this: This<Chain>, out: *mut u32) -> Hresult {
+    *out = this.state.lock().unwrap().rotation;
+    S_OK
+}
+unsafe extern "win64" fn GetSourceSize(this: This<Chain>, width: *mut u32, height: *mut u32) -> Hresult {
+    let desc = this.state.lock().unwrap().desc;
+    (*width, *height) = (desc.width, desc.height);
+    S_OK
+}
+unsafe extern "win64" fn SetChainLatency(this: This<Chain>, frames: u32) -> Hresult {
+    if frames == 0 || frames > 16 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    this.state.lock().unwrap().latency = frames;
+    this.device.latency.store(frames, SeqCst);
+    S_OK
+}
+unsafe extern "win64" fn GetChainLatency(this: This<Chain>, out: *mut u32) -> Hresult {
+    *out = this.state.lock().unwrap().latency;
+    S_OK
+}
+/// `Present` does the waiting, so the program never has to.
+unsafe extern "win64" fn GetFrameLatencyWaitableObject(_this: This<Chain>) -> usize {
+    (HOST.get().unwrap().set_event)()
+}
+unsafe extern "win64" fn GetCurrentBackBufferIndex(_this: This<Chain>) -> u32 {
+    0
+}
+unsafe extern "win64" fn CheckColorSpaceSupport(_this: This<Chain>, space: u32, out: *mut u32) -> Hresult {
+    const SRGB: u32 = 0;
+    const PRESENT: u32 = 1;
+    *out = if space == SRGB { PRESENT } else { 0 };
+    S_OK
+}
+unsafe extern "win64" fn SetColorSpace1(_this: This<Chain>, space: u32) -> Hresult {
+    if space == 0 { S_OK } else { DXGI_ERROR_NOT_CURRENTLY_AVAILABLE }
+}

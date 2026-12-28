@@ -1,10 +1,13 @@
 // The clipboard, sound, files, the environment and other parts of the system DLLs.
 // Runs without sound, and with a clipboard of its own.
+#define COBJMACROS
 #define WINVER 0x0A00
 #define _WIN32_WINNT 0x0A00
 #include <windows.h> // the others need it first
 #include <initguid.h>
+#include <audioclient.h>
 #include <math.h>
+#include <mmdeviceapi.h>
 #include <mmsystem.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -92,6 +95,44 @@ static void sound(void) {
     while (played < 6 && WaitForSingleObject(finished, 5000) == WAIT_OBJECT_0) {}
     CHECK(played == 6 && !waveOutUnprepareHeader(h, &blocks[0], sizeof blocks[0]) && !waveOutClose(h) && closed == 1);
     CHECK(waveOutReset(h) == MMSYSERR_INVALHANDLE);
+}
+
+/// The same through WASAPI, in the format of the device.
+static void newer_sound(void) {
+    IMMDeviceEnumerator *all;
+    IMMDevice *device, *none = NULL;
+    IAudioClient *client;
+    IAudioRenderClient *render;
+    IAudioClock *clock;
+    WAVEFORMATEX *f, *closest = NULL, other = {WAVE_FORMAT_PCM, 2, 22050, 88200, 4, 16, 0};
+    CHECK(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&all) == S_OK);
+    CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(all, eRender, eConsole, &device) == S_OK);
+    CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(all, eCapture, eConsole, &none) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && !none);
+    CHECK(IMMDevice_Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client) == S_OK);
+    CHECK(IAudioClient_GetMixFormat(client, &f) == S_OK && f->nChannels == 2 && f->wBitsPerSample == 32);
+    CHECK(IAudioClient_IsFormatSupported(client, AUDCLNT_SHAREMODE_SHARED, f, &closest) == S_OK && !closest);
+    CHECK(IAudioClient_IsFormatSupported(client, AUDCLNT_SHAREMODE_SHARED, &other, &closest) == S_FALSE && closest);
+    UINT32 size, padding;
+    CHECK(IAudioClient_GetBufferSize(client, &size) == AUDCLNT_E_NOT_INITIALIZED);
+    HRESULT result = IAudioClient_Initialize(client, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 500000, 0, f, NULL);
+    if (result != E_FAIL) { // a computer without sound
+        HANDLE wanted = CreateEventA(NULL, FALSE, FALSE, NULL);
+        BYTE *data;
+        CHECK(result == S_OK && IAudioClient_Start(client) == AUDCLNT_E_EVENTHANDLE_NOT_SET);
+        CHECK(IAudioClient_SetEventHandle(client, wanted) == S_OK && IAudioClient_GetBufferSize(client, &size) == S_OK && size == 2400);
+        CHECK(IAudioClient_GetService(client, &IID_IAudioRenderClient, (void **)&render) == S_OK);
+        CHECK(IAudioClient_GetService(client, &IID_IAudioClock, (void **)&clock) == S_OK);
+        CHECK(IAudioRenderClient_GetBuffer(render, size + 1, &data) == AUDCLNT_E_BUFFER_TOO_LARGE);
+        CHECK(IAudioRenderClient_GetBuffer(render, size, &data) == S_OK && IAudioRenderClient_ReleaseBuffer(render, size, AUDCLNT_BUFFERFLAGS_SILENT) == S_OK);
+        CHECK(IAudioClient_GetCurrentPadding(client, &padding) == S_OK && padding == size && IAudioClient_Start(client) == S_OK);
+        while (padding && WaitForSingleObject(wanted, 5000) == WAIT_OBJECT_0) IAudioClient_GetCurrentPadding(client, &padding);
+        UINT64 position, frequency;
+        CHECK(IAudioClock_GetPosition(clock, &position, NULL) == S_OK && IAudioClock_GetFrequency(clock, &frequency) == S_OK);
+        CHECK(padding == 0 && position * 48000 == size * frequency && IAudioClient_Stop(client) == S_OK);
+        IAudioClock_Release(clock), IAudioRenderClient_Release(render);
+    }
+    CoTaskMemFree(f), CoTaskMemFree(closest);
+    CHECK(IAudioClient_Release(client) == 0 && IMMDevice_Release(device) == 0 && IMMDeviceEnumerator_Release(all) == 0);
 }
 
 static void files(void) {
@@ -187,6 +228,7 @@ static void other(void) {
 int main(void) {
     clipboard();
     sound();
+    newer_sound();
     files();
     machine();
     runtime();

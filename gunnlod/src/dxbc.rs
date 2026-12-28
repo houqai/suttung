@@ -1,0 +1,367 @@
+//! Reads compiled shaders of Direct3D 10 and 11 (shader models 4 and 5).
+//!
+//! The file is a container with parts. The code is a list of 32-bit tokens, described in
+//! Microsoft's d3d11TokenizedProgramFormat.hpp.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    Pixel,
+    Vertex,
+    Geometry,
+    Hull,
+    Domain,
+    Compute,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Component {
+    Uint,
+    Int,
+    Float,
+}
+
+/// Numbers of system values, as in signatures and in declarations.
+pub mod system {
+    pub const POSITION: u32 = 1;
+    pub const CLIP_DISTANCE: u32 = 2;
+    pub const TARGET_ARRAY_INDEX: u32 = 4;
+    pub const VIEWPORT_INDEX: u32 = 5;
+    pub const VERTEX_ID: u32 = 6;
+    pub const PRIMITIVE_ID: u32 = 7;
+    pub const INSTANCE_ID: u32 = 8;
+    pub const IS_FRONT_FACE: u32 = 9;
+    pub const SAMPLE_INDEX: u32 = 10;
+}
+
+/// A value that comes in or goes out.
+#[derive(Clone, Debug)]
+pub struct Element {
+    pub name: String,
+    pub index: u32,
+    pub system: u32,
+    pub component: Component,
+    /// u32::MAX for special ones such as the depth.
+    pub register: u32,
+    /// One bit for each component of the register.
+    pub mask: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct Shader {
+    pub stage: Stage,
+    pub inputs: Vec<Element>,
+    pub outputs: Vec<Element>,
+    pub code: Vec<Instruction>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Instruction {
+    pub op: u32,
+    /// The whole first token, for the flags in its middle.
+    pub token: u32,
+    /// Added to the coordinates of texture functions.
+    pub offset: [i32; 3],
+    pub operands: Vec<Operand>,
+    /// Tokens after the operands, or the contents of custom data.
+    pub rest: Vec<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum File {
+    Temp,
+    Input,
+    Output,
+    IndexableTemp,
+    Immediate,
+    Sampler,
+    Resource,
+    ConstantBuffer,
+    ImmediateConstantBuffer,
+    PrimitiveId,
+    OutputDepth,
+    Null,
+    Rasterizer,
+    OutputCoverage,
+    Uav,
+    Shared,
+    ThreadId,
+    ThreadGroupId,
+    ThreadIdInGroup,
+    InputCoverage,
+    ThreadIndexInGroup,
+    OutputDepthGreaterEqual,
+    OutputDepthLessEqual,
+    Other(u32),
+}
+
+#[derive(Clone, Debug)]
+pub struct Index {
+    pub offset: u32,
+    pub relative: Option<Box<Operand>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Operand {
+    pub file: File,
+    /// 0, 1 or 4.
+    pub components: u8,
+    /// Which components a destination writes.
+    pub mask: u8,
+    /// Where each component of a source comes from.
+    pub swizzle: [u8; 4],
+    pub index: Vec<Index>,
+    pub negate: bool,
+    pub absolute: bool,
+    pub immediate: [u32; 4],
+}
+impl Operand {
+    pub fn register(&self) -> u32 {
+        self.index.first().map_or(0, |i| i.offset)
+    }
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+fn word(data: &[u8], at: usize) -> Result<u32> {
+    let bytes = data.get(at..at.wrapping_add(4)).ok_or("the shader is cut off")?;
+    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+}
+
+/// The size that a container says it has.
+pub fn container_size(header: &[u8]) -> Result<usize> {
+    if header.get(..4) != Some(b"DXBC") {
+        return Err("not a compiled shader".into());
+    }
+    Ok(word(header, 24)? as usize)
+}
+
+/// The parts of a container with their names.
+fn parts(data: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
+    container_size(data)?;
+    let count = word(data, 28)? as usize;
+    if count > 64 {
+        return Err("too many parts in a shader".into());
+    }
+    let part = |i: usize| {
+        let at = word(data, 32 + i * 4)? as usize;
+        let len = word(data, at + 4)? as usize;
+        let body = data.get(at + 8..(at + 8).saturating_add(len)).ok_or("a part of the shader is cut off")?;
+        Ok((&data[at..at + 4], body))
+    };
+    (0..count).map(part).collect()
+}
+
+/// `size` is that of an element. Later forms have more fields at the start or at the end.
+fn signature(data: &[u8], size: usize, first: usize) -> Result<Vec<Element>> {
+    let count = word(data, 0)? as usize;
+    if count > 1024 {
+        return Err("the signature is too long".into());
+    }
+    let element = |i: usize| {
+        let field = |n: usize| word(data, 8 + i * size + first + n * 4);
+        let name = data.get(field(0)? as usize..).ok_or("bad name in a signature")?;
+        let len = name.iter().position(|c| *c == 0).ok_or("bad name in a signature")?;
+        Ok(Element {
+            name: String::from_utf8_lossy(&name[..len]).to_uppercase(),
+            index: field(1)?,
+            system: field(2)?,
+            component: match field(3)? {
+                1 => Component::Uint,
+                2 => Component::Int,
+                _ => Component::Float,
+            },
+            register: field(4)?,
+            mask: field(5)? as u8 & 15,
+        })
+    };
+    (0..count).map(element).collect()
+}
+
+/// The inputs of a shader, which an input layout is checked against.
+pub fn inputs(data: &[u8]) -> Result<Vec<Element>> {
+    for (name, body) in parts(data)? {
+        match name {
+            b"ISGN" => return signature(body, 24, 0),
+            b"ISG1" => return signature(body, 32, 4),
+            _ => {}
+        }
+    }
+    Err("the shader has no input signature".into())
+}
+
+pub fn parse(data: &[u8]) -> Result<Shader> {
+    let mut outputs = Vec::new();
+    let mut code = None;
+    for (name, body) in parts(data)? {
+        match name {
+            b"OSGN" => outputs = signature(body, 24, 0)?,
+            b"OSG5" => outputs = signature(body, 28, 4)?,
+            b"OSG1" => outputs = signature(body, 32, 4)?,
+            b"SHDR" | b"SHEX" => code = Some(body),
+            b"DXIL" => return Err("shader model 6 is not supported".into()),
+            _ => {}
+        }
+    }
+    let tokens: Vec<u32> =
+        code.ok_or("the shader has no code")?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+    let version = *tokens.first().ok_or("the shader is empty")?;
+    let stage = match version >> 16 {
+        0 => Stage::Pixel,
+        1 => Stage::Vertex,
+        2 => Stage::Geometry,
+        3 => Stage::Hull,
+        4 => Stage::Domain,
+        5 => Stage::Compute,
+        other => return Err(format!("unknown kind of shader {other}")),
+    };
+    let len = tokens.get(1).map_or(0, |n| *n as usize).min(tokens.len());
+    let mut code = Vec::new();
+    let mut at = 2;
+    while at < len {
+        let (instruction, next) = instruction(&tokens[..len], at)?;
+        code.push(instruction);
+        at = next;
+    }
+    Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, code })
+}
+
+/// How many operands follow. The other tokens of declarations go to `rest`.
+fn operand_count(op: u32) -> Option<usize> {
+    use super::op::*;
+    Some(match op {
+        DCL_TEMPS | DCL_INDEXABLE_TEMP | DCL_GLOBAL_FLAGS | DCL_THREAD_GROUP | 92..=94 | 113..=116 | 147..=154 => 0,
+        DCL_RESOURCE..=DCL_INDEX_RANGE
+        | DCL_INPUT..=DCL_OUTPUT_SIV
+        | DCL_UAV_TYPED..=DCL_RESOURCE_STRUCTURED
+        | 143 => 1,
+        _ => return None, // all that there are
+    })
+}
+
+fn instruction(tokens: &[u32], start: usize) -> Result<(Instruction, usize)> {
+    const CUT_OFF: &str = "an instruction is cut off";
+    let token = tokens[start];
+    let op = token & 0x7ff;
+    if op == super::op::CUSTOM_DATA {
+        let len = *tokens.get(start + 1).ok_or(CUT_OFF)? as usize;
+        let rest = tokens.get(start + 2..start.saturating_add(len.max(2))).ok_or(CUT_OFF)?.to_vec();
+        return Ok((Instruction { op, token, offset: [0; 3], operands: Vec::new(), rest }, start + len.max(2)));
+    }
+    let len = (token >> 24 & 0x7f) as usize;
+    if len == 0 {
+        return Err("an instruction without a length".into());
+    }
+    let tokens = tokens.get(start..start + len).ok_or(CUT_OFF)?;
+    let mut at = 1;
+    let mut offset = [0; 3];
+    let mut extended = token >> 31 != 0;
+    while extended {
+        let t = *tokens.get(at).ok_or(CUT_OFF)?;
+        at += 1;
+        const SAMPLE_CONTROLS: u32 = 1;
+        if t & 0x3f == SAMPLE_CONTROLS {
+            // Three signed numbers of four bits.
+            offset = [9, 13, 17].map(|shift| (t << (28 - shift)) as i32 >> 28);
+        }
+        extended = t >> 31 != 0;
+    }
+    let mut operands = Vec::new();
+    let limit = operand_count(op).unwrap_or(usize::MAX);
+    while at < len && operands.len() < limit {
+        operands.push(operand(tokens, &mut at)?);
+    }
+    Ok((Instruction { op, token, offset, operands, rest: tokens[at..].to_vec() }, start + len))
+}
+
+fn operand(tokens: &[u32], at: &mut usize) -> Result<Operand> {
+    fn take(tokens: &[u32], at: &mut usize) -> Result<u32> {
+        *at += 1;
+        Ok(tokens.get(*at - 1).copied().ok_or("an operand is cut off")?)
+    }
+    let mut next = || take(tokens, at);
+    let token = next()?;
+    let mut result = Operand {
+        file: file(token >> 12 & 0xff),
+        components: 0,
+        mask: 0,
+        swizzle: [0, 1, 2, 3],
+        index: Vec::new(),
+        negate: false,
+        absolute: false,
+        immediate: [0; 4],
+    };
+    match token & 3 {
+        0 => {}
+        1 => (result.components, result.mask, result.swizzle) = (1, 1, [0; 4]),
+        2 => {
+            result.components = 4;
+            let field = token >> 4;
+            match token >> 2 & 3 {
+                0 => result.mask = field as u8 & 15,
+                1 => result.swizzle = [0, 2, 4, 6].map(|shift| (field >> shift) as u8 & 3),
+                2 => result.swizzle = [field as u8 & 3; 4],
+                _ => return Err("bad operand".into()),
+            }
+        }
+        _ => return Err("an operand with an unknown size".into()),
+    }
+    let mut extended = token >> 31 != 0;
+    while extended {
+        let t = next()?;
+        const MODIFIER: u32 = 1;
+        if t & 0x3f == MODIFIER {
+            result.negate = t >> 6 & 1 != 0;
+            result.absolute = t >> 7 & 1 != 0;
+        }
+        extended = t >> 31 != 0;
+    }
+    if result.file == File::Immediate {
+        if result.components == 4 {
+            result.immediate = [next()?, next()?, next()?, next()?];
+        } else {
+            result.immediate = [next()?; 4];
+        }
+        result.swizzle = [0, 1, 2, 3];
+    }
+    for i in 0..token >> 20 & 3 {
+        let kind = token >> (22 + i * 3) & 7;
+        let offset = match kind {
+            0 | 3 => take(tokens, at)?,
+            1 | 4 => (take(tokens, at)?, take(tokens, at)?).1, // the high half comes first
+            2 => 0,
+            _ => return Err("bad index of an operand".into()),
+        };
+        let relative = if kind >= 2 { Some(Box::new(operand(tokens, at)?)) } else { None };
+        result.index.push(Index { offset, relative });
+    }
+    Ok(result)
+}
+
+fn file(number: u32) -> File {
+    match number {
+        0 => File::Temp,
+        1 => File::Input,
+        2 => File::Output,
+        3 => File::IndexableTemp,
+        4 => File::Immediate,
+        6 => File::Sampler,
+        7 => File::Resource,
+        8 => File::ConstantBuffer,
+        9 => File::ImmediateConstantBuffer,
+        11 => File::PrimitiveId,
+        12 => File::OutputDepth,
+        13 => File::Null,
+        14 => File::Rasterizer,
+        15 => File::OutputCoverage,
+        30 => File::Uav,
+        31 => File::Shared,
+        32 => File::ThreadId,
+        33 => File::ThreadGroupId,
+        34 => File::ThreadIdInGroup,
+        35 => File::InputCoverage,
+        36 => File::ThreadIndexInGroup,
+        38 => File::OutputDepthGreaterEqual,
+        39 => File::OutputDepthLessEqual,
+        other => File::Other(other),
+    }
+}

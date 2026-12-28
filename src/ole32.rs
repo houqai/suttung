@@ -1,8 +1,10 @@
-//! COM (ole32.dll and oleaut32.dll): memory, identifiers and strings. There are no classes yet.
+//! COM (ole32.dll and oleaut32.dll): memory, identifiers and strings. The only class is the
+//! list of sound devices.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, Bool};
 use crate::modules::api;
-use crate::sys;
+use crate::{sys, wasapi};
+use gunnlod::com;
 use std::cell::Cell;
 use std::ffi::c_void;
 
@@ -57,13 +59,21 @@ unsafe extern "win64" fn OleUninitialize() {
     CoUninitialize()
 }
 unsafe extern "win64" fn CoCreateInstance(
-    _class: *const Guid, _outer: usize, _context: u32, _interface: *const Guid, out: *mut usize,
+    class: *const Guid, outer: usize, _context: u32, interface: *const Guid, out: *mut usize,
 ) -> u32 {
+    const CLASS_E_NOAGGREGATION: u32 = 0x8004_0110;
     if out.is_null() {
         return E_POINTER;
     }
     *out = 0;
-    REGDB_E_CLASSNOTREG
+    if *class != wasapi::CLSID_MM_DEVICE_ENUMERATOR {
+        return REGDB_E_CLASSNOTREG;
+    }
+    if outer != 0 {
+        return CLASS_E_NOAGGREGATION;
+    }
+    let object = wasapi::enumerator();
+    com::query(com::from_address::<wasapi::Enumerator>(object.address()), interface, out)
 }
 
 unsafe extern "win64" fn CoTaskMemAlloc(n: usize) -> *mut c_void {
@@ -83,12 +93,14 @@ unsafe extern "win64" fn PropVariantClear(value: *mut [usize; 3]) -> u32 {
     const VT_BSTR: u16 = 8;
     const VT_LPSTR: u16 = 30;
     const VT_LPWSTR: u16 = 31;
+    const VT_BLOB: u16 = 65;
     if value.is_null() {
         return S_OK;
     }
     match (*value)[0] as u16 {
         VT_BSTR => SysFreeString((*value)[1] as *mut u16),
         VT_LPSTR | VT_LPWSTR => CoTaskMemFree((*value)[1] as *mut c_void),
+        VT_BLOB => CoTaskMemFree((*value)[2] as *mut c_void), // the size is in front of it
         _ => {}
     }
     *value = [0; 3];

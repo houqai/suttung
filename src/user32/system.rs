@@ -86,7 +86,7 @@ unsafe extern "win64" fn GetSysColorBrush(index: i32) -> Handle {
 
 // --- Monitors. Only the main one is known. ---
 
-const MONITOR: Handle = 0x1_0001;
+pub const MONITOR: Handle = 0x1_0001;
 const DEVICE: &str = r"\\.\DISPLAY1";
 fn monitor(inside: bool, flags: u32) -> Handle {
     if inside || flags != 0 { MONITOR } else { 0 }

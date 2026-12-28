@@ -1,3 +1,6 @@
+[workspace]
+members = ["gunnlod"]
+
 [package]
 name = "suttung"
 version = "0.1.0"
@@ -6,3 +9,4 @@ license = "GPL-3.0-only"
 description = "Runs Windows x64 programs on macOS"
 
 [dependencies]
+gunnlod = { path = "gunnlod" }

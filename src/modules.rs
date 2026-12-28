@@ -1,5 +1,5 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
-use crate::{exceptions, gdi32, kernel32, locks, ole32, shell, sync, thread, ucrt, user32, winmm};
+use crate::{exceptions, gdi32, graphics, kernel32, locks, ole32, shell, sync, thread, ucrt, user32, winmm};
 
 pub type Handle = usize;
 
@@ -50,6 +50,8 @@ pub enum Module {
     Setupapi = 0x7ffa_0000,
     Imm32 = 0x7ffb_0000,
     Comctl32 = 0x7ffc_0000,
+    D3d11 = 0x7ffd_0000,
+    Dxgi = 0x7ffe_0000,
 }
 
 impl Module {
@@ -75,6 +77,8 @@ impl Module {
             "setupapi" => Some(Module::Setupapi),
             "imm32" => Some(Module::Imm32),
             "comctl32" => Some(Module::Comctl32),
+            "d3d11" => Some(Module::D3d11),
+            "dxgi" => Some(Module::Dxgi),
             _ if dll.starts_with("api-ms-win-core-") => Some(Module::Kernel32),
             _ if dll.starts_with("api-ms-win-crt-") => Some(Module::Ucrt),
             _ => None,
@@ -82,8 +86,9 @@ impl Module {
     }
     pub fn by_handle(h: Handle) -> Option<Module> {
         use Module::*;
-        const ALL: [Module; 13] = [
+        const ALL: [Module; 15] = [
             Kernel32, Ucrt, User32, Gdi32, Winmm, Ole32, Oleaut32, Shell32, Advapi32, Version, Setupapi, Imm32, Comctl32,
+            D3d11, Dxgi,
         ];
         ALL.into_iter().find(|m| *m as Handle == h)
     }
@@ -102,6 +107,8 @@ impl Module {
             Module::Setupapi => "setupapi.dll",
             Module::Imm32 => "imm32.dll",
             Module::Comctl32 => "comctl32.dll",
+            Module::D3d11 => "d3d11.dll",
+            Module::Dxgi => "dxgi.dll",
         }
     }
     pub fn lookup(self, symbol: &str) -> Option<usize> {
@@ -115,6 +122,8 @@ impl Module {
             Module::Gdi32 => gdi32::lookup(symbol),
             Module::Winmm => winmm::lookup(symbol),
             Module::Ole32 | Module::Oleaut32 => ole32::lookup(symbol),
+            Module::D3d11 => graphics::lookup_d3d11(symbol),
+            Module::Dxgi => graphics::lookup_dxgi(symbol),
             Module::Shell32
             | Module::Advapi32
             | Module::Version

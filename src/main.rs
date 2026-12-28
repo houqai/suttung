@@ -4,6 +4,7 @@ compile_error!("suttung must be built for x86_64-apple-darwin");
 mod cocoa;
 mod exceptions;
 mod gdi32;
+mod graphics;
 mod image;
 mod kernel32;
 mod loader;
@@ -17,6 +18,7 @@ mod sys;
 mod thread;
 mod ucrt;
 mod user32;
+mod wasapi;
 mod winmm;
 
 pub const EXIT_LOADER_ERROR: i32 = 127;
@@ -33,6 +35,7 @@ fn run() -> Result<std::convert::Infallible, String> {
 
     kernel32::init(&args);
     ucrt::init(&args);
+    graphics::init();
     exceptions::signals::install_handlers();
     let (entry, stack_size) = loader::load_program(path, relocate)?;
     thread::start_main(entry, stack_size)?;

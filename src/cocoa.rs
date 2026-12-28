@@ -10,6 +10,7 @@ mod keys;
 use crate::thread::Blocking;
 use crate::user32::input::{deliver, Button, Event, Key};
 use crate::user32::{Hwnd, Rect};
+use gunnlod::metal::Obj;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
@@ -413,6 +414,41 @@ pub fn present(native: Native, width: usize, height: usize, pixels: &[u8]) {
             CFRelease(image as *const c_void);
         }
     });
+}
+
+// --- Layers for Metal ---
+
+fn layer_frame(r: Rect) -> CgRect {
+    CgRect {
+        x: r.left.into(), y: r.top.into(), width: (r.right - r.left).into(), height: (r.bottom - r.top).into(),
+    }
+}
+/// Runs something without the animations that layers have otherwise.
+unsafe fn at_once(f: impl FnOnce()) {
+    send!(class(c"CATransaction"), "begin"; ());
+    send!(class(c"CATransaction"), "setDisableActions:", true => bool; ());
+    f();
+    send!(class(c"CATransaction"), "commit"; ());
+}
+/// Puts a CAMetalLayer over a part of a window.
+pub fn add_layer(native: Native, place: Rect) -> Option<Obj> {
+    let layer = on_main_sync(|| unsafe {
+        let layer = send!(class(c"CAMetalLayer"), "new");
+        at_once(|| {
+            send!(layer, "setFrame:", layer_frame(place) => CgRect; ());
+            send!(layer, "setOpaque:", true => bool; ());
+            send!(send!(native.view as Id, "layer"), "addSublayer:", layer => Id; ());
+        });
+        layer as usize
+    });
+    Obj::owned(layer as Id)
+}
+pub fn place_layer(layer: &Obj, place: Rect) {
+    let layer = layer.clone();
+    on_main(move || unsafe { at_once(|| send!(layer.id(), "setFrame:", layer_frame(place) => CgRect; ())) });
+}
+pub fn remove_layer(layer: Obj) {
+    on_main(move || unsafe { at_once(|| send!(layer.id(), "removeFromSuperlayer"; ())) });
 }
 
 // --- Cursor ---

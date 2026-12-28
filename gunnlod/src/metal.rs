@@ -1,0 +1,179 @@
+//! Metal through the Objective-C runtime.
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::OnceLock;
+
+pub type Id = *mut c_void;
+type Selector = *const c_void;
+
+#[link(name = "Metal", kind = "framework")]
+#[link(name = "QuartzCore", kind = "framework")]
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {
+    pub fn objc_msgSend();
+    fn objc_getClass(name: *const c_char) -> Id;
+    pub fn sel_registerName(name: *const c_char) -> Selector;
+    fn objc_retain(object: Id) -> Id;
+    fn objc_release(object: Id);
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+    fn MTLCreateSystemDefaultDevice() -> Id;
+}
+
+/// Sends a message: `msg!(object, "name:with:", a: Type, b: Type => Result)`.
+#[macro_export]
+macro_rules! msg {
+    ($object:expr, $name:literal $(, $a:expr => $t:ty)* ; $r:ty) => {{
+        static SELECTOR: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+            std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+        let mut selector = SELECTOR.load(std::sync::atomic::Ordering::Relaxed);
+        #[allow(unused_unsafe)]
+        unsafe {
+            if selector.is_null() {
+                selector = $crate::metal::sel_registerName(concat!($name, "\0").as_ptr() as *const _) as *mut _;
+                SELECTOR.store(selector, std::sync::atomic::Ordering::Relaxed);
+            }
+            let f: unsafe extern "C" fn($crate::metal::Id, *const std::ffi::c_void $(, $t)*) -> $r =
+                std::mem::transmute($crate::metal::objc_msgSend as *const ());
+            f($object, selector $(, $a)*)
+        }
+    }};
+}
+
+/// Temporary objects of macOS live until this is dropped. Threads of the program have no
+/// pool of their own, so every function that makes such objects needs one.
+pub struct Pool(*mut c_void);
+impl Pool {
+    pub fn new() -> Pool {
+        Pool(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+impl Drop for Pool {
+    fn drop(&mut self) {
+        unsafe { objc_autoreleasePoolPop(self.0) }
+    }
+}
+
+/// A reference to an object of macOS.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Obj(pub Id);
+// Metal objects may be used by any thread. Command encoders are guarded by the lock of the context.
+unsafe impl Send for Obj {}
+unsafe impl Sync for Obj {}
+impl Obj {
+    /// Takes over the reference that `new…` and `alloc` methods return.
+    pub fn owned(id: Id) -> Option<Obj> {
+        (!id.is_null()).then_some(Obj(id))
+    }
+    pub fn id(&self) -> Id {
+        self.0
+    }
+    /// Adds a reference to a temporary object.
+    pub fn retain(id: Id) -> Option<Obj> {
+        Obj::owned(unsafe { objc_retain(id) })
+    }
+}
+impl Clone for Obj {
+    fn clone(&self) -> Self {
+        Obj(unsafe { objc_retain(self.0) })
+    }
+}
+impl Drop for Obj {
+    fn drop(&mut self) {
+        unsafe { objc_release(self.0) }
+    }
+}
+
+pub fn class(name: &CStr) -> Id {
+    unsafe { objc_getClass(name.as_ptr()) }
+}
+/// `[[class alloc] init]`
+pub fn new(name: &CStr) -> Obj {
+    Obj::owned(msg!(class(name), "new"; Id)).expect("a class of macOS is missing")
+}
+/// A temporary string.
+pub fn string(text: &str) -> Id {
+    let text = CString::new(text).unwrap_or_default();
+    msg!(class(c"NSString"), "stringWithUTF8String:", text.as_ptr() => *const c_char; Id)
+}
+pub fn text(string: Id) -> String {
+    if string.is_null() {
+        return String::new();
+    }
+    let p = msg!(string, "UTF8String"; *const c_char);
+    if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
+}
+/// The text of an NSError.
+pub fn error(error: Id) -> String {
+    if error.is_null() { "unknown error".into() } else { text(msg!(error, "localizedDescription"; Id)) }
+}
+
+/// The graphics card. None if there is no usable one.
+pub fn device() -> Option<Id> {
+    static DEVICE: OnceLock<Option<Obj>> = OnceLock::new();
+    DEVICE.get_or_init(|| Obj::owned(unsafe { MTLCreateSystemDefaultDevice() })).as_ref().map(|d| d.0)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Size {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+}
+/// CGSize
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayerSize {
+    pub width: f64,
+    pub height: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Origin {
+    pub x: usize,
+    pub y: usize,
+    pub z: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Range {
+    pub start: usize,
+    pub len: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Viewport {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub near: f64,
+    pub far: f64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScissorRect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClearColor(pub [f64; 4]);
+
+/// Compiles a function of a shader.
+pub fn compile(source: &str, name: &str) -> Result<Obj, String> {
+    let _pool = Pool::new();
+    let device = device().ok_or("no graphics card")?;
+    let options = new(c"MTLCompileOptions");
+    // Direct3D has exact rules for infinities and NaN.
+    msg!(options.0, "setFastMathEnabled:", false => bool; ());
+    // The same calculation must give the same position in different shaders.
+    msg!(options.0, "setPreserveInvariance:", true => bool; ());
+    let mut problem: Id = std::ptr::null_mut();
+    let library = Obj::owned(msg!(device, "newLibraryWithSource:options:error:",
+        string(source) => Id, options.0 => Id, &mut problem => *mut Id; Id));
+    let library = library.ok_or_else(|| error(problem))?;
+    Obj::owned(msg!(library.0, "newFunctionWithName:", string(name) => Id; Id)).ok_or_else(|| "no such function".into())
+}
