@@ -19,6 +19,7 @@ mod msl;
 mod op;
 mod resource;
 mod state;
+mod work;
 
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
 pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2};
@@ -55,6 +56,43 @@ fn once(text: String) {
     if SEEN.lock().unwrap().get_or_insert_default().insert(text.clone()) {
         eprintln!("gunnlod: {text}");
     }
+}
+
+/// For looking into problems: with GUNNLOD_TIMES, what takes long is reported.
+fn reports_times() -> bool {
+    static WANTED: OnceLock<bool> = OnceLock::new();
+    *WANTED.get_or_init(|| std::env::var_os("GUNNLOD_TIMES").is_some())
+}
+static LAST_FRAME: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+fn restart_frame_time() {
+    *LAST_FRAME.lock().unwrap() = Some(std::time::Instant::now());
+}
+/// Called for each frame. Reports those that come late.
+fn time_frame() {
+    if !reports_times() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    if let Some(last) = LAST_FRAME.lock().unwrap().replace(now) {
+        let ms = (now - last).as_secs_f64() * 1000.0;
+        if ms > 33.0 {
+            let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            eprintln!("gunnlod: a frame took {ms:.0} ms until {:.3}", time.as_secs_f64());
+        }
+    }
+}
+/// Runs `f`, and reports it if it takes long.
+fn timed<T>(name: &str, f: impl FnOnce() -> T) -> T {
+    if !reports_times() {
+        return f();
+    }
+    let start = std::time::Instant::now();
+    let result = f();
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    if ms > 3.0 {
+        eprintln!("gunnlod: {name} took {ms:.1} ms on {:?}", std::thread::current().id());
+    }
+    result
 }
 
 #[cfg(test)]

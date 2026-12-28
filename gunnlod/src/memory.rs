@@ -86,9 +86,9 @@ impl Gpu {
         if self.finished() >= serial {
             return;
         }
-        (HOST.get().unwrap().blocking)(&mut || {
+        crate::timed("waiting for the graphics card", || (HOST.get().unwrap().blocking)(&mut || {
             while !msg!(self.event.0, "waitUntilSignaledValue:timeoutMS:", serial => u64, 1000 => u64; bool) {}
-        });
+        }));
     }
 
     fn buffer(&self, size: usize) -> Option<Buffer> {
@@ -100,7 +100,8 @@ impl Gpu {
         }
         drop(spare);
         const SHARED: usize = 0;
-        let buffer = Obj::owned(msg!(self.device, "newBufferWithLength:options:", size => usize, SHARED => usize; Id))?;
+        let new = || msg!(self.device, "newBufferWithLength:options:", size => usize, SHARED => usize; Id);
+        let buffer = Obj::owned(crate::timed("new memory", new))?;
         let contents = msg!(buffer.0, "contents"; usize);
         Some(Buffer { buffer, contents, size })
     }

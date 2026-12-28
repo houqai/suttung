@@ -125,9 +125,12 @@ static void newer_sound(void) {
         CHECK(IAudioRenderClient_GetBuffer(render, size + 1, &data) == AUDCLNT_E_BUFFER_TOO_LARGE);
         CHECK(IAudioRenderClient_GetBuffer(render, size, &data) == S_OK && IAudioRenderClient_ReleaseBuffer(render, size, AUDCLNT_BUFFERFLAGS_SILENT) == S_OK);
         CHECK(IAudioClient_GetCurrentPadding(client, &padding) == S_OK && padding == size && IAudioClient_Start(client) == S_OK);
-        while (padding && WaitForSingleObject(wanted, 5000) == WAIT_OBJECT_0) IAudioClient_GetCurrentPadding(client, &padding);
-        UINT64 position, frequency;
-        CHECK(IAudioClock_GetPosition(clock, &position, NULL) == S_OK && IAudioClock_GetFrequency(clock, &frequency) == S_OK);
+        UINT64 position = 0, frequency;
+        CHECK(IAudioClock_GetFrequency(clock, &frequency) == S_OK);
+        // The system takes sound out of the buffer a little before it is heard.
+        while (position * 48000 < size * frequency && WaitForSingleObject(wanted, 5000) == WAIT_OBJECT_0) {
+            CHECK(IAudioClock_GetPosition(clock, &position, NULL) == S_OK && IAudioClient_GetCurrentPadding(client, &padding) == S_OK);
+        }
         CHECK(padding == 0 && position * 48000 == size * frequency && IAudioClient_Stop(client) == S_OK);
         IAudioClock_Release(clock), IAudioRenderClient_Release(render);
     }

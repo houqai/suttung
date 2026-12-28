@@ -7,10 +7,10 @@ use crate::memory::Memory;
 use crate::metal::{self, Id, Obj, Pool};
 use crate::msl::{self, Binding, Translated};
 use crate::resource::{get_device, HasOwner, ID3D11_DEVICE_CHILD};
-use crate::once;
+use crate::{once, work};
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const ID3D11_VERTEX_SHADER: Guid = guid(0x3b301d64, 0xd678, 0x4289, 0x8897_22f8928b72f3);
 const ID3D11_PIXEL_SHADER: Guid = guid(0xea82e40d, 0x51dc, 0x4f33, 0x93d4_db7c9125ae8c);
@@ -52,6 +52,11 @@ pub struct Shader {
     owner: Owner,
     pub id: u64,
     pub stage: Stage,
+    pub code: Arc<Code>,
+}
+/// The part of a shader that background threads work on.
+pub struct Code {
+    stage: Stage,
     parsed: Option<dxbc::Shader>,
     /// None if it cannot be used. The second one is for blending with two sources.
     compiled: [OnceLock<Option<Compiled>>; 2],
@@ -86,10 +91,10 @@ impl Class for Shader {
         self.owner.used(yes);
     }
 }
-impl Shader {
+impl Code {
     /// The function of a vertex shader together with the geometry shader after it. It needs the
     /// same resources as the vertex shader alone.
-    pub fn joined(&self, geometry: &Shader) -> Result<Obj, String> {
+    pub fn joined(&self, geometry: &Code)-> Result<Obj, String> {
         let (Some(own), Some(other)) = (&self.parsed, &geometry.parsed) else { return Err("a shader could not be read".into()) };
         let Translated { source, .. } = msl::translate(&dxbc::join(own, other)?, false)?;
         if std::env::var_os("GUNNLOD_DUMP").is_some() {
@@ -97,8 +102,9 @@ impl Shader {
         }
         metal::compile(&source, msl::ENTRY)
     }
+    /// Compiles it, or waits for another thread that does so already.
     pub fn compiled(&self, dual_source: bool) -> Option<&Compiled> {
-        let compile = || {
+        let compile = || crate::timed("a shader", || {
             let parsed = self.parsed.as_ref()?;
             let result = msl::translate(parsed, dual_source).and_then(|Translated { source, bindings, threads }| {
                 if std::env::var_os("GUNNLOD_DUMP").is_some() {
@@ -108,7 +114,7 @@ impl Shader {
                 let mut pipeline = None;
                 if self.stage == Stage::Compute {
                     let mut problem: Id = std::ptr::null_mut();
-                    let device = self.owner.device().gpu.device;
+                    let device = metal::device().ok_or("no graphics card")?;
                     let made = Obj::owned(msg!(device, "newComputePipelineStateWithFunction:error:",
                         function.0 => Id, &mut problem => *mut Id; Id));
                     pipeline = Some(made.ok_or_else(|| metal::error(problem))?);
@@ -116,7 +122,7 @@ impl Shader {
                 Ok(Compiled { function, bindings, threads, pipeline })
             });
             result.map_err(|e| once(format!("a {:?} shader cannot be used: {e}", self.stage))).ok()
-        };
+        });
         self.compiled[dual_source as usize].get_or_init(compile).as_ref()
     }
 }
@@ -145,16 +151,21 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
         owner: Owner::new(&this.object()),
         id: new_id(),
         stage,
-        inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs.clone()),
-        parsed,
-        compiled: [OnceLock::new(), OnceLock::new()],
+        code: Arc::new(Code {
+            stage,
+            inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs.clone()),
+            parsed,
+            compiled: [OnceLock::new(), OnceLock::new()],
+        }),
     });
-    // Games make shaders while they load, so this is the time for the slow part.
+    // Compiling is slow, and games make shaders right before they need them.
     if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
-        let _pool = Pool::new();
-        shader.compiled(false);
+        let code = shader.code.clone();
+        work::start(false, move || {
+            code.compiled(false);
+        });
     } else {
-        if let (Some(p), true) = (&shader.parsed, std::env::var_os("GUNNLOD_DUMP").is_some()) {
+        if let (Some(p), true) = (&shader.code.parsed,std::env::var_os("GUNNLOD_DUMP").is_some()) {
             eprintln!("{stage:?} shader {}: {:?} -> {:?}", shader.id, p.inputs, p.outputs);
             for i in &p.code {
                 let operands: Vec<String> = i.operands.iter()
@@ -198,7 +209,7 @@ pub struct Attribute {
 pub struct InputLayout {
     owner: Owner,
     pub id: u64,
-    pub attributes: Vec<Attribute>,
+    pub attributes: Arc<Vec<Attribute>>,
 }
 impl Class for InputLayout {
     fn interfaces(&self) -> &'static [Interface] {
@@ -211,9 +222,10 @@ impl Class for InputLayout {
         self.owner.used(yes);
     }
 }
-impl InputLayout {
-    pub fn find(&self, e: &Element) -> Option<&Attribute> {
-        self.attributes.iter().find(|a| a.name == e.name && a.index == e.index)
+impl Attribute {
+    /// Whether this is what a shader calls `e`.
+    pub fn is(&self, e: &Element) -> bool {
+        self.name == e.name && self.index == e.index
     }
 }
 /// D3D11_INPUT_ELEMENT_DESC
@@ -257,8 +269,8 @@ pub unsafe extern "win64" fn CreateInputLayout(
             step: e.step,
         });
     }
-    let layout = InputLayout { owner: Owner::new(&this.object()), id: new_id(), attributes };
-    let is_complete = inputs.iter().all(|e| e.system != 0 || layout.find(e).is_some());
+    let layout = InputLayout { owner: Owner::new(&this.object()), id: new_id(), attributes: Arc::new(attributes) };
+    let is_complete = inputs.iter().all(|e| e.system != 0 || layout.attributes.iter().any(|a| a.is(e)));
     if !is_complete {
         return E_INVALIDARG;
     }
@@ -341,8 +353,10 @@ impl Blend {
             Blend::new(None, BlendDesc { alpha_to_coverage: 0, independent: 0, targets: [TargetBlend::DEFAULT; 8] })
         })
     }
+}
+impl BlendDesc<TargetBlend> {
     pub fn target(&self, i: usize) -> &TargetBlend {
-        &self.desc.targets[if self.desc.independent != 0 { i } else { 0 }]
+        &self.targets[if self.independent != 0 { i } else { 0 }]
     }
 }
 unsafe extern "win64" fn GetBlendDesc(this: This<Blend>, out: *mut BlendDesc<TargetBlend0>) {

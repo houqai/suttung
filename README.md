@@ -69,8 +69,11 @@ SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.3
 are disabled by SDL, and 3 fail: they need DirectSound or DirectInput.
 
 `GUNNLOD_DUMP=1` prints every shader after its translation. `GUNNLOD_FRAMES=folder` saves one
-picture of each second there. `MTL_DEBUG_LAYER=1` turns on the
-checks of Metal itself.
+picture of each second there. `GUNNLOD_TIMES=1` reports late frames and what they waited for, and
+`SUTTUNG_SOUND=1` gaps in the sound. `MTL_DEBUG_LAYER=1` turns on the checks of Metal itself.
+
+Shaders and pipelines are compiled in the background. While a pipeline is not ready, objects that
+are drawn in every frame may be missing from a few frames.
 
 ## Source
 

@@ -9,6 +9,7 @@ use crate::winmm::{stream_format, StreamFormat};
 use crate::{cocoa, kernel32, sync, sys};
 use gunnlod::com::{guid, Class, Guid, Hresult, Interface, Ref, This, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, S_FALSE, S_OK};
 use gunnlod::interfaces;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -306,10 +307,15 @@ struct Stream {
     /// Where the next frame to play is, and how many there are. In bytes.
     start: usize,
     filled: usize,
+    /// Taken from the ring, for macOS. And how many bytes should be here.
+    ready: VecDeque<u8>,
+    wanted: usize,
     /// What the program is writing at the moment, and the number of frames it has asked for.
     lent: Vec<u8>,
     lent_frames: u32,
     played: u64,
+    /// For looking into problems: gaps are reported if SUTTUNG_SOUND is set.
+    reports: bool,
 }
 impl Stream {
     fn capacity(&self) -> u32 {
@@ -317,6 +323,28 @@ impl Stream {
     }
     fn padding(&self) -> u32 {
         (self.filled / self.frame_bytes) as u32
+    }
+    /// Takes sound from the program in whole periods, as Windows does, until there is enough
+    /// for macOS. Returns whether it has taken any.
+    ///
+    /// macOS asks for other amounts, often for more than a period. But many programs write
+    /// exactly one period each time that they are woken, and only if there is less than
+    /// another one left. So this also goes on after the program has written.
+    fn advance(&mut self) -> bool {
+        let period = frames_in(PERIOD, self.rate) as usize * self.frame_bytes;
+        let mut any = false;
+        while self.ready.len() < self.wanted && self.filled >= period {
+            self.take(period);
+            any = true;
+        }
+        any
+    }
+    fn take(&mut self, bytes: usize) {
+        let first = bytes.min(self.ring.len() - self.start);
+        self.ready.extend(&self.ring[self.start..self.start + first]);
+        self.ready.extend(&self.ring[..bytes - first]);
+        self.start = (self.start + bytes) % self.ring.len();
+        self.filled -= bytes;
     }
     fn write(&mut self, bytes: usize) {
         let len = self.ring.len();
@@ -327,13 +355,23 @@ impl Stream {
         self.filled += bytes;
     }
     fn read(&mut self, out: &mut [u8]) {
-        let n = out.len().min(self.filled);
-        let first = n.min(self.ring.len() - self.start);
-        out[..first].copy_from_slice(&self.ring[self.start..self.start + first]);
-        out[first..n].copy_from_slice(&self.ring[..n - first]);
+        let period = frames_in(PERIOD, self.rate) as usize * self.frame_bytes;
+        self.wanted = out.len() + period;
+        self.advance();
+        if self.ready.len() < out.len() {
+            // The end of a sound does not have to be a whole period.
+            self.take(self.filled.min(out.len() - self.ready.len()));
+        }
+        let n = out.len().min(self.ready.len());
+        if self.reports && n < out.len() {
+            let missing = (out.len() - n) / self.frame_bytes;
+            eprintln!("suttung: the program was late with {missing} of {} frames of sound", out.len() / self.frame_bytes);
+        }
+        for (to, from) in out.iter_mut().zip(self.ready.drain(..n)) {
+            *to = from;
+        }
         out[n..].fill(self.silence);
-        self.start = (self.start + n) % self.ring.len();
-        self.filled -= n;
+        self.advance();
         self.played += (n / self.frame_bytes) as u64;
     }
 }
@@ -428,9 +466,12 @@ unsafe extern "win64" fn Initialize(
         ring: vec![0; frames as usize * frame_bytes],
         start: 0,
         filled: 0,
+        ready: VecDeque::with_capacity(1 << 16),
+        wanted: 0,
         lent: Vec::new(),
         lent_frames: 0,
         played: 0,
+        reports: std::env::var_os("SUTTUNG_SOUND").is_some(),
     });
     S_OK
 }
@@ -547,7 +588,8 @@ unsafe extern "win64" fn Reset(this: This<Client>) -> Hresult {
         if s.lent_frames != 0 {
             return AUDCLNT_E_BUFFER_OPERATION_PENDING;
         }
-        (s.start, s.filled, s.played) = (0, 0, 0);
+        (s.start, s.filled, s.wanted, s.played) = (0, 0, 0, 0);
+        s.ready.clear();
         S_OK
     })
 }
@@ -608,7 +650,8 @@ unsafe extern "win64" fn GetBuffer(this: This<Render>, frames: u32, out: *mut *m
 }
 unsafe extern "win64" fn ReleaseBuffer(this: This<Render>, frames: u32, flags: u32) -> Hresult {
     const SILENT: u32 = 2;
-    this.0.stream(|s| {
+    let mut taken = false;
+    let result = this.0.stream(|s| {
         if frames > s.lent_frames {
             return if s.lent_frames == 0 { AUDCLNT_E_OUT_OF_ORDER } else { AUDCLNT_E_INVALID_SIZE };
         }
@@ -619,8 +662,14 @@ unsafe extern "win64" fn ReleaseBuffer(this: This<Render>, frames: u32, flags: u
             s.lent[..bytes].fill(silence);
         }
         s.write(bytes);
+        taken = s.advance() && s.wants_event;
         S_OK
-    })
+    });
+    if taken {
+        let event = this.0 .0.lock().unwrap().event;
+        sync::set_event(event, true);
+    }
+    result
 }
 
 /// Counts in frames.
@@ -687,4 +736,46 @@ unsafe extern "win64" fn SetMute(this: This<Volume>, muted: i32, _context: *cons
 unsafe extern "win64" fn GetMute(this: This<Volume>, out: *mut i32) -> Hresult {
     *out = this.0 .0.lock().unwrap().muted as i32;
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Many programs, such as XAudio2, write one period each time that they are woken, and only
+    /// if not more than one is left. macOS may ask for more than that at once.
+    #[test]
+    fn no_gaps_with_one_period_at_a_time() {
+        const PERIOD_FRAMES: usize = 480;
+        const FRAME_BYTES: usize = 8;
+        let mut stream = Stream {
+            unit: 0,
+            rate: 48000.0,
+            frame_bytes: FRAME_BYTES,
+            silence: 0,
+            wants_event: true,
+            ring: vec![0; 3 * PERIOD_FRAMES * FRAME_BYTES],
+            start: 0,
+            filled: 0,
+            ready: VecDeque::new(),
+            wanted: 0,
+            lent: vec![1; PERIOD_FRAMES * FRAME_BYTES],
+            lent_frames: 0,
+            played: 0,
+            reports: false,
+        };
+        for asked in [557, 512, 1024, 256] {
+            for round in 0..200 {
+                let mut out = vec![9; asked * FRAME_BYTES];
+                stream.read(&mut out);
+                let has_gap = out.iter().any(|b| *b != 1);
+                assert!(round < 5 || !has_gap, "a gap in round {round} with {asked} frames");
+                let mut woken = true;
+                while woken && stream.padding() as usize <= PERIOD_FRAMES {
+                    stream.write(PERIOD_FRAMES * FRAME_BYTES);
+                    woken = stream.advance();
+                }
+            }
+        }
+    }
 }

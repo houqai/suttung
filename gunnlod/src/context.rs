@@ -12,9 +12,11 @@ use crate::msl::Kind;
 use crate::once;
 use crate::resource::*;
 use crate::state::*;
+use crate::work::Later;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 const DXGI_ERROR_WAS_STILL_DRAWING: Hresult = 0x887a_000a;
 
@@ -130,6 +132,18 @@ struct PipelineKey {
     /// MTLPrimitiveTopologyClass
     topology: usize,
 }
+/// Everything that a pipeline is made from, for a background thread.
+struct Recipe {
+    key: PipelineKey,
+    vertex: Arc<Code>,
+    pixel: Option<Arc<Code>>,
+    geometry: Option<Arc<Code>>,
+    attributes: Option<Arc<Vec<Attribute>>>,
+    blend: BlendDesc<TargetBlend>,
+    dual_source: bool,
+}
+/// How long the drawing of one frame may wait for pipelines that it could do without.
+const PATIENCE: Duration = Duration::from_millis(6);
 /// What has already been told to the current encoder, so that it is not told again.
 struct Told {
     buffers: [[(usize, usize); 31]; 2],
@@ -152,7 +166,11 @@ pub struct State {
     changed: bool,
     targets_changed: bool,
     told: Told,
-    pipelines: HashMap<PipelineKey, Option<Obj>>,
+    pipelines: HashMap<PipelineKey, Later<Option<Obj>>>,
+    /// What is left of PATIENCE for this frame.
+    patience: Duration,
+    /// The number of frames shown so far.
+    shown: u64,
     current_pipeline: Option<PipelineKey>,
     /// The size and the number of samples of the current targets.
     target_size: (u32, u32),
@@ -236,6 +254,8 @@ impl Context {
             targets_changed: true,
             told: Told::default(),
             pipelines: HashMap::new(),
+            patience: PATIENCE,
+            shown: 0,
             current_pipeline: None,
             target_size: (0, 0),
             default_depth: [DepthDesc::DEFAULT.object(gpu.device)?, DepthDesc::OFF.object(gpu.device)?],
@@ -419,6 +439,7 @@ impl Context {
     /// Shows a texture in a layer. Without a layer it only finishes the frame.
     pub fn present(&self, source: &Ref<Resource>, layer: Option<Id>, interval: u32) {
         let _pool = Pool::new();
+        crate::time_frame();
         let mut drawable: Id = std::ptr::null_mut();
         if let Some(layer) = layer {
             let size = metal::LayerSize { width: source.desc.width as f64, height: source.desc.height as f64 };
@@ -429,12 +450,16 @@ impl Context {
                 msg!(layer, "setDisplaySyncEnabled:", interval != 0 => bool; ());
             }
             // Waits until the screen has taken an earlier picture.
-            (crate::HOST.get().unwrap().blocking)(&mut || drawable = msg!(layer, "nextDrawable"; Id));
+            crate::timed("waiting for the screen", || {
+                (crate::HOST.get().unwrap().blocking)(&mut || drawable = msg!(layer, "nextDrawable"; Id))
+            });
         }
         let latency = self.owner.device().latency.load(SeqCst) as usize;
         let wait_for = {
             let mut state = self.lock();
             state.show(source, drawable);
+            state.patience = PATIENCE;
+            state.shown += 1;
             let serial = state.gpu.open.load(SeqCst);
             state.commit();
             state.frames.push_back(serial);
@@ -445,6 +470,7 @@ impl Context {
         }
         if let Some(folder) = std::env::var_os("GUNNLOD_FRAMES") {
             self.save_frame(source, std::path::Path::new(&folder));
+            crate::restart_frame_time(); // saving is slow
         }
     }
     /// For looking into problems: saves one frame of each second, named after its number.
@@ -993,6 +1019,7 @@ impl State {
                 attach_depth(pass, view, find(view));
             }
             view.resource.note_use(serial, true);
+            view.resource.note_drawing(self.shown);
             let (w, h, _) = view.resource.desc.size(view.first_level);
             (width, height, slices) = (width.min(w), height.min(h), slices.min(view.slices));
         }
@@ -1070,17 +1097,38 @@ impl State {
             samples: b.targets.iter().chain([&b.depth_target]).flatten().next().map_or(1, |t| t.resource.desc.samples),
             topology,
         };
-        for a in b.layout.iter().flat_map(|l| &l.attributes) {
+        for a in b.layout.iter().flat_map(|l| l.attributes.iter()) {
             key.strides[a.slot as usize] = b.vertices[a.slot as usize].as_ref().map_or(0, |v| v.stride);
         }
         if self.current_pipeline.as_ref() == Some(&key) {
             return Some(());
         }
         if !self.pipelines.contains_key(&key) {
-            let pipeline = new_pipeline(self.gpu.device, &key, [Some(vertex), pixel, geometry], b.layout.as_deref(), blend);
-            self.pipelines.insert(key.clone(), pipeline.map_err(once).ok());
+            let recipe = Recipe {
+                key: key.clone(),
+                vertex: vertex.code.clone(),
+                pixel: pixel.map(|p| p.code.clone()),
+                geometry: geometry.map(|g| g.code.clone()),
+                attributes: b.layout.as_ref().map(|l| l.attributes.clone()),
+                blend: blend.desc,
+                dual_source: blend.dual_source,
+            };
+            let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
+            self.pipelines.insert(key.clone(), Later::new(make));
         }
-        let pipeline = self.pipelines[&key].as_ref()?;
+        // Objects of a scene are drawn again and again, so they may be missing from a few frames
+        // until the pipeline is ready. That needs a depth buffer that is in constant use:
+        // shadows that do not move, for example, are drawn once and kept. Without depth it is
+        // likely an effect on the whole picture, which would be broken.
+        let can_wait = b.depth_target.as_ref().is_some_and(|t| t.resource.is_always_drawn());
+        let patience = if can_wait { Some(&mut self.patience) } else { None };
+        let later = &self.pipelines[&key];
+        let name = match (can_wait, key.depth) {
+            (true, _) => "waiting for an object",
+            (false, 0) => "waiting for an effect",
+            (false, _) => "waiting for new depth",
+        };
+        let pipeline = crate::timed(name, || later.get(patience))??;
         msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
         self.current_pipeline = Some(key);
         Some(())
@@ -1127,7 +1175,7 @@ impl State {
     fn bind_vertices(&mut self, e: Id) {
         let Some(layout) = self.bound.layout.clone() else { return };
         let mut done = 0u32;
-        for a in &layout.attributes {
+        for a in layout.attributes.iter() {
             if done & 1 << a.slot != 0 {
                 continue;
             }
@@ -1185,7 +1233,7 @@ impl State {
     fn bind(&mut self, e: Id, stage: usize) {
         let Some(shader) = self.bound.stages[stage].shader.clone() else { return };
         let dual_source = stage == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
-        let Some(compiled) = shader.compiled(dual_source) else { return };
+        let Some(compiled) = shader.code.compiled(dual_source) else { return };
         let serial = self.gpu.open.load(SeqCst);
         // In units of 4 bytes, as the shader wants them.
         let mut sizes: Vec<u32> = Vec::new();
@@ -1311,7 +1359,7 @@ impl State {
 
     fn prepare_compute(&mut self) -> Option<(Id, Size)> {
         let shader = self.bound.stages[COMPUTE].shader.clone()?;
-        let compiled = shader.compiled(false)?;
+        let compiled = crate::timed("waiting for a compute shader", || shader.code.compiled(false))?;
         let e = self.compute();
         msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
         self.bind(e, COMPUTE);
@@ -1467,19 +1515,19 @@ fn set_layers(pass: Id, slices: u32) {
     }
 }
 
-fn new_pipeline(
-    device: Id, key: &PipelineKey, [vertex, pixel, geometry]: [Option<&Ref<Shader>>; 3], layout: Option<&InputLayout>, blend: &Blend,
-) -> Result<Obj, String> {
+fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
+    let Recipe { key, vertex, pixel, geometry, attributes, blend, dual_source } = recipe;
+    let layout = attributes.as_ref();
+    let device = metal::device().ok_or("no graphics card")?;
     let broken = || String::from("something is not drawn because of its shader");
     let d = metal::new(c"MTLRenderPipelineDescriptor");
-    let vertex = vertex.ok_or_else(broken)?;
     let mut function = Obj::retain(vertex.compiled(false).ok_or_else(broken)?.function.0);
     if let Some(geometry) = geometry {
         function = Some(vertex.joined(geometry).map_err(|e| format!("something is not drawn: {e}"))?);
     }
     msg!(d.0, "setVertexFunction:", function.ok_or_else(broken)?.0 => Id; ());
     if let Some(pixel) = pixel {
-        msg!(d.0, "setFragmentFunction:", pixel.compiled(blend.dual_source).ok_or_else(broken)?.function.0 => Id; ());
+        msg!(d.0, "setFragmentFunction:", pixel.compiled(*dual_source).ok_or_else(broken)?.function.0 => Id; ());
     }
 
     // --- Vertices ---
@@ -1488,7 +1536,7 @@ fn new_pipeline(
     let attributes = msg!(v.0, "attributes"; Id);
     let layouts = msg!(v.0, "layouts"; Id);
     for input in vertex.inputs.iter().filter(|e| e.system == 0 || e.system == crate::dxbc::system::POSITION) {
-        let Some(a) = layout.and_then(|l| l.find(input)) else {
+        let Some(a) = layout.iter().flat_map(|l| l.iter()).find(|a| a.is(input)) else {
             return Err(format!("the vertices have no {}{}", input.name, input.index));
         };
         let end = &mut ends[a.slot as usize];
@@ -1544,7 +1592,7 @@ fn new_pipeline(
     }
     msg!(d.0, "setRasterSampleCount:", key.samples as usize => usize; ());
     msg!(d.0, "setInputPrimitiveTopology:", key.topology => usize; ());
-    msg!(d.0, "setAlphaToCoverageEnabled:", blend.desc.alpha_to_coverage != 0 => bool; ());
+    msg!(d.0, "setAlphaToCoverageEnabled:", blend.alpha_to_coverage != 0 => bool; ());
     let mut problem: Id = std::ptr::null_mut();
     Obj::owned(msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id))
         .ok_or_else(|| format!("Metal cannot make a pipeline: {}", metal::error(problem)))

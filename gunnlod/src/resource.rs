@@ -148,6 +148,8 @@ pub struct Resource {
     /// The serials of the last command buffers that use the memory, and that write to it.
     pub last_use: AtomicU64,
     pub last_write: AtomicU64,
+    /// The last frame that had it as a target, and how many did so without a longer gap.
+    drawn: Mutex<(u64, u32)>,
     /// Memory that the program fills at the moment, for each subresource of a dynamic texture.
     pub mapped: Mutex<Vec<(u32, Memory)>>,
     priority: AtomicU64,
@@ -200,6 +202,18 @@ impl Resource {
             Storage::Linear(m) => Some(m.clone()),
             Storage::Texture(_) => None,
         }
+    }
+    /// Remembers that it is a target in the frame with this number.
+    pub fn note_drawing(&self, frame: u64) {
+        const GAP: u64 = 2;
+        let (last, streak) = *self.drawn.lock().unwrap();
+        if last != frame {
+            *self.drawn.lock().unwrap() = (frame, if frame <= last + GAP { streak + 1 } else { 1 });
+        }
+    }
+    /// Whether it has been a target in all of the last frames.
+    pub fn is_always_drawn(&self) -> bool {
+        self.drawn.lock().unwrap().1 >= 10
     }
     pub fn note_use(&self, serial: u64, writes: bool) {
         self.last_use.store(serial, SeqCst);
@@ -385,6 +399,7 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: *const Data, ou
         desc,
         storage,
         last_use: AtomicU64::new(0),
+        drawn: Mutex::new((0, 0)),
         last_write: AtomicU64::new(0),
         mapped: Mutex::new(Vec::new()),
         priority: AtomicU64::new(0xa000_0000), // normal

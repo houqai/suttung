@@ -208,7 +208,35 @@ unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, _reserved: u
 
 // --- avrt: threads for sound. Every thread may ask for a higher priority. ---
 
+extern "C" {
+    fn mach_thread_self() -> u32;
+    static mach_task_self_: u32;
+    fn mach_port_deallocate(task: u32, port: u32) -> i32;
+    fn mach_timebase_info(out: *mut [u32; 2]) -> i32;
+    fn thread_policy_set(thread: u32, policy: u32, data: *const u32, count: u32) -> i32;
+}
+/// Tells macOS that the current thread has a little to do in each period of 10 ms, and that
+/// it must not be late.
+fn set_real_time(on: bool) {
+    const STANDARD: u32 = 1;
+    const TIME_CONSTRAINT: u32 = 2;
+    unsafe {
+        let mut base = [1, 1];
+        mach_timebase_info(&mut base);
+        let ms = |n: u64| (n * 1_000_000 * u64::from(base[1]) / u64::from(base[0])) as u32;
+        // The period, the work in it, until when it has to be done, and whether it can be interrupted.
+        let policy = [ms(10), ms(3), ms(10), 1];
+        let thread = mach_thread_self();
+        if on {
+            thread_policy_set(thread, TIME_CONSTRAINT, policy.as_ptr(), 4);
+        } else {
+            thread_policy_set(thread, STANDARD, policy.as_ptr(), 0);
+        }
+        mach_port_deallocate(mach_task_self_, thread);
+    }
+}
 unsafe extern "win64" fn AvSetMmThreadCharacteristicsW(_task: usize, index: *mut u32) -> usize {
+    set_real_time(true);
     *index = 1;
     1
 }
@@ -216,6 +244,7 @@ unsafe extern "win64" fn AvSetMmThreadCharacteristicsA(task: usize, index: *mut 
     AvSetMmThreadCharacteristicsW(task, index)
 }
 unsafe extern "win64" fn AvRevertMmThreadCharacteristics(_task: usize) -> Bool {
+    set_real_time(false);
     1
 }
 unsafe extern "win64" fn AvSetMmThreadPriority(_task: usize, _priority: i32) -> Bool {
