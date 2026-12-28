@@ -18,7 +18,7 @@ const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
 
 api! {
     CoInitialize CoInitializeEx CoUninitialize OleInitialize OleUninitialize CoCreateInstance
-    CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree PropVariantClear
+    CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree CoGetMalloc PropVariantClear
     CLSIDFromString IIDFromString StringFromGUID2 CoCreateGuid IsEqualGUID
     SysAllocString SysAllocStringLen SysFreeString SysStringLen SysStringByteLen
     PropVariantCopy VariantInit VariantClear VariantCopy
@@ -108,6 +108,41 @@ unsafe extern "win64" fn CoTaskMemRealloc(p: *mut c_void, n: usize) -> *mut c_vo
 }
 unsafe extern "win64" fn CoTaskMemFree(p: *mut c_void) {
     sys::free(p)
+}
+/// The memory of `CoTaskMemAlloc` as an object.
+struct Malloc;
+impl com::Class for Malloc {
+    fn interfaces(&self) -> &'static [com::Interface] {
+        const IMALLOC: com::Guid = com::guid(2, 0, 0, 0xc000_0000_0000_0046);
+        gunnlod::interfaces!(Malloc, "IMalloc"; [IMALLOC] { Alloc Realloc Free GetSize DidAlloc HeapMinimize })
+    }
+}
+unsafe extern "win64" fn Alloc(_this: usize, n: usize) -> *mut c_void {
+    CoTaskMemAlloc(n)
+}
+unsafe extern "win64" fn Realloc(_this: usize, p: *mut c_void, n: usize) -> *mut c_void {
+    CoTaskMemRealloc(p, n)
+}
+unsafe extern "win64" fn Free(_this: usize, p: *mut c_void) {
+    CoTaskMemFree(p)
+}
+unsafe extern "win64" fn GetSize(_this: usize, p: *mut c_void) -> usize {
+    extern "C" {
+        fn malloc_size(p: *mut c_void) -> usize;
+    }
+    if p.is_null() { usize::MAX } else { malloc_size(p) }
+}
+/// -1 means that it is not known.
+unsafe extern "win64" fn DidAlloc(_this: usize, _p: *const c_void) -> i32 {
+    -1
+}
+unsafe extern "win64" fn HeapMinimize(_this: usize) {}
+unsafe extern "win64" fn CoGetMalloc(_context: u32, out: *mut usize) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    com::Ref::new(Malloc).give_to(out);
+    S_OK
 }
 /// Frees what a value owns.
 unsafe extern "win64" fn PropVariantClear(value: *mut [usize; 3]) -> u32 {

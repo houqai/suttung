@@ -144,7 +144,9 @@ unsafe extern "win64" fn LeaveCriticalSection(cs: *const CriticalSection) {
     (*cs).leave()
 }
 unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
-    cs.write_bytes(0, 1);
+    // Some C runtimes still enter it while the program ends, so it stays free.
+    InitializeCriticalSection(cs);
+    (*cs).debug = 0;
 }
 
 // --- Words that may be unaligned ---

@@ -168,6 +168,12 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
 pub fn start_main(entry: usize, stack_size: usize) -> Result<(), String> {
     let peb = Box::leak(Box::new([0usize; 0x1000 / 8]));
     peb[0x10 / 8] = loader::program().image.base;
+    // RTL_USER_PROCESS_PARAMETERS. The C runtime looks at its flags before the program ends.
+    let parameters = Box::leak(Box::new([0usize; 0x1000 / 8]));
+    const NORMALIZED: usize = 1;
+    parameters[0] = 0x1000 << 32 | 0x1000; // sizes
+    parameters[1] = NORMALIZED;
+    peb[0x20 / 8] = parameters.as_ptr() as usize;
     let _ = PROGRAM.set(Program { stack_size, peb: peb.as_ptr() as usize });
     let (handle, _) = spawn(0, run_program, entry, false).ok_or("cannot create the main thread")?;
     sync::close(handle);
