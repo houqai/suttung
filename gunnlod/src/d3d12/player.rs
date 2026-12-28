@@ -1,11 +1,12 @@
 //! Turns the notes of command lists into commands of Metal.
-use super::descriptors::{Descriptor, Slot, Target, STEP};
+use super::descriptors::{Descriptor, DescriptorHeap, Slot, Target, STEP};
 use super::list::{COMPUTE, *};
-use super::memory::{find, Block, Body, Footprint, Place, Sub};
+use super::memory::{find, update_reachable, Block, Body, Footprint, Place, Sub};
 use super::pipeline::{Graphics, Part, Pipeline, Work};
 use super::root::{RootSignature, Source};
 use super::*;
 use crate::context::*;
+use crate::dxil::Class;
 use crate::format::{self, format, Kind as Numbers};
 use crate::metal::{self, Id, Obj, Origin, Range, Size};
 use crate::msl::Kind;
@@ -51,6 +52,7 @@ type Targets = [Option<Target>; TARGETS + 1];
 /// What a command list has set. The next one starts anew.
 struct Set {
     pipeline: Option<Ref<Pipeline>>,
+    heaps: Vec<Ref<DescriptorHeap>>,
     roots: [Root; 2],
     topology: u32,
     viewports: Vec<[f32; 6]>,
@@ -68,6 +70,7 @@ impl Default for Set {
     fn default() -> Set {
         Set {
             pipeline: None,
+            heaps: Vec::new(),
             roots: Default::default(),
             topology: 0,
             viewports: Vec::new(),
@@ -110,6 +113,9 @@ pub struct Player {
     clear_shaders: HashMap<(usize, u8), Option<Obj>>,
     helpers: HashMap<&'static str, Option<Obj>>,
     show: Show,
+    /// An MTLFence that every encoder passes on to the next one. It exists as soon as a shader
+    /// chooses descriptors itself: from then on, Metal does not know what depends on what.
+    order: Option<Obj>,
     /// What is left of PATIENCE for this frame.
     pub patience: Duration,
 }
@@ -144,6 +150,7 @@ impl Player {
             clear_shaders: HashMap::new(),
             helpers: HashMap::new(),
             show: Show::default(),
+            order: None,
             patience: PATIENCE,
         })
     }
@@ -156,10 +163,51 @@ impl Player {
         }
         self.commands.as_ref().expect("Metal makes no command buffer").0
     }
+    /// Lets commands wait for all that are before them, even if Metal sees no reason for that.
+    fn keep_order(&mut self) -> Option<()> {
+        self.end_encoder();
+        self.finish_clears();
+        let device = metal::device()?;
+        // The passes before this one know nothing of the fence.
+        let event = Obj::owned(msg!(device, "newEvent"; Id))?;
+        let commands = self.commands();
+        msg!(commands, "encodeSignalEvent:value:", event.0 => Id, 1 => u64; ());
+        self.commit();
+        let commands = self.commands();
+        msg!(commands, "encodeWaitForEvent:value:", event.0 => Id, 1 => u64; ());
+        self.order = Obj::owned(msg!(device, "newFence"; Id));
+        // The first pass must not wait for a fence that nobody has passed on.
+        let e = msg!(commands, "blitCommandEncoder"; Id);
+        msg!(e, "updateFence:", self.order.as_ref()?.0 => Id; ());
+        msg!(e, "endEncoding"; ());
+        Some(())
+    }
+    /// Must be called for each new encoder.
+    fn started(&self, e: Id, is_render: bool) {
+        const VERTEX: usize = 1;
+        let Some(fence) = &self.order else { return };
+        if is_render {
+            msg!(e, "waitForFence:beforeStages:", fence.0 => Id, VERTEX => usize; ());
+        } else {
+            msg!(e, "waitForFence:", fence.0 => Id; ());
+        }
+    }
+    fn end(&self, e: Id, is_render: bool) {
+        const FRAGMENT: usize = 2;
+        if let Some(fence) = &self.order {
+            if is_render {
+                msg!(e, "updateFence:afterStages:", fence.0 => Id, FRAGMENT => usize; ());
+            } else {
+                msg!(e, "updateFence:", fence.0 => Id; ());
+            }
+        }
+        msg!(e, "endEncoding"; ());
+    }
     pub fn end_encoder(&mut self) {
         match std::mem::replace(&mut self.encoder, Encoder::None) {
             Encoder::None => {}
-            Encoder::Render(e) | Encoder::Compute(e) | Encoder::Blit(e) => msg!(e.0, "endEncoding"; ()),
+            Encoder::Render(e) => self.end(e.0, true),
+            Encoder::Compute(e) | Encoder::Blit(e) => self.end(e.0, false),
         }
         self.current_pipeline = None;
         self.changed = true;
@@ -172,6 +220,7 @@ impl Player {
         self.end_encoder();
         self.finish_clears();
         let Some(commands) = self.commands.take() else { return };
+        update_reachable();
         msg!(commands.0, "commit"; ());
         const ERROR: usize = 5;
         if let Some(last) = self.last.replace(commands) {
@@ -189,6 +238,7 @@ impl Player {
         let commands = self.commands();
         let e = Obj::retain(msg!(commands, "blitCommandEncoder"; Id)).expect("Metal makes no encoder");
         let id = e.0;
+        self.started(id, false);
         self.encoder = Encoder::Blit(e);
         id
     }
@@ -202,6 +252,7 @@ impl Player {
         let commands = self.commands();
         let e = Obj::retain(msg!(commands, "computeCommandEncoder"; Id)).expect("Metal makes no encoder");
         let id = e.0;
+        self.started(id, false);
         self.encoder = Encoder::Compute(e);
         id
     }
@@ -278,7 +329,12 @@ impl Player {
                 if self.pass_writes {
                     self.end_encoder();
                 }
+                if let (Encoder::Compute(e), Some(_)) = (&self.encoder, &self.order) {
+                    const BUFFERS_AND_TEXTURES: usize = 3;
+                    msg!(e.0, "memoryBarrierWithScope:", BUFFERS_AND_TEXTURES => usize; ());
+                }
             }
+            Command::Heaps(heaps) => self.change(|s| s.heaps.clone_from(heaps)),
             Command::Bundle(bundle) => bundle.commands().iter().for_each(|c| self.command(c)),
             Command::Root(which, signature) => self.change(|s| {
                 let root = &mut s.roots[*which];
@@ -384,7 +440,8 @@ impl Player {
             set_layers(pass, target.slices);
             let commands = self.commands();
             let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
-            msg!(e, "endEncoding"; ());
+            self.started(e, true);
+            self.end(e, true);
         }
     }
     fn clear_access(&mut self, view: &Descriptor, mut values: [u32; 4], is_float: bool) {
@@ -623,7 +680,8 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
         msg!(c, "setStoreAction:", STORE_AND_RESOLVE => usize; ());
         let commands = self.commands();
         let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
-        msg!(e, "endEncoding"; ());
+        self.started(e, true);
+        self.end(e, true);
     }
 
     // --- Queries ---
@@ -730,6 +788,7 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
         let commands = self.commands();
         let e = Obj::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id))?;
         let id = e.0;
+        self.started(id, true);
         self.encoder = Encoder::Render(e);
         self.told = Told::default();
         self.pass = targets;
@@ -763,6 +822,10 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
             return Some((e, primitive));
         }
         self.set_pipeline(e, &pipeline, graphics)?;
+        if self.order.is_none() && (graphics.vertex.chooses() || graphics.pixel.as_ref().is_some_and(Part::chooses)) {
+            self.keep_order()?;
+            return self.prepare();
+        }
         let set = &self.set;
         set_raster(e, &graphics.raster);
         let depth = if set.targets[TARGETS].is_some() { &graphics.depth } else { &self.no_depth };
@@ -826,6 +889,9 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
         let pipeline = self.set.pipeline.clone()?;
         let Work::Compute(part) = &pipeline.work else { return None };
         let compiled = crate::timed("waiting for a compute shader", || part.compiled())?;
+        if self.order.is_none() && part.chooses() {
+            self.keep_order()?;
+        }
         let e = self.compute();
         msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
         self.bind(e, crate::context::COMPUTE, &pipeline, part);
@@ -849,7 +915,7 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
                 Some(Source::Table(parameter, n)) => match argument(*parameter) {
                     // The program keeps the heap until the commands are done.
                     Bound::Table(first) if *first != 0 => {
-                        unsafe { &*((*first + *n as usize * STEP) as *const Slot) }.as_deref().filter(|d| d.is_alive())
+                        unsafe { &*((*first + *n as usize * STEP) as *const Slot) }.view.as_deref().filter(|d| d.is_alive())
                     }
                     _ => None,
                 },
@@ -903,8 +969,25 @@ kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffe
                     }
                 }
                 Kind::Sizes => self.told.numbers(e, stage, index, &sizes),
+                Kind::Table(_) => {
+                    let first = match source {
+                        Some(Source::Table(parameter, n)) => match argument(*parameter) {
+                            Bound::Table(first) => first + *n as usize * STEP,
+                            _ => 0,
+                        },
+                        _ => 0,
+                    };
+                    let place = self.set.heaps.iter().find_map(|h| Some((h.entries()?, h.offset(first)?)));
+                    let (buffer, offset) = place.unwrap_or((zeros, 0));
+                    self.told.buffer(e, stage, index, buffer, offset);
+                }
+                Kind::Heap(class) => {
+                    let heap = self.set.heaps.iter().find(|h| h.is_for_samplers() == (class == Class::Sampler));
+                    self.told.buffer(e, stage, index, heap.and_then(|h| h.entries()).unwrap_or(zeros), 0);
+                }
             }
-            if which == GRAPHICS && matches!(b.kind, Kind::UavTexture | Kind::UavBuffer) {
+            let writes = matches!(b.kind, Kind::UavTexture | Kind::UavBuffer | Kind::Table(Class::Access) | Kind::Heap(_));
+            if which == GRAPHICS && writes {
                 self.pass_writes = true;
             }
         }

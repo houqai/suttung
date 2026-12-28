@@ -2,6 +2,7 @@
 use crate::com::*;
 use crate::device::{Device, Owner};
 use crate::dxbc::{self, Element, Stage};
+use crate::dxil;
 use crate::format::{format, Format};
 use crate::memory::Memory;
 use crate::metal::{self, Id, Obj, Pool};
@@ -54,10 +55,42 @@ pub struct Shader {
     pub stage: Stage,
     pub code: Arc<Code>,
 }
+pub enum Program {
+    /// Up to model 5.1.
+    Tokens(dxbc::Shader),
+    /// Model 6.
+    Bitcode(Box<dxil::Shader>),
+}
+impl Program {
+    pub fn read(container: &[u8]) -> Result<Program, String> {
+        if dxbc::part(container, b"DXIL").is_some() {
+            return Ok(Program::Bitcode(Box::new(dxil::parse(container)?)));
+        }
+        dxbc::parse(container).map(Program::Tokens)
+    }
+    pub fn stage(&self) -> Stage {
+        match self {
+            Program::Tokens(shader) => shader.stage,
+            Program::Bitcode(shader) => shader.stage,
+        }
+    }
+    fn inputs(&self) -> &[Element] {
+        match self {
+            Program::Tokens(shader) => &shader.inputs,
+            Program::Bitcode(shader) => &shader.inputs,
+        }
+    }
+    fn translate(&self, dual_source: bool) -> Result<Translated, String> {
+        match self {
+            Program::Tokens(shader) => msl::translate(shader, dual_source),
+            Program::Bitcode(shader) => dxil::translate(shader, dual_source),
+        }
+    }
+}
 /// The part of a shader that background threads work on.
 pub struct Code {
     stage: Stage,
-    parsed: Option<dxbc::Shader>,
+    parsed: Option<Program>,
     /// None if it cannot be used. The second one is for blending with two sources.
     compiled: [OnceLock<Option<Compiled>>; 2],
     pub inputs: Vec<Element>,
@@ -66,6 +99,7 @@ pub struct Compiled {
     pub function: Obj,
     pub bindings: Vec<Binding>,
     pub threads: [u32; 3],
+    registers: Option<Vec<(u32, u32)>>,
     /// Of a compute shader.
     pub pipeline: Option<Obj>,
 }
@@ -92,22 +126,30 @@ impl Class for Shader {
     }
 }
 impl Code {
-    pub fn new(stage: Stage, parsed: Option<dxbc::Shader>) -> Code {
+    pub fn new(stage: Stage, parsed: Option<Program>) -> Code {
         Code {
             stage,
-            inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs.clone()),
+            inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs().to_vec()),
             parsed,
             compiled: [OnceLock::new(), OnceLock::new()],
         }
     }
     /// The register and the space that a slot of the bindings stands for.
-    pub fn register(&self, slot: u32) -> (u32, u32) {
-        self.parsed.as_ref().map_or((slot, 0), |p| p.registers.of(slot))
+    pub fn register(&self, compiled: &Compiled, slot: u32) -> (u32, u32) {
+        match (&compiled.registers, &self.parsed) {
+            (Some(registers), _) => registers[slot as usize],
+            (None, Some(Program::Tokens(shader))) => shader.registers.of(slot),
+            _ => (slot, 0),
+        }
     }
     /// The function of a vertex shader together with the geometry shader after it. It needs the
     /// same resources as the vertex shader alone.
     pub fn joined(&self, geometry: &Code)-> Result<Obj, String> {
-        let (Some(own), Some(other)) = (&self.parsed, &geometry.parsed) else { return Err("a shader could not be read".into()) };
+        let (own, other) = match (&self.parsed, &geometry.parsed) {
+            (Some(Program::Tokens(own)), Some(Program::Tokens(other))) => (own, other),
+            (Some(_), Some(_)) => return Err("geometry shaders of model 6 are not supported".into()),
+            _ => return Err("a shader could not be read".into()),
+        };
         let Translated { source, .. } = msl::translate(&dxbc::join(own, other)?, false)?;
         if std::env::var_os("GUNNLOD_DUMP").is_some() {
             eprintln!("{source}");
@@ -118,7 +160,7 @@ impl Code {
     pub fn compiled(&self, dual_source: bool) -> Option<&Compiled> {
         let compile = || crate::timed("a shader", || {
             let parsed = self.parsed.as_ref()?;
-            let result = msl::translate(parsed, dual_source).and_then(|Translated { source, bindings, threads }| {
+            let result = parsed.translate(dual_source).and_then(|Translated { source, bindings, threads, registers }| {
                 if std::env::var_os("GUNNLOD_DUMP").is_some() {
                     eprintln!("{source}");
                 }
@@ -131,7 +173,7 @@ impl Code {
                         function.0 => Id, &mut problem => *mut Id; Id));
                     pipeline = Some(made.ok_or_else(|| metal::error(problem))?);
                 }
-                Ok(Compiled { function, bindings, threads, pipeline })
+                Ok(Compiled { function, bindings, threads, registers, pipeline })
             });
             result.map_err(|e| once(format!("a {:?} shader cannot be used: {e}", self.stage))).ok()
         });
@@ -163,7 +205,7 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
         owner: Owner::new(&this.object()),
         id: new_id(),
         stage,
-        code: Arc::new(Code::new(stage, parsed)),
+        code: Arc::new(Code::new(stage, parsed.map(Program::Tokens))),
     });
     // Compiling is slow, and games make shaders right before they need them.
     if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
@@ -172,7 +214,7 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
             code.compiled(false);
         });
     } else {
-        if let (Some(p), true) = (&shader.code.parsed,std::env::var_os("GUNNLOD_DUMP").is_some()) {
+        if let (Some(Program::Tokens(p)), true) = (&shader.code.parsed, std::env::var_os("GUNNLOD_DUMP").is_some()) {
             eprintln!("{stage:?} shader {}: {:?} -> {:?}", shader.id, p.inputs, p.outputs);
             for i in &p.code {
                 let operands: Vec<String> = i.operands.iter()
@@ -623,6 +665,8 @@ impl SamplerDesc {
         const LINEAR: usize = 1;
         let has = |bit: u32| (self.filter & bit != 0) as usize * LINEAR;
         let d = metal::new(c"MTLSamplerDescriptor");
+        // Shaders of model 6 may take it out of memory.
+        msg!(d.0, "setSupportArgumentBuffers:", true => bool; ());
         msg!(d.0, "setMinFilter:", has(0x10) => usize; ());
         msg!(d.0, "setMagFilter:", has(4) => usize; ());
         msg!(d.0, "setMipFilter:", 1 + has(1) => usize; ());

@@ -1239,6 +1239,7 @@ impl State {
                 Kind::Sizes => {
                     self.told.numbers(e, stage, index, &sizes);
                 }
+                Kind::Table(_) | Kind::Heap(_) => {} // Direct3D 11 has no shaders of model 6
             }
         }
     }

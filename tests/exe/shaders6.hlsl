@@ -52,6 +52,146 @@ void cs_arithmetic(uint3 id : SV_DispatchThreadID) {
     raw.Store4(id.x * 16, uint4(local[0], local[1], local[2], local[3]));
 }
 
+RWTexture2D<uint> counts : register(u2);
+
+[numthreads(8, 8, 1)]
+void cs_atomics(uint3 id : SV_DispatchThreadID) {
+    uint old;
+    InterlockedAdd(counts[id.xy / 4], id.x, old);
+    InterlockedMax(numbers[0], old + id.x);
+}
+
+#if __SHADER_TARGET_MINOR >= 6
+cbuffer Heap : register(b1) { uint first; };
+
+[numthreads(1, 1, 1)]
+void cs_heap(uint3 id : SV_DispatchThreadID) {
+    RWStructuredBuffer<uint> to = ResourceDescriptorHeap[first];
+    Texture2D<float4> from = ResourceDescriptorHeap[first + 1 + id.x];
+    to[id.x] = uint(from.Load(uint3(0, 0, 0)).x) + 100;
+}
+#endif
+
+// The rest is only given to the compiler of Metal, and not run.
+
+Texture2D<float4> flat_ : register(t0);
+Texture2DArray<float4> layers : register(t1);
+Texture3D<float4> volume : register(t2);
+TextureCube<float4> cube : register(t3);
+TextureCubeArray<float4> cubes : register(t4);
+Texture1D<float4> line_ : register(t5);
+Texture2DMS<float4> samples : register(t6);
+Texture2D<float> shadow : register(t7);
+Texture2DArray<float> shadows : register(t8);
+Texture2D<uint4> whole : register(t9);
+Buffer<float4> texels : register(t10);
+ByteAddressBuffer bytes : register(t11);
+struct Item { float3 a; uint b; float2x2 c; };
+StructuredBuffer<Item> items : register(t12);
+SamplerComparisonState compare : register(s1);
+
+struct Results {
+    float4 color : SV_Target0;
+    uint4 numbers : SV_Target1;
+    float depth : SV_DepthGreaterEqual;
+    uint coverage : SV_Coverage;
+};
+Results ps_textures(float4 at : SV_Position, float3 uv : TEXCOORD0, centroid float4 more[2] : MORE, bool front : SV_IsFrontFace,
+                    uint sample_ : SV_SampleIndex) {
+    Results r;
+    float4 c = flat_.SampleBias(smooth, uv.xy, 0.5, int2(1, -1)) + flat_.SampleLevel(smooth, uv.xy, 2) + flat_.SampleGrad(smooth, uv.xy, uv.xz, uv.yz);
+    c += layers.Sample(smooth, uv) + volume.Sample(smooth, uv, int3(1, 2, 3)) + cube.Sample(smooth, uv) + cubes.SampleLevel(smooth, uv.xyzz, 0);
+    c += line_.Sample(smooth, uv.x) + line_.SampleGrad(smooth, uv.x, uv.y, uv.z) + samples.Load(int2(at.xy), sample_) + cube.SampleGrad(smooth, uv, uv, uv.zyx);
+    c += shadow.SampleCmp(compare, uv.xy, uv.z) + shadows.SampleCmpLevelZero(compare, uv, 0.5) + shadow.GatherCmp(compare, uv.xy, uv.z);
+    c += flat_.GatherGreen(smooth, uv.xy, int2(1, 1)) + shadow.Load(int3(at.xy, 0)) + layers.Gather(smooth, uv);
+    c += flat_.CalculateLevelOfDetail(smooth, uv.xy) + flat_.CalculateLevelOfDetailUnclamped(smooth, uv.xy);
+    uint w, h, n, m;
+    layers.GetDimensions(1, w, h, n, m);
+    samples.GetDimensions(h, m, n);
+    c += w + h + n + m + ddx(uv.x) + ddy_fine(uv.y) + fwidth(uv.z) + more[sample_ & 1];
+    clip(c.a - 0.5);
+    if (!front) discard;
+    r.color = lerp(c, atan2(c, c.yxwz) + pow(abs(c), 2.2), step(0.5, c.x));
+    r.numbers = whole.Load(int3(at.xy, 1), int2(1, 0)) + QuadReadAcrossX(w);
+    r.depth = at.z + 0.1;
+    r.coverage = 5;
+    return r;
+}
+
+RWTexture2D<float4> image : register(u3);
+RWTexture2DArray<float2> images : register(u4);
+RWTexture3D<uint> cells : register(u5);
+RWBuffer<uint> numbers_typed : register(u6);
+AppendStructuredBuffer<Item> added : register(u7);
+ConsumeStructuredBuffer<Item> taken : register(u8);
+RWBuffer<float4> colors : register(u9);
+
+[numthreads(8, 8, 1)]
+void cs_buffers(uint3 id : SV_DispatchThreadID, uint3 inside : SV_GroupThreadID) {
+    Item i = items[id.x];
+    i.a = mul(i.c, i.a.xy).xyx + bytes.Load3(id.y * 4 + 2) + texels[id.x].xyz;
+    if (i.b & 1) added.Append(i);
+    else i = taken.Consume();
+    image[id.xy] = image[id.xy + 1] * 0.5 + float4(i.a, i.b);
+    images[id] = i.a.xy;
+    uint old;
+    InterlockedCompareExchange(numbers_typed[id.x], 3, 4, old);
+    InterlockedExchange(cells[id], old, old);
+    numbers_typed[id.y] = old + cells[id + 1];
+    colors[id.x] = colors[id.y].wzyx;
+    uint n, stride;
+    items.GetDimensions(n, stride);
+    raw.Store<uint64_t>(id.x * 8, uint64_t(n) << 33);
+    raw.Store(id.x, reversebits(countbits(n)) + firstbitlow(n) + firstbithigh(int(n)) + inside.y);
+    double unused = 0;
+}
+
+// Loops in loops, which are left from the middle in several ways.
+[numthreads(4, 4, 4)]
+void cs_jumps(uint3 id : SV_DispatchThreadID) {
+    // tests/exe/d3d12.cpp has the same code.
+    uint sum = id.z, steps = 0;
+    [loop] for (uint i = 0; i < id.x + 2; i++) {
+        [loop] for (uint j = 0; j < id.y + 2; j++) {
+            uint k = raw.Load((sum & 15) * 4);
+            [loop] while (k > 3 && ++steps < 200) {
+                if (k == 7) { sum += 2; break; }
+                if (k == 9 && steps > 9) return;
+                k = raw.Load(((k + j) & 15) * 4);
+                if (k == 11) continue;
+                sum ^= k;
+            }
+            if (sum > 100) break;
+            [branch] switch (k) {
+            case 0: case 1: sum++; break;
+            case 2: sum += raw.Load(8); continue;
+            default: if (sum & 1) sum += 5; break;
+            }
+            sum += 3;
+        }
+        if ((sum & 15) == 5) { sum += 1000 + i; break; }
+        do sum += raw.Load(((sum + i) & 15) * 4); while ((sum & 4) && ++steps < 200);
+    }
+    [branch] if (sum > 30 && (id.z == 1 || raw.Load(12) == 2)) sum += 5000;
+    numbers[id.z * 16 + id.y * 4 + id.x] = sum;
+}
+
+// -enable-16bit-types makes these really small.
+struct Small { half4 a; uint16_t2 b; int16_t c; half d; };
+StructuredBuffer<Small> small : register(t13);
+RWStructuredBuffer<Small> small_out : register(u10);
+cbuffer SmallConstants : register(b2) { half4 small_a; int16_t small_b; float after; };
+
+[numthreads(8, 1, 1)]
+void cs_small(uint3 id : SV_DispatchThreadID) {
+    Small s = small[id.x];
+    s.a = sin(s.a) * small_a + half(after) + dot(s.a, s.a);
+    s.b = max(s.b >> 1, uint16_t2(3, 4)) + uint16_t(small_b);
+    s.c = -s.c / int16_t(3) + int16_t(s.a.x);
+    s.d = half(s.c) + WaveActiveMax(s.d);
+    small_out[id.x] = s;
+}
+
 [numthreads(16, 1, 1)]
 void cs_groups(uint3 group : SV_GroupID, uint i : SV_GroupIndex) {
     common[i] = i;

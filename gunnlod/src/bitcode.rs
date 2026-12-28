@@ -306,10 +306,8 @@ pub enum Operation {
     /// The condition comes first.
     Select(ValueId, ValueId, ValueId),
     Extract(ValueId, Vec<u32>),
-    Insert(ValueId, ValueId, Vec<u32>),
-    ExtractElement(ValueId, ValueId),
-    InsertElement(ValueId, ValueId, ValueId),
-    Shuffle(ValueId, ValueId, ValueId),
+    /// Something with vectors, or a change of a part. Shaders have hardly any of these.
+    Vector,
     Phi(Vec<(ValueId, BlockId)>),
     /// Room for this type.
     Allocate(TypeId),
@@ -754,23 +752,17 @@ impl Body<'_> {
                 (Operation::Cast(cast(o.next()?)?, a), ty)
             }
             6 => {
-                let (v, ty) = self.typed(o)?;
-                let (i, _) = self.typed(o)?;
-                (Operation::ExtractElement(v, i), self.part(ty, 0)?)
+                let ty = self.typed(o)?.1;
+                (Operation::Vector, self.part(ty, 0)?)
             }
-            7 => {
-                let (v, ty) = self.typed(o)?;
-                let new = self.value(o)?;
-                let (i, _) = self.typed(o)?;
-                (Operation::InsertElement(v, new, i), ty)
-            }
+            7 | 27 => (Operation::Vector, self.typed(o)?.1),
             8 => {
-                let (a, ty) = self.typed(o)?;
-                let b = self.value(o)?;
-                let (mask, mask_type) = self.typed(o)?;
+                let ty = self.typed(o)?.1;
+                self.value(o)?;
+                let mask_type = self.typed(o)?.1;
                 let Type::Vector(n, _) = self.module.types[mask_type] else { return Err("bad order in bitcode".into()) };
                 let part = self.part(ty, 0)?;
-                (Operation::Shuffle(a, b, mask), self.module.number(Type::Vector(n, part)))
+                (Operation::Vector, self.module.number(Type::Vector(n, part)))
             }
             9 | 28 => {
                 let (a, ty) = self.typed(o)?;
@@ -831,11 +823,6 @@ impl Body<'_> {
                     ty = self.part(ty, *i)?;
                 }
                 (Operation::Extract(v, path), ty)
-            }
-            27 => {
-                let (v, ty) = self.typed(o)?;
-                let (new, _) = self.typed(o)?;
-                (Operation::Insert(v, new, r.values[o.at..].iter().map(|i| *i as u32).collect()), ty)
             }
             29 => {
                 let (yes, ty) = self.typed(o)?;

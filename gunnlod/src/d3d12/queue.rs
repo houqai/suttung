@@ -1,7 +1,7 @@
 //! Command queues.
 use super::fence::Fence;
 use super::list::List;
-use super::memory::{new_resource, Resource, ResourceDesc, ALLOW_RENDER_TARGET, ALLOW_UNORDERED_ACCESS};
+use super::memory::{new_resource, reach_from, Resource, ResourceDesc, ALLOW_RENDER_TARGET, ALLOW_UNORDERED_ACCESS};
 use super::player::{Player, SHOWN};
 use super::*;
 use crate::context::{frame_file, next_drawable, write_frame, PATIENCE};
@@ -61,6 +61,7 @@ pub unsafe extern "win64" fn CreateCommandQueue(
         const COMMAND_BUFFERS: usize = 256;
         let device = metal::device()?;
         let queue = Obj::owned(msg!(device, "newCommandQueueWithMaxCommandBufferCount:", COMMAND_BUFFERS => usize; Id))?;
+        reach_from(queue.0);
         Some(Queue {
             device: Back::new(&this.object()),
             desc: QueueDesc { nodes: 1, ..*desc },

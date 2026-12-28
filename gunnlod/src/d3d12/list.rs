@@ -1,5 +1,5 @@
 //! Command lists, and the objects that belong to them.
-use super::descriptors::{read, Descriptor, Slot};
+use super::descriptors::{read, Descriptor, DescriptorHeap};
 use super::memory::{Block, Body, Footprint, Resource, Sub};
 use super::pipeline::Pipeline;
 use super::root::RootSignature;
@@ -55,13 +55,14 @@ pub enum Command {
     /// Everything that shaders have written must be there for the next ones.
     EndWrites,
     Bundle(Ref<List>),
+    Heaps(Vec<Ref<DescriptorHeap>>),
     Root(usize, Ref<RootSignature>),
     Argument(usize, u32, Argument),
     /// Address, size and format.
     Indices(Option<(u64, u32, u32)>),
     /// The first slot, and address and stride of each.
     Vertices(u32, Vec<(u64, u32)>),
-    Targets(Vec<Slot>, Slot),
+    Targets(Vec<Option<Arc<Descriptor>>>, Option<Arc<Descriptor>>),
     Clear { target: Arc<Descriptor>, color: [f32; 4], depth: Option<f32>, stencil: Option<u8> },
     ClearAccess { view: Arc<Descriptor>, values: [u32; 4], is_float: bool },
     BeginQuery(Ref<QueryHeap>, u32),
@@ -315,8 +316,10 @@ unsafe extern "win64" fn SetPredication(_this: L, buffer: usize, _offset: u64, _
 
 // --- Arguments for shaders ---
 
-/// Handles are addresses, so it does not matter which heaps they belong to.
-unsafe extern "win64" fn SetDescriptorHeaps(_this: L, _count: u32, _heaps: usize) {}
+/// Handles are addresses, so only shaders that choose descriptors themselves need the heaps.
+unsafe extern "win64" fn SetDescriptorHeaps(this: L, count: u32, heaps: *const This<DescriptorHeap>) {
+    this.note(Command::Heaps(list(heaps, count).into_iter().flatten().collect()));
+}
 unsafe extern "win64" fn SetRootSignature<const W: usize>(this: L, signature: This<RootSignature>) {
     if let Some(signature) = signature.get() {
         this.note(Command::Root(W, signature));

@@ -2,7 +2,8 @@
 use super::root::{self, new_root_signature, Register, RootSignature, Source};
 use super::*;
 use crate::context::{new_pipeline, PipelineKey, Recipe, TARGETS, VERTEX_BUFFERS};
-use crate::dxbc::{self, Stage};
+use crate::dxbc::Stage;
+use crate::dxil::Class as Chosen;
 use crate::format::{self, format};
 use crate::metal::{self, Obj};
 use crate::msl::Kind;
@@ -29,6 +30,11 @@ impl Part {
     pub fn compiled(&self) -> Option<&Compiled> {
         self.code.compiled(self.dual_source)
     }
+    /// Whether the shader chooses descriptors itself, so that Metal does not know what it uses.
+    pub fn chooses(&self) -> bool {
+        let is_choice = |b: &crate::msl::Binding| matches!(b.kind, Kind::Table(_) | Kind::Heap(_));
+        self.compiled().is_some_and(|c| c.bindings.iter().any(is_choice))
+    }
     /// One for each binding of the compiled shader.
     pub fn sources(&self, compiled: &Compiled, root: &RootSignature) -> &[Option<Source>] {
         self.sources.get_or_init(|| {
@@ -39,9 +45,15 @@ impl Part {
                     Kind::Texture | Kind::Buffer => Register::Resource,
                     Kind::Sampler => Register::Sampler,
                     Kind::UavTexture | Kind::UavBuffer | Kind::Counter => Register::Access,
-                    Kind::Sizes => return None,
+                    Kind::Table(class) => match class {
+                        Chosen::Resource => Register::Resource,
+                        Chosen::Access => Register::Access,
+                        Chosen::Constants => Register::Constants,
+                        Chosen::Sampler => Register::Sampler,
+                    },
+                    Kind::Sizes | Kind::Heap(_) => return None,
                 };
-                let (register, space) = self.code.register(b.slot);
+                let (register, space) = self.code.register(compiled, b.slot);
                 let source = root.layout.source(&device, self.visibility, kind, register, space);
                 if source.is_none() {
                     once(format!("a root signature has no {kind:?} {register} in space {space}, but a shader uses it"));
@@ -203,8 +215,8 @@ impl Bytes {
     /// The compiled shader. Its translation starts in the background.
     unsafe fn code(&self, device: &Device, stage: Stage) -> Result<Arc<Code>, Hresult> {
         let bytes = self.get().ok_or(E_INVALIDARG)?;
-        device.code(bytes, || match dxbc::parse(bytes) {
-            Ok(shader) if shader.stage == stage => Ok(Code::new(stage, Some(shader))),
+        device.code(bytes, || match Program::read(bytes) {
+            Ok(shader) if shader.stage() == stage => Ok(Code::new(stage, Some(shader))),
             Ok(_) => Err(E_INVALIDARG),
             Err(e) => {
                 once(format!("a {stage:?} shader cannot be read: {e}"));

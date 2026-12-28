@@ -8,7 +8,6 @@ use std::sync::{Mutex, OnceLock};
 pub mod com;
 #[macro_use]
 pub mod metal;
-#[allow(dead_code)] // nothing translates it yet
 mod bitcode;
 mod calls;
 mod context;
@@ -16,6 +15,7 @@ mod d3d12;
 mod device;
 mod dxbc;
 mod dxgi;
+mod dxil;
 mod format;
 mod memory;
 mod msl;

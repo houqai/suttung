@@ -83,6 +83,8 @@ impl ResourceDesc {
 
 /// A Metal buffer that the processor sees too. New ones are full of zeros.
 pub struct Block {
+    /// Comes first, since it must go before the buffer.
+    reached: OnceLock<Reached>,
     pub buffer: Obj,
     pub contents: usize,
 }
@@ -94,14 +96,81 @@ impl Block {
         let make = || msg!(device, "newBufferWithLength:options:", size => usize, SHARED => usize; Id);
         let buffer = Obj::owned(crate::timed("new memory", make))?;
         let contents = msg!(buffer.0, "contents"; usize);
-        Some(Arc::new(Block { buffer, contents }))
+        Some(Arc::new(Block { reached: OnceLock::new(), buffer, contents }))
+    }
+    /// One that shaders can reach with addresses.
+    pub fn reachable(size: usize) -> Option<Arc<Block>> {
+        let block = Block::new(size)?;
+        block.reached.get_or_init(|| Reached::new(block.buffer.0));
+        Some(block)
+    }
+}
+
+/// Everything that shaders may reach without Metal knowing it: an MTLResidencySet, and whether
+/// it has changed. It exists from macOS 15 on.
+static REACHABLE: OnceLock<Option<Mutex<(Obj, bool)>>> = OnceLock::new();
+fn reachable() -> Option<&'static Mutex<(Obj, bool)>> {
+    let make = || {
+        let device = metal::device()?;
+        const NAME: &std::ffi::CStr = c"newResidencySetWithDescriptor:error:";
+        let selector = unsafe { metal::sel_registerName(NAME.as_ptr()) };
+        if !msg!(device, "respondsToSelector:", selector => *const std::ffi::c_void; bool) {
+            return None;
+        }
+        let d = metal::new(c"MTLResidencySetDescriptor");
+        let set = Obj::owned(msg!(device, "newResidencySetWithDescriptor:error:", d.0 => Id, std::ptr::null_mut() => *mut Id; Id))?;
+        Some(Mutex::new((set, false)))
+    };
+    REACHABLE.get_or_init(make).as_ref()
+}
+/// Whether shaders can choose descriptors themselves.
+pub fn has_reachable() -> bool {
+    reachable().is_some()
+}
+fn reach(allocation: Id, yes: bool) {
+    let Some(set) = reachable() else { return };
+    let mut set = set.lock().unwrap();
+    if yes {
+        msg!(set.0.0, "addAllocation:", allocation => Id; ());
+    } else {
+        msg!(set.0.0, "removeAllocation:", allocation => Id; ());
+    }
+    set.1 = true;
+}
+/// Lets the commands of a queue reach everything.
+pub fn reach_from(queue: Id) {
+    if let Some(set) = reachable() {
+        msg!(queue, "addResidencySet:", set.lock().unwrap().0.0 => Id; ());
+    }
+}
+/// Must be called before commands are sent off.
+pub fn update_reachable() {
+    let Some(set) = reachable() else { return };
+    let mut set = set.lock().unwrap();
+    if std::mem::replace(&mut set.1, false) {
+        msg!(set.0.0, "commit"; ());
+    }
+}
+/// The memory of a resource or a heap, which shaders can reach as long as this exists.
+pub struct Reached(Id);
+unsafe impl Send for Reached {}
+unsafe impl Sync for Reached {}
+impl Reached {
+    fn new(allocation: Id) -> Reached {
+        reach(allocation, true);
+        Reached(allocation)
+    }
+}
+impl Drop for Reached {
+    fn drop(&mut self) {
+        reach(self.0, false);
     }
 }
 
 pub enum Storage {
     Buffer { block: Arc<Block>, offset: usize, size: usize },
     /// One texture for each plane, but depth and stencil share one.
-    Texture { planes: Vec<Obj>, desc: Desc },
+    Texture { _reached: Vec<Reached>, planes: Vec<Obj>, desc: Desc },
 }
 /// The part of a resource that commands and descriptors refer to.
 pub struct Body {
@@ -341,16 +410,16 @@ pub fn new_resource(
                 if offset.checked_add(desc.width).is_none_or(|end| end > heap.desc.size) {
                     return Err(E_INVALIDARG);
                 }
-                (heap.block.get_or_init(|| Block::new(heap.desc.size as usize)).clone(), offset as usize)
+                (heap.block.get_or_init(|| Block::reachable(heap.desc.size as usize)).clone(), offset as usize)
             }
-            None => (Block::new(size), 0),
+            None => (Block::reachable(size), 0),
         };
         Storage::Buffer { block: block.ok_or(E_OUTOFMEMORY)?, offset, size }
     } else {
         let texture = desc.read().ok_or(E_INVALIDARG)?;
         desc.mips = texture.mips as u16;
         let planes = metal::device().and_then(|d| new_texture(d, &texture)).ok_or(E_OUTOFMEMORY)?;
-        Storage::Texture { planes, desc: texture }
+        Storage::Texture { _reached: planes.iter().map(|p| Reached::new(p.0)).collect(), planes, desc: texture }
     };
     Ok(Ref::new(Resource { device: Back::new(device), desc, properties, heap_flags, body: Body::new(storage) }))
 }

@@ -7,7 +7,7 @@ use crate::op::*;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Kind {
     Constants,
     Texture,
@@ -20,6 +20,10 @@ pub enum Kind {
     Counter,
     /// The sizes of all `Buffer` and `UavBuffer` bindings in their order, in units of 4 bytes.
     Sizes,
+    /// Descriptors in memory, from the one for the slot on.
+    Table(crate::dxil::Class),
+    /// All descriptors of the current heap.
+    Heap(crate::dxil::Class),
 }
 /// A resource that the shader uses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -36,6 +40,8 @@ pub struct Translated {
     pub source: String,
     pub bindings: Vec<Binding>,
     pub threads: [u32; 3],
+    /// The register and the space of each slot, if the slots have been numbered here.
+    pub registers: Option<Vec<(u32, u32)>>,
 }
 /// The name of the translated function.
 pub const ENTRY: &str = "translated";
@@ -59,7 +65,7 @@ impl Type {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Shape {
+pub enum Shape {
     Buffer,
     D1,
     D1Array,
@@ -89,7 +95,7 @@ impl Shape {
         })
     }
     /// Metal cannot do much with 1D textures, so they are 2D ones with a height of 1.
-    fn metal(self) -> &'static str {
+    pub fn metal(self) -> &'static str {
         match self {
             Buffer => "_buffer",
             D1 | D2 => "2d",
@@ -101,14 +107,14 @@ impl Shape {
             CubeArray => "cube_array",
         }
     }
-    fn is_array(self) -> bool {
+    pub fn is_array(self) -> bool {
         matches!(self, D1Array | D2Array | MultiArray | CubeArray)
     }
     fn is_1d(self) -> bool {
         matches!(self, D1 | D1Array)
     }
     /// How many numbers a position has, without the index in an array.
-    fn dimensions(self) -> usize {
+    pub fn dimensions(self) -> usize {
         match self {
             Buffer | D1 | D1Array => 1,
             D2 | D2Array | Multi | MultiArray => 2,
@@ -139,16 +145,6 @@ struct Writer {
     epilogue: String,
     /// For each `switch` around the current place: whether the block of a case is open.
     switches: Vec<bool>,
-}
-impl PartialOrd for Kind {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for Kind {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (*self as u8).cmp(&(*other as u8))
-    }
 }
 
 type Result<T = ()> = std::result::Result<T, String>;
@@ -897,7 +893,7 @@ impl Writer {
     }
 }
 
-const HELPERS: &str = "\
+pub const HELPERS: &str = "\
 #include <metal_stdlib>
 using namespace metal;
 static int to_int(float x) { return isnan(x) ? 0 : x >= 2147483648.0 ? 0x7fffffff : x <= -2147483648.0 ? int(0x80000000) : int(x); }
@@ -926,8 +922,12 @@ static uint put_bits(uint width, uint offset, uint x, uint old) {
 
 /// The name of a value that goes from the vertex shader to the pixel shader.
 fn link_name(e: &Element) -> String {
-    let name: String = e.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    format!("{name}_{}", e.index)
+    link_text(&e.name, e.index)
+}
+/// Direct3D does not distinguish large and small letters here.
+pub fn link_text(name: &str, index: u32) -> String {
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("{name}_{index}")
 }
 fn component_type(c: Component) -> Type {
     match c {
@@ -1316,5 +1316,5 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
     let source = format!(
         "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );
-    Ok(Translated { source, bindings, threads })
+    Ok(Translated { source, bindings, threads, registers: None })
 }

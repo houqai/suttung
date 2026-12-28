@@ -156,10 +156,14 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         }
         (6, _) => &[40, 40],
         (7, [model]) => {
+            // Without residency sets, shaders cannot choose descriptors.
             const MODEL_5_1: u32 = 0x51;
-            *model = (*model).min(MODEL_5_1);
+            const MODEL_6_6: u32 = 0x66;
+            *model = (*model).min(if has_reachable() { MODEL_6_6 } else { MODEL_5_1 });
             return S_OK;
         }
+        // Waves of 32 threads, whose total number is a guess, and whole numbers of 64 bits.
+        (8, _) if has_reachable() => &[1, 32, 32, 1024, 0, 1],
         (8, _) => &[0, 0, 0, 0, 0, 0],
         (12, [version]) => {
             const VERSION_1_1: u32 = 2;
@@ -175,7 +179,8 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         }
         (21, _) => &[0, 0, 0, 0, 0],
         (22, _) => &[0],
-        (23, _) => &[0, 0, 0],
+        // The last one: numbers of 16 bits.
+        (23, _) => if has_reachable() { &[0, 0, 1] } else { &[0, 0, 0] },
         (27, _) => &[0, 0, 0],
         _ => return E_INVALIDARG,
     };

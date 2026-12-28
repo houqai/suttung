@@ -2,16 +2,16 @@
 //!
 //! A handle is the address of a slot. This way copying descriptors needs no searching, and
 //! programs that calculate handles get what they expect.
-use super::memory::{find, Body, Resource, Sub};
+use super::memory::{find, Block, Body, Resource, Sub};
 use super::*;
 use crate::context::Attachment;
 use crate::format::{self, format};
-use crate::metal::{self, Id, Obj, Range};
+use crate::metal::{self, Id, Obj, Pool, Range};
 use crate::once;
 use crate::resource::{Desc, Dimension};
 use crate::state::SamplerDesc;
 use std::cell::UnsafeCell;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 const ID3D12_DESCRIPTOR_HEAP: Guid = guid(0x8efb471d, 0x616c, 0x4f49, 0x90f7_127bb763fa51);
 
@@ -28,6 +28,7 @@ pub struct Descriptor {
     counter: Option<(Weak<Body>, usize)>,
     pub sampler: Option<Obj>,
     pub target: Option<Target>,
+    entry: OnceLock<Entry>,
 }
 /// What is drawn to.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -52,6 +53,7 @@ impl Descriptor {
             counter: None,
             sampler: None,
             target: None,
+            entry: OnceLock::new(),
         }
     }
     /// Programs leave old descriptors in their heaps, but do not use them.
@@ -67,17 +69,61 @@ impl Descriptor {
     }
 }
 
-pub type Slot = Option<Arc<Descriptor>>;
+/// What shaders of model 6 read when they choose a descriptor themselves: `Slot` in dxil.rs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Entry {
+    /// The resource, or the address of a buffer.
+    value: u64,
+    /// Of a buffer, in units of 4 bytes.
+    size: u64,
+    /// The address of the hidden counter, or that of the memory of a typed buffer.
+    other: u64,
+    unused: u64,
+}
+impl Entry {
+    const NONE: Entry = Entry { value: 0, size: 0, other: 0, unused: 0 };
+    fn new(d: &Descriptor) -> Entry {
+        let address = |buffer: usize, offset: usize| msg!(buffer as Id, "gpuAddress"; u64) + offset as u64;
+        let mut entry = Entry::NONE;
+        if let Some((buffer, start, len)) = d.buffer {
+            entry.value = address(buffer, start);
+            entry.size = len as u64 / 4;
+            if let Some((counter, at)) = d.counter().as_ref().and_then(|(body, at)| Some((body.buffer()?, *at))) {
+                entry.other = address(counter.0 as usize, counter.1 + at);
+            }
+        }
+        if d.texture != 0 {
+            entry.other = entry.value;
+            entry.value = msg!(d.texture as Id, "gpuResourceID"; u64);
+        }
+        if let Some(sampler) = &d.sampler {
+            entry.value = msg!(sampler.0, "gpuResourceID"; u64);
+        }
+        entry
+    }
+}
+/// A place for a descriptor.
+#[repr(C)]
+pub struct Slot {
+    pub view: Option<Arc<Descriptor>>,
+    /// The same for the graphics card, if the heap is visible to shaders.
+    pub entry: *mut Entry,
+}
 /// The distance between two descriptors.
 pub const STEP: usize = size_of::<Slot>();
 
 /// Reads a descriptor for a command that needs it at once.
-pub unsafe fn read(handle: usize) -> Slot {
-    if handle == 0 { None } else { (*(handle as *const Slot)).clone() }
+pub unsafe fn read(handle: usize) -> Option<Arc<Descriptor>> {
+    if handle == 0 { None } else { (*(handle as *const Slot)).view.clone() }
 }
-unsafe fn write(handle: usize, new: Slot) {
+unsafe fn write(handle: usize, new: Option<Arc<Descriptor>>) {
     if handle != 0 {
-        *(handle as *mut Slot) = new;
+        let slot = &mut *(handle as *mut Slot);
+        if !slot.entry.is_null() {
+            slot.entry.write(new.as_ref().filter(|d| d.is_alive()).map_or(Entry::NONE, |d| *d.entry.get_or_init(|| Entry::new(d))));
+        }
+        slot.view = new;
     }
 }
 
@@ -96,6 +142,23 @@ pub struct DescriptorHeap {
     device: Back<Device>,
     desc: HeapDesc,
     slots: Box<[UnsafeCell<Slot>]>,
+    /// One `Entry` for each slot, if shaders can see them.
+    entries: Option<Arc<Block>>,
+}
+impl DescriptorHeap {
+    pub fn is_for_samplers(&self) -> bool {
+        const SAMPLERS: u32 = 1;
+        self.desc.kind == SAMPLERS
+    }
+    /// The Metal buffer with all entries.
+    pub fn entries(&self) -> Option<Id> {
+        self.entries.as_ref().map(|e| e.buffer.0)
+    }
+    /// Where the entry of a slot is in that buffer, if the slot belongs to this heap.
+    pub fn offset(&self, handle: usize) -> Option<usize> {
+        let index = handle.checked_sub(self.slots.as_ptr() as usize)? / STEP;
+        (index < self.slots.len()).then_some(index * size_of::<Entry>())
+    }
 }
 impl Child for DescriptorHeap {
     fn device(&self) -> &Back<Device> {
@@ -135,8 +198,18 @@ pub unsafe extern "win64" fn CreateDescriptorHeap(
         return E_INVALIDARG;
     }
     let desc = *desc;
-    let slots = (0..desc.count).map(|_| UnsafeCell::new(None)).collect();
-    give(Ref::new(DescriptorHeap { device: Back::new(&this.object()), desc, slots }), id, out)
+    const SHADER_VISIBLE: u32 = 1;
+    let entries = if desc.flags & SHADER_VISIBLE != 0 {
+        let _pool = Pool::new();
+        let Some(block) = Block::new(desc.count as usize * size_of::<Entry>()) else { return E_OUTOFMEMORY };
+        Some(block)
+    } else {
+        None
+    };
+    let first = entries.as_ref().map(|e| e.contents as *mut Entry);
+    let entry = |i: u32| first.map_or(std::ptr::null_mut(), |f| f.add(i as usize));
+    let slots = (0..desc.count).map(|i| UnsafeCell::new(Slot { view: None, entry: entry(i) })).collect();
+    give(Ref::new(DescriptorHeap { device: Back::new(&this.object()), desc, slots, entries }), id, out)
 }
 pub unsafe extern "win64" fn GetDescriptorHandleIncrementSize(_this: This<Device>, _kind: u32) -> u32 {
     STEP as u32

@@ -1,0 +1,1969 @@
+//! Translates shaders of model 6 to the Metal Shading Language.
+//!
+//! Their code is that of LLVM: every value is calculated once and has a type, and blocks jump to
+//! each other. Metal has no jumps, so loops and nested blocks are made from them, as described in
+//! "Beyond Relooper" by Norman Ramsey: what a block dominates is written inside of it, and a
+//! block with several ways to it comes after a `do { } while (false)` which these ways leave.
+//!
+//! Whole numbers are unsigned everywhere, and converted where the sign matters.
+use crate::bitcode::*;
+use crate::dxbc::{self, Element, Stage};
+use crate::msl::{link_text, Binding, Kind, Shape, Translated, ENTRY, HELPERS};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write;
+
+type Result<T = ()> = std::result::Result<T, String>;
+
+// --- What the metadata says ---
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Class {
+    Resource,
+    Access,
+    Constants,
+    Sampler,
+}
+impl Class {
+    fn from_number(n: i64) -> Result<Class> {
+        [Class::Resource, Class::Access, Class::Constants, Class::Sampler]
+            .get(n as usize).copied().ok_or_else(|| format!("unknown class of resources {n}"))
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Base {
+    F,
+    I,
+    U,
+}
+impl Base {
+    fn name(self) -> &'static str {
+        match self {
+            Base::F => "float",
+            Base::I => "int",
+            Base::U => "uint",
+        }
+    }
+    /// From DXIL::ComponentType.
+    fn from_number(n: i64) -> Base {
+        match n {
+            2 | 4 | 6 => Base::I,
+            1 | 3 | 5 | 7 => Base::U,
+            _ => Base::F,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum What {
+    Texture(Shape, Base),
+    Raw,
+    Structured(u32),
+    Constants,
+    Sampler,
+}
+fn what(kind: i64, component: i64, stride: i64) -> Result<What> {
+    let shape = match kind {
+        1 => Shape::D1,
+        2 => Shape::D2,
+        3 => Shape::Multi,
+        4 => Shape::D3,
+        5 => Shape::Cube,
+        6 => Shape::D1Array,
+        7 => Shape::D2Array,
+        8 => Shape::MultiArray,
+        9 => Shape::CubeArray,
+        10 => Shape::Buffer,
+        11 => return Ok(What::Raw),
+        12 => return Ok(What::Structured(stride.max(1) as u32)),
+        13 | 15 => return Ok(What::Constants),
+        14 => return Ok(What::Sampler),
+        16 => return Err("ray tracing is not supported".into()),
+        other => return Err(format!("unknown kind of resource {other}")),
+    };
+    Ok(What::Texture(shape, Base::from_number(component)))
+}
+/// A range of registers.
+struct Range {
+    class: Class,
+    /// Its number in the class.
+    id: i64,
+    space: u32,
+    lower: u32,
+    count: u32,
+    what: What,
+}
+struct Parameter {
+    id: i64,
+    name: String,
+    /// One for each row.
+    indices: Vec<u32>,
+    /// DXIL::SemanticKind
+    system: i64,
+    base: Base,
+    interpolation: i64,
+    columns: usize,
+    register: u32,
+}
+mod semantic {
+    pub const VERTEX_ID: i64 = 1;
+    pub const INSTANCE_ID: i64 = 2;
+    pub const POSITION: i64 = 3;
+    pub const TARGET_ARRAY_INDEX: i64 = 4;
+    pub const VIEWPORT_INDEX: i64 = 5;
+    pub const CLIP_DISTANCE: i64 = 6;
+    pub const CULL_DISTANCE: i64 = 7;
+    pub const PRIMITIVE_ID: i64 = 10;
+    pub const SAMPLE_INDEX: i64 = 12;
+    pub const IS_FRONT_FACE: i64 = 13;
+    pub const COVERAGE: i64 = 14;
+    pub const TARGET: i64 = 16;
+    pub const DEPTH: i64 = 17;
+    pub const DEPTH_LESS_EQUAL: i64 = 18;
+    pub const DEPTH_GREATER_EQUAL: i64 = 19;
+    pub const STENCIL: i64 = 20;
+}
+
+pub struct Shader {
+    pub stage: Stage,
+    pub inputs: Vec<Element>,
+    module: Module,
+    /// In `Module::functions`.
+    main: usize,
+    ranges: Vec<Range>,
+    signature: [Vec<Parameter>; 2],
+    threads: [u32; 3],
+    early_tests: bool,
+}
+
+pub fn parse(container: &[u8]) -> Result<Shader> {
+    let part = dxbc::part(container, b"DXIL").ok_or("the shader has no code")?;
+    let module = Module::read(in_part(part)?)?;
+    let list = |name: &str| module.names.get(name).and_then(|ids| ids.first()).copied();
+    let kind = module.node(list("dx.shaderModel"));
+    let stage = match kind.first().and_then(|i| module.text(*i)) {
+        Some("ps") => Stage::Pixel,
+        Some("vs") => Stage::Vertex,
+        Some("cs") => Stage::Compute,
+        Some("gs") => Stage::Geometry,
+        Some("hs") => Stage::Hull,
+        Some("ds") => Stage::Domain,
+        Some(other) => return Err(format!("shaders of the kind {other} are not supported")),
+        None => return Err("the shader does not say what it is".into()),
+    };
+    let entry = module.node(list("dx.entryPoints"));
+    let [function, _, signatures, resources, properties] = entry[..] else { return Err("the shader has no start".into()) };
+    let main = match function.and_then(|i| module.metadata.get(i)) {
+        Some(Metadata::Value(v)) => match module.values.get(*v) {
+            Some(Value::Function(_, f)) => *f,
+            _ => return Err("the shader has no start".into()),
+        },
+        _ => return Err("the shader has no start".into()),
+    };
+
+    // --- Resources ---
+
+    let mut ranges = Vec::new();
+    for (class, all) in module.node(resources).iter().enumerate() {
+        let class = Class::from_number(class as i64)?;
+        for range in module.node(*all) {
+            let fields = module.node(*range);
+            let int = |n: usize| fields.get(n).and_then(|i| module.int(*i)).ok_or("a resource is described badly");
+            // Pairs of a tag and a value: 0 is the type of an element, 1 is its size.
+            let extra = module.node(*fields.last().ok_or("a resource is described badly")?);
+            let tagged = |tag: i64| extra.chunks_exact(2).find(|c| module.int(c[0]) == Some(tag)).and_then(|c| module.int(c[1]));
+            let what = match class {
+                Class::Resource | Class::Access => what(int(6)?, tagged(0).unwrap_or(9), tagged(1).unwrap_or(4))?,
+                Class::Constants => What::Constants,
+                Class::Sampler => What::Sampler,
+            };
+            ranges.push(Range { class, id: int(0)?, space: int(3)? as u32, lower: int(4)? as u32, count: int(5)? as u32, what });
+        }
+    }
+
+    // --- Signatures and properties ---
+
+    let parameters = |list: Option<usize>| -> Result<Vec<Parameter>> {
+        module.node(list).iter().map(|p| {
+            let fields = module.node(*p);
+            let int = |n: usize| fields.get(n).and_then(|i| module.int(*i)).ok_or("a signature is described badly");
+            let indices = module.node(*fields.get(4).ok_or("a signature is described badly")?);
+            Ok(Parameter {
+                id: int(0)?,
+                name: fields.get(1).and_then(|i| module.text(*i)).unwrap_or("").to_uppercase(),
+                indices: indices.iter().map(|i| module.int(*i).unwrap_or(0) as u32).collect(),
+                system: int(3)?,
+                base: Base::from_number(int(2)?),
+                interpolation: int(5)?,
+                columns: int(7)?.clamp(1, 4) as usize,
+                register: int(8)? as u32,
+            })
+        }).collect()
+    };
+    let both = module.node(signatures);
+    let signature = [parameters(both.first().copied().flatten())?, parameters(both.get(1).copied().flatten())?];
+    let mut threads = [1; 3];
+    let mut early_tests = false;
+    for pair in module.node(properties).chunks_exact(2) {
+        match module.int(pair[0]) {
+            Some(0) => early_tests = module.int(pair[1]).unwrap_or(0) & 8 != 0,
+            Some(4) => {
+                for (n, i) in threads.iter_mut().zip(module.node(pair[1])) {
+                    *n = module.int(*i).unwrap_or(1) as u32;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inputs = dxbc::inputs(container).unwrap_or_default();
+    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, module })
+}
+
+// --- Writing ---
+
+/// A resource, as an instruction names it.
+#[derive(Clone)]
+struct Handle {
+    place: Place,
+    class: Class,
+    what: What,
+}
+#[derive(Clone)]
+enum Place {
+    /// The register and the space.
+    Fixed(u32, u32),
+    /// An index in a table that starts with this register and space.
+    Table(u32, u32, String),
+    /// An index in the whole heap of descriptors.
+    Heap(String),
+}
+/// How the parts of a value are called.
+#[derive(Clone)]
+enum Written {
+    /// A number.
+    Plain(String),
+    /// A vector with this many components.
+    Vector(String, usize),
+    /// Vectors of 4 components.
+    Vectors(String),
+    /// Two numbers.
+    Pair(String, String),
+    Handle(Handle),
+    /// Something in memory, with the type that it has there.
+    Memory(String, TypeId),
+}
+/// What the shader does with a resource.
+#[derive(Clone, Copy, Default)]
+struct Use {
+    reads: bool,
+    writes: bool,
+    atomic: bool,
+    compares: bool,
+    counts: bool,
+}
+type Key = (Class, u32, u32);
+
+/// Something that jumps can leave.
+struct Around {
+    /// The block after it, or the first one of a loop.
+    block: BlockId,
+    is_loop: bool,
+    /// A jump goes on to something outside of it.
+    crossed: bool,
+}
+struct Writer<'a> {
+    shader: &'a Shader,
+    module: &'a Module,
+    function: &'a Function,
+    body: String,
+    indent: usize,
+    written: HashMap<ValueId, Written>,
+    uses: BTreeMap<Key, Use>,
+    /// From the first pass.
+    known: &'a BTreeMap<Key, Use>,
+    whats: BTreeMap<Key, What>,
+    /// Buffers in the order in which their sizes are passed.
+    sizes: Vec<Key>,
+    tables: Vec<(Class, Option<(u32, u32)>)>,
+    builtins: BTreeMap<&'static str, (&'static str, &'static str)>,
+    epilogue: String,
+    around: Vec<Around>,
+    flow: &'a Flow,
+    next: usize,
+}
+
+/// How the blocks of a function belong together.
+struct Flow {
+    /// The place of each block in reverse postorder, if it can be reached.
+    order: Vec<Option<usize>>,
+    /// The blocks that each block dominates directly.
+    children: Vec<Vec<BlockId>>,
+    /// More than one way leads there.
+    is_merge: Vec<bool>,
+    is_loop: Vec<bool>,
+}
+impl Flow {
+    fn new(blocks: &[Vec<Instruction>]) -> Result<Flow> {
+        let targets: Vec<Vec<BlockId>> =
+            blocks.iter().map(|b| b.last().and_then(|i| i.operation.targets()).unwrap_or_default()).collect();
+        let n = blocks.len();
+        let mut order = vec![None; n];
+        let mut finished = Vec::new();
+        let mut seen = vec![false; n];
+        let mut stack = vec![(0, 0)];
+        seen[0] = true;
+        while let Some((block, next)) = stack.pop() {
+            match targets[block].get(next) {
+                Some(to) => {
+                    stack.push((block, next + 1));
+                    if !std::mem::replace(&mut seen[*to], true) {
+                        stack.push((*to, 0));
+                    }
+                }
+                None => finished.push(block),
+            }
+        }
+        finished.reverse();
+        for (at, block) in finished.iter().enumerate() {
+            order[*block] = Some(at);
+        }
+        let mut from: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for block in &finished {
+            for to in &targets[*block] {
+                from[*to].push(*block);
+            }
+        }
+        // Dominators, as described by Cooper, Harvey and Kennedy.
+        let mut above: Vec<Option<BlockId>> = vec![None; n];
+        above[0] = Some(0);
+        let place = |b: BlockId| order[b].unwrap();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in &finished[1..] {
+                let mut new = None;
+                for f in from[*block].iter().filter(|f| above[**f].is_some()) {
+                    new = Some(match new {
+                        None => *f,
+                        Some(other) => {
+                            let (mut a, mut b): (BlockId, BlockId) = (*f, other);
+                            while a != b {
+                                while place(a) > place(b) {
+                                    a = above[a].unwrap();
+                                }
+                                while place(b) > place(a) {
+                                    b = above[b].unwrap();
+                                }
+                            }
+                            a
+                        }
+                    });
+                }
+                if above[*block] != new {
+                    above[*block] = new;
+                    changed = true;
+                }
+            }
+        }
+        let mut children = vec![Vec::new(); n];
+        for block in &finished[1..] {
+            children[above[*block].unwrap()].push(*block);
+        }
+        let (mut is_merge, mut is_loop) = (vec![false; n], vec![false; n]);
+        for block in &finished {
+            let mut forward = 0;
+            for f in &from[*block] {
+                if place(*f) < place(*block) {
+                    forward += 1;
+                    continue;
+                }
+                // The way back must start at a block that is inside of the loop.
+                let mut inner = *f;
+                while place(inner) > place(*block) {
+                    inner = above[inner].unwrap();
+                }
+                if inner != *block {
+                    return Err("jumps into the middle of a loop are not supported".into());
+                }
+                is_loop[*block] = true;
+            }
+            is_merge[*block] = forward > 1;
+        }
+        Ok(Flow { order, children, is_merge, is_loop })
+    }
+}
+
+const LETTERS: [char; 4] = ['x', 'y', 'z', 'w'];
+
+impl Writer<'_> {
+    fn line(&mut self, text: &str) {
+        let _ = writeln!(self.body, "{:1$}{text}", "", self.indent * 4);
+    }
+    fn open(&mut self, text: &str) {
+        self.line(text);
+        self.indent += 1;
+    }
+    fn close(&mut self, text: &str) {
+        self.indent -= 1;
+        self.line(text);
+    }
+    fn temporary(&mut self) -> String {
+        self.next += 1;
+        format!("n{}", self.next)
+    }
+
+    // --- Types and values ---
+
+    fn scalar(&self, ty: TypeId) -> Result<&'static str> {
+        Ok(match self.module.types[ty] {
+            Type::Int(1) => "bool",
+            Type::Int(8) => "uchar",
+            Type::Int(16) => "ushort",
+            Type::Int(32) => "uint",
+            Type::Int(64) => "ulong",
+            Type::Float(16) => "half",
+            Type::Float(32) => "float",
+            Type::Float(_) => return Err("numbers of type double are not supported".into()),
+            _ => return Err("a value of this type is not supported".into()),
+        })
+    }
+    fn signed(name: &str) -> &'static str {
+        match name {
+            "uchar" => "char",
+            "ushort" => "short",
+            "ulong" => "long",
+            _ => "int",
+        }
+    }
+    /// The declaration of a variable, which can be an array.
+    fn declared(&self, mut ty: TypeId, name: &str) -> Result<String> {
+        let mut sizes = String::new();
+        while let Type::Array(n, inner) = self.module.types[ty] {
+            let _ = write!(sizes, "[{}]", n.max(1));
+            ty = inner;
+        }
+        Ok(format!("{} {name}{sizes}", self.scalar(ty)?))
+    }
+    fn type_of(&self, id: ValueId) -> Result<TypeId> {
+        Ok(self.module.value(self.function, id)?.ty())
+    }
+    fn name_of(&self, id: ValueId) -> Result<&'static str> {
+        self.scalar(self.type_of(id)?)
+    }
+    /// A number that is known before the shader runs.
+    fn constant(&self, id: ValueId) -> Option<i64> {
+        match self.module.value(self.function, id).ok()? {
+            Value::Constant(_, Constant::Int(n)) => Some(*n),
+            Value::Constant(_, Constant::Null) => Some(0),
+            _ => None,
+        }
+    }
+    fn number(&self, id: ValueId) -> Result<i64> {
+        self.constant(id).ok_or_else(|| "a number is not known in advance".into())
+    }
+    fn is_undefined(&self, id: ValueId) -> bool {
+        matches!(self.module.value(self.function, id), Ok(Value::Constant(_, Constant::Undefined)))
+    }
+    fn literal(&self, ty: TypeId, constant: &Constant) -> Result<String> {
+        let zero = |ty: &Type| matches!(ty, Type::Array(..));
+        if zero(&self.module.types[ty]) {
+            let Type::Array(count, inner) = self.module.types[ty] else { unreachable!() };
+            let all = match constant {
+                Constant::Null | Constant::Undefined => return Ok("{}".into()),
+                Constant::List(all) => all.iter().map(|id| match self.module.values.get(*id) {
+                    Some(Value::Constant(ty, c)) => self.literal(*ty, c),
+                    _ => Err("a list of unknown things".to_string()),
+                }).collect::<Result<Vec<_>>>()?,
+                Constant::Data(all) => {
+                    let is_float = matches!(self.module.types[inner], Type::Float(_));
+                    let one = |v: &u64| if is_float { Constant::Float(*v) } else { Constant::Int(*v as i64) };
+                    all.iter().map(|v| self.literal(inner, &one(v))).collect::<Result<Vec<_>>>()?
+                }
+                _ => return Err("an unknown constant".into()),
+            };
+            debug_assert_eq!(all.len(), count as usize);
+            return Ok(format!("{{{}}}", all.join(", ")));
+        }
+        let name = self.scalar(ty)?;
+        Ok(match (constant, name) {
+            (Constant::Null | Constant::Undefined, "bool") => "false".into(),
+            (Constant::Null | Constant::Undefined, _) => format!("{name}(0)"),
+            (Constant::Int(n), "bool") => (*n & 1 != 0).to_string(),
+            (Constant::Int(n), "uint") => format!("{}u", *n as u32),
+            (Constant::Int(n), "ulong") => format!("{}ul", *n as u64),
+            (Constant::Int(n), "ushort") => format!("ushort({})", *n as u16),
+            (Constant::Int(n), _) => format!("{name}({})", *n as u8),
+            (Constant::Float(bits), "half") => format!("as_type<half>(ushort({}))", *bits as u16),
+            (Constant::Float(bits), _) => {
+                let v = f32::from_bits(*bits as u32);
+                if v.is_finite() { format!("({v:?}f)") } else { format!("as_type<float>({:#x}u)", *bits as u32) }
+            }
+            _ => return Err("an unknown constant".into()),
+        })
+    }
+    fn plain(&self, id: ValueId) -> Result<String> {
+        if let Some(written) = self.written.get(&id) {
+            return match written {
+                Written::Plain(text) => Ok(text.clone()),
+                _ => Err("a value with several parts is used as a number".into()),
+            };
+        }
+        match self.module.value(self.function, id)? {
+            Value::Constant(ty, c) => self.literal(*ty, c),
+            _ => Err("a value is used before it is calculated".into()),
+        }
+    }
+    fn as_signed(&self, id: ValueId) -> Result<String> {
+        Ok(format!("{}({})", Self::signed(self.name_of(id)?), self.plain(id)?))
+    }
+    /// What an address points to, and its type there.
+    fn memory(&self, id: ValueId) -> Result<(String, TypeId)> {
+        if let Some(Written::Memory(text, ty)) = self.written.get(&id) {
+            return Ok((text.clone(), *ty));
+        }
+        match self.module.value(self.function, id)? {
+            Value::Variable(_, i) => Ok((format!("g{i}"), self.module.variables[*i].ty)),
+            Value::Constant(_, Constant::Address(path)) => self.inside(path),
+            Value::Constant(_, Constant::Cast(Cast::Bits | Cast::AddressSpace, from)) => self.memory(*from),
+            _ => Err("an address that is calculated in an unknown way".into()),
+        }
+    }
+    fn inside(&self, path: &[ValueId]) -> Result<(String, TypeId)> {
+        let [base, first, rest @ ..] = path else { return Err("an address without a place".into()) };
+        let (mut text, mut ty) = self.memory(*base)?;
+        if self.constant(*first) != Some(0) {
+            return Err("calculating with addresses is not supported".into());
+        }
+        for i in rest {
+            let Type::Array(_, inner) = self.module.types[ty] else { return Err("structures in memory are not supported".into()) };
+            let _ = write!(text, "[{}]", self.plain(*i)?);
+            ty = inner;
+        }
+        Ok((text, ty))
+    }
+    fn convert(to: &str, from: &str, text: &str) -> String {
+        if to == from { text.into() } else { format!("as_type<{to}>({text})") }
+    }
+    /// Gives the result of an instruction a name.
+    fn set(&mut self, id: ValueId, value: &str) -> Result {
+        let ty = self.name_of(id)?;
+        self.line(&format!("{ty} v{id} = {value};"));
+        self.written.insert(id, Written::Plain(format!("v{id}")));
+        Ok(())
+    }
+    /// The type of the first part of a result.
+    fn part_name(&self, id: ValueId) -> Result<&'static str> {
+        match &self.module.types[self.type_of(id)?] {
+            Type::Struct(all) => self.scalar(*all.first().ok_or("an empty result")?),
+            _ => Err("a result has no parts".into()),
+        }
+    }
+    fn set_vector(&mut self, id: ValueId, n: usize, value: &str) -> Result {
+        let ty = self.part_name(id)?;
+        self.line(&format!("{ty}{n} v{id} = {ty}{n}({value});"));
+        self.written.insert(id, Written::Vector(format!("v{id}"), n));
+        Ok(())
+    }
+    fn set_pair(&mut self, id: ValueId, first: &str, second: &str) -> Result {
+        let Type::Struct(all) = &self.module.types[self.type_of(id)?] else { return Err("a result has no parts".into()) };
+        let [a, b] = all[..] else { return Err("a result has a wrong number of parts".into()) };
+        let text = format!("{} v{id}a = {first}; {} v{id}b = {second};", self.scalar(a)?, self.scalar(b)?);
+        self.line(&text);
+        self.written.insert(id, Written::Pair(format!("v{id}a"), format!("v{id}b")));
+        Ok(())
+    }
+
+    // --- Jumps ---
+
+    /// A block with everything that it dominates.
+    fn tree(&mut self, block: BlockId) -> Result {
+        let flow = self.flow;
+        if flow.is_loop[block] {
+            self.open("while (true) {");
+            self.around.push(Around { block, is_loop: true, crossed: false });
+            self.block(block)?;
+            self.leave("}");
+        } else {
+            self.block(block)?;
+        }
+        Ok(())
+    }
+    /// The end of something that jumps can leave.
+    fn leave(&mut self, text: &str) {
+        self.close(text);
+        if self.around.pop().unwrap().crossed && !self.around.is_empty() {
+            let again = if self.around.last().unwrap().is_loop {
+                "if (leave == 0u && again) { again = false; continue; } "
+            } else {
+                ""
+            };
+            self.line(&format!("if (leave != 0u) {{ leave--; {again}break; }}"));
+        }
+    }
+    fn block(&mut self, block: BlockId) -> Result {
+        let (function, flow) = (self.function, self.flow);
+        let (end, code) = function.blocks[block].split_last().ok_or("an empty block")?;
+        for i in code {
+            self.instruction(i)?;
+        }
+        // The jumps set the values that depend on the way.
+        for child in &flow.children[block] {
+            for i in &function.blocks[*child] {
+                if let (Operation::Phi(_), Some(id)) = (&i.operation, i.result) {
+                    let ty = self.name_of(id)?;
+                    self.line(&format!("{ty} v{id};"));
+                    self.written.insert(id, Written::Plain(format!("v{id}")));
+                }
+            }
+        }
+        let mut after: Vec<BlockId> = flow.children[block].iter().copied().filter(|c| flow.is_merge[*c]).collect();
+        after.sort_by_key(|c| std::cmp::Reverse(flow.order[*c]));
+        for next in &after {
+            self.open("do {");
+            self.around.push(Around { block: *next, is_loop: false, crossed: false });
+        }
+        self.end(block, &end.operation)?;
+        for next in after.iter().rev() {
+            self.leave("} while (false);");
+            self.tree(*next)?;
+        }
+        Ok(())
+    }
+    fn end(&mut self, block: BlockId, operation: &Operation) -> Result {
+        match operation {
+            Operation::Return(None) | Operation::Unreachable => {
+                let text = self.epilogue.clone();
+                self.line(&text);
+            }
+            Operation::Jump(to) => self.jump(block, *to)?,
+            Operation::Branch(condition, yes, no) => {
+                let condition = self.plain(*condition)?;
+                self.open(&format!("if ({condition}) {{"));
+                self.jump(block, *yes)?;
+                self.close("} else {");
+                self.indent += 1;
+                self.jump(block, *no)?;
+                self.close("}");
+            }
+            Operation::Switch(value, default, cases) => {
+                // Not a `switch`, since `break` has another meaning here.
+                let value = self.plain(*value)?;
+                let mut targets: Vec<(BlockId, Vec<String>)> = Vec::new();
+                for (case, to) in cases {
+                    let text = format!("{value} == {}", self.plain(*case)?);
+                    match targets.iter_mut().find(|t| t.0 == *to) {
+                        Some(t) => t.1.push(text),
+                        None => targets.push((*to, vec![text])),
+                    }
+                }
+                targets.retain(|t| t.0 != *default);
+                for (n, (to, conditions)) in targets.iter().enumerate() {
+                    if n == 0 {
+                        self.line(&format!("if ({}) {{", conditions.join(" || ")));
+                    } else {
+                        self.line(&format!("}} else if ({}) {{", conditions.join(" || ")));
+                    }
+                    self.indent += 1;
+                    self.jump(block, *to)?;
+                    self.indent -= 1;
+                }
+                self.open(if targets.is_empty() { "{" } else { "} else {" });
+                self.jump(block, *default)?;
+                self.close("}");
+            }
+            _ => return Err("a block without an end".into()),
+        }
+        Ok(())
+    }
+    fn jump(&mut self, from: BlockId, to: BlockId) -> Result {
+        // All values are read before any is written.
+        let mut new = Vec::new();
+        for i in &self.function.blocks[to] {
+            if let (Operation::Phi(sources), Some(id)) = (&i.operation, i.result) {
+                let source = sources.iter().find(|s| s.1 == from).ok_or("a value is missing on the way to a block")?.0;
+                if !self.is_undefined(source) {
+                    new.push((id, self.plain(source)?, self.name_of(id)?));
+                }
+            }
+        }
+        let names: BTreeSet<String> = new.iter().map(|n| format!("v{}", n.0)).collect();
+        if new.len() > 1 && new.iter().any(|n| names.contains(&n.1)) {
+            for n in &mut new {
+                let name = self.temporary();
+                self.line(&format!("{} {name} = {};", n.2, n.1));
+                n.1 = name;
+            }
+        }
+        for (id, value, _) in new {
+            self.line(&format!("v{id} = {value};"));
+        }
+
+        let flow = self.flow;
+        let is_back = flow.order[to] <= flow.order[from];
+        if !is_back && !flow.is_merge[to] {
+            return self.tree(to);
+        }
+        let depth = self.around.iter().rev().position(|a| a.block == to && a.is_loop == is_back)
+            .ok_or("a jump that cannot be expressed")?;
+        if depth == 0 {
+            self.line(if is_back { "continue;" } else { "break;" });
+            return Ok(());
+        }
+        for a in self.around.iter_mut().rev().take(depth) {
+            a.crossed = true;
+        }
+        self.line(&format!("leave = {depth}u;{} break;", if is_back { " again = true;" } else { "" }));
+        Ok(())
+    }
+
+    // --- Instructions ---
+
+    fn instruction(&mut self, i: &Instruction) -> Result {
+        let id = i.result.unwrap_or(usize::MAX);
+        match &i.operation {
+            Operation::Phi(_) | Operation::Fence => Ok(()),
+            Operation::Binary(op, a, b) => {
+                let ty = self.name_of(id)?;
+                let (x, y) = (self.plain(*a)?, self.plain(*b)?);
+                let is_float = matches!(ty, "float" | "half");
+                let signed = Self::signed(ty);
+                let with = |operator: &str| format!("{ty}({x} {operator} {y})");
+                let value = match op {
+                    Binary::Add => with("+"),
+                    Binary::Subtract => with("-"),
+                    Binary::Multiply => with("*"),
+                    // Dividing by zero gives all ones.
+                    Binary::UnsignedDivide => format!("({y} == 0 ? {ty}(~0ul) : {ty}({x} / {y}))"),
+                    Binary::UnsignedRemainder => format!("({y} == 0 ? {ty}(~0ul) : {ty}({x} % {y}))"),
+                    Binary::Divide if is_float => with("/"),
+                    Binary::Remainder if is_float => format!("fmod({x}, {y})"),
+                    Binary::Divide => format!("({y} == 0 ? {ty}(~0ul) : {ty}({signed}({x}) / {signed}({y})))"),
+                    Binary::Remainder => format!("({y} == 0 ? {ty}(~0ul) : {ty}({signed}({x}) % {signed}({y})))"),
+                    Binary::ShiftLeft => with("<<"),
+                    Binary::ShiftRight => with(">>"),
+                    Binary::ShiftRightSigned => format!("{ty}({signed}({x}) >> {y})"),
+                    Binary::And => with("&"),
+                    Binary::Or => with("|"),
+                    Binary::Xor => with("^"),
+                };
+                self.set(id, &value)
+            }
+            Operation::Compare(predicate, a, b) => {
+                let (x, y) = (self.plain(*a)?, self.plain(*b)?);
+                let operator = |n: u32| ["==", ">", ">=", "<", "<="][n as usize];
+                let value = match predicate {
+                    0 => "false".into(),
+                    1..=5 => format!("{x} {} {y}", operator(predicate - 1)),
+                    6 => format!("({x} < {y} || {x} > {y})"),
+                    7 => format!("(!isnan({x}) && !isnan({y}))"),
+                    8 => format!("(isnan({x}) || isnan({y}))"),
+                    9 => format!("!({x} < {y} || {x} > {y})"),
+                    // True also if one of them is not a number, so the opposite is asked.
+                    10 => format!("!({x} <= {y})"),
+                    11 => format!("!({x} < {y})"),
+                    12 => format!("!({x} >= {y})"),
+                    13 => format!("!({x} > {y})"),
+                    14 => format!("{x} != {y}"),
+                    15 => "true".into(),
+                    32 => format!("{x} == {y}"),
+                    33 => format!("{x} != {y}"),
+                    34..=37 => format!("{x} {} {y}", operator(predicate - 33)),
+                    38..=41 => format!("{} {} {}", self.as_signed(*a)?, operator(predicate - 37), self.as_signed(*b)?),
+                    other => return Err(format!("unknown comparison {other}")),
+                };
+                self.set(id, &value)
+            }
+            Operation::Select(condition, yes, no) => {
+                let value = format!("{} ? {} : {}", self.plain(*condition)?, self.plain(*yes)?, self.plain(*no)?);
+                self.set(id, &value)
+            }
+            Operation::Cast(Cast::Bits | Cast::AddressSpace, from) if self.memory(*from).is_ok() => {
+                let (text, ty) = self.memory(*from)?;
+                self.written.insert(id, Written::Memory(text, ty));
+                Ok(())
+            }
+            Operation::Cast(kind, from) => {
+                let (to, source, x) = (self.name_of(id)?, self.name_of(*from)?, self.plain(*from)?);
+                let signed = Self::signed(to);
+                let value = match kind {
+                    Cast::Truncate if to == "bool" => format!("bool({x} & 1)"),
+                    Cast::Truncate | Cast::ZeroExtend | Cast::UnsignedToFloat | Cast::FloatTruncate | Cast::FloatExtend => {
+                        format!("{to}({x})")
+                    }
+                    Cast::SignExtend if source == "bool" => format!("({x} ? {to}(~0ul) : {to}(0))"),
+                    Cast::SignExtend => format!("{to}({signed}({}))", self.as_signed(*from)?),
+                    Cast::SignedToFloat if source == "bool" => format!("({x} ? {to}(-1) : {to}(0))"),
+                    Cast::SignedToFloat => format!("{to}({})", self.as_signed(*from)?),
+                    Cast::FloatToUnsigned if to == "ulong" => format!("ulong({x})"),
+                    Cast::FloatToSigned if to == "ulong" => format!("ulong(long({x}))"),
+                    Cast::FloatToUnsigned => format!("{to}(to_uint(float({x})))"),
+                    Cast::FloatToSigned => format!("{to}(to_int(float({x})))"),
+                    Cast::Bits => Self::convert(to, source, &x),
+                    _ => return Err("addresses as numbers are not supported".into()),
+                };
+                self.set(id, &value)
+            }
+            Operation::Extract(from, path) => {
+                let [n] = path[..] else { return Err("nested parts are not supported".into()) };
+                let n = n as usize;
+                let text = match self.written.get(from) {
+                    Some(Written::Vector(name, count)) if n < *count => format!("{name}.{}", LETTERS[n]),
+                    // Whether all of the texture is in memory.
+                    Some(Written::Vector(..)) => "1u".into(),
+                    Some(Written::Vectors(name)) => format!("{name}[{}].{}", n / 4, LETTERS[n % 4]),
+                    Some(Written::Pair(a, b)) => if n == 0 { a.clone() } else { b.clone() },
+                    _ => return Err("a part of an unknown value".into()),
+                };
+                self.written.insert(id, Written::Plain(text));
+                Ok(())
+            }
+            Operation::Allocate(ty) => {
+                let text = self.declared(*ty, &format!("m{id}"))?;
+                self.line(&format!("{text} = {{}};"));
+                self.written.insert(id, Written::Memory(format!("m{id}"), *ty));
+                Ok(())
+            }
+            Operation::Address(path) => {
+                let (text, ty) = self.inside(path)?;
+                self.written.insert(id, Written::Memory(text, ty));
+                Ok(())
+            }
+            Operation::Load(from) => {
+                let (text, ty) = self.memory(*from)?;
+                let value = Self::convert(self.name_of(id)?, self.scalar(ty)?, &text);
+                self.set(id, &value)
+            }
+            Operation::Store(to, value) => {
+                let (text, ty) = self.memory(*to)?;
+                let value = Self::convert(self.scalar(ty)?, self.name_of(*value)?, &self.plain(*value)?);
+                self.line(&format!("{text} = {value};"));
+                Ok(())
+            }
+            Operation::Atomic(op, address, value) => {
+                const NAMES: [&str; 11] = ["exchange", "add", "sub", "and", "", "or", "xor", "imax", "imin", "umax", "umin"];
+                let name = NAMES.get(*op as usize).filter(|n| !n.is_empty()).ok_or("unknown atomic function")?;
+                let (text, _) = self.memory(*address)?;
+                let value = self.plain(*value)?;
+                let old = self.atomic("threadgroup", &text, name, &value, None)?;
+                let old = Self::convert(self.name_of(id)?, "uint", &old);
+                self.set(id, &old)
+            }
+            Operation::Exchange(address, expected, new) => {
+                let (text, _) = self.memory(*address)?;
+                let (expected, new) = (self.plain(*expected)?, self.plain(*new)?);
+                let old = self.atomic("threadgroup", &text, "compare", &new, Some(&expected))?;
+                self.set_pair(id, &old, &format!("{old} == {expected}"))
+            }
+            Operation::Call(function, arguments) => {
+                let Value::Function(_, f) = self.module.value(self.function, *function)? else {
+                    return Err("a call of an unknown function".into());
+                };
+                let name = &self.module.functions[*f].name;
+                if name.starts_with("llvm.") {
+                    return Ok(()); // for debuggers, and hints about lifetimes
+                }
+                if !name.starts_with("dx.op.") {
+                    return Err("shaders with functions of their own are not supported".into());
+                }
+                let (op, rest) = arguments.split_first().ok_or("a call without a number")?;
+                self.call(id, self.number(*op)?, rest).map_err(|e| format!("{name}: {e}"))
+            }
+            _ => Err("vectors in memory are not supported".into()),
+        }
+    }
+    /// Returns the old value as `uint`.
+    fn atomic(&mut self, space: &str, place: &str, name: &str, value: &str, expected: Option<&str>) -> Result<String> {
+        let old = self.temporary();
+        let signed = name.starts_with('i');
+        let ty = if signed { "atomic_int" } else { "atomic_uint" };
+        let pointer = format!("({space} {ty}*)&{place}");
+        let relaxed = "memory_order_relaxed";
+        self.line(&match expected {
+            Some(expected) => format!(
+                "uint {old} = {expected}; while (!atomic_compare_exchange_weak_explicit({pointer}, &{old}, {value}, \
+                 {relaxed}, {relaxed}) && {old} == {expected}) {{}}"
+            ),
+            None if name == "exchange" => format!("uint {old} = atomic_exchange_explicit({pointer}, {value}, {relaxed});"),
+            None => {
+                let function = name.strip_prefix(['i', 'u']).unwrap_or(name);
+                let value = if signed { format!("int({value})") } else { value.into() };
+                format!("uint {old} = uint(atomic_fetch_{function}_explicit({pointer}, {value}, {relaxed}));")
+            }
+        });
+        Ok(old)
+    }
+
+    // --- Resources ---
+
+    fn handle(&self, id: ValueId) -> Result<Handle> {
+        match self.written.get(&id) {
+            Some(Written::Handle(handle)) => Ok(handle.clone()),
+            _ => Err("a resource that is chosen in an unknown way".into()),
+        }
+    }
+    fn new_handle(&mut self, id: ValueId, range: usize, index: ValueId) -> Result {
+        let r = &self.shader.ranges[range];
+        let (class, what, space, lower, count) = (r.class, r.what, r.space, r.lower, r.count);
+        let place = match self.constant(index) {
+            Some(n) => Place::Fixed(n as u32, space),
+            None if count == 1 => Place::Fixed(lower, space),
+            None => Place::Table(lower, space, format!("({} - {lower}u)", self.plain(index)?)),
+        };
+        self.written.insert(id, Written::Handle(Handle { place, class, what }));
+        Ok(())
+    }
+    /// The name of a resource in Metal. `ty` is needed if it comes out of a table.
+    fn resource(&mut self, h: &Handle, ty: &str, used: Use) -> String {
+        let (class, name) = match h.place {
+            Place::Fixed(register, space) => {
+                let key = (h.class, register, space);
+                let all = self.uses.entry(key).or_default();
+                all.reads |= used.reads;
+                all.writes |= used.writes;
+                all.atomic |= used.atomic;
+                all.compares |= used.compares;
+                all.counts |= used.counts;
+                self.whats.insert(key, h.what);
+                return fixed_name(key);
+            }
+            Place::Table(register, space, ref index) => ((h.class, Some((register, space))), index),
+            Place::Heap(ref index) => ((h.class, None), index),
+        };
+        format!("((constant Slot<{ty}>*)h{})[{name}].value", self.table(class))
+    }
+    fn table(&mut self, table: (Class, Option<(u32, u32)>)) -> usize {
+        self.tables.iter().position(|t| *t == table).unwrap_or_else(|| {
+            self.tables.push(table);
+            self.tables.len() - 1
+        })
+    }
+    /// The words of a buffer, and how many there are.
+    fn words(&mut self, h: &Handle, used: Use) -> Result<(String, String)> {
+        let ty = if h.class == Class::Access { "device uint*" } else { "const device uint*" };
+        let is_typed = matches!(h.what, What::Texture(..));
+        let name = self.resource(h, ty, Use { atomic: is_typed, ..used });
+        if let Place::Fixed(register, space) = h.place {
+            let key = (h.class, register, space);
+            let n = self.sizes.iter().position(|k| *k == key).unwrap_or_else(|| {
+                self.sizes.push(key);
+                self.sizes.len() - 1
+            });
+            return Ok((name, format!("sizes[{n}]")));
+        }
+        let slot = name.strip_suffix(".value").unwrap();
+        Ok((if is_typed { format!("{slot}.other") } else { name.clone() }, format!("uint({slot}.size)")))
+    }
+    fn is_words(&self, h: &Handle) -> bool {
+        let Place::Fixed(register, space) = h.place else { return false };
+        matches!(h.what, What::Texture(Shape::Buffer, _))
+            && self.known.get(&(h.class, register, space)).is_some_and(|u| u.atomic)
+    }
+    /// A texture, with its shape, its type, and whether it gives single numbers.
+    fn texture(&mut self, h: &Handle, used: Use) -> Result<(String, Shape, Base, bool)> {
+        let What::Texture(shape, base) = h.what else { return Err("a buffer is used as a texture".into()) };
+        let depth = match h.place {
+            Place::Fixed(register, space) => self.known.get(&(h.class, register, space)).is_some_and(|u| u.compares),
+            _ => used.compares,
+        };
+        let access = if h.class == Class::Access { Some(Use { reads: true, writes: true, ..used }) } else { None };
+        let name = self.resource(h, &texture_type(shape, base, depth, access), used);
+        Ok((name, shape, base, depth))
+    }
+    /// Where something starts, in units of 2 to the power of `shift` bytes. Raw buffers count
+    /// bytes, others elements and bytes in them.
+    fn start(&self, h: &Handle, index: ValueId, offset: ValueId, shift: u32) -> Result<String> {
+        let bytes = match h.what {
+            What::Structured(stride) if self.is_undefined(offset) => format!("{} * {stride}u", self.plain(index)?),
+            What::Structured(stride) => format!("{} * {stride}u + {}", self.plain(index)?, self.plain(offset)?),
+            What::Raw if self.is_undefined(offset) => self.plain(index)?,
+            What::Raw => format!("{} + {}", self.plain(index)?, self.plain(offset)?),
+            _ if shift == 2 => return self.plain(index),
+            _ => return Err("small numbers in a buffer of texels".into()),
+        };
+        Ok(format!("({bytes}) >> {shift}"))
+    }
+    fn load_words(&mut self, id: ValueId, h: &Handle, index: ValueId, offset: ValueId, mask: i64) -> Result {
+        let (name, size) = self.words(h, Use { reads: true, ..Use::default() })?;
+        let ty = self.part_name(id)?;
+        let word = |at: &str, n: usize| format!("({at} + {n}u < {size} ? {name}[{at} + {n}u] : 0u)");
+        let at = self.temporary();
+        let parts: Vec<String> = if matches!(ty, "half" | "ushort") {
+            // Two of them in a word, and the first one can start in its middle.
+            let start = self.start(h, index, offset, 1)?;
+            self.line(&format!("uint {at} = {start};"));
+            (0..4).map(|c| {
+                let half = format!("({at} + {c}u)");
+                let value = format!("({half} >> 1 < {size} ? {name}[{half} >> 1] >> (({half} & 1u) * 16u) : 0u)");
+                Self::convert(ty, "ushort", &format!("ushort({value})"))
+            }).collect()
+        } else {
+            let start = self.start(h, index, offset, 2)?;
+            self.line(&format!("uint {at} = {start};"));
+            let one = |c: usize| match ty {
+                "ulong" => format!("as_type<ulong>(uint2({}, {}))", word(&at, c * 2), word(&at, c * 2 + 1)),
+                _ => Self::convert(ty, "uint", &word(&at, c)),
+            };
+            (0..4).map(one).collect()
+        };
+        let zero = format!("{ty}(0)");
+        let parts: Vec<&str> = parts.iter().enumerate().map(|(c, p)| if mask >> c & 1 != 0 { &p[..] } else { &zero }).collect();
+        self.set_vector(id, 4, &parts.join(", "))
+    }
+    fn store_words(&mut self, h: &Handle, a: &[ValueId]) -> Result {
+        let [index, offset, values @ .., mask] = a else { return Err("too few arguments".into()) };
+        let mask = self.number(*mask)?;
+        let (name, size) = self.words(h, Use { writes: true, ..Use::default() })?;
+        let at = self.temporary();
+        let ty = self.name_of(values[0])?;
+        let start = self.start(h, *index, *offset, if matches!(ty, "half" | "ushort") { 1 } else { 2 })?;
+        self.line(&format!("uint {at} = {start};"));
+        for (c, value) in values.iter().enumerate().take(4).filter(|(c, _)| mask >> c & 1 != 0) {
+            let value = self.plain(*value)?;
+            let text = match ty {
+                "half" | "ushort" => format!(
+                    "if (({at} + {c}u) >> 1 < {size}) ((device {ty}*){name})[{at} + {c}u] = {value};"
+                ),
+                "ulong" => format!(
+                    "if ({at} + {}u < {size}) {{ {name}[{at} + {}u] = uint({value}); {name}[{at} + {}u] = uint({value} >> 32); }}",
+                    c * 2 + 1, c * 2, c * 2 + 1
+                ),
+                _ => format!("if ({at} + {c}u < {size}) {name}[{at} + {c}u] = {};", Self::convert("uint", ty, &value)),
+            };
+            self.line(&text);
+        }
+        Ok(())
+    }
+    /// The position of a texel.
+    fn texel(&self, shape: Shape, at: &[ValueId], offset: &[ValueId]) -> Result<String> {
+        let n = shape.dimensions();
+        let part = |c: usize| -> Result<String> {
+            let text = self.plain(*at.get(c).ok_or("too few coordinates")?)?;
+            Ok(match offset.get(c) {
+                Some(o) if !self.is_undefined(*o) && self.constant(*o) != Some(0) => format!("{text} + {}", self.plain(*o)?),
+                _ => text,
+            })
+        };
+        let mut parts = (0..n).map(part).collect::<Result<Vec<_>>>()?;
+        if shape == Shape::Buffer {
+            return Ok(format!("uint({})", parts[0]));
+        }
+        if n == 1 {
+            parts.push("0u".into());
+        }
+        let mut text = format!("uint{}({})", parts.len(), parts.join(", "));
+        if shape.is_array() {
+            let _ = write!(text, ", {}", self.plain(at[n])?);
+        }
+        Ok(text)
+    }
+    /// The position for sampling, and the offset, which is empty if there is none.
+    fn position(&self, shape: Shape, at: &[ValueId], offset: &[ValueId]) -> Result<(String, String)> {
+        let n = shape.dimensions();
+        let mut parts = at[..n].iter().map(|c| self.plain(*c)).collect::<Result<Vec<_>>>()?;
+        if n == 1 {
+            parts.push("0.5".into());
+        }
+        let mut position = format!("float{}({})", parts.len(), parts.join(", "));
+        if shape.is_array() {
+            let _ = write!(position, ", uint(max(rint({}), 0.0))", self.plain(at[n])?);
+        }
+        let is_used = |o: &ValueId| !self.is_undefined(*o) && self.constant(*o) != Some(0);
+        if matches!(shape, Shape::Cube | Shape::CubeArray) || !offset.iter().take(n).any(is_used) {
+            return Ok((position, String::new()));
+        }
+        let mut parts = offset[..n].iter().map(|o| Ok(format!("int({})", self.plain(*o)?))).collect::<Result<Vec<_>>>()?;
+        if n == 1 {
+            parts.push("0".into());
+        }
+        Ok((position, format!(", int{}({})", parts.len(), parts.join(", "))))
+    }
+    fn sample(&mut self, id: ValueId, op: i64, a: &[ValueId]) -> Result {
+        let [srv, sampler, rest @ ..] = a else { return Err("too few arguments".into()) };
+        let (srv, sampler) = (self.handle(*srv)?, self.handle(*sampler)?);
+        let compares = matches!(op, 64 | 65 | 74 | 224);
+        let (t, shape, _, depth) = self.texture(&srv, Use { reads: true, compares, ..Use::default() })?;
+        let s = self.resource(&sampler, "sampler", Use::default());
+        let gathers = matches!(op, 73 | 74);
+        let offsets = if gathers { 2 } else { 3 };
+        let (position, offset) = self.position(shape, &rest[..4], &rest[4..4 + offsets])?;
+        let extra = &rest[4 + offsets..];
+        let number = |w: &Self, n: usize| w.plain(*extra.get(n).ok_or("too few arguments")?);
+        let value = match op {
+            73 | 74 => {
+                let component = LETTERS[(self.number(extra[0])? & 3) as usize];
+                if compares {
+                    format!("{t}.gather_compare({s}, {position}, {}{offset})", number(self, 1)?)
+                } else if depth {
+                    format!("{t}.gather({s}, {position}{offset})")
+                } else {
+                    let offset = match shape {
+                        Shape::Cube | Shape::CubeArray => String::new(),
+                        _ if offset.is_empty() => ", int2(0)".into(),
+                        _ => offset,
+                    };
+                    format!("{t}.gather({s}, {position}{offset}, component::{component})")
+                }
+            }
+            _ => {
+                let how = match op {
+                    61 => format!(", bias({})", number(self, 0)?),
+                    62 => format!(", level({})", number(self, 0)?),
+                    63 => {
+                        let gradient = |first: usize| -> Result<String> {
+                            let n = shape.dimensions();
+                            let mut parts = (first..first + n).map(|n| number(self, n)).collect::<Result<Vec<_>>>()?;
+                            if n == 1 {
+                                parts.push("0".into());
+                            }
+                            Ok(format!("float{}({})", parts.len(), parts.join(", ")))
+                        };
+                        let name = match shape {
+                            Shape::D3 => "gradient3d",
+                            Shape::Cube | Shape::CubeArray => "gradientcube",
+                            _ => "gradient2d",
+                        };
+                        format!(", {name}({}, {})", gradient(0)?, gradient(3)?)
+                    }
+                    65 => ", level(0)".into(),
+                    224 => format!(", level({})", number(self, 1)?),
+                    _ => String::new(),
+                };
+                // The least level that may be used.
+                let clamp = match op {
+                    60 => extra.first(),
+                    61 | 64 => extra.get(1),
+                    63 => extra.get(6),
+                    _ => None,
+                };
+                let how = match clamp.filter(|c| !self.is_undefined(**c)) {
+                    Some(c) if op != 64 => format!("{how}, min_lod_clamp({})", self.plain(*c)?),
+                    _ => how,
+                };
+                if compares {
+                    format!("{t}.sample_compare({s}, {position}, {}{how}{offset})", number(self, 0)?)
+                } else {
+                    format!("{t}.sample({s}, {position}{how}{offset})")
+                }
+            }
+        };
+        let value = if depth && !gathers { format!("float4({value}, 0, 0, 1)") } else { value };
+        self.set_vector(id, 4, &value)
+    }
+    fn load(&mut self, id: ValueId, h: &Handle, level: Option<ValueId>, at: &[ValueId], offset: &[ValueId]) -> Result {
+        if self.is_words(h) {
+            let (name, size) = self.words(h, Use { reads: true, ..Use::default() })?;
+            let (place, ty) = (self.plain(at[0])?, self.part_name(id)?);
+            let value = Self::convert(ty, "uint", &format!("({place} < {size} ? {name}[{place}] : 0u)"));
+            return self.set_vector(id, 4, &format!("{value}, 0, 0, 1"));
+        }
+        let (t, shape, base, depth) = self.texture(h, Use { reads: true, ..Use::default() })?;
+        let place = self.texel(shape, at, offset)?;
+        let is_view = h.class == Class::Access;
+        let value = match shape {
+            Shape::Buffer => format!("({place} < {t}.get_width() ? {t}.read({place}) : {}4(0))", base.name()),
+            _ => match level.filter(|l| !is_view && !self.is_undefined(*l)) {
+                Some(level) => format!("{t}.read({place}, {})", self.plain(level)?),
+                None => format!("{t}.read({place})"),
+            },
+        };
+        let value = if depth { format!("float4({value}, 0, 0, 1)") } else { value };
+        self.set_vector(id, 4, &value)
+    }
+    fn store(&mut self, h: &Handle, at: &[ValueId], values: &[ValueId]) -> Result {
+        let first = values[0];
+        if self.is_words(h) {
+            let (name, size) = self.words(h, Use { writes: true, ..Use::default() })?;
+            let (place, value) = (self.plain(at[0])?, Self::convert("uint", self.name_of(first)?, &self.plain(first)?));
+            self.line(&format!("if ({place} < {size}) {name}[{place}] = {value};"));
+            return Ok(());
+        }
+        let (t, shape, base, _) = self.texture(h, Use { writes: true, ..Use::default() })?;
+        let place = self.texel(shape, at, &[])?;
+        let parts = values.iter().take(4).map(|v| self.plain(*v)).collect::<Result<Vec<_>>>()?;
+        let text = format!("{t}.write({}4({}), {place});", base.name(), parts.join(", "));
+        self.line(&if shape == Shape::Buffer { format!("if ({place} < {t}.get_width()) {text}") } else { text });
+        Ok(())
+    }
+    fn size(&mut self, id: ValueId, h: &Handle, level: ValueId) -> Result {
+        let What::Texture(shape, _) = h.what else {
+            let (_, size) = self.words(h, Use::default())?;
+            let count = match h.what {
+                What::Structured(stride) => format!("{size} * 4 / {stride}u"),
+                _ => format!("{size} * 4"),
+            };
+            return self.set_vector(id, 4, &format!("{count}, 0, 0, 0"));
+        };
+        if self.is_words(h) {
+            let (_, size) = self.words(h, Use::default())?;
+            return self.set_vector(id, 4, &format!("{size}, 0, 0, 0"));
+        }
+        let (t, ..) = self.texture(h, Use { reads: true, ..Use::default() })?;
+        let flat = matches!(shape, Shape::Multi | Shape::MultiArray | Shape::Buffer) || h.class == Class::Access;
+        let level = if flat || self.is_undefined(level) { String::new() } else { self.plain(level)? };
+        let size = |what: &str| format!("{t}.get_{what}({level})");
+        let array = if shape.is_array() { format!("{t}.get_array_size()") } else { "0".into() };
+        let [x, y, z] = match shape {
+            Shape::Buffer => [size("width"), "0".into(), "0".into()],
+            Shape::D1 | Shape::D1Array => [size("width"), array, "0".into()],
+            Shape::D3 => [size("width"), size("height"), size("depth")],
+            _ => [size("width"), size("height"), array],
+        };
+        let last = match shape {
+            Shape::Multi | Shape::MultiArray => format!("{t}.get_num_samples()"),
+            Shape::Buffer => "0".into(),
+            _ => format!("{t}.get_num_mip_levels()"),
+        };
+        self.set_vector(id, 4, &format!("{x}, {y}, {z}, {last}"))
+    }
+    /// An atomic function on a resource. `expected` is there for comparing.
+    fn atomic_access(&mut self, id: ValueId, h: &Handle, name: &str, at: &[ValueId], value: ValueId, expected: Option<ValueId>) -> Result {
+        if self.name_of(value)? != "uint" {
+            return Err("atomic functions with 64 bits are not supported".into());
+        }
+        let value = self.plain(value)?;
+        let expected = expected.map(|e| self.plain(e)).transpose()?;
+        let used = Use { reads: true, writes: true, atomic: true, ..Use::default() };
+        let result = self.temporary();
+        match h.what {
+            What::Texture(shape, base) if shape != Shape::Buffer => {
+                let (t, ..) = self.texture(h, used)?;
+                let place = self.texel(shape, at, &[])?;
+                let ty = base.name();
+                let text = match &expected {
+                    Some(expected) => format!(
+                        "{ty}4 {result} = {ty}4({expected}); while (!{t}.atomic_compare_exchange_weak({place}, &{result}, \
+                         {ty}4({value})) && {result}.x == {ty}({expected})) {{}}"
+                    ),
+                    None => {
+                        let function = match name.strip_prefix(['i', 'u']).unwrap_or(name) {
+                            "exchange" => "atomic_exchange".into(),
+                            function => format!("atomic_fetch_{function}"),
+                        };
+                        format!("{ty}4 {result} = {t}.{function}({place}, {ty}4({value}));")
+                    }
+                };
+                self.line(&text);
+                self.set(id, &format!("uint({result}.x)"))
+            }
+            _ => {
+                let (memory, size) = self.words(h, used)?;
+                let place = self.temporary();
+                let word = self.start(h, at[0], at[1], 2)?;
+                self.line(&format!("uint {place} = {word}, {result} = 0u;"));
+                self.open(&format!("if ({place} < {size}) {{"));
+                let old = self.atomic("device", &format!("{memory}[{place}]"), name, &value, expected.as_deref())?;
+                self.line(&format!("{result} = {old};"));
+                self.close("}");
+                self.set(id, &result)
+            }
+        }
+    }
+
+    // --- Functions of Direct3D ---
+
+    fn builtin(&mut self, name: &'static str, ty: &'static str, attribute: &'static str) -> &'static str {
+        self.builtins.insert(name, (ty, attribute));
+        name
+    }
+    fn input(&mut self, id: ValueId, a: &[ValueId]) -> Result {
+        use semantic::*;
+        let (sig, column) = (self.number(a[0])?, self.number(a[2])? as usize & 3);
+        let shader = self.shader;
+        let p = shader.signature[0].iter().find(|p| p.id == sig).ok_or("an unknown input")?;
+        let letter = LETTERS[column];
+        let is_vertex = shader.stage == Stage::Vertex;
+        let ty = self.name_of(id)?;
+        let value = match p.system {
+            // Metal adds the first vertex, Direct3D does not.
+            VERTEX_ID if is_vertex => {
+                let all = self.builtin("in_vertex", "uint", "vertex_id");
+                format!("{all} - {}", self.builtin("in_base_vertex", "uint", "base_vertex"))
+            }
+            INSTANCE_ID if is_vertex => {
+                let all = self.builtin("in_instance", "uint", "instance_id");
+                format!("{all} - {}", self.builtin("in_base_instance", "uint", "base_instance"))
+            }
+            POSITION if !is_vertex => {
+                let name = self.builtin("in_position", "float4", "position");
+                // Metal gives the reciprocal of w.
+                if column == 3 { format!("1.0 / {name}.w") } else { format!("{name}.{letter}") }
+            }
+            IS_FRONT_FACE => format!("{} ? ~0u : 0u", self.builtin("in_front", "bool", "front_facing")),
+            SAMPLE_INDEX => self.builtin("in_sample", "uint", "sample_id").into(),
+            PRIMITIVE_ID => self.builtin("in_primitive", "uint", "primitive_id").into(),
+            TARGET_ARRAY_INDEX if !is_vertex => self.builtin("in_array_index", "uint", "render_target_array_index").into(),
+            VIEWPORT_INDEX if !is_vertex => self.builtin("in_viewport", "uint", "viewport_array_index").into(),
+            COVERAGE => self.builtin("in_coverage", "uint", "sample_mask").into(),
+            _ => format!("i{sig}[{}].{letter}", self.plain(a[1])?),
+        };
+        self.set(id, &format!("{ty}({value})"))
+    }
+    fn call(&mut self, id: ValueId, op: i64, a: &[ValueId]) -> Result {
+        let all = |w: &Self, function: &str| -> Result<String> {
+            let parts = a.iter().map(|v| w.plain(*v)).collect::<Result<Vec<_>>>()?;
+            Ok(format!("{function}({})", parts.join(", ")))
+        };
+        let x = |w: &Self, n: usize| -> Result<String> { w.plain(*a.get(n).ok_or("too few arguments")?) };
+        let least = match op {
+            59 | 70 | 72 | 216 | 218 => 2,
+            68 | 217 => 3,
+            4 | 5 | 57 => 4,
+            139 => 5,
+            78 | 79 | 81 => 6,
+            66 | 69 => 8,
+            60..=65 | 67 | 73 | 74 | 140 | 224 => 9,
+            _ => 0,
+        };
+        if a.len() < least {
+            return Err("too few arguments".into());
+        }
+        match op {
+            4 => self.input(id, a),
+            5 => {
+                let (sig, column) = (self.number(a[0])?, self.number(a[2])? as usize & 3);
+                let shader = self.shader;
+                let p = shader.signature[1].iter().find(|p| p.id == sig).ok_or("an unknown output")?;
+                let text = format!("o{sig}[{}].{} = {}({});", x(self, 1)?, LETTERS[column], p.base.name(), x(self, 3)?);
+                self.line(&text);
+                Ok(())
+            }
+
+            // --- Calculating ---
+
+            6 => self.set(id, &all(self, "fabs")?),
+            7 => self.set(id, &format!("saturate({})", x(self, 0)?)),
+            8 => self.set(id, &all(self, "isnan")?),
+            9 => self.set(id, &all(self, "isinf")?),
+            10 => self.set(id, &all(self, "isfinite")?),
+            11 => self.set(id, &all(self, "isnormal")?),
+            12..=17 => self.set(id, &all(self, ["cos", "sin", "tan", "acos", "asin", "atan"][op as usize - 12])?),
+            18..=26 => {
+                const NAMES: [&str; 9] = ["cosh", "sinh", "tanh", "exp2", "fract", "log2", "sqrt", "rsqrt", "rint"];
+                self.set(id, &all(self, NAMES[op as usize - 18])?)
+            }
+            27 => self.set(id, &all(self, "floor")?),
+            28 => self.set(id, &all(self, "ceil")?),
+            29 => self.set(id, &all(self, "trunc")?),
+            30 => self.set(id, &all(self, "reverse_bits")?),
+            31 => self.set(id, &all(self, "popcount")?),
+            32..=34 => {
+                if self.name_of(a[0])? != "uint" {
+                    return Err("only 32 bits are supported".into());
+                }
+                self.set(id, &all(self, ["first_low", "first_high", "first_high_signed"][op as usize - 32])?)
+            }
+            35 => self.set(id, &all(self, "fmax")?),
+            36 => self.set(id, &all(self, "fmin")?),
+            37 | 38 => {
+                let name = if op == 37 { "max" } else { "min" };
+                let value = format!("{}({name}({}, {}))", self.name_of(id)?, self.as_signed(a[0])?, self.as_signed(a[1])?);
+                self.set(id, &value)
+            }
+            39 => self.set(id, &all(self, "max")?),
+            40 => self.set(id, &all(self, "min")?),
+            41 | 42 => {
+                let high = if op == 41 {
+                    format!("uint(mulhi({}, {}))", self.as_signed(a[0])?, self.as_signed(a[1])?)
+                } else {
+                    all(self, "mulhi")?
+                };
+                self.set_pair(id, &high, &format!("{} * {}", x(self, 0)?, x(self, 1)?))
+            }
+            43 => {
+                let (p, q) = (x(self, 0)?, x(self, 1)?);
+                self.set_pair(id, &format!("({q} == 0u ? ~0u : {p} / {q})"), &format!("({q} == 0u ? ~0u : {p} % {q})"))
+            }
+            44 | 45 => {
+                let (p, q) = (x(self, 0)?, x(self, 1)?);
+                if op == 44 {
+                    self.set_pair(id, &format!("{p} + {q}"), &format!("{p} + {q} < {p}"))
+                } else {
+                    self.set_pair(id, &format!("{p} - {q}"), &format!("{p} < {q}"))
+                }
+            }
+            46 | 48 | 49 => {
+                let value = format!("{}({} * {} + {})", self.name_of(id)?, x(self, 0)?, x(self, 1)?, x(self, 2)?);
+                self.set(id, &value)
+            }
+            47 => self.set(id, &all(self, "fma")?),
+            51 => self.set(id, &all(self, "take_bits_signed")?),
+            52 => self.set(id, &all(self, "take_bits")?),
+            53 => self.set(id, &all(self, "put_bits")?),
+            54..=56 => {
+                let n = op as usize - 52;
+                let ty = self.name_of(id)?;
+                let half = |from: usize| -> Result<String> {
+                    Ok((from..from + n).map(|i| x(self, i)).collect::<Result<Vec<_>>>()?.join(", "))
+                };
+                let value = format!("dot({ty}{n}({}), {ty}{n}({}))", half(0)?, half(n)?);
+                self.set(id, &value)
+            }
+            124..=129 => {
+                let value = Self::convert(self.name_of(id)?, self.name_of(a[0])?, &x(self, 0)?);
+                self.set(id, &value)
+            }
+            130 => self.set(id, &all(self, "to_half")?),
+            131 => self.set(id, &all(self, "from_half")?),
+            162 => {
+                let value = format!("{} + float(dot(half2({}, {}), half2({}, {})))",
+                    x(self, 0)?, x(self, 1)?, x(self, 2)?, x(self, 3)?, x(self, 4)?);
+                self.set(id, &value)
+            }
+            163 | 164 => {
+                let (ty, wide) = if op == 163 { ("char4", "int4") } else { ("uchar4", "uint4") };
+                let part = |n: usize| -> Result<String> { Ok(format!("{wide}(as_type<{ty}>({}))", x(self, n)?)) };
+                let (p, q) = (part(1)?, part(2)?);
+                let sum = (0..4).map(|c| format!("{p}[{c}] * {q}[{c}]")).collect::<Vec<_>>().join(" + ");
+                let value = format!("{} + uint({sum})", x(self, 0)?);
+                self.set(id, &value)
+            }
+            219 => {
+                let value = match self.number(a[0])? {
+                    0 => format!("uint4(as_type<uchar4>({}))", x(self, 1)?),
+                    _ => format!("uint4(int4(as_type<char4>({})))", x(self, 1)?),
+                };
+                self.set_vector(id, 4, &value)
+            }
+            220 => {
+                let ty = Self::signed(self.name_of(a[1])?);
+                let parts = a[1..].iter().map(|v| Ok(format!("{ty}({})", self.plain(*v)?))).collect::<Result<Vec<_>>>()?;
+                let parts = format!("int4({})", parts.join(", "));
+                let value = match self.number(a[0])? {
+                    1 => format!("clamp({parts}, 0, 255)"),
+                    2 => format!("clamp({parts}, -128, 127)"),
+                    _ => parts,
+                };
+                self.set(id, &format!("as_type<uint>(uchar4({value} & 255))"))
+            }
+
+            // --- Resources ---
+
+            57 => {
+                let (class, number) = (Class::from_number(self.number(a[0])?)?, self.number(a[1])?);
+                let range = self.shader.ranges.iter().position(|r| r.class == class && r.id == number).ok_or("an unknown resource")?;
+                self.new_handle(id, range, a[2])
+            }
+            217 => {
+                // The first and the last register, the space and the class.
+                let [lower, _, space, class] = match self.module.value(self.function, a[0])? {
+                    Value::Constant(_, Constant::List(parts)) if parts.len() == 4 => {
+                        [self.number(parts[0])?, 0, self.number(parts[2])?, self.number(parts[3])?]
+                    }
+                    Value::Constant(_, Constant::Null) => [0; 4],
+                    _ => return Err("a resource without a place".into()),
+                };
+                let class = Class::from_number(class)?;
+                let (lower, space) = (lower as u32, space as u32);
+                let range = self.shader.ranges.iter()
+                    .position(|r| r.class == class && r.space == space && r.lower == lower)
+                    .ok_or("an unknown resource")?;
+                self.new_handle(id, range, a[1])
+            }
+            218 => {
+                let is_sampler = self.number(*a.get(1).ok_or("too few arguments")?)? != 0;
+                let class = if is_sampler { Class::Sampler } else { Class::Resource };
+                let place = Place::Heap(x(self, 0)?);
+                self.written.insert(id, Written::Handle(Handle { place, class, what: What::Raw }));
+                Ok(())
+            }
+            216 => {
+                let mut handle = self.handle(a[0])?;
+                if let (Place::Heap(_), Value::Constant(_, Constant::List(parts))) =
+                    (&handle.place, self.module.value(self.function, *a.get(1).ok_or("too few arguments")?)?)
+                {
+                    let [first, second] = parts[..] else { return Err("a resource without properties".into()) };
+                    let (first, second) = (self.number(first)?, self.number(second)?);
+                    handle.what = what(first & 0xff, second & 0xff, second & 0xffff_ffff)?;
+                    handle.class = match handle.what {
+                        What::Constants => Class::Constants,
+                        What::Sampler => Class::Sampler,
+                        _ if first >> 12 & 1 != 0 => Class::Access,
+                        _ => Class::Resource,
+                    };
+                }
+                self.written.insert(id, Written::Handle(handle));
+                Ok(())
+            }
+            59 => {
+                let h = self.handle(a[0])?;
+                let name = self.resource(&h, "constant uint4*", Use::default());
+                let row = format!("{name}[{}]", x(self, 1)?);
+                match self.part_name(id)? {
+                    "uint" => self.set_vector(id, 4, &row),
+                    "float" => self.set_vector(id, 4, &format!("as_type<float4>({row})")),
+                    "ulong" => self.set_vector(id, 2, &format!("as_type<ulong2>({row})")),
+                    ty => {
+                        let text = format!("{ty}4 v{id}[2] = {{as_type<{ty}4>({row}.xy), as_type<{ty}4>({row}.zw)}};");
+                        self.line(&text);
+                        self.written.insert(id, Written::Vectors(format!("v{id}")));
+                        Ok(())
+                    }
+                }
+            }
+            60..=65 | 73 | 74 | 224 => self.sample(id, op, a),
+            66 => {
+                let h = self.handle(a[0])?;
+                self.load(id, &h, Some(a[1]), &a[2..], a.get(5..).unwrap_or(&[]))
+            }
+            67 => {
+                let h = self.handle(a[0])?;
+                self.store(&h, &a[1..4], &a[4..])
+            }
+            68 | 139 => {
+                let h = self.handle(a[0])?;
+                if matches!(h.what, What::Texture(..)) {
+                    return self.load(id, &h, None, &a[1..2], &[]);
+                }
+                let mask = if op == 139 { self.number(a[3])? } else { 15 };
+                self.load_words(id, &h, a[1], a[2], mask)
+            }
+            69 | 140 => {
+                let h = self.handle(a[0])?;
+                if matches!(h.what, What::Texture(..)) {
+                    return self.store(&h, &a[1..2], &a[3..]);
+                }
+                self.store_words(&h, a.get(1..8).ok_or("too few arguments")?)
+            }
+            70 => {
+                let h = self.handle(a[0])?;
+                let name = self.resource(&h, "device uint*", Use { counts: true, ..Use::default() });
+                let counter = match h.place {
+                    Place::Fixed(register, space) => format!("c{register}_{space}"),
+                    _ => format!("{}.other", name.strip_suffix(".value").unwrap()),
+                };
+                let up = self.number(a[1])? > 0;
+                let value = if up {
+                    format!("atomic_fetch_add_explicit((device atomic_uint*){counter}, 1u, memory_order_relaxed)")
+                } else {
+                    format!("atomic_fetch_sub_explicit((device atomic_uint*){counter}, 1u, memory_order_relaxed) - 1u")
+                };
+                self.set(id, &value)
+            }
+            71 => self.set(id, "true"),
+            72 => {
+                let h = self.handle(a[0])?;
+                self.size(id, &h, a[1])
+            }
+            77 => self.set(id, "get_num_samples()"),
+            78 => {
+                const NAMES: [&str; 9] = ["add", "and", "or", "xor", "imin", "imax", "umin", "umax", "exchange"];
+                let name = NAMES.get(self.number(a[1])? as usize).ok_or("unknown atomic function")?;
+                let h = self.handle(a[0])?;
+                self.atomic_access(id, &h, name, &a[2..5], *a.get(5).ok_or("too few arguments")?, None)
+            }
+            79 => {
+                let h = self.handle(a[0])?;
+                let [expected, new] = a[4..] else { return Err("too few arguments".into()) };
+                self.atomic_access(id, &h, "compare", &a[1..4], new, Some(expected))
+            }
+            80 => {
+                const WAITS_FOR_THREADS: i64 = 1;
+                if self.number(a[0])? & WAITS_FOR_THREADS != 0 {
+                    self.line("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture);");
+                }
+                Ok(())
+            }
+            81 => {
+                let (srv, sampler) = (self.handle(a[0])?, self.handle(a[1])?);
+                let (t, shape, ..) = self.texture(&srv, Use { reads: true, ..Use::default() })?;
+                let s = self.resource(&sampler, "sampler", Use::default());
+                let n = shape.dimensions();
+                let mut parts = a[2..2 + n].iter().map(|c| self.plain(*c)).collect::<Result<Vec<_>>>()?;
+                if n == 1 {
+                    parts.push("0.5".into());
+                }
+                let clamped = self.number(*a.last().unwrap())? != 0;
+                let name = if clamped { "calculate_clamped_lod" } else { "calculate_unclamped_lod" };
+                self.set(id, &format!("{t}.{name}({s}, float{}({}))", parts.len(), parts.join(", ")))
+            }
+
+            // --- Where the shader runs ---
+
+            82 => {
+                let condition = x(self, 0)?;
+                self.line(&format!("if ({condition}) discard_fragment();"));
+                Ok(())
+            }
+            83 | 85 => self.set(id, &all(self, "dfdx")?),
+            84 | 86 => self.set(id, &all(self, "dfdy")?),
+            90 => {
+                let name = self.builtin("in_sample", "uint", "sample_id");
+                self.set(id, name)
+            }
+            91 => {
+                let name = self.builtin("in_coverage", "uint", "sample_mask");
+                self.set(id, name)
+            }
+            93..=95 => {
+                let name = match op {
+                    93 => self.builtin("in_thread", "uint3", "thread_position_in_grid"),
+                    94 => self.builtin("in_group", "uint3", "threadgroup_position_in_grid"),
+                    _ => self.builtin("in_thread_in_group", "uint3", "thread_position_in_threadgroup"),
+                };
+                let value = format!("{name}.{}", LETTERS[self.number(a[0])? as usize & 3]);
+                self.set(id, &value)
+            }
+            96 => {
+                let name = self.builtin("in_thread_index", "uint", "thread_index_in_threadgroup");
+                self.set(id, name)
+            }
+            108 => {
+                let name = self.builtin("in_primitive", "uint", "primitive_id");
+                self.set(id, name)
+            }
+            138 => self.set(id, "0u"),
+            221 => self.set(id, "simd_is_helper_thread()"),
+
+            // --- Threads that run together ---
+
+            110 => self.set(id, "simd_is_first()"),
+            111 => {
+                let name = self.builtin("in_lane", "uint", "thread_index_in_simdgroup");
+                self.set(id, name)
+            }
+            112 => {
+                let name = self.builtin("in_lanes", "uint", "threads_per_simdgroup");
+                self.set(id, name)
+            }
+            113 => self.set(id, &all(self, "simd_any")?),
+            114 => self.set(id, &all(self, "simd_all")?),
+            115 => {
+                let value = x(self, 0)?;
+                self.set(id, &format!("simd_all(simd_broadcast_first({value}) == {value})"))
+            }
+            116 => {
+                let value = format!("uint(simd_vote::vote_t(simd_ballot({}))), 0, 0, 0", x(self, 0)?);
+                self.set_vector(id, 4, &value)
+            }
+            117 => {
+                let value = format!("simd_shuffle({}, ushort({}))", x(self, 0)?, x(self, 1)?);
+                self.set(id, &value)
+            }
+            118 => self.set(id, &all(self, "simd_broadcast_first")?),
+            119..=121 => {
+                let which = self.number(*a.get(1).ok_or("too few arguments")?)? as usize;
+                let name = match op {
+                    119 => ["simd_sum", "simd_product", "simd_min", "simd_max"].get(which),
+                    120 => ["simd_and", "simd_or", "simd_xor"].get(which),
+                    _ => ["simd_prefix_exclusive_sum", "simd_prefix_exclusive_product"].get(which),
+                };
+                let name = name.ok_or("unknown function over a wave")?;
+                let ty = self.name_of(id)?;
+                let is_signed = op != 120 && self.constant(*a.get(2).ok_or("too few arguments")?) == Some(0)
+                    && !matches!(ty, "half" | "float");
+                let value = if is_signed { self.as_signed(a[0])? } else { x(self, 0)? };
+                self.set(id, &format!("{ty}({name}({value}))"))
+            }
+            122 => {
+                let value = format!("quad_shuffle({}, ushort({}))", x(self, 0)?, x(self, 1)?);
+                self.set(id, &value)
+            }
+            123 => {
+                let value = format!("quad_shuffle_xor({}, ushort({}))", x(self, 0)?, self.number(a[1])? + 1);
+                self.set(id, &value)
+            }
+            135 => {
+                let value = format!("simd_sum(uint({}))", x(self, 0)?);
+                self.set(id, &value)
+            }
+            136 => {
+                let value = format!("simd_prefix_exclusive_sum(uint({}))", x(self, 0)?);
+                self.set(id, &value)
+            }
+            222 => {
+                let name = if self.number(*a.get(1).ok_or("too few arguments")?)? == 0 { "quad_any" } else { "quad_all" };
+                let value = format!("{name}({})", x(self, 0)?);
+                self.set(id, &value)
+            }
+            other => Err(format!("the function {other} is not supported")),
+        }
+    }
+}
+
+fn fixed_name((class, register, space): Key) -> String {
+    let letter = match class {
+        Class::Resource => 't',
+        Class::Access => 'u',
+        Class::Constants => 'b',
+        Class::Sampler => 's',
+    };
+    format!("{letter}{register}_{space}")
+}
+fn texture_type(shape: Shape, base: Base, depth: bool, access: Option<Use>) -> String {
+    let access = match access {
+        None if shape == Shape::Buffer => ", access::read",
+        None => "",
+        Some(Use { reads: true, writes: true, .. } | Use { atomic: true, .. }) => ", access::read_write",
+        Some(Use { reads: true, .. }) => ", access::read",
+        Some(_) => ", access::write",
+    };
+    let class = if depth && access.is_empty() { "depth" } else { "texture" };
+    format!("{class}{}<{}{access}>", shape.metal(), base.name())
+}
+
+/// A descriptor in memory, as `descriptors::Entry` writes it.
+const SLOT: &str = "\
+template <typename T> struct Slot { T value; ulong size; device uint* other; ulong unused; };
+";
+
+/// Writes the code of a function.
+fn write<'a>(
+    shader: &'a Shader, function: &'a Function, flow: &'a Flow, epilogue: &str, known: &'a BTreeMap<Key, Use>,
+) -> Result<Writer<'a>> {
+    let mut w = Writer {
+        shader,
+        module: &shader.module,
+        function,
+        body: String::new(),
+        indent: 1,
+        written: HashMap::new(),
+        uses: BTreeMap::new(),
+        known,
+        whats: BTreeMap::new(),
+        sizes: Vec::new(),
+        tables: Vec::new(),
+        builtins: BTreeMap::new(),
+        epilogue: epilogue.into(),
+        around: Vec::new(),
+        flow,
+        next: 0,
+    };
+    w.tree(0)?;
+    Ok(w)
+}
+
+/// With `dual_source`, the second output is mixed with the first one instead of going to a target.
+pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
+    if !matches!(shader.stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
+        return Err(format!("{:?} shaders of model 6 are not supported", shader.stage));
+    }
+    let module = &shader.module;
+    let function = &module.functions[shader.main];
+    if function.blocks.is_empty() {
+        return Err("the shader has no code".into());
+    }
+    let flow = Flow::new(&function.blocks)?;
+
+    // --- Outputs ---
+
+    let mut start = String::new();
+    let mut fields = String::new();
+    let mut finish = String::new();
+    let mut clip = Vec::new();
+    let mut output = |ty: &str, name: &str, attribute: &str, value: &str| {
+        let _ = writeln!(fields, "    {ty} {name} [[{attribute}]];");
+        let _ = write!(finish, "out.{name} = {value}; ");
+    };
+    for p in &shader.signature[1] {
+        let ty = p.base.name();
+        let _ = writeln!(start, "    {ty}4 o{}[{}] = {{}};", p.id, p.indices.len().max(1));
+        for (row, index) in p.indices.iter().enumerate() {
+            let value = format!("o{}[{row}]", p.id);
+            match p.system {
+                semantic::POSITION => output("float4", "position", "position, invariant", &value),
+                semantic::TARGET_ARRAY_INDEX => output("uint", "array_index", "render_target_array_index", &format!("{value}.x")),
+                semantic::VIEWPORT_INDEX => output("uint", "viewport", "viewport_array_index", &format!("{value}.x")),
+                semantic::CLIP_DISTANCE => clip.extend(LETTERS[..p.columns].iter().map(|c| format!("{value}.{c}"))),
+                semantic::CULL_DISTANCE => {}
+                semantic::TARGET if dual_source && *index > 1 => {}
+                semantic::TARGET => {
+                    let place = if dual_source { format!("color(0), index({index})") } else { format!("color({index})") };
+                    output(&format!("{ty}4"), &format!("color{index}"), &place, &value);
+                }
+                semantic::DEPTH => output("float", "depth", "depth(any)", &format!("{value}.x")),
+                semantic::DEPTH_LESS_EQUAL => output("float", "depth", "depth(less)", &format!("{value}.x")),
+                semantic::DEPTH_GREATER_EQUAL => output("float", "depth", "depth(greater)", &format!("{value}.x")),
+                semantic::COVERAGE => output("uint", "coverage", "sample_mask", &format!("{value}.x")),
+                semantic::STENCIL => output("uint", "stencil", "stencil", &format!("{value}.x")),
+                _ => {
+                    let name = link_text(&p.name, *index);
+                    output(&format!("{ty}4"), &name, &format!("user({name})"), &value);
+                }
+            }
+        }
+    }
+    if !clip.is_empty() {
+        let _ = writeln!(fields, "    float clip [[clip_distance]] [{}];", clip.len());
+        for (n, value) in clip.iter().enumerate() {
+            let _ = write!(finish, "out.clip[{n}] = {value}; ");
+        }
+    }
+    let has_output = !fields.is_empty();
+    let epilogue = if has_output { format!("{{ Out out; {finish}return out; }}") } else { "return;".into() };
+
+    // --- Code ---
+
+    // How resources are used is known only at the end, so the code is written twice.
+    let mut known = BTreeMap::new();
+    let first = write(shader, function, &flow, &epilogue, &known)?;
+    if first.uses.values().any(|u| u.atomic || u.compares) {
+        let uses = first.uses.clone();
+        drop(first);
+        known = uses;
+    }
+    let w = write(shader, function, &flow, &epilogue, &known)?;
+
+    // --- Resources ---
+
+    let mut bindings = Vec::new();
+    let mut registers = Vec::new();
+    let mut parameters = Vec::new();
+    let (mut buffers, mut textures, mut samplers) = (0, 0, 0);
+    let mut take = |next: &mut u32, kind, place: (u32, u32)| {
+        *next += 1;
+        bindings.push(Binding { kind, slot: registers.len() as u32, index: *next - 1 });
+        registers.push(place);
+        *next - 1
+    };
+    // The sizes are passed in the order of the bindings.
+    let sized = w.sizes.clone();
+    for key in &sized {
+        let name = fixed_name(*key);
+        let (class, register, space) = *key;
+        let (kind, constness) = if class == Class::Access { (Kind::UavBuffer, "") } else { (Kind::Buffer, "const ") };
+        let at = take(&mut buffers, kind, (register, space));
+        parameters.push(format!("{constness}device uint* {name} [[buffer({at})]]"));
+    }
+    for (key, used) in &w.uses {
+        let name = fixed_name(*key);
+        let (class, register, space) = *key;
+        if used.counts {
+            let at = take(&mut buffers, Kind::Counter, (register, space));
+            parameters.push(format!("device uint* c{register}_{space} [[buffer({at})]]"));
+        }
+        match w.whats[key] {
+            _ if sized.contains(key) => {}
+            What::Constants => {
+                let at = take(&mut buffers, Kind::Constants, (register, space));
+                parameters.push(format!("constant uint4* {name} [[buffer({at})]]"));
+            }
+            What::Sampler => {
+                let at = take(&mut samplers, Kind::Sampler, (register, space));
+                parameters.push(format!("sampler {name} [[sampler({at})]]"));
+            }
+            What::Texture(shape, base) => {
+                let is_access = class == Class::Access;
+                let at = take(&mut textures, if is_access { Kind::UavTexture } else { Kind::Texture }, (register, space));
+                let ty = texture_type(shape, base, used.compares, is_access.then_some(*used));
+                parameters.push(format!("{ty} {name} [[texture({at})]]"));
+            }
+            What::Raw | What::Structured(_) => {} // only its counter is used
+        }
+    }
+    for (n, (class, place)) in w.tables.iter().enumerate() {
+        let kind = match place {
+            Some(_) => Kind::Table(*class),
+            None => Kind::Heap(*class),
+        };
+        let at = take(&mut buffers, kind, place.unwrap_or((0, 0)));
+        parameters.push(format!("constant ulong* h{n} [[buffer({at})]]"));
+    }
+    if !sized.is_empty() {
+        let at = take(&mut buffers, Kind::Sizes, (0, 0));
+        parameters.push(format!("constant uint* sizes [[buffer({at})]]"));
+    }
+    if buffers > 31 || samplers > 16 || textures > 128 {
+        return Err("the shader uses more resources than Metal allows".into());
+    }
+
+    // --- Inputs ---
+
+    let mut inputs = String::new();
+    for p in &shader.signature[0] {
+        let is_vertex = shader.stage == Stage::Vertex;
+        let is_own = match p.system {
+            semantic::VERTEX_ID | semantic::INSTANCE_ID => !is_vertex,
+            semantic::POSITION | semantic::TARGET_ARRAY_INDEX | semantic::VIEWPORT_INDEX => is_vertex,
+            semantic::IS_FRONT_FACE | semantic::SAMPLE_INDEX | semantic::PRIMITIVE_ID | semantic::COVERAGE => false,
+            semantic::CLIP_DISTANCE | semantic::CULL_DISTANCE => false,
+            _ => true,
+        };
+        let ty = p.base.name();
+        let mut values = Vec::new();
+        for (row, index) in p.indices.iter().enumerate().filter(|_| is_own) {
+            if is_vertex {
+                let register = p.register + row as u32;
+                let _ = writeln!(inputs, "    {ty}4 a{register} [[attribute({register})]];");
+                values.push(format!("in.a{register}"));
+                continue;
+            }
+            let how = match p.interpolation {
+                _ if p.base != Base::F => "flat",
+                1 => "flat",
+                3 => "centroid_perspective",
+                4 => "center_no_perspective",
+                5 => "centroid_no_perspective",
+                6 => "sample_perspective",
+                7 => "sample_no_perspective",
+                _ => "center_perspective",
+            };
+            let name = link_text(&p.name, *index);
+            let _ = writeln!(inputs, "    {ty}4 {name} [[user({name}), {how}]];");
+            values.push(format!("in.{name}"));
+        }
+        let _ = writeln!(start, "    {ty}4 i{}[{}] = {{{}}};", p.id, p.indices.len().max(1), values.join(", "));
+    }
+    for (name, (ty, attribute)) in &w.builtins {
+        parameters.push(format!("{ty} {name} [[{attribute}]]"));
+    }
+
+    // --- Everything together ---
+
+    let mut globals = String::from(SLOT);
+    if !inputs.is_empty() {
+        let _ = writeln!(globals, "struct In {{\n{inputs}}};");
+        parameters.insert(0, "In in [[stage_in]]".into());
+    }
+    if has_output {
+        let _ = writeln!(globals, "struct Out {{\n{fields}}};");
+    }
+    const SHARED: u32 = 3;
+    for (n, v) in module.variables.iter().enumerate() {
+        let name = format!("g{n}");
+        if v.space == SHARED {
+            let _ = writeln!(start, "    threadgroup {};", w.declared(v.ty, &name)?);
+            continue;
+        }
+        // The descriptions of resources are variables too, and nothing uses them.
+        let (Some(value), Ok(text)) = (v.value, w.declared(v.ty, &name)) else { continue };
+        let Some(Value::Constant(ty, constant)) = module.values.get(value) else { continue };
+        let _ = writeln!(globals, "constant {text} = {};", w.literal(*ty, constant)?);
+    }
+    if w.body.contains("leave = ") {
+        start.push_str("    uint leave = 0u; bool again = false;\n");
+    }
+    let (kind, result) = match shader.stage {
+        Stage::Vertex => ("vertex", if has_output { "Out" } else { "void" }),
+        Stage::Pixel => ("fragment", if has_output { "Out" } else { "void" }),
+        _ => ("kernel", "void"),
+    };
+    let early = if shader.early_tests && shader.stage == Stage::Pixel { "[[early_fragment_tests]] " } else { "" };
+    let source = format!(
+        "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
+    );
+    Ok(Translated { source, bindings, threads: shader.threads, registers: Some(registers) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Metal must accept what comes out for all shaders in tests/exe/dxil.
+    #[test]
+    fn metal_accepts_them() {
+        if crate::metal::device().is_none() {
+            return; // a virtual machine
+        }
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/exe/dxil");
+        let mut problems = Vec::new();
+        let mut count = 0;
+        for file in std::fs::read_dir(folder).unwrap() {
+            let path = file.unwrap().path();
+            let result = parse(&std::fs::read(&path).unwrap()).and_then(|shader| translate(&shader, false)).and_then(|t| {
+                crate::metal::compile(&t.source, ENTRY).map_err(|e| format!("{e}\n{}", t.source))
+            });
+            problems.extend(result.err().map(|e| format!("{path:?}: {e}")));
+            count += 1;
+        }
+        assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+        assert!(count >= 17);
+    }
+}

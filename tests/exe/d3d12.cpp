@@ -474,6 +474,233 @@ static void drawing() {
     CHECK(read_texture(depth)[0] == bits(0.25) && read_texture(depth)[1] == bits(1));
 }
 
+/// Shaders of model 6 from tests/exe/dxil. Those with "_66" name their resources in the newer way.
+static const char *folder;
+static std::string file(const std::string &name) {
+    std::string path = std::string(folder) + "/" + name + ".dxil", all;
+    FILE *f = fopen(path.c_str(), "rb");
+    CHECK(f);
+    if (!f) return all;
+    char part[4096];
+    for (size_t n; (n = fread(part, 1, sizeof(part), f)) > 0;) all.append(part, n);
+    fclose(f);
+    return all;
+}
+static Pipeline compute(ID3D12RootSignature *root, const std::string &name) {
+    std::string code = file(name);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d = {root, {code.data(), code.size()}};
+    Pipeline p;
+    CHECK(device->CreateComputePipelineState(&d, OUT(p)) == S_OK);
+    return p;
+}
+/// A texture with one texel, for the shader and as a view in the visible heap.
+static Resource texel(float red, UINT slot) {
+    float all[64] = {red};
+    Resource source = upload(all, sizeof(all)), t = texture(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    run([&](auto *list) {
+        D3D12_TEXTURE_COPY_LOCATION a = {t, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, b = {source, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        a.SubresourceIndex = 0, b.PlacedFootprint = {0, {DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 1, 256}};
+        list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
+    });
+    device->CreateShaderResourceView(t, nullptr, cpu(slot));
+    return t;
+}
+/// What cs_jumps in shaders6.hlsl calculates. Threads that return early leave a zero.
+/// In HLSL 2018, "&&" always calculates both sides.
+static uint32_t jumps(uint32_t x, uint32_t y, uint32_t z, const uint32_t *raw) {
+    uint32_t sum = z, steps = 0;
+    for (uint32_t i = 0; i < x + 2; i++) {
+        for (uint32_t j = 0; j < y + 2; j++) {
+            uint32_t k = raw[sum & 15];
+            while ((k > 3) & (++steps < 200)) {
+                if (k == 7) { sum += 2; break; }
+                if (k == 9 && steps > 9) return 0;
+                k = raw[(k + j) & 15];
+                if (k == 11) continue;
+                sum ^= k;
+            }
+            if (sum > 100) break;
+            switch (k) {
+            case 0: case 1: sum++; break;
+            case 2: sum += raw[2]; continue;
+            default: if (sum & 1) sum += 5; break;
+            }
+            sum += 3;
+        }
+        if ((sum & 15) == 5) { sum += 1000 + i; break; }
+        do sum += raw[(sum + i) & 15]; while (((sum & 4) != 0) & (++steps < 200));
+    }
+    if (sum > 30 && (z == 1 || raw[3] == 2)) sum += 5000;
+    return sum;
+}
+static void model_6(const std::string &version) {
+    // --- Calculating ---
+    RootSignature signature = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 1)});
+    auto dispatch = [&](const char *name, ID3D12Resource *a, ID3D12Resource *b) {
+        Pipeline p = compute(signature, name + version);
+        run([&](auto *list) {
+            list->SetComputeRootSignature(signature);
+            list->SetPipelineState(p);
+            list->SetComputeRootUnorderedAccessView(0, a->GetGPUVirtualAddress());
+            list->SetComputeRootUnorderedAccessView(1, b->GetGPUVirtualAddress());
+            list->Dispatch(1, 1, 1);
+        });
+    };
+    float in[4] = {1, 2, 0.5, -1};
+    Resource source = upload(in, sizeof(in)), numbers_ = storage(64), raw = storage(64);
+    run([&](auto *list) { list->CopyBufferRegion(numbers_, 0, source, 0, 16); });
+    dispatch("cs_arithmetic", numbers_, raw);
+    auto v = read(numbers_), w = read(raw);
+    CHECK(v[4] == 15363 && v[5] == 16387 && v[6] == 14343 && v[7] == 48134);
+    uint32_t wanted[16] = {0, 2, 4, 6, 4, 1, 3, 5, 4, 4, 2, 4, 4, 3, 5, 3};
+    CHECK(!memcmp(w.data(), wanted, sizeof(wanted)));
+
+    // --- Threads that run together ---
+    dispatch("cs_groups", numbers_, raw);
+    v = read(numbers_);
+    for (uint32_t i = 0; i < 15; i++) CHECK(v[i] == 120 + (i > 3 ? i - 3 : 0) + i + 1);
+
+    // --- Loops in loops ---
+    unsigned left = 0;
+    for (uint32_t seed = 1; seed <= 20; seed++) {
+        uint32_t data[16], state = seed;
+        for (auto &d : data) d = (state = state * 1103515245 + 12345) >> 16 & 15;
+        Resource from = upload(data, sizeof(data)), sums = storage(256);
+        run([&](auto *list) { list->CopyBufferRegion(raw, 0, from, 0, 64); });
+        dispatch("cs_jumps", sums, raw);
+        auto got = read(sums);
+        for (uint32_t n = 0; n < 64; n++) {
+            uint32_t right = jumps(n & 3, n >> 2 & 3, n >> 4, data);
+            left += right == 0;
+            CHECK(got[n] == right);
+        }
+    }
+    CHECK(left > 0 && left < 640); // some return early, but not most
+
+    // --- Numbers of 16 bits ---
+    struct Small {
+        uint16_t a[4], b[2];
+        int16_t c;
+        uint16_t d;
+    } small[8] = {};
+    const uint16_t SEVEN = 0x4700, SEVEN_AND_A_HALF = 0x4780;
+    for (int i = 0; i < 8; i++) small[i].b[0] = 100, small[i].b[1] = 2, small[i].c = 10 + i, small[i].d = i == 3 ? SEVEN : 0;
+    RootSignature for_small = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 10), address(D3D12_ROOT_PARAMETER_TYPE_SRV, 13), numbers(2, 4)});
+    Pipeline small_pipeline = compute(for_small, "cs_small" + version);
+    Resource small_in = upload(small, sizeof(small)), small_out = storage(sizeof(small));
+    run([&](auto *list) {
+        uint32_t constants[4] = {0, 0, 0xffff, bits(7.5)};
+        list->SetComputeRootSignature(for_small);
+        list->SetPipelineState(small_pipeline);
+        list->SetComputeRootUnorderedAccessView(0, small_out->GetGPUVirtualAddress());
+        list->SetComputeRootShaderResourceView(1, small_in->GetGPUVirtualAddress());
+        list->SetComputeRoot32BitConstants(2, 4, constants, 0);
+        list->Dispatch(1, 1, 1);
+    });
+    auto packed = read(small_out);
+    memcpy(small, packed.data(), sizeof(small));
+    const uint16_t TEN = 0x4900, ELEVEN = 0x4980, NINE = 0x4880;
+    for (int i = 0; i < 8; i++) {
+        int c = -(10 + i) / 3 + 7;
+        for (auto a : small[i].a) CHECK(a == SEVEN_AND_A_HALF);
+        CHECK(small[i].b[0] == 49 && small[i].b[1] == 3 && small[i].c == c);
+        CHECK(small[i].d == (c == 4 ? ELEVEN : c == 3 ? TEN : NINE));
+    }
+
+    // --- Atomic functions on textures ---
+    D3D12_DESCRIPTOR_RANGE counts_range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2, 0, 0};
+    RootSignature with_texture = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), table(&counts_range, 1)});
+    Pipeline atomics = compute(with_texture, "cs_atomics" + version);
+    Resource counts = texture(2, 2, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), highest = storage(64);
+    device->CreateUnorderedAccessView(counts, nullptr, nullptr, cpu(40));
+    run([&](auto *list) {
+        uint32_t zero[4] = {};
+        list->ClearUnorderedAccessViewUint(gpu(40), cpu(40), counts, zero, 0, nullptr);
+        list->SetComputeRootSignature(with_texture);
+        list->SetPipelineState(atomics);
+        list->SetComputeRootUnorderedAccessView(0, highest->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(1, gpu(40));
+        list->Dispatch(1, 1, 1);
+    });
+    auto t = read_texture(counts);
+    CHECK(t[0] == 24 && t[1] == 88 && t[2] == 24 && t[3] == 88);
+    CHECK(read(highest)[0] == 88);
+
+    // --- Choosing textures with a calculated number ---
+    Resource pictures[5];
+    for (int i = 0; i < 5; i++) {
+        Resource r = texel(1 << i, 50 + i);
+        std::swap(pictures[i].p, r.p);
+    }
+    std::string vs = file("vs_corners" + version), ps = file("ps_loop" + version);
+    D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, UINT_MAX, 0, 1, 0};
+    D3D12_STATIC_SAMPLER_DESC sampler = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                                         D3D12_TEXTURE_ADDRESS_MODE_WRAP};
+    sampler.MaxLOD = 100, sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    RootSignature drawing = root({numbers(0, 8), table(&range, 1)}, &sampler);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {drawing, {vs.data(), vs.size()}, {ps.data(), ps.size()}};
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, d.SampleMask = ~0u;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, d.SampleDesc.Count = 1;
+    Pipeline pipeline;
+    CHECK(device->CreateGraphicsPipelineState(&d, OUT(pipeline)) == S_OK);
+    Resource target = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    auto draw = [&](uint32_t count) {
+        run([&](auto *list) {
+            D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+            float black[4] = {}, factor[4] = {1, 1, 1, 1};
+            list->ClearRenderTargetView(rt, black, 0, nullptr);
+            list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+            list->SetGraphicsRootSignature(drawing);
+            list->SetPipelineState(pipeline);
+            list->SetGraphicsRoot32BitConstants(0, 4, factor, 0);
+            list->SetGraphicsRoot32BitConstant(0, count, 4);
+            list->SetGraphicsRootDescriptorTable(1, gpu(50));
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+            D3D12_RECT rect = {0, 0, 4, 4};
+            list->RSSetViewports(1, &viewport);
+            list->RSSetScissorRects(1, &rect);
+            list->DrawInstanced(4, 1, 0, 0);
+        });
+        auto all = read_texture(target);
+        // In the lower left and the upper right triangle.
+        return std::pair<float, float>(*(float *)&all[4 * 12], *(float *)&all[4 * 3]);
+    };
+    CHECK((draw(3) == std::pair<float, float>(2 + 4, 2 + 8)));
+    CHECK((draw(1) == std::pair<float, float>(2, 2))); // a case of the switch
+
+    // --- Choosing from the whole heap ---
+    if (version.empty()) return;
+    D3D12_ROOT_PARAMETER first = numbers(1, 1);
+    D3D12_ROOT_SIGNATURE_DESC sd = {1, &first, 0, nullptr, (D3D12_ROOT_SIGNATURE_FLAGS)0x400}; // CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+    Ptr<ID3DBlob> blob;
+    RootSignature direct;
+    CHECK(D3D12SerializeRootSignature(&sd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr) == S_OK);
+    CHECK(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), OUT(direct)) == S_OK);
+    Pipeline choice = compute(direct, "cs_heap" + version);
+    Resource out = storage(64);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {DXGI_FORMAT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER};
+    ud.Buffer = {0, 16, 4, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+    device->CreateUnorderedAccessView(out, nullptr, &ud, cpu(49));
+    run([&](auto *list) {
+        // The second texture is drawn to right before, which nothing tells to Metal.
+        D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+        float color[4] = {77};
+        list->ClearRenderTargetView(rt, color, 0, nullptr);
+        device->CreateShaderResourceView(target, nullptr, cpu(51));
+        list->SetComputeRootSignature(direct);
+        list->SetPipelineState(choice);
+        list->SetComputeRoot32BitConstant(0, 49, 0);
+        list->Dispatch(4, 1, 1);
+    });
+    v = read(out);
+    CHECK(v[0] == 101 && v[1] == 177 && v[2] == 104 && v[3] == 108);
+}
+
 /// One queue waits for another one, which waits for the program.
 static void queues() {
     D3D12_COMMAND_QUEUE_DESC d = {D3D12_COMMAND_LIST_TYPE_COPY};
@@ -538,7 +765,8 @@ static void swap_chain() {
     DestroyWindow(window);
 }
 
-int main() {
+int main(int argc, char **argv) {
+    folder = argc > 1 ? argv[1] : ".";
     HRESULT result = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&device);
     if (FAILED(result)) {
         puts("no graphics card");
@@ -554,6 +782,10 @@ int main() {
     spaces();
     copies();
     drawing();
+    D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_6};
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);
+    if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) model_6(""), model_6("_66");
+    else puts("no shader model 6 before macOS 15");
     queues();
     swap_chain();
     visible->Release();
