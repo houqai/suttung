@@ -225,12 +225,13 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
     }
     drop(bridge);
     if answer != 1 {
-        report(record);
+        report(record, context);
     }
     std::process::exit(record.code as i32)
 }
 
-fn report(record: &Record) {
+/// Prints what happened, and the functions that led there.
+unsafe fn report(record: &Record, context: &Context) {
     let name = match record.code {
         0xc000_0005 => " (access violation)",
         0xc000_001d => " (illegal instruction)",
@@ -244,7 +245,17 @@ fn report(record: &Record) {
         (0xc000_0005, 1) => format!(", writing {:#x}", record.info[1]),
         _ => String::new(),
     };
-    eprintln!("suttung: unhandled exception {:#x}{name} at {:#x}{detail}", record.code, record.address);
+    eprintln!("suttung: unhandled exception {:#x}{name} at {}{detail}", record.code, loader::describe(record.address as usize));
+    const MOST: usize = 24;
+    let mut walk = *context;
+    for _ in 0..MOST {
+        if cross_bridge(&mut walk).is_none() {
+            break;
+        }
+        let pc = walk.rip as usize;
+        eprintln!("  {}", loader::describe(pc));
+        unwind_frame(0, image_base(pc), pc, find_function(pc), &mut walk, None);
+    }
 }
 
 type Filter = unsafe extern "win64" fn(*mut ExceptionPointers) -> i32;
@@ -256,7 +267,7 @@ unsafe extern "win64" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 }
 /// Used by programs that end themselves on purpose.
 unsafe extern "win64" fn UnhandledExceptionFilter(pointers: *const ExceptionPointers) -> i32 {
-    report(&*(*pointers).record);
+    report(&*(*pointers).record, &*(*pointers).context);
     1 // EXCEPTION_EXECUTE_HANDLER
 }
 unsafe extern "win64" fn AddVectoredExceptionHandler(first: u32, f: Filter) -> usize {

@@ -1,0 +1,793 @@
+//! Heaps, the process and its threads, processors, resources, and the console.
+use super::system::{copy_or_size, wide};
+use super::{fail, str_a, str_w, to_fd, Bool};
+use super::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
+use super::{ERROR_NOT_SUPPORTED, INVALID_HANDLE};
+use crate::modules::{api, Handle};
+use crate::sync::{self, objects, Kind, CURRENT_PROCESS};
+use crate::{loader, sys, thread};
+use std::ffi::{c_int, c_void};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+
+const STILL_ACTIVE: u32 = 259;
+const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
+
+api! {
+    HeapCreate HeapDestroy HeapReAlloc HeapSize HeapValidate HeapCompact HeapSetInformation HeapQueryInformation
+    EncodePointer DecodePointer EncodeSystemPointer DecodeSystemPointer ReadProcessMemory
+    IsBadReadPtr IsBadWritePtr IsBadCodePtr VirtualLock VirtualUnlock GetLargePageMinimum
+    InitializeSListHead InterlockedPushEntrySList InterlockedPopEntrySList InterlockedFlushSList QueryDepthSList
+    FlsAlloc FlsFree FlsGetValue FlsSetValue IsThreadAFiber
+    IsProcessorFeaturePresent GetLogicalProcessorInformation GetLogicalProcessorInformationEx
+    GetNumaHighestNodeNumber GetActiveProcessorCount GetActiveProcessorGroupCount GetMaximumProcessorCount
+    GetCurrentProcessorNumber SetThreadAffinityMask SetProcessAffinityMask SetThreadIdealProcessor
+    OpenProcess OpenThread GetProcessId GetExitCodeProcess GetProcessTimes GetThreadTimes GetProcessHandleCount
+    GetPriorityClass SetPriorityClass GetProcessWorkingSetSize SetProcessWorkingSetSize IsWow64Process
+    GetThreadContext TerminateThread SetThreadErrorMode GetErrorMode CreateProcessA CreateProcessW CreateToolhelp32Snapshot
+    SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost
+    K32EnumProcessModules K32EnumProcessModulesEx K32GetModuleFileNameExA K32GetModuleFileNameExW
+    K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleInformation K32GetProcessMemoryInfo
+    EnumProcessModules GetModuleFileNameExA GetModuleFileNameExW GetModuleBaseNameA GetModuleBaseNameW
+    GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
+    FindResourceA FindResourceW FindResourceExW LoadResource LockResource SizeofResource FreeResource
+    GetComputerNameA GetComputerNameW SetDllDirectoryA SetDllDirectoryW GetDllDirectoryW SetDefaultDllDirectories
+    AddDllDirectory SetHandleInformation GetHandleInformation SetHandleCount SetStdHandle
+    ExpandEnvironmentStringsA ExpandEnvironmentStringsW GetEnvironmentStrings GetEnvironmentStringsW
+    FreeEnvironmentStringsA FreeEnvironmentStringsW DebugBreak
+    AllocConsole AttachConsole FreeConsole GetConsoleWindow GetConsoleMode SetConsoleMode GetConsoleCP GetConsoleOutputCP
+    SetConsoleCP SetConsoleOutputCP SetConsoleCtrlHandler GetConsoleScreenBufferInfo SetConsoleTextAttribute
+    SetConsoleTitleA SetConsoleTitleW SetConsoleScreenBufferSize SetConsoleWindowInfo
+}
+
+extern "C" {
+    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    fn malloc_size(p: *mut c_void) -> usize;
+    fn getrusage(who: c_int, out: *mut Usage) -> c_int;
+    fn clock_gettime(clock: c_int, out: *mut [i64; 2]) -> c_int;
+    fn isatty(fd: c_int) -> c_int;
+}
+
+// --- Heaps. All of them are the one of macOS. ---
+
+unsafe extern "win64" fn HeapCreate(_flags: u32, _size: usize, _max: usize) -> Handle {
+    static CREATED: AtomicUsize = AtomicUsize::new(2);
+    CREATED.fetch_add(1, SeqCst)
+}
+/// Programs may destroy a heap instead of freeing its blocks. Those are lost.
+unsafe extern "win64" fn HeapDestroy(_heap: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn HeapReAlloc(_heap: Handle, flags: u32, p: *mut c_void, n: usize) -> *mut c_void {
+    const ZERO_MEMORY: u32 = 8;
+    const IN_PLACE_ONLY: u32 = 0x10;
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    let old = malloc_size(p);
+    if flags & IN_PLACE_ONLY != 0 {
+        return if n <= old { p } else { std::ptr::null_mut() };
+    }
+    let new = realloc(p, n.max(1));
+    if flags & ZERO_MEMORY != 0 && !new.is_null() && n > old {
+        std::ptr::write_bytes((new as *mut u8).add(old), 0, n - old);
+    }
+    new
+}
+unsafe extern "win64" fn HeapSize(_heap: Handle, _flags: u32, p: *mut c_void) -> usize {
+    if p.is_null() { usize::MAX } else { malloc_size(p) }
+}
+unsafe extern "win64" fn HeapValidate(_heap: Handle, _flags: u32, _p: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn HeapCompact(_heap: Handle, _flags: u32) -> usize {
+    1 << 24
+}
+unsafe extern "win64" fn HeapSetInformation(_heap: Handle, _what: u32, _value: usize, _len: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn HeapQueryInformation(_heap: Handle, _what: u32, out: *mut u32, len: usize, needed: *mut usize) -> Bool {
+    const LOW_FRAGMENTATION: u32 = 2;
+    if !needed.is_null() {
+        *needed = 4;
+    }
+    if len < 4 {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    *out = LOW_FRAGMENTATION;
+    1
+}
+
+// Windows hides pointers with a secret number. That is not needed for programs to work.
+unsafe extern "win64" fn EncodePointer(p: usize) -> usize {
+    p
+}
+unsafe extern "win64" fn DecodePointer(p: usize) -> usize {
+    p
+}
+unsafe extern "win64" fn EncodeSystemPointer(p: usize) -> usize {
+    p
+}
+unsafe extern "win64" fn DecodeSystemPointer(p: usize) -> usize {
+    p
+}
+
+/// Whether all pages of a range allow the access.
+fn accessible(at: usize, len: usize, protection: i32) -> bool {
+    let end = at.saturating_add(len.max(1));
+    let mut next = at;
+    while next < end {
+        match sys::region(next) {
+            Some(r) if r.start <= next && r.prot & protection == protection => next = r.start + r.size,
+            _ => return false,
+        }
+    }
+    true
+}
+unsafe extern "win64" fn IsBadReadPtr(p: usize, len: usize) -> Bool {
+    (len > 0 && !accessible(p, len, sys::PROT_READ)) as Bool
+}
+unsafe extern "win64" fn IsBadWritePtr(p: usize, len: usize) -> Bool {
+    (len > 0 && !accessible(p, len, sys::PROT_WRITE)) as Bool
+}
+unsafe extern "win64" fn IsBadCodePtr(p: usize) -> Bool {
+    !accessible(p, 1, sys::PROT_READ) as Bool
+}
+unsafe extern "win64" fn ReadProcessMemory(process: Handle, at: usize, out: *mut u8, len: usize, done: *mut usize) -> Bool {
+    const ERROR_PARTIAL_COPY: u32 = 299;
+    if !is_own(process) {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    let readable = accessible(at, len, sys::PROT_READ);
+    if !done.is_null() {
+        *done = if readable { len } else { 0 };
+    }
+    if !readable {
+        return fail(ERROR_PARTIAL_COPY, 0);
+    }
+    std::ptr::copy_nonoverlapping(at as *const u8, out, len);
+    1
+}
+unsafe extern "win64" fn VirtualLock(_at: usize, _len: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn VirtualUnlock(_at: usize, _len: usize) -> Bool {
+    1
+}
+/// Zero means that there are no large pages.
+unsafe extern "win64" fn GetLargePageMinimum() -> usize {
+    0
+}
+
+// --- Lists that several threads use at once ---
+
+/// Windows keeps the pointer and the length in one number, and changes it without a lock.
+#[repr(C)]
+struct ListHead {
+    first: *mut ListEntry,
+    len: usize,
+}
+#[repr(C)]
+struct ListEntry {
+    next: *mut ListEntry,
+}
+static LISTS: Mutex<()> = Mutex::new(());
+
+unsafe extern "win64" fn InitializeSListHead(list: *mut ListHead) {
+    list.write(ListHead { first: std::ptr::null_mut(), len: 0 });
+}
+/// Returns the entry that was the first one before.
+unsafe extern "win64" fn InterlockedPushEntrySList(list: *mut ListHead, entry: *mut ListEntry) -> *mut ListEntry {
+    let _lock = LISTS.lock().unwrap();
+    let old = (*list).first;
+    (*entry).next = old;
+    ((*list).first, (*list).len) = (entry, (*list).len + 1);
+    old
+}
+unsafe extern "win64" fn InterlockedPopEntrySList(list: *mut ListHead) -> *mut ListEntry {
+    let _lock = LISTS.lock().unwrap();
+    let first = (*list).first;
+    if !first.is_null() {
+        ((*list).first, (*list).len) = ((*first).next, (*list).len - 1);
+    }
+    first
+}
+unsafe extern "win64" fn InterlockedFlushSList(list: *mut ListHead) -> *mut ListEntry {
+    let _lock = LISTS.lock().unwrap();
+    (*list).len = 0;
+    std::mem::replace(&mut (*list).first, std::ptr::null_mut())
+}
+unsafe extern "win64" fn QueryDepthSList(list: *const ListHead) -> u16 {
+    let _lock = LISTS.lock().unwrap();
+    (*list).len as u16
+}
+
+// --- Fiber-local storage. There are no fibers, so it belongs to the thread. ---
+
+type FlsCallback = unsafe extern "win64" fn(usize);
+/// What to call for the values of a thread when it ends, by index.
+static FLS: Mutex<Vec<(u32, FlsCallback)>> = Mutex::new(Vec::new());
+
+unsafe extern "win64" fn FlsAlloc(callback: Option<FlsCallback>) -> u32 {
+    let index = thread::TlsAlloc();
+    if let (Some(callback), true) = (callback, index != u32::MAX) {
+        FLS.lock().unwrap().push((index, callback));
+    }
+    index
+}
+unsafe extern "win64" fn FlsFree(index: u32) -> Bool {
+    let callback = {
+        let mut all = FLS.lock().unwrap();
+        all.iter().position(|(i, _)| *i == index).map(|at| all.remove(at).1)
+    };
+    let value = thread::TlsGetValue(index);
+    if let (Some(callback), true) = (callback, value != 0) {
+        callback(value);
+    }
+    thread::TlsFree(index)
+}
+unsafe extern "win64" fn FlsGetValue(index: u32) -> usize {
+    thread::TlsGetValue(index)
+}
+unsafe extern "win64" fn FlsSetValue(index: u32, value: usize) -> Bool {
+    thread::TlsSetValue(index, value)
+}
+/// Called when the current thread ends.
+pub fn thread_ended() {
+    let all = FLS.lock().unwrap().clone();
+    for (index, callback) in all {
+        unsafe {
+            let value = thread::TlsGetValue(index);
+            if value != 0 {
+                thread::TlsSetValue(index, 0);
+                callback(value);
+            }
+        }
+    }
+}
+unsafe extern "win64" fn IsThreadAFiber() -> Bool {
+    0
+}
+
+// --- Processors ---
+
+fn processors() -> u32 {
+    std::thread::available_parallelism().map_or(1, |n| n.get() as u32).min(64)
+}
+fn all_processors() -> usize {
+    usize::MAX >> (64 - processors())
+}
+unsafe extern "win64" fn IsProcessorFeaturePresent(feature: u32) -> Bool {
+    (match feature {
+        2 | 3 | 6 | 8 | 10 | 12 | 14 => true, // cmpxchg8b, MMX, SSE, rdtsc, SSE2, NX, cmpxchg16b
+        13 => is_x86_feature_detected!("sse3"),
+        17 => is_x86_feature_detected!("xsave"),
+        28 => is_x86_feature_detected!("rdrand"),
+        36 => is_x86_feature_detected!("ssse3"),
+        37 => is_x86_feature_detected!("sse4.1"),
+        38 => is_x86_feature_detected!("sse4.2"),
+        39 => is_x86_feature_detected!("avx"),
+        40 => is_x86_feature_detected!("avx2"),
+        _ => false, // among them __fastfail, which we do not handle
+    }) as Bool
+}
+const RELATION_CORE: u32 = 0;
+const RELATION_NUMA_NODE: u32 = 1;
+const RELATION_GROUP: u32 = 4;
+const RELATION_ALL: u32 = 0xffff;
+
+/// Every logical processor counts as a core.
+unsafe extern "win64" fn GetLogicalProcessorInformation(out: *mut [u64; 4], len: *mut u32) -> Bool {
+    let mut list: Vec<[u64; 4]> = (0..processors()).map(|i| [1 << i, u64::from(RELATION_CORE), 0, 0]).collect();
+    list.push([all_processors() as u64, u64::from(RELATION_NUMA_NODE), 0, 0]);
+    let needed = (list.len() * size_of::<[u64; 4]>()) as u32;
+    let room = std::mem::replace(&mut *len, needed);
+    if room < needed {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::copy_nonoverlapping(list.as_ptr(), out, list.len());
+    1
+}
+unsafe extern "win64" fn GetLogicalProcessorInformationEx(relation: u32, out: *mut u64, len: *mut u32) -> Bool {
+    let mut data: Vec<u64> = Vec::new();
+    if matches!(relation, RELATION_CORE | RELATION_ALL) {
+        for i in 0..processors() {
+            // The size, flags and class of the core, the number of groups, and the mask with its group.
+            data.extend([u64::from(RELATION_CORE) | 48 << 32, 0, 0, 1 << 48, 1 << i, 0]);
+        }
+    }
+    if matches!(relation, RELATION_NUMA_NODE | RELATION_ALL) {
+        data.extend([u64::from(RELATION_NUMA_NODE) | 48 << 32, 0, 0, 0, all_processors() as u64, 0]);
+    }
+    if matches!(relation, RELATION_GROUP | RELATION_ALL) {
+        let count = u64::from(processors());
+        data.extend([u64::from(RELATION_GROUP) | 80 << 32, 1 | 1 << 16, 0, 0]);
+        data.extend([count | count << 8, 0, 0, 0, 0, all_processors() as u64]);
+    }
+    let needed = (data.len() * 8) as u32;
+    let room = std::mem::replace(&mut *len, needed);
+    if room < needed {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+    1
+}
+unsafe extern "win64" fn GetNumaHighestNodeNumber(out: *mut u32) -> Bool {
+    *out = 0;
+    1
+}
+unsafe extern "win64" fn GetActiveProcessorCount(_group: u16) -> u32 {
+    processors()
+}
+unsafe extern "win64" fn GetMaximumProcessorCount(_group: u16) -> u32 {
+    processors()
+}
+unsafe extern "win64" fn GetActiveProcessorGroupCount() -> u16 {
+    1
+}
+/// macOS does not tell, so every thread seems to stay on a processor of its own.
+unsafe extern "win64" fn GetCurrentProcessorNumber() -> u32 {
+    thread::current_id() / 4 % processors()
+}
+// macOS chooses the processors itself.
+unsafe extern "win64" fn SetThreadAffinityMask(_thread: Handle, _mask: usize) -> usize {
+    all_processors()
+}
+unsafe extern "win64" fn SetProcessAffinityMask(_process: Handle, _mask: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetThreadIdealProcessor(_thread: Handle, _processor: u32) -> u32 {
+    0
+}
+
+// --- Processes and threads. Only this process is visible. ---
+
+struct Process;
+
+fn is_own(process: Handle) -> bool {
+    process == CURRENT_PROCESS || sync::other::<Process>(process).is_some()
+}
+unsafe extern "win64" fn OpenProcess(_access: u32, _inherit: Bool, id: u32) -> Handle {
+    if id != std::process::id() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    sync::create(None, Kind::Other(Arc::new(Process)))
+}
+unsafe extern "win64" fn OpenThread(_access: u32, _inherit: Bool, id: u32) -> Handle {
+    match thread::by_id(id) {
+        Some(object) => objects().add(object),
+        None => fail(ERROR_INVALID_PARAMETER, 0),
+    }
+}
+unsafe extern "win64" fn GetProcessId(process: Handle) -> u32 {
+    if is_own(process) { std::process::id() } else { fail(ERROR_INVALID_HANDLE, 0) }
+}
+unsafe extern "win64" fn GetExitCodeProcess(process: Handle, out: *mut u32) -> Bool {
+    if !is_own(process) {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    *out = STILL_ACTIVE;
+    1
+}
+#[repr(C)]
+#[derive(Default)]
+struct Usage {
+    user: [i64; 2],
+    system: [i64; 2],
+    largest: i64,
+    page_reclaims: i64,
+    page_faults: i64,
+    others: [i64; 11],
+}
+fn usage() -> Usage {
+    let mut usage = Usage::default();
+    unsafe { getrusage(0, &mut usage) };
+    usage
+}
+/// Seconds and microseconds (in an i32) to units of 100 ns.
+fn units([seconds, micros]: [i64; 2]) -> u64 {
+    (seconds * 10_000_000 + i64::from(micros as i32) * 10) as u64
+}
+unsafe extern "win64" fn GetProcessTimes(
+    process: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64,
+) -> Bool {
+    if !is_own(process) {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    let usage = usage();
+    let start = super::file_time(std::time::SystemTime::now()) - super::ticks() * 10_000;
+    for (out, value) in [(created, start), (ended, 0), (kernel, units(usage.system)), (user, units(usage.user))] {
+        out.write_unaligned(value);
+    }
+    1
+}
+/// The time of the current thread. Others seem to have used none.
+unsafe extern "win64" fn GetThreadTimes(
+    thread: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64,
+) -> Bool {
+    const CLOCK_THREAD_CPUTIME_ID: c_int = 16;
+    let mut time = [0; 2];
+    if thread == sync::CURRENT_THREAD {
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time);
+    }
+    let used = (time[0] * 10_000_000 + time[1] / 100) as u64;
+    for (out, value) in [(created, 0), (ended, 0), (kernel, 0), (user, used)] {
+        out.write_unaligned(value);
+    }
+    1
+}
+unsafe extern "win64" fn GetProcessHandleCount(_process: Handle, out: *mut u32) -> Bool {
+    *out = objects().count() as u32;
+    1
+}
+unsafe extern "win64" fn GetPriorityClass(_process: Handle) -> u32 {
+    0x20 // NORMAL_PRIORITY_CLASS
+}
+unsafe extern "win64" fn SetPriorityClass(_process: Handle, _class: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn GetProcessWorkingSetSize(_process: Handle, min: *mut usize, max: *mut usize) -> Bool {
+    (*min, *max) = (200 << 10, 1 << 30);
+    1
+}
+unsafe extern "win64" fn SetProcessWorkingSetSize(_process: Handle, _min: usize, _max: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn IsWow64Process(_process: Handle, out: *mut Bool) -> Bool {
+    *out = 0;
+    1
+}
+unsafe extern "win64" fn GetThreadContext(_thread: Handle, _out: usize) -> Bool {
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+unsafe extern "win64" fn TerminateThread(_thread: Handle, _code: u32) -> Bool {
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+unsafe extern "win64" fn SetThreadErrorMode(_mode: u32, old: *mut u32) -> Bool {
+    if !old.is_null() {
+        *old = 0;
+    }
+    1
+}
+unsafe extern "win64" fn GetErrorMode() -> u32 {
+    0
+}
+/// A program cannot start another one yet.
+unsafe extern "win64" fn CreateProcessA(
+    _name: usize, _line: usize, _security: usize, _thread_security: usize, _inherit: Bool, _flags: u32,
+    _environment: usize, _directory: usize, _startup: usize, _out: usize,
+) -> Bool {
+    fail(ERROR_FILE_NOT_FOUND, 0)
+}
+unsafe extern "win64" fn CreateProcessW(
+    _name: usize, _line: usize, _security: usize, _thread_security: usize, _inherit: Bool, _flags: u32,
+    _environment: usize, _directory: usize, _startup: usize, _out: usize,
+) -> Bool {
+    fail(ERROR_FILE_NOT_FOUND, 0)
+}
+unsafe extern "win64" fn CreateToolhelp32Snapshot(_what: u32, _process: u32) -> Handle {
+    fail(ERROR_NOT_SUPPORTED, INVALID_HANDLE)
+}
+unsafe extern "win64" fn SetProcessShutdownParameters(_level: u32, _flags: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn ProcessIdToSessionId(_id: u32, out: *mut u32) -> Bool {
+    *out = 1;
+    1
+}
+/// Shows up in debuggers and in profiles.
+unsafe extern "win64" fn SetThreadDescription(thread: Handle, name: *const u16) -> u32 {
+    extern "C" {
+        fn pthread_setname_np(name: *const i8) -> c_int;
+    }
+    if thread == sync::CURRENT_THREAD && !name.is_null() {
+        let name: String = str_w(name).chars().take(15).collect();
+        if let Ok(name) = std::ffi::CString::new(name) {
+            pthread_setname_np(name.as_ptr());
+        }
+    }
+    0
+}
+unsafe extern "win64" fn SetThreadPriorityBoost(_thread: Handle, _disable: Bool) -> Bool {
+    1
+}
+
+// --- Loaded modules and memory. Newer programs use the names with K32. ---
+
+unsafe extern "win64" fn K32EnumProcessModules(_process: Handle, out: *mut Handle, room: u32, needed: *mut u32) -> Bool {
+    let all = loader::handles();
+    let n = all.len().min(room as usize / size_of::<Handle>());
+    std::ptr::copy_nonoverlapping(all.as_ptr(), out, n);
+    *needed = (all.len() * size_of::<Handle>()) as u32;
+    1
+}
+unsafe extern "win64" fn K32EnumProcessModulesEx(
+    process: Handle, out: *mut Handle, room: u32, needed: *mut u32, _filter: u32,
+) -> Bool {
+    K32EnumProcessModules(process, out, room, needed)
+}
+unsafe extern "win64" fn EnumProcessModules(process: Handle, out: *mut Handle, room: u32, needed: *mut u32) -> Bool {
+    K32EnumProcessModules(process, out, room, needed)
+}
+unsafe extern "win64" fn K32GetModuleFileNameExA(_process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
+    super::GetModuleFileNameA(module, out, room)
+}
+unsafe extern "win64" fn K32GetModuleFileNameExW(_process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
+    super::GetModuleFileNameW(module, out, room)
+}
+unsafe extern "win64" fn GetModuleFileNameExA(process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
+    K32GetModuleFileNameExA(process, module, out, room)
+}
+unsafe extern "win64" fn GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
+    K32GetModuleFileNameExW(process, module, out, room)
+}
+fn base_name(module: Handle) -> Option<String> {
+    loader::path_of(module).map(|path| path.rsplit('\\').next().unwrap_or("").to_owned())
+}
+unsafe extern "win64" fn K32GetModuleBaseNameA(_process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
+    base_name(module).map_or(0, |name| super::copy_cut(name.as_bytes(), out, room))
+}
+unsafe extern "win64" fn K32GetModuleBaseNameW(_process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
+    base_name(module).map_or(0, |name| super::copy_cut(&wide(&name), out, room))
+}
+unsafe extern "win64" fn GetModuleBaseNameA(process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
+    K32GetModuleBaseNameA(process, module, out, room)
+}
+unsafe extern "win64" fn GetModuleBaseNameW(process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
+    K32GetModuleBaseNameW(process, module, out, room)
+}
+/// The start, the size and the entry point.
+unsafe extern "win64" fn K32GetModuleInformation(_process: Handle, module: Handle, out: *mut [usize; 3], _len: u32) -> Bool {
+    let Some(library) = loader::containing(module) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    *out = [library.image.base, library.image.size, library.entry()];
+    1
+}
+unsafe extern "win64" fn GetModuleInformation(process: Handle, module: Handle, out: *mut [usize; 3], len: u32) -> Bool {
+    K32GetModuleInformation(process, module, out, len)
+}
+unsafe extern "win64" fn K32GetProcessMemoryInfo(_process: Handle, out: *mut u64, len: u32) -> Bool {
+    // The size and the number of page faults, eight sizes, and one more in the longer structure.
+    const LENGTHS: std::ops::RangeInclusive<u32> = 72..=80;
+    if !LENGTHS.contains(&len) {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    let usage = usage();
+    let used = usage.largest as u64;
+    let all = [u64::from(len) | (usage.page_faults as u64) << 32, used, used, 0, 0, 0, 0, used, used, used];
+    std::ptr::copy_nonoverlapping(all.as_ptr(), out, len as usize / 8);
+    1
+}
+unsafe extern "win64" fn GetProcessMemoryInfo(process: Handle, out: *mut u64, len: u32) -> Bool {
+    K32GetProcessMemoryInfo(process, out, len)
+}
+unsafe extern "win64" fn QueryFullProcessImageNameA(_process: Handle, _flags: u32, out: *mut u8, len: *mut u32) -> Bool {
+    let done = super::GetModuleFileNameA(0, out, *len);
+    let fits = done < *len;
+    *len = done;
+    fits as Bool
+}
+unsafe extern "win64" fn QueryFullProcessImageNameW(_process: Handle, _flags: u32, out: *mut u16, len: *mut u32) -> Bool {
+    let done = super::GetModuleFileNameW(0, out, *len);
+    let fits = done < *len;
+    *len = done;
+    fits as Bool
+}
+
+// --- Resources ---
+
+/// The name or the kind of a resource: a number or a text.
+unsafe fn resource_id(p: usize, text: impl FnOnce() -> String) -> loader::ResourceId {
+    if p < 0x1_0000 {
+        return loader::ResourceId::Number(p as u32);
+    }
+    let text = text();
+    match text.strip_prefix('#').and_then(|n| n.parse().ok()) {
+        Some(n) => loader::ResourceId::Number(n),
+        None => loader::ResourceId::Name(text.to_uppercase()),
+    }
+}
+fn find_resource(module: Handle, kind: loader::ResourceId, name: loader::ResourceId) -> usize {
+    loader::resource(module, &kind, &name).unwrap_or_else(|| fail(ERROR_RESOURCE_TYPE_NOT_FOUND, 0))
+}
+unsafe extern "win64" fn FindResourceA(module: Handle, name: *const i8, kind: *const i8) -> usize {
+    let [kind, name] = [kind, name].map(|p| resource_id(p as usize, || str_a(p)));
+    find_resource(module, kind, name)
+}
+unsafe extern "win64" fn FindResourceW(module: Handle, name: *const u16, kind: *const u16) -> usize {
+    let [kind, name] = [kind, name].map(|p| resource_id(p as usize, || str_w(p)));
+    find_resource(module, kind, name)
+}
+unsafe extern "win64" fn FindResourceExW(module: Handle, kind: *const u16, name: *const u16, _language: u16) -> usize {
+    FindResourceW(module, name, kind)
+}
+/// `found` points to the place of the data in the image, and its length.
+unsafe extern "win64" fn LoadResource(module: Handle, found: *const [u32; 4]) -> usize {
+    if found.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    loader::containing(if module == 0 { found as usize } else { module }).map_or(0, |l| l.image.base + (*found)[0] as usize)
+}
+unsafe extern "win64" fn LockResource(data: usize) -> usize {
+    data
+}
+unsafe extern "win64" fn SizeofResource(_module: Handle, found: *const [u32; 4]) -> u32 {
+    if found.is_null() { fail(ERROR_INVALID_PARAMETER, 0) } else { (*found)[1] }
+}
+unsafe extern "win64" fn FreeResource(_data: usize) -> Bool {
+    0
+}
+
+// --- Settings of the process ---
+
+/// The name of the computer is private, so programs get a made-up one.
+const COMPUTER: &str = "SUTTUNG";
+unsafe fn computer_name<T: Copy + Default>(name: &[T], out: *mut T, len: *mut u32) -> Bool {
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    let needed = copy_or_size(name, out, *len);
+    let fits = needed as usize == name.len();
+    *len = needed;
+    if fits { 1 } else { fail(ERROR_BUFFER_OVERFLOW, 0) }
+}
+unsafe extern "win64" fn GetComputerNameA(out: *mut u8, len: *mut u32) -> Bool {
+    computer_name(COMPUTER.as_bytes(), out, len)
+}
+unsafe extern "win64" fn GetComputerNameW(out: *mut u16, len: *mut u32) -> Bool {
+    computer_name(&wide(COMPUTER), out, len)
+}
+unsafe extern "win64" fn SetDllDirectoryA(path: *const i8) -> Bool {
+    loader::set_directory((!path.is_null()).then(|| str_a(path)));
+    1
+}
+unsafe extern "win64" fn SetDllDirectoryW(path: *const u16) -> Bool {
+    loader::set_directory((!path.is_null()).then(|| str_w(path)));
+    1
+}
+unsafe extern "win64" fn GetDllDirectoryW(room: u32, out: *mut u16) -> u32 {
+    copy_or_size(&wide(&loader::directory()), out, room)
+}
+unsafe extern "win64" fn SetDefaultDllDirectories(_flags: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn AddDllDirectory(path: *const u16) -> usize {
+    SetDllDirectoryW(path);
+    1
+}
+unsafe extern "win64" fn SetHandleInformation(_h: Handle, _mask: u32, _flags: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn GetHandleInformation(_h: Handle, out: *mut u32) -> Bool {
+    *out = 0;
+    1
+}
+unsafe extern "win64" fn SetHandleCount(count: u32) -> u32 {
+    count
+}
+unsafe extern "win64" fn SetStdHandle(_which: u32, _h: Handle) -> Bool {
+    fail(ERROR_NOT_SUPPORTED, 0)
+}
+/// Replaces `%NAME%`. An unknown name stays as it is.
+fn expand(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%').and_then(|end| Some((end, super::system::variable(&after[..end])?.1))) {
+            Some((end, value)) => {
+                out.push_str(&value);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out + rest
+}
+/// Returns the needed room, with the NUL.
+unsafe fn write_expanded<T: Copy + Default>(text: &[T], out: *mut T, room: u32) -> u32 {
+    if text.len() < room as usize {
+        copy_or_size(text, out, room);
+    }
+    text.len() as u32 + 1
+}
+unsafe extern "win64" fn ExpandEnvironmentStringsA(text: *const i8, out: *mut u8, room: u32) -> u32 {
+    write_expanded(expand(&str_a(text)).as_bytes(), out, room)
+}
+unsafe extern "win64" fn ExpandEnvironmentStringsW(text: *const u16, out: *mut u16, room: u32) -> u32 {
+    write_expanded(&wide(&expand(&str_w(text))), out, room)
+}
+fn environment() -> String {
+    std::env::vars().map(|(k, v)| format!("{k}={v}\0")).collect::<String>() + "\0"
+}
+unsafe fn leak<T: Copy>(text: &[T]) -> *mut T {
+    let p = sys::malloc(size_of_val(text)) as *mut T;
+    std::ptr::copy_nonoverlapping(text.as_ptr(), p, text.len());
+    p
+}
+unsafe extern "win64" fn GetEnvironmentStrings() -> *mut u8 {
+    leak(environment().as_bytes())
+}
+unsafe extern "win64" fn GetEnvironmentStringsW() -> *mut u16 {
+    leak(&wide(&environment()))
+}
+unsafe extern "win64" fn FreeEnvironmentStringsA(p: *mut c_void) -> Bool {
+    sys::free(p);
+    1
+}
+unsafe extern "win64" fn FreeEnvironmentStringsW(p: *mut c_void) -> Bool {
+    sys::free(p);
+    1
+}
+unsafe extern "win64" fn DebugBreak() {
+    eprintln!("suttung: the program called DebugBreak");
+}
+
+// --- The console: the terminal, if there is one ---
+
+fn is_console(h: Handle) -> bool {
+    to_fd(h).is_some_and(|fd| unsafe { isatty(fd) } != 0)
+}
+unsafe extern "win64" fn AllocConsole() -> Bool {
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+unsafe extern "win64" fn AttachConsole(_process: u32) -> Bool {
+    fail(ERROR_INVALID_HANDLE, 0)
+}
+unsafe extern "win64" fn FreeConsole() -> Bool {
+    1
+}
+unsafe extern "win64" fn GetConsoleWindow() -> Handle {
+    0
+}
+unsafe extern "win64" fn GetConsoleMode(h: Handle, out: *mut u32) -> Bool {
+    if !is_console(h) {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    *out = 3;
+    1
+}
+unsafe extern "win64" fn SetConsoleMode(h: Handle, _mode: u32) -> Bool {
+    if is_console(h) { 1 } else { fail(ERROR_INVALID_HANDLE, 0) }
+}
+unsafe extern "win64" fn GetConsoleCP() -> u32 {
+    65001
+}
+unsafe extern "win64" fn GetConsoleOutputCP() -> u32 {
+    65001
+}
+unsafe extern "win64" fn SetConsoleCP(_page: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetConsoleOutputCP(_page: u32) -> Bool {
+    1
+}
+/// Ctrl+C always ends the program.
+unsafe extern "win64" fn SetConsoleCtrlHandler(_f: usize, _add: Bool) -> Bool {
+    1
+}
+/// The size of an ordinary window with the cursor in the corner.
+unsafe extern "win64" fn GetConsoleScreenBufferInfo(h: Handle, out: *mut [i16; 11]) -> Bool {
+    if !is_console(h) {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    const GRAY: i16 = 7;
+    *out = [80, 25, 0, 0, GRAY, 0, 0, 79, 24, 80, 25];
+    1
+}
+unsafe extern "win64" fn SetConsoleTextAttribute(_h: Handle, _color: u16) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetConsoleTitleA(_title: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetConsoleTitleW(_title: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetConsoleScreenBufferSize(_h: Handle, _size: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetConsoleWindowInfo(_h: Handle, _absolute: Bool, _window: usize) -> Bool {
+    1
+}

@@ -1,5 +1,5 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
-use crate::{exceptions, gdi32, graphics, kernel32, locks, ole32, shell, sync, thread, ucrt, user32, winmm};
+use crate::{exceptions, gdi32, graphics, kernel32, locks, net, ole32, shell, small, sync, thread, ucrt, user32, winmm};
 
 pub type Handle = usize;
 
@@ -35,24 +35,66 @@ macro_rules! api {
 }
 pub(crate) use api;
 
-#[derive(Clone, Copy)]
-pub enum Module {
-    Kernel32 = 0x7ff0_0000,
-    Ucrt = 0x7ff1_0000,
-    User32 = 0x7ff2_0000,
-    Gdi32 = 0x7ff3_0000,
-    Winmm = 0x7ff4_0000,
-    Ole32 = 0x7ff5_0000,
-    Oleaut32 = 0x7ff6_0000,
-    Shell32 = 0x7ff7_0000,
-    Advapi32 = 0x7ff8_0000,
-    Version = 0x7ff9_0000,
-    Setupapi = 0x7ffa_0000,
-    Imm32 = 0x7ffb_0000,
-    Comctl32 = 0x7ffc_0000,
-    D3d11 = 0x7ffd_0000,
-    Dxgi = 0x7ffe_0000,
+struct Builtin {
+    /// Without ".dll". The first one is the name that programs get to see.
+    names: &'static [&'static str],
+    lookup: fn(&str) -> Option<usize>,
+    /// Functions that programs import by number.
+    ordinals: &'static [(u16, &'static str)],
 }
+const fn dll(names: &'static [&'static str], lookup: fn(&str) -> Option<usize>) -> Builtin {
+    Builtin { names, lookup, ordinals: &[] }
+}
+const KERNEL32: usize = 0;
+const UCRT: usize = 1;
+static BUILTINS: [Builtin; 29] = [
+    dll(&["kernel32", "kernelbase", "ntdll", "psapi"], |name| {
+        kernel32::lookup(name)
+            .or_else(|| sync::lookup(name))
+            .or_else(|| locks::lookup(name))
+            .or_else(|| thread::lookup(name))
+            .or_else(|| exceptions::lookup(name))
+    }),
+    dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
+    dll(&["user32"], user32::lookup),
+    dll(&["gdi32", "gdi32full", "msimg32"], gdi32::lookup),
+    dll(&["winmm"], winmm::lookup),
+    dll(&["ole32", "combase"], ole32::lookup),
+    Builtin { names: &["oleaut32"], lookup: ole32::lookup, ordinals: ole32::OLEAUT32_ORDINALS },
+    dll(&["shell32"], shell::lookup),
+    dll(&["advapi32"], shell::lookup),
+    dll(&["version"], shell::lookup),
+    dll(&["setupapi", "cfgmgr32"], shell::lookup),
+    dll(&["imm32"], shell::lookup),
+    dll(&["comctl32"], shell::lookup),
+    dll(&["d3d11"], graphics::lookup_d3d11),
+    dll(&["dxgi"], graphics::lookup_dxgi),
+    Builtin { names: &["ws2_32", "wsock32"], lookup: net::lookup, ordinals: net::ORDINALS },
+    dll(&["winhttp"], net::lookup),
+    dll(&["iphlpapi"], net::lookup),
+    dll(&["crypt32"], net::lookup),
+    dll(&["bcrypt"], net::lookup),
+    dll(&["d3d9"], small::lookup),
+    dll(&["dwmapi"], small::lookup),
+    dll(&["uiautomationcore"], small::lookup),
+    dll(&["shlwapi"], small::lookup),
+    dll(&["secur32", "sspicli", "security"], small::lookup),
+    dll(&["wininet"], small::lookup),
+    dll(&["avrt"], small::lookup),
+    Builtin { names: &["dsound"], lookup: small::lookup, ordinals: small::DSOUND_ORDINALS },
+    Builtin {
+        names: &["xinput1_4", "xinput1_3", "xinput1_2", "xinput1_1", "xinput9_1_0"],
+        lookup: small::lookup,
+        ordinals: small::XINPUT_ORDINALS,
+    },
+];
+
+/// A DLL of Windows that we replace: its place in the list above.
+#[derive(Clone, Copy)]
+pub struct Module(usize);
+
+const FIRST_HANDLE: Handle = 0x7ff0_0000;
+const HANDLE_STEP: usize = 0x1_0000;
 
 impl Module {
     pub fn by_name(dll: &str) -> Option<Module> {
@@ -63,74 +105,31 @@ impl Module {
             _ => &dll,
         };
         let dll = dll.strip_suffix(".dll").unwrap_or(dll);
-        match dll {
-            "kernel32" | "kernelbase" | "ntdll" => Some(Module::Kernel32),
-            "ucrtbase" => Some(Module::Ucrt),
-            "user32" => Some(Module::User32),
-            "gdi32" | "gdi32full" | "msimg32" => Some(Module::Gdi32),
-            "winmm" => Some(Module::Winmm),
-            "ole32" | "combase" => Some(Module::Ole32),
-            "oleaut32" => Some(Module::Oleaut32),
-            "shell32" => Some(Module::Shell32),
-            "advapi32" => Some(Module::Advapi32),
-            "version" => Some(Module::Version),
-            "setupapi" => Some(Module::Setupapi),
-            "imm32" => Some(Module::Imm32),
-            "comctl32" => Some(Module::Comctl32),
-            "d3d11" => Some(Module::D3d11),
-            "dxgi" => Some(Module::Dxgi),
-            _ if dll.starts_with("api-ms-win-core-") => Some(Module::Kernel32),
-            _ if dll.starts_with("api-ms-win-crt-") => Some(Module::Ucrt),
-            _ => None,
+        if dll.starts_with("api-ms-win-core-") {
+            return Some(Module(KERNEL32));
         }
+        if dll.starts_with("api-ms-win-crt-") {
+            return Some(Module(UCRT));
+        }
+        BUILTINS.iter().position(|b| b.names.contains(&dll)).map(Module)
+    }
+    pub fn handle(self) -> Handle {
+        FIRST_HANDLE + self.0 * HANDLE_STEP
     }
     pub fn by_handle(h: Handle) -> Option<Module> {
-        use Module::*;
-        const ALL: [Module; 15] = [
-            Kernel32, Ucrt, User32, Gdi32, Winmm, Ole32, Oleaut32, Shell32, Advapi32, Version, Setupapi, Imm32, Comctl32,
-            D3d11, Dxgi,
-        ];
-        ALL.into_iter().find(|m| *m as Handle == h)
+        (0..BUILTINS.len()).map(Module).find(|m| m.handle() == h)
     }
-    pub fn file_name(self) -> &'static str {
-        match self {
-            Module::Kernel32 => "kernel32.dll",
-            Module::Ucrt => "ucrtbase.dll",
-            Module::User32 => "user32.dll",
-            Module::Gdi32 => "gdi32.dll",
-            Module::Winmm => "winmm.dll",
-            Module::Ole32 => "ole32.dll",
-            Module::Oleaut32 => "oleaut32.dll",
-            Module::Shell32 => "shell32.dll",
-            Module::Advapi32 => "advapi32.dll",
-            Module::Version => "version.dll",
-            Module::Setupapi => "setupapi.dll",
-            Module::Imm32 => "imm32.dll",
-            Module::Comctl32 => "comctl32.dll",
-            Module::D3d11 => "d3d11.dll",
-            Module::Dxgi => "dxgi.dll",
-        }
+    pub fn is_c_runtime(self) -> bool {
+        self.0 == UCRT
+    }
+    pub fn file_name(self) -> String {
+        format!("{}.dll", BUILTINS[self.0].names[0])
     }
     pub fn lookup(self, symbol: &str) -> Option<usize> {
-        match self {
-            Module::Kernel32 => kernel32::lookup(symbol)
-                .or_else(|| sync::lookup(symbol))
-                .or_else(|| locks::lookup(symbol))
-                .or_else(|| thread::lookup(symbol))
-                .or_else(|| exceptions::lookup(symbol)),
-            Module::User32 => user32::lookup(symbol),
-            Module::Gdi32 => gdi32::lookup(symbol),
-            Module::Winmm => winmm::lookup(symbol),
-            Module::Ole32 | Module::Oleaut32 => ole32::lookup(symbol),
-            Module::D3d11 => graphics::lookup_d3d11(symbol),
-            Module::Dxgi => graphics::lookup_dxgi(symbol),
-            Module::Shell32
-            | Module::Advapi32
-            | Module::Version
-            | Module::Setupapi
-            | Module::Imm32
-            | Module::Comctl32 => shell::lookup(symbol),
-            Module::Ucrt => ucrt::lookup(symbol).or_else(|| exceptions::lookup(symbol)),
-        }
+        (BUILTINS[self.0].lookup)(symbol)
+    }
+    pub fn lookup_ordinal(self, ordinal: u16) -> Option<usize> {
+        let (_, name) = BUILTINS[self.0].ordinals.iter().find(|(n, _)| *n == ordinal)?;
+        self.lookup(name)
     }
 }

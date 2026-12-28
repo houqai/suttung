@@ -10,6 +10,7 @@ mod files;
 mod format;
 mod jump;
 mod locale;
+mod more;
 mod scan;
 mod threads;
 
@@ -32,9 +33,12 @@ type Compare = unsafe extern "win64" fn(*const c_void, *const c_void) -> c_int;
 const EINVAL: c_int = 22;
 const ERANGE: c_int = 34;
 
-/// Finds a function in this file or in one of its parts.
+/// Finds a function in this file or in one of its parts. Parts of Windows itself use names
+/// that start with "_o_".
 pub fn lookup(name: &str) -> Option<usize> {
+    let name = name.strip_prefix("_o_").unwrap_or(name);
     lookup_here(name)
+        .or_else(|| more::lookup(name))
         .or_else(|| files::lookup(name))
         .or_else(|| jump::lookup(name))
         .or_else(|| locale::lookup(name))

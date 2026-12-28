@@ -225,6 +225,63 @@ pub fn parse(data: &[u8]) -> Result<Shader> {
     Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, code })
 }
 
+/// Joins a geometry shader that only copies each triangle, perhaps to another layer, with the
+/// vertex shader before it. Such shaders exist because a vertex shader could not choose the layer
+/// in Direct3D 11. The result is the vertex shader with the names of the other one's outputs.
+pub fn join(vertex: &Shader, geometry: &Shader) -> Result<Shader> {
+    use super::op::*;
+    const TRIANGLES: u32 = 3;
+    const TRIANGLE_STRIP: u32 = 5;
+    let refuse = |why: &str| Err(format!("geometry shaders that {why} are not supported"));
+    let mut vertices = 0;
+    let mut has_cut = false;
+    // For each output register and component: the input register, once for each vertex.
+    let mut sources: [std::collections::BTreeMap<(u32, usize), u32>; 3] = Default::default();
+    for i in &geometry.code {
+        match i.op {
+            DCL_GS_INPUT if i.token >> 11 & 0x3f == TRIANGLES => {}
+            DCL_GS_OUTPUT if i.token >> 11 & 0x7f == TRIANGLE_STRIP => {}
+            DCL_GS_INPUT | DCL_GS_OUTPUT => return refuse("change the kind of primitive"),
+            DCL_GLOBAL_FLAGS | DCL_GS_MOST_VERTICES | DCL_STREAM | DCL_INPUT..=DCL_OUTPUT_SIV | DCL_TEMPS | NOP | RET => {}
+            EMIT | EMIT_STREAM => vertices += 1,
+            CUT | CUT_STREAM if vertices == 3 => has_cut = true,
+            MOV if vertices < 3 && !has_cut => {
+                let [to, from] = &i.operands[..] else { return refuse("calculate") };
+                let whole = |o: &Operand| o.index.iter().all(|x| x.relative.is_none()) && !o.negate && !o.absolute;
+                let same_vertex = from.index.len() == 2 && from.index[0].offset == vertices as u32;
+                const SATURATE: u32 = 1 << 13;
+                if to.file != File::Output || from.file != File::Input || !whole(to) || !whole(from) || !same_vertex
+                    || i.token & SATURATE != 0
+                {
+                    return refuse("calculate");
+                }
+                for c in (0..4).filter(|c| to.mask >> c & 1 != 0) {
+                    if from.swizzle[c] as usize != c {
+                        return refuse("reorder components");
+                    }
+                    sources[vertices].insert((to.register(), c), from.index[1].offset);
+                }
+            }
+            _ => return refuse("calculate"),
+        }
+    }
+    if vertices != 3 {
+        return refuse("add or remove vertices");
+    }
+    if sources[0] != sources[1] || sources[0] != sources[2] {
+        return refuse("treat vertices differently");
+    }
+    let outputs = geometry.outputs.iter().map(|e| {
+        let mut from = (0..4).filter(|c| e.mask >> c & 1 != 0).map(|c| sources[0].get(&(e.register, c)).copied());
+        let register = from.next().flatten().ok_or("a geometry shader leaves an output open")?;
+        if from.any(|other| other != Some(register)) {
+            return Err("geometry shaders that mix registers are not supported".to_string());
+        }
+        Ok(Element { register, ..e.clone() })
+    });
+    Ok(Shader { outputs: outputs.collect::<Result<_>>()?, ..vertex.clone() })
+}
+
 /// How many operands follow. The other tokens of declarations go to `rest`.
 fn operand_count(op: u32) -> Option<usize> {
     use super::op::*;

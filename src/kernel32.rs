@@ -2,11 +2,16 @@
 //!
 //! To add a function, write it as `unsafe extern "win64" fn` and list it in `api!`.
 #![allow(non_snake_case)]
+pub mod files;
+mod locale;
+mod pool;
+pub mod process;
 pub mod system;
 
 use crate::loader::{self, Symbol};
 use crate::modules::{api, Handle};
 use crate::{sync, sys, thread};
+use files::Overlapped;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr, CString};
@@ -31,9 +36,14 @@ const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_INVALID_ADDRESS: u32 = 487;
 const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
 
-/// Finds a function in this file or in its second part.
+/// Finds a function in this file or in one of its parts.
 pub fn lookup(name: &str) -> Option<usize> {
-    lookup_here(name).or_else(|| system::lookup(name))
+    lookup_here(name)
+        .or_else(|| system::lookup(name))
+        .or_else(|| files::lookup(name))
+        .or_else(|| process::lookup(name))
+        .or_else(|| locale::lookup(name))
+        .or_else(|| pool::lookup(name))
 }
 
 api! { lookup_here:
@@ -44,7 +54,7 @@ api! { lookup_here:
     GetModuleHandleA GetModuleHandleW GetModuleHandleExA GetModuleHandleExW GetProcAddress FreeLibrary
     LoadLibraryA LoadLibraryW LoadLibraryExA LoadLibraryExW GetModuleFileNameA GetModuleFileNameW
     DisableThreadLibraryCalls
-    Sleep GetTickCount64 QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime
+    Sleep SleepEx GetTickCount64 QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime
     GetCurrentProcessId GetTickCount GetProcessAffinityMask IsDebuggerPresent OutputDebugStringA VirtualQuery
     timeGetTime timeBeginPeriod timeEndPeriod GetStartupInfoA GetStartupInfoW MulDiv
     MultiByteToWideChar WideCharToMultiByte lstrlenA lstrlenW lstrcmpW
@@ -113,9 +123,13 @@ fn quote(arg: &str) -> String {
     out
 }
 
-/// `Z:\` is the macOS root, as in Wine. Other drives do not exist.
+/// `Z:\` is the macOS root, as in Wine. Other drives, devices and servers do not exist.
 pub fn unix_path(path: &str) -> Option<CString> {
     let path = path.replace('\\', "/");
+    let path = path.strip_prefix("//?/").unwrap_or(&path);
+    if path.starts_with("//") {
+        return None;
+    }
     let path = match path.as_bytes() {
         [b'z' | b'Z', b':', rest @ ..] if rest.first() == Some(&b'/') => &path[2..],
         [_, b':', ..] => return None,
@@ -208,17 +222,25 @@ unsafe extern "win64" fn GetStdHandle(which: u32) -> Handle {
     }
 }
 
-fn create_file(path: &str, access: u32, disposition: u32) -> Handle {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
+fn create_file(path: &str, access: u32, disposition: u32, flags: u32) -> Handle {
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    const READ: u32 = 0x8000_0000 | GENERIC_ALL | 1; // GENERIC_READ or FILE_READ_DATA
+    const APPEND: u32 = 4;
+    const WRITE: u32 = 0x4000_0000 | GENERIC_ALL | 2 | APPEND; // GENERIC_WRITE or FILE_WRITE_DATA
+    const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
     let Some(path) = unix_path(path) else {
         return fail(ERROR_FILE_NOT_FOUND, INVALID_HANDLE);
     };
-    let mode = match (access & GENERIC_READ != 0, access & GENERIC_WRITE != 0) {
+    let mut mode = match (access & READ != 0, access & WRITE != 0) {
         (true, true) => sys::O_RDWR,
         (false, true) => sys::O_WRONLY,
         _ => sys::O_RDONLY,
     };
+    if access & WRITE == APPEND {
+        mode |= sys::O_APPEND;
+    }
     let create = match disposition {
         1 => sys::O_CREAT | sys::O_EXCL,  // CREATE_NEW
         2 => sys::O_CREAT | sys::O_TRUNC, // CREATE_ALWAYS
@@ -227,31 +249,40 @@ fn create_file(path: &str, access: u32, disposition: u32) -> Handle {
         5 => sys::O_TRUNC,                // TRUNCATE_EXISTING
         _ => return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE),
     };
+    let file = std::path::PathBuf::from(path.to_string_lossy().into_owned());
+    let old = std::fs::metadata(&file).ok();
+    if flags & FLAG_BACKUP_SEMANTICS == 0 && old.as_ref().is_some_and(|data| data.is_dir()) {
+        return fail(ERROR_ACCESS_DENIED, INVALID_HANDLE);
+    }
     match unsafe { sys::open(path.as_ptr(), mode | create | sys::O_CLOEXEC, 0o644) } {
+        -1 if old.is_none() && file.parent().is_some_and(|dir| !dir.as_os_str().is_empty() && !dir.exists()) => {
+            fail(ERROR_PATH_NOT_FOUND, INVALID_HANDLE)
+        }
         -1 => fail_errno(INVALID_HANDLE),
-        fd => to_handle(fd),
+        // CREATE_ALWAYS and OPEN_ALWAYS tell whether the file is new.
+        fd => fail(if old.is_some() && matches!(disposition, 2 | 4) { ERROR_ALREADY_EXISTS } else { 0 }, to_handle(fd)),
     }
 }
 unsafe extern "win64" fn CreateFileA(
-    path: *const i8, access: u32, _share: u32, _security: usize, disposition: u32, _flags: u32, _template: Handle,
+    path: *const i8, access: u32, _share: u32, _security: usize, disposition: u32, flags: u32, _template: Handle,
 ) -> Handle {
-    create_file(&str_a(path), access, disposition)
+    create_file(&str_a(path), access, disposition, flags)
 }
 unsafe extern "win64" fn CreateFileW(
-    path: *const u16, access: u32, _share: u32, _security: usize, disposition: u32, _flags: u32, _template: Handle,
+    path: *const u16, access: u32, _share: u32, _security: usize, disposition: u32, flags: u32, _template: Handle,
 ) -> Handle {
-    create_file(&str_w(path), access, disposition)
+    create_file(&str_w(path), access, disposition, flags)
 }
 
-unsafe extern "win64" fn ReadFile(h: Handle, buf: *mut c_void, n: u32, done: *mut u32, overlapped: usize) -> Bool {
+unsafe extern "win64" fn ReadFile(h: Handle, buf: *mut c_void, n: u32, done: *mut u32, overlapped: *mut Overlapped) -> Bool {
     if !done.is_null() {
         *done = 0;
     }
-    if overlapped != 0 {
-        return fail(ERROR_NOT_SUPPORTED, 0);
+    let _blocking = thread::Blocking::enter();
+    if !overlapped.is_null() {
+        return files::overlapped(h, buf, n, done, overlapped, false);
     }
     let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
-    let _blocking = thread::Blocking::enter();
     let got = sys::read(fd, buf, n as usize);
     if got < 0 {
         return fail_errno(0);
@@ -280,9 +311,9 @@ unsafe fn report(result: Option<()>, n: u32, done: *mut u32) -> Bool {
     }
     result.is_some() as Bool
 }
-unsafe extern "win64" fn WriteFile(h: Handle, buf: *const u8, n: u32, done: *mut u32, overlapped: usize) -> Bool {
-    if overlapped != 0 {
-        return fail(ERROR_NOT_SUPPORTED, 0);
+unsafe extern "win64" fn WriteFile(h: Handle, buf: *const u8, n: u32, done: *mut u32, overlapped: *mut Overlapped) -> Bool {
+    if !overlapped.is_null() {
+        return files::overlapped(h, buf as *mut c_void, n, done, overlapped, true);
     }
     report(write_all(h, buf, n as usize), n, done)
 }
@@ -301,6 +332,7 @@ unsafe extern "win64" fn CloseHandle(h: Handle) -> Bool {
     if sync::close(h) {
         return 1;
     }
+    pool::file_closed(h);
     match to_fd(h) {
         // The loader shares these with the program, so they stay open.
         Some(0..=2) => 1,
@@ -360,8 +392,14 @@ fn page_span(addr: usize, size: usize) -> (usize, usize) {
 unsafe extern "win64" fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
+    const MEM_RESET: u32 = 0x8_0000;
+    const MEM_RESET_UNDO: u32 = 0x100_0000;
     const GRANULARITY: usize = 0x1_0000;
     let Some(prot) = unix_protection(protect) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    // The program does not need the contents any more, but may go on using the memory.
+    if kind & (MEM_RESET | MEM_RESET_UNDO) != 0 {
+        return addr;
+    }
     if size == 0 || size > 1 << 46 || kind & (MEM_COMMIT | MEM_RESERVE) == 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
@@ -376,13 +414,26 @@ unsafe extern "win64" fn VirtualAlloc(addr: usize, size: usize, kind: u32, prote
         }
         return if sys::mprotect(start as *mut c_void, len, prot) == 0 { start } else { fail_errno(0) };
     }
+    let prot = if kind & MEM_COMMIT != 0 { prot } else { sys::PROT_NONE };
+    // A reservation at a fixed address works only if that is free.
     if addr != 0 {
-        return fail(ERROR_NOT_SUPPORTED, 0); // a reservation at a fixed address
+        let start = addr & !(GRANULARITY - 1);
+        let (_, len) = page_span(start, addr - start + size);
+        return match sys::map_anon(start, len, prot) {
+            Some(base) if base == start => {
+                regions.insert(base, len);
+                base
+            }
+            Some(other) => {
+                sys::munmap(other as *mut c_void, len);
+                fail(ERROR_INVALID_ADDRESS, 0)
+            }
+            None => fail(ERROR_INVALID_ADDRESS, 0),
+        };
     }
 
     // Windows aligns reservations to 64 KiB: map extra, then trim both ends.
     let (_, len) = page_span(0, size);
-    let prot = if kind & MEM_COMMIT != 0 { prot } else { sys::PROT_NONE };
     let Some(raw) = sys::map_anon(0, len + GRANULARITY, prot) else { return fail(ERROR_NOT_ENOUGH_MEMORY, 0) };
     let base = (raw + GRANULARITY - 1) & !(GRANULARITY - 1);
     if base > raw {
@@ -393,10 +444,22 @@ unsafe extern "win64" fn VirtualAlloc(addr: usize, size: usize, kind: u32, prote
     base
 }
 
-unsafe extern "win64" fn VirtualFree(addr: usize, _size: usize, kind: u32) -> Bool {
+unsafe extern "win64" fn VirtualFree(addr: usize, size: usize, kind: u32) -> Bool {
+    const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
+    if kind == MEM_DECOMMIT {
+        let regions = REGIONS.lock().unwrap();
+        let region = regions.range(..=addr).next_back().filter(|(b, n)| addr - **b < **n);
+        let Some((base, len)) = region else { return fail(ERROR_INVALID_ADDRESS, 0) };
+        let (start, count) = if size == 0 { (*base, *len) } else { page_span(addr, size) };
+        if start + count > base + len {
+            return fail(ERROR_INVALID_ADDRESS, 0);
+        }
+        // New pages in the same place: they use no memory, and are zero once they are committed again.
+        return if sys::replace_with_empty(start, count) { 1 } else { fail_errno(0) };
+    }
     if kind != MEM_RELEASE {
-        return fail(ERROR_NOT_SUPPORTED, 0);
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
     match REGIONS.lock().unwrap().remove(&addr) {
         Some(len) if sys::munmap(addr as *mut c_void, len) == 0 => 1,
@@ -447,7 +510,9 @@ struct MemoryBasicInformation {
 unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformation, len: usize) -> usize {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_FREE: u32 = 0x1_0000;
+    const MEM_RESERVE: u32 = 0x2000;
     const MEM_PRIVATE: u32 = 0x2_0000;
+    const MEM_IMAGE: u32 = 0x100_0000;
     const PAGE_NOACCESS: u32 = 0x01;
     let n = size_of::<MemoryBasicInformation>();
     if len < n {
@@ -476,7 +541,10 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
         info.size = region.start + region.size - base;
         info.state = MEM_COMMIT;
         info.protect = protect;
-        info.kind = MEM_PRIVATE;
+        info.kind = if loader::containing(base).is_some() { MEM_IMAGE } else { MEM_PRIVATE };
+        if region.prot == sys::PROT_NONE {
+            (info.state, info.protect) = (MEM_RESERVE, 0);
+        }
     }
     out.write(info);
     n
@@ -543,10 +611,10 @@ unsafe fn copy_cut<T: Copy + Default>(text: &[T], out: *mut T, room: u32) -> u32
     }
     if len < text.len() { fail(ERROR_INSUFFICIENT_BUFFER, room as u32) } else { len as u32 }
 }
-unsafe extern "win64" fn GetModuleFileNameA(module: Handle, out: *mut u8, room: u32) -> u32 {
+pub unsafe extern "win64" fn GetModuleFileNameA(module: Handle, out: *mut u8, room: u32) -> u32 {
     loader::path_of(module).map_or(0, |path| copy_cut(path.as_bytes(), out, room))
 }
-unsafe extern "win64" fn GetModuleFileNameW(module: Handle, out: *mut u16, room: u32) -> u32 {
+pub unsafe extern "win64" fn GetModuleFileNameW(module: Handle, out: *mut u16, room: u32) -> u32 {
     let units = |path: String| path.encode_utf16().collect::<Vec<_>>();
     loader::path_of(module).map_or(0, |path| copy_cut(&units(path), out, room))
 }
@@ -574,6 +642,11 @@ unsafe extern "win64" fn MulDiv(a: i32, b: i32, c: i32) -> i32 {
 unsafe extern "win64" fn Sleep(ms: u32) {
     let _blocking = thread::Blocking::enter();
     std::thread::sleep(std::time::Duration::from_millis(ms.into()))
+}
+/// Asynchronous calls do not exist here, so nothing ends the sleep early.
+unsafe extern "win64" fn SleepEx(ms: u32, _alertable: Bool) -> u32 {
+    Sleep(ms);
+    0
 }
 unsafe extern "win64" fn GetTickCount() -> u32 {
     GetTickCount64() as u32
@@ -607,9 +680,10 @@ unsafe extern "win64" fn QueryPerformanceFrequency(out: *mut i64) -> Bool {
     1
 }
 
+/// The start of 1970 in units of 100 ns since 1601.
+const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 /// 100 ns units since 1601.
-fn file_time(time: std::time::SystemTime) -> u64 {
-    const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+pub fn file_time(time: std::time::SystemTime) -> u64 {
     let since = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     UNIX_EPOCH + (since.as_nanos() / 100) as u64
 }
@@ -671,7 +745,7 @@ unsafe extern "win64" fn WideCharToMultiByte(
 unsafe extern "win64" fn lstrlenA(p: *const u8) -> i32 {
     input(p, -1).map_or(0, |s| s.len() as i32 - 1)
 }
-unsafe extern "win64" fn lstrlenW(p: *const u16) -> i32 {
+pub unsafe extern "win64" fn lstrlenW(p: *const u16) -> i32 {
     input(p, -1).map_or(0, |s| s.len() as i32 - 1)
 }
 /// Compares code units. Windows uses the rules of the user's language.

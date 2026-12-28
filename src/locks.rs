@@ -26,7 +26,7 @@ api! {
     InitializeConditionVariable SleepConditionVariableCS SleepConditionVariableSRW
     WakeConditionVariable WakeAllConditionVariable
     InitOnceInitialize InitOnceExecuteOnce InitOnceBeginInitialize InitOnceComplete
-    WaitOnAddress WakeByAddressSingle WakeByAddressAll
+    RtlRunOnceExecuteOnce WaitOnAddress WakeByAddressSingle WakeByAddressAll
 }
 
 /// Threads that wait for SRW locks, as (address, ticket) in order of arrival.
@@ -384,6 +384,14 @@ unsafe extern "win64" fn InitOnceExecuteOnce(
         return 0;
     }
     InitOnceComplete(once, 0, *context)
+}
+
+/// The same in ntdll.dll, with an NTSTATUS as its result.
+unsafe extern "win64" fn RtlRunOnceExecuteOnce(
+    once: *const AtomicUsize, f: InitOnceCallback, parameter: usize, context: *mut usize,
+) -> u32 {
+    const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
+    if InitOnceExecuteOnce(once, f, parameter, context) == 0 { STATUS_UNSUCCESSFUL } else { 0 }
 }
 
 // --- WaitOnAddress ---

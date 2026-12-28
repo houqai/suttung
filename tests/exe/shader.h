@@ -18,7 +18,7 @@ enum Op : uint32_t {
 };
 constexpr uint32_t SATURATE = 1 << 13, NONZERO = 1 << 18, GROUP_BARRIER = 3 << 11;
 enum File : uint32_t {
-    TEMP = 0, INPUTS, OUTPUT, INDEXABLE, IMMEDIATE, SAMPLER = 6, TEXTURE, CONSTANT, ICB, DEPTH = 12, NONE, UAV = 30, SHARED,
+    TEMP = 0, INPUTS, OUTPUT, INDEXABLE, IMMEDIATE, SAMPLER = 6, TEXTURE, CONSTANT, ICB, DEPTH = 12, NONE, STREAM = 16, UAV = 30, SHARED,
     THREAD, GROUP, THREAD_IN_GROUP, INDEX_IN_GROUP = 36,
 };
 
@@ -87,7 +87,7 @@ struct Signature {
     const char *name;
     uint32_t index, system, type, reg, mask; // type: 1 uint, 2 int, 3 float
 };
-enum Stage : uint32_t { PIXEL, VERTEX, COMPUTE = 5 };
+enum Stage : uint32_t { PIXEL, VERTEX, GEOMETRY, COMPUTE = 5 };
 
 struct Shader {
     Stage stage;

@@ -1,0 +1,498 @@
+//! Calendar times, time zones, languages and kinds of characters. The user always has American English.
+use super::system::{copy_or_size, wide};
+use super::{fail, input, output, str_w, Bool, UNIX_EPOCH};
+use super::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER};
+use crate::modules::api;
+use std::ffi::{c_char, c_int, c_long};
+
+const ENGLISH: u32 = 0x409;
+const UTF8: u32 = 65001;
+
+api! {
+    GetSystemTime GetLocalTime GetSystemTimePreciseAsFileTime FileTimeToSystemTime SystemTimeToFileTime CompareFileTime
+    FileTimeToLocalFileTime LocalFileTimeToFileTime SystemTimeToTzSpecificLocalTime TzSpecificLocalTimeToSystemTime
+    GetTimeZoneInformation GetDynamicTimeZoneInformation
+    GetDateFormatW GetDateFormatEx GetTimeFormatW GetTimeFormatEx GetNumberFormatEx GetCurrencyFormatEx
+    GetACP GetOEMCP GetCPInfo IsValidCodePage AreFileApisANSI
+    GetThreadLocale SetThreadLocale GetUserDefaultLCID GetSystemDefaultLCID GetUserDefaultLangID GetSystemDefaultLangID
+    GetUserDefaultUILanguage GetSystemDefaultUILanguage GetUserDefaultLocaleName GetSystemDefaultLocaleName
+    GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName EnumSystemLocalesW
+    LCIDToLocaleName LocaleNameToLCID ResolveLocaleName GetLocaleInfoEx
+    GetStringTypeW GetStringTypeExW LCMapStringW LCMapStringEx CompareStringOrdinal CompareStringEx
+    lstrcmpA lstrcmpiA lstrcmpiW lstrcpyW lstrcpynW lstrcatW
+}
+
+// --- Times ---
+
+/// Year, month, day of the week, day, hour, minute, second, milliseconds.
+type SystemTime = [u16; 8];
+
+const DAY: i64 = 86_400_000;
+const MS: u64 = 10_000;
+
+/// The day since 1970 for a date, by the Gregorian calendar.
+fn days(year: i64, month: i64, day: i64) -> i64 {
+    // Years start in March, so that the leap day is the last one.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year.rem_euclid(400);
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+fn to_calendar(time: u64) -> SystemTime {
+    let ms = (time / MS) as i64 - (UNIX_EPOCH / MS) as i64;
+    let (day, rest) = (ms.div_euclid(DAY), ms.rem_euclid(DAY));
+    let shifted = day + 719_468;
+    let (era, of_era) = (shifted.div_euclid(146_097), shifted.rem_euclid(146_097));
+    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let m = (5 * of_year + 2) / 153;
+    let month = if m < 10 { m + 3 } else { m - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    let date = of_year - (153 * m + 2) / 5 + 1;
+    let weekday = (day + 4).rem_euclid(7);
+    let clock = [rest / 3_600_000, rest / 60_000 % 60, rest / 1000 % 60, rest % 1000];
+    [year, month, weekday, date, clock[0], clock[1], clock[2], clock[3]].map(|v| v as u16)
+}
+fn from_calendar(t: &SystemTime) -> Option<u64> {
+    let [year, month, _, day, hour, minute, second, ms] = t.map(i64::from);
+    let valid = (1601..=30827).contains(&year) && (1..=12).contains(&month) && (1..=31).contains(&day);
+    if !valid || hour > 23 || minute > 59 || second > 59 || ms > 999 {
+        return None;
+    }
+    let ms = days(year, month, day) * DAY + ((hour * 60 + minute) * 60 + second) * 1000 + ms;
+    Some((ms + (UNIX_EPOCH / MS) as i64) as u64 * MS)
+}
+
+#[repr(C)]
+struct Tm {
+    fields: [c_int; 9],
+    offset: c_long,
+    zone: *const c_char,
+}
+extern "C" {
+    fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+}
+/// How far local time is ahead of UTC at a time, and whether that is summer time.
+fn local_offset(time: u64) -> (i64, bool, String) {
+    let seconds = (time as i64 - UNIX_EPOCH as i64).div_euclid(10_000_000);
+    let mut tm = Tm { fields: [0; 9], offset: 0, zone: std::ptr::null() };
+    unsafe {
+        localtime_r(&seconds, &mut tm);
+        let zone = if tm.zone.is_null() { String::new() } else { super::str_a(tm.zone) };
+        (tm.offset as i64 * 10_000_000, tm.fields[8] > 0, zone)
+    }
+}
+fn to_local(time: u64) -> u64 {
+    time.wrapping_add_signed(local_offset(time).0)
+}
+fn to_utc(local: u64) -> u64 {
+    let guess = local.wrapping_add_signed(-local_offset(local).0);
+    local.wrapping_add_signed(-local_offset(guess).0)
+}
+fn now() -> u64 {
+    super::file_time(std::time::SystemTime::now())
+}
+unsafe extern "win64" fn GetSystemTime(out: *mut SystemTime) {
+    *out = to_calendar(now())
+}
+unsafe extern "win64" fn GetLocalTime(out: *mut SystemTime) {
+    *out = to_calendar(to_local(now()))
+}
+unsafe extern "win64" fn GetSystemTimePreciseAsFileTime(out: *mut u64) {
+    out.write_unaligned(now())
+}
+unsafe extern "win64" fn FileTimeToSystemTime(time: *const u64, out: *mut SystemTime) -> Bool {
+    let time = time.read_unaligned();
+    if time >> 63 != 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    *out = to_calendar(time);
+    1
+}
+unsafe extern "win64" fn SystemTimeToFileTime(time: *const SystemTime, out: *mut u64) -> Bool {
+    let Some(time) = from_calendar(&*time) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    out.write_unaligned(time);
+    1
+}
+unsafe extern "win64" fn CompareFileTime(a: *const u64, b: *const u64) -> i32 {
+    a.read_unaligned().cmp(&b.read_unaligned()) as i32
+}
+unsafe extern "win64" fn FileTimeToLocalFileTime(time: *const u64, out: *mut u64) -> Bool {
+    out.write_unaligned(to_local(time.read_unaligned()));
+    1
+}
+unsafe extern "win64" fn LocalFileTimeToFileTime(time: *const u64, out: *mut u64) -> Bool {
+    out.write_unaligned(to_utc(time.read_unaligned()));
+    1
+}
+/// Always uses the zone of the user.
+unsafe extern "win64" fn SystemTimeToTzSpecificLocalTime(_zone: usize, time: *const SystemTime, out: *mut SystemTime) -> Bool {
+    let Some(time) = from_calendar(&*time) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    *out = to_calendar(to_local(time));
+    1
+}
+unsafe extern "win64" fn TzSpecificLocalTimeToSystemTime(_zone: usize, time: *const SystemTime, out: *mut SystemTime) -> Bool {
+    let Some(time) = from_calendar(&*time) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    *out = to_calendar(to_utc(time));
+    1
+}
+/// The present offset counts for the whole year, so there are no rules for summer time.
+unsafe extern "win64" fn GetTimeZoneInformation(out: *mut u8) -> u32 {
+    const SIZE: usize = 172;
+    const STANDARD_NAME: usize = 4;
+    const DAYLIGHT_NAME: usize = 88;
+    const UNKNOWN: u32 = 0;
+    let (offset, _, name) = local_offset(now());
+    std::ptr::write_bytes(out, 0, SIZE);
+    (out as *mut i32).write_unaligned((-offset / 600_000_000) as i32);
+    let name = wide(&name);
+    for at in [STANDARD_NAME, DAYLIGHT_NAME] {
+        std::ptr::copy_nonoverlapping(name.as_ptr(), out.add(at) as *mut u16, name.len().min(31));
+    }
+    UNKNOWN
+}
+/// The same, followed by the name of a key in the registry and a flag.
+unsafe extern "win64" fn GetDynamicTimeZoneInformation(out: *mut u8) -> u32 {
+    const START: usize = 172;
+    const REST: usize = 260;
+    std::ptr::write_bytes(out.add(START), 0, REST);
+    GetTimeZoneInformation(out)
+}
+
+/// Writes text with its NUL and returns the length of both. With no room, returns the needed one.
+unsafe fn write_text(text: &str, out: *mut u16, room: i32) -> i32 {
+    output(&[wide(text), vec![0]].concat(), out, room)
+}
+/// Replaces runs of the same letter, such as "yyyy", and leaves out the quotes.
+fn fill(format: &str, value: impl Fn(char, usize) -> Option<String>) -> String {
+    let (mut out, mut quoted) = (String::new(), false);
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            quoted = !quoted;
+            continue;
+        }
+        let mut n = 1;
+        while !quoted && c.is_ascii_alphabetic() && chars.next_if_eq(&c).is_some() {
+            n += 1;
+        }
+        match if quoted { None } else { value(c, n) } {
+            Some(text) => out.push_str(&text),
+            None => out.extend(std::iter::repeat_n(c, n)),
+        }
+    }
+    out
+}
+unsafe fn given_or_now(time: *const SystemTime) -> SystemTime {
+    if time.is_null() { to_calendar(to_local(now())) } else { *time }
+}
+unsafe fn format_date(flags: u32, time: *const SystemTime, format: *const u16, out: *mut u16, room: i32) -> i32 {
+    const LONG: u32 = 2;
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+        "December",
+    ];
+    const WEEKDAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    let [year, month, _, day, ..] = given_or_now(time);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let weekday = (days(year.into(), month.into(), day.into()) + 4).rem_euclid(7) as usize;
+    let format = match format.is_null() {
+        false => str_w(format),
+        true if flags & LONG != 0 => "dddd, MMMM d, yyyy".into(),
+        true => "M/d/yyyy".into(),
+    };
+    let named = |list: &[&str], i: usize, n: usize| Some(if n == 3 { list[i][..3].to_owned() } else { list[i].to_owned() });
+    let text = fill(&format, |c, n| match (c, n) {
+        ('d', 1 | 2) => Some(format!("{day:0n$}")),
+        ('d', _) => named(&WEEKDAYS, weekday, n),
+        ('M', 1 | 2) => Some(format!("{month:0n$}")),
+        ('M', _) => named(&MONTHS, month as usize - 1, n),
+        ('y', 1 | 2) => Some(format!("{:0n$}", year % 100)),
+        ('y', _) => Some(format!("{year:04}")),
+        _ => None,
+    });
+    write_text(&text, out, room)
+}
+unsafe fn format_time(flags: u32, time: *const SystemTime, format: *const u16, out: *mut u16, room: i32) -> i32 {
+    const NO_SECONDS: u32 = 2;
+    let [.., hour, minute, second, _] = given_or_now(time);
+    let format = match format.is_null() {
+        false => str_w(format),
+        true if flags & NO_SECONDS != 0 => "h:mm tt".into(),
+        true => "h:mm:ss tt".into(),
+    };
+    let text = fill(&format, |c, n| match c {
+        'h' => Some(format!("{:0n$}", (hour + 11) % 12 + 1)),
+        'H' => Some(format!("{hour:0n$}")),
+        'm' => Some(format!("{minute:0n$}")),
+        's' => Some(format!("{second:0n$}")),
+        't' => Some(if hour < 12 { "AM" } else { "PM" }[..n.min(2)].to_owned()),
+        _ => None,
+    });
+    write_text(&text, out, room)
+}
+unsafe extern "win64" fn GetDateFormatW(
+    _locale: u32, flags: u32, time: *const SystemTime, format: *const u16, out: *mut u16, room: i32,
+) -> i32 {
+    format_date(flags, time, format, out, room)
+}
+unsafe extern "win64" fn GetDateFormatEx(
+    _locale: usize, flags: u32, time: *const SystemTime, format: *const u16, out: *mut u16, room: i32, _calendar: usize,
+) -> i32 {
+    format_date(flags, time, format, out, room)
+}
+unsafe extern "win64" fn GetTimeFormatW(
+    _locale: u32, flags: u32, time: *const SystemTime, format: *const u16, out: *mut u16, room: i32,
+) -> i32 {
+    format_time(flags, time, format, out, room)
+}
+unsafe extern "win64" fn GetTimeFormatEx(
+    _locale: usize, flags: u32, time: *const SystemTime, format: *const u16, out: *mut u16, room: i32,
+) -> i32 {
+    format_time(flags, time, format, out, room)
+}
+/// "-1234.5" becomes "-1,234.50".
+fn group_digits(number: &str) -> String {
+    let (sign, number) = number.strip_prefix('-').map_or(("", number), |n| ("-", n));
+    let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+    let mut out = String::from(sign);
+    for (i, c) in whole.chars().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{out}.{part:0<2.2}")
+}
+unsafe extern "win64" fn GetNumberFormatEx(
+    _locale: usize, _flags: u32, number: *const u16, _format: usize, out: *mut u16, room: i32,
+) -> i32 {
+    write_text(&group_digits(&str_w(number)), out, room)
+}
+unsafe extern "win64" fn GetCurrencyFormatEx(
+    _locale: usize, _flags: u32, number: *const u16, _format: usize, out: *mut u16, room: i32,
+) -> i32 {
+    write_text(&format!("${}", group_digits(&str_w(number))), out, room)
+}
+
+// --- Languages ---
+
+unsafe extern "win64" fn GetACP() -> u32 {
+    UTF8
+}
+unsafe extern "win64" fn GetOEMCP() -> u32 {
+    UTF8
+}
+/// The longest character has 4 bytes. There are no lead bytes in the old sense.
+unsafe extern "win64" fn GetCPInfo(page: u32, out: *mut u8) -> Bool {
+    const SIZE: usize = 20;
+    std::ptr::write_bytes(out, 0, SIZE);
+    *(out as *mut u32) = if matches!(page, 0 | 1 | 3 | UTF8) { 4 } else { 1 };
+    *out.add(4) = b'?';
+    1
+}
+unsafe extern "win64" fn IsValidCodePage(page: u32) -> Bool {
+    (page == UTF8) as Bool
+}
+unsafe extern "win64" fn AreFileApisANSI() -> Bool {
+    1
+}
+unsafe extern "win64" fn GetThreadLocale() -> u32 {
+    ENGLISH
+}
+unsafe extern "win64" fn SetThreadLocale(_locale: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn GetUserDefaultLCID() -> u32 {
+    ENGLISH
+}
+unsafe extern "win64" fn GetSystemDefaultLCID() -> u32 {
+    ENGLISH
+}
+unsafe extern "win64" fn GetUserDefaultLangID() -> u16 {
+    ENGLISH as u16
+}
+unsafe extern "win64" fn GetSystemDefaultLangID() -> u16 {
+    ENGLISH as u16
+}
+unsafe extern "win64" fn GetUserDefaultUILanguage() -> u16 {
+    ENGLISH as u16
+}
+unsafe extern "win64" fn GetSystemDefaultUILanguage() -> u16 {
+    ENGLISH as u16
+}
+unsafe extern "win64" fn GetUserDefaultLocaleName(out: *mut u16, room: i32) -> i32 {
+    write_text("en-US", out, room)
+}
+unsafe extern "win64" fn GetSystemDefaultLocaleName(out: *mut u16, room: i32) -> i32 {
+    write_text("en-US", out, room)
+}
+/// A list of texts, each with a NUL, and one more NUL at the end.
+unsafe extern "win64" fn GetUserPreferredUILanguages(flags: u32, count: *mut u32, out: *mut u16, room: *mut u32) -> Bool {
+    const AS_NUMBERS: u32 = 4;
+    let list = wide(if flags & AS_NUMBERS != 0 { "0409\0\0" } else { "en-US\0\0" });
+    *count = 1;
+    let had = std::mem::replace(&mut *room, list.len() as u32);
+    if out.is_null() {
+        return 1;
+    }
+    if (had as usize) < list.len() {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::copy_nonoverlapping(list.as_ptr(), out, list.len());
+    1
+}
+unsafe extern "win64" fn GetUserGeoID(_class: u32) -> i32 {
+    244 // the United States
+}
+unsafe extern "win64" fn GetGeoInfoW(_place: i32, what: u32, out: *mut u16, room: i32, _language: u16) -> i32 {
+    match what {
+        4 => write_text("US", out, room),
+        5 => write_text("USA", out, room),
+        8 => write_text("United States", out, room),
+        _ => fail(ERROR_INVALID_PARAMETER, 0),
+    }
+}
+unsafe extern "win64" fn IsValidLocale(locale: u32, _flags: u32) -> Bool {
+    (locale == ENGLISH) as Bool
+}
+unsafe extern "win64" fn IsValidLocaleName(name: *const u16) -> Bool {
+    str_w(name).eq_ignore_ascii_case("en-US") as Bool
+}
+unsafe extern "win64" fn EnumSystemLocalesW(f: unsafe extern "win64" fn(*const u16) -> Bool, _flags: u32) -> Bool {
+    f(wide("00000409\0").as_ptr());
+    1
+}
+unsafe extern "win64" fn LCIDToLocaleName(_locale: u32, out: *mut u16, room: i32, _flags: u32) -> i32 {
+    write_text("en-US", out, room)
+}
+unsafe extern "win64" fn LocaleNameToLCID(_name: *const u16, _flags: u32) -> u32 {
+    ENGLISH
+}
+unsafe extern "win64" fn ResolveLocaleName(_name: *const u16, out: *mut u16, room: i32) -> i32 {
+    write_text("en-US", out, room)
+}
+unsafe extern "win64" fn GetLocaleInfoEx(_locale: usize, what: u32, out: *mut u16, room: i32) -> i32 {
+    super::system::GetLocaleInfoW(ENGLISH, what, out, room)
+}
+
+// --- Characters ---
+
+/// The CT_CTYPE1 bits of a character.
+fn kind_of(unit: u16) -> u16 {
+    const DEFINED: u16 = 0x200;
+    let Some(c) = char::from_u32(unit.into()) else { return DEFINED };
+    [
+        (c.is_uppercase(), 1),
+        (c.is_lowercase(), 2),
+        (c.is_ascii_digit(), 4),
+        (c.is_whitespace(), 8),
+        (c.is_ascii_punctuation(), 0x10),
+        (c.is_control(), 0x20),
+        (matches!(c, ' ' | '\t' | '\u{a0}'), 0x40),
+        (c.is_ascii_hexdigit(), 0x80),
+        (c.is_alphabetic(), 0x100),
+    ]
+    .iter()
+    .fold(DEFINED, |all, (is, bit)| if *is { all | bit } else { all })
+}
+unsafe extern "win64" fn GetStringTypeW(what: u32, text: *const u16, len: i32, out: *mut u16) -> Bool {
+    const CTYPE1: u32 = 1;
+    let Some(text) = input(text, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    for (i, unit) in text.iter().enumerate() {
+        *out.add(i) = if what == CTYPE1 { kind_of(*unit) } else { 0 };
+    }
+    1
+}
+unsafe extern "win64" fn GetStringTypeExW(_locale: u32, what: u32, text: *const u16, len: i32, out: *mut u16) -> Bool {
+    GetStringTypeW(what, text, len, out)
+}
+unsafe extern "win64" fn LCMapStringW(_locale: u32, flags: u32, text: *const u16, len: i32, out: *mut u16, room: i32) -> i32 {
+    const LOWERCASE: u32 = 0x100;
+    const UPPERCASE: u32 = 0x200;
+    const SORT_KEY: u32 = 0x400;
+    let Some(text) = input(text, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let single = |mut chars: Box<dyn Iterator<Item = char>>, old: u16| match (chars.next(), chars.next()) {
+        (Some(c), None) if c.len_utf16() == 1 => c as u16,
+        _ => old,
+    };
+    let mapped = text.iter().map(|unit| match char::from_u32((*unit).into()) {
+        Some(c) if flags & LOWERCASE != 0 => single(Box::new(c.to_lowercase()), *unit),
+        Some(c) if flags & UPPERCASE != 0 => single(Box::new(c.to_uppercase()), *unit),
+        _ => *unit,
+    });
+    if flags & SORT_KEY != 0 {
+        // The key is a row of bytes with a NUL at the end, and `room` counts bytes.
+        let key: Vec<u8> = mapped.flat_map(u16::to_be_bytes).chain([0]).collect();
+        return output(&key, out as *mut u8, room);
+    }
+    output(&mapped.collect::<Vec<_>>(), out, room)
+}
+unsafe extern "win64" fn LCMapStringEx(
+    _locale: usize, flags: u32, text: *const u16, len: i32, out: *mut u16, room: i32, _version: usize, _reserved: usize,
+    _handle: usize,
+) -> i32 {
+    LCMapStringW(ENGLISH, flags, text, len, out, room)
+}
+unsafe extern "win64" fn CompareStringOrdinal(a: *const u16, a_len: i32, b: *const u16, b_len: i32, ignore_case: Bool) -> i32 {
+    super::system::CompareStringW(ENGLISH, (ignore_case != 0) as u32, a, a_len, b, b_len)
+}
+unsafe extern "win64" fn CompareStringEx(
+    _locale: usize, flags: u32, a: *const u16, a_len: i32, b: *const u16, b_len: i32, _version: usize, _reserved: usize,
+    _argument: isize,
+) -> i32 {
+    super::system::CompareStringW(ENGLISH, flags, a, a_len, b, b_len)
+}
+unsafe extern "win64" fn lstrcmpA(a: *const u8, b: *const u8) -> i32 {
+    super::system::CompareStringA(ENGLISH, 0, a, -1, b, -1) - 2
+}
+unsafe extern "win64" fn lstrcmpiA(a: *const u8, b: *const u8) -> i32 {
+    super::system::CompareStringA(ENGLISH, 1, a, -1, b, -1) - 2
+}
+unsafe extern "win64" fn lstrcmpiW(a: *const u16, b: *const u16) -> i32 {
+    super::system::CompareStringW(ENGLISH, 1, a, -1, b, -1) - 2
+}
+unsafe extern "win64" fn lstrcpyW(out: *mut u16, text: *const u16) -> *mut u16 {
+    let text = input(text, -1).unwrap_or(&[0]);
+    std::ptr::copy(text.as_ptr(), out, text.len());
+    out
+}
+/// `room` includes the NUL.
+unsafe extern "win64" fn lstrcpynW(out: *mut u16, text: *const u16, room: i32) -> *mut u16 {
+    if room > 0 {
+        let text = input(text, -1).unwrap_or(&[0]);
+        let len = (text.len() - 1).min(room as usize - 1);
+        copy_or_size(&text[..len].to_vec(), out, room as u32);
+    }
+    out
+}
+unsafe extern "win64" fn lstrcatW(out: *mut u16, text: *const u16) -> *mut u16 {
+    lstrcpyW(out.add(super::lstrlenW(out) as usize), text);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar() {
+        let leap = UNIX_EPOCH + 951_827_696_123 * MS;
+        assert_eq!(to_calendar(leap), [2000, 2, 2, 29, 12, 34, 56, 123]);
+        for time in [0, UNIX_EPOCH, leap, leap + 86_400_000 * MS] {
+            assert_eq!(from_calendar(&to_calendar(time)), Some(time));
+        }
+        assert_eq!(to_calendar(0), [1601, 1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(from_calendar(&[2000, 13, 0, 1, 0, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(group_digits("-1234567.5"), "-1,234,567.50");
+        assert_eq!(group_digits("12"), "12.00");
+        assert_eq!(fill("d 'day' MMM", |c, n| Some(format!("{c}{n}")).filter(|_| c != ' ')), "d1 day M3");
+    }
+}

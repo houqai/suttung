@@ -40,6 +40,7 @@ pub struct Library {
     /// The address of the entry point, or 0.
     entry: usize,
     exports: (usize, usize),
+    resources: (usize, usize),
     /// The table of functions in the .pdata section.
     pub functions: usize,
     pub function_count: usize,
@@ -70,6 +71,10 @@ pub fn program() -> &'static Library {
 /// Finds the library that an address belongs to. Safe to call from a signal handler.
 pub fn containing(at: usize) -> Option<&'static Library> {
     all().find(|l| (l.image.base..l.image.base + l.image.size).contains(&at))
+}
+/// An address for messages, such as "game.exe+0x1234".
+pub fn describe(at: usize) -> String {
+    containing(at).map_or(format!("{at:#x}"), |l| format!("{}+{:#x}", l.name, at - l.image.base))
 }
 fn by_handle(handle: Handle) -> Option<&'static Library> {
     all().find(|l| l.image.base == handle && !l.failed.load(SeqCst))
@@ -151,6 +156,7 @@ fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String>
         path,
         entry: if pe.entry_rva == 0 { 0 } else { image.base + pe.entry_rva },
         exports: pe.dirs[pe::DIR_EXPORT],
+        resources: pe.dirs[pe::DIR_RESOURCE],
         functions: image.base + functions,
         function_count: len / FUNCTION_ENTRY,
         tls_callbacks: OnceLock::new(),
@@ -206,8 +212,12 @@ fn resolve_import(dll: &str, symbol: Symbol) -> Option<usize> {
 }
 fn builtin(module: Module, symbol: Symbol) -> Option<usize> {
     match symbol {
-        Symbol::Name(name) => module.lookup(name),
-        Symbol::Ordinal(_) => None,
+        Symbol::Name(name) => module.lookup(name).or_else(|| {
+            // On Windows, ucrtbase.dll also has the functions of the Visual C++ runtime.
+            let runtime = module.is_c_runtime().then(|| open("vcruntime140.dll").ok()).flatten()?;
+            runtime.export(symbol, 0)
+        }),
+        Symbol::Ordinal(n) => module.lookup_ordinal(n),
     }
 }
 
@@ -236,7 +246,12 @@ fn open(name: &str) -> Result<&'static Library, Failure> {
             return Ok(library);
         }
         let beside = program().path.with_file_name(&name);
-        if beside.exists() { beside } else { PathBuf::from(&name) }
+        let added = unix_path(&directory()).map(|dir| PathBuf::from(dir.to_string_lossy().into_owned()).join(&name));
+        match added {
+            _ if beside.exists() => beside,
+            Some(added) if added.exists() => added,
+            _ => PathBuf::from(&name),
+        }
     };
     let path = std::fs::canonicalize(path).map_err(|_| Failure::Missing)?;
     if let Some(library) = loaded(&|l| l.path == path) {
@@ -298,6 +313,10 @@ impl Library {
         }
     }
 
+    pub fn entry(&self) -> usize {
+        self.entry
+    }
+
     /// Calls the TLS callbacks and the entry point of a DLL.
     fn notify(&self, reason: u32) -> bool {
         for f in self.tls_callbacks.get().into_iter().flatten() {
@@ -350,13 +369,65 @@ pub fn finish() {
     }
 }
 
+// --- Resources ---
+
+#[derive(PartialEq)]
+pub enum ResourceId {
+    Number(u32),
+    /// In upper case.
+    Name(String),
+}
+/// Finds a resource in any language. Returns the address of its IMAGE_RESOURCE_DATA_ENTRY.
+pub fn resource(module: Handle, kind: &ResourceId, name: &ResourceId) -> Option<usize> {
+    let library = if module == 0 { program() } else { by_handle(module)? };
+    let (start, len) = library.resources;
+    let image = &library.image;
+    let u16_at = |at: usize| image.read::<u16>(start + at).ok().map(usize::from);
+    let u32_at = |at: usize| image.read::<u32>(start + at).ok().map(|v| v as usize);
+    if len == 0 {
+        return None;
+    }
+    const HIGH_BIT: usize = 1 << 31;
+    let text = |at: usize| {
+        let units = (0..u16_at(at)?).map(|i| Some(u16_at(at + 2 + i * 2)? as u16)).collect::<Option<Vec<u16>>>()?;
+        Some(String::from_utf16_lossy(&units).to_uppercase())
+    };
+    // Three levels of folders: kind, name and language.
+    let mut folder = 0;
+    for wanted in [Some(kind), Some(name), None] {
+        let count = u16_at(folder + 12)? + u16_at(folder + 14)?;
+        let entry = (0..count).map(|i| folder + 16 + i * 8).find(|entry| {
+            let id = u32_at(*entry).and_then(|id| match id & HIGH_BIT {
+                0 => Some(ResourceId::Number(id as u32)),
+                _ => text(id & !HIGH_BIT).map(ResourceId::Name),
+            });
+            wanted.is_none_or(|wanted| id.as_ref() == Some(wanted))
+        })?;
+        folder = u32_at(entry + 4)? & !HIGH_BIT;
+    }
+    Some(image.base + start + folder)
+}
+
 // --- For kernel32 ---
+
+static DIRECTORY: Mutex<String> = Mutex::new(String::new());
+/// The folder that `SetDllDirectory` adds to the search for DLLs, or an empty text.
+pub fn directory() -> String {
+    DIRECTORY.lock().unwrap().clone()
+}
+pub fn set_directory(path: Option<String>) {
+    *DIRECTORY.lock().unwrap() = path.unwrap_or_default();
+}
+/// The handles of the program and its DLLs.
+pub fn handles() -> Vec<Handle> {
+    all().filter(|l| !l.failed.load(SeqCst)).map(|l| l.image.base).collect()
+}
 
 /// Returns the handle of a loaded module. An empty name stands for the program.
 pub fn find(name: Option<&str>) -> Handle {
     let Some(name) = name else { return program().image.base };
     if let Some(module) = Module::by_name(name) {
-        return module as Handle;
+        return module.handle();
     }
     let mut name = name.replace('\\', "/").to_lowercase();
     name = name.rsplit('/').next().unwrap_or("").to_owned();
@@ -368,7 +439,7 @@ pub fn find(name: Option<&str>) -> Handle {
 }
 pub fn load_library(name: &str) -> Handle {
     if let Some(module) = Module::by_name(name) {
-        return module as Handle;
+        return module.handle();
     }
     let _locked = LOCK.enter();
     let library = match open(name) {

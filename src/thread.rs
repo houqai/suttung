@@ -17,7 +17,7 @@ use std::arch::asm;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 const ERROR_INVALID_HANDLE: u32 = 6;
@@ -28,7 +28,7 @@ const ERROR_SIGNAL_REFUSED: u32 = 156;
 const STILL_ACTIVE: u32 = 259;
 
 api! {
-    CreateThread ExitThread GetExitCodeThread GetCurrentThreadId GetThreadId ResumeThread SuspendThread
+    CreateThread ExitThread FreeLibraryAndExitThread GetExitCodeThread GetCurrentThreadId GetThreadId ResumeThread SuspendThread
     SetThreadPriority GetThreadPriority SwitchToThread
     TlsAlloc TlsFree TlsGetValue TlsSetValue
 }
@@ -112,6 +112,12 @@ pub fn current_object() -> Option<Arc<Object>> {
     OBJECT.with_borrow(Clone::clone)
 }
 
+/// All threads that were started. Those that nothing refers to any more are gone.
+static THREADS: Mutex<Vec<(u32, Weak<Object>)>> = Mutex::new(Vec::new());
+pub fn by_id(id: u32) -> Option<Arc<Object>> {
+    THREADS.lock().unwrap().iter().find(|(other, _)| *other == id)?.1.upgrade()
+}
+
 /// The lowest and the highest address of the current thread's stack.
 pub fn stack_bounds() -> (usize, usize) {
     STACK.get()
@@ -120,7 +126,11 @@ pub fn stack_bounds() -> (usize, usize) {
 fn new_object(suspended: bool) -> (u32, Arc<Object>, Arc<Control>) {
     let id = NEXT_ID.fetch_add(4, SeqCst);
     let control = Control::new(suspended);
-    (id, Object::new(Kind::Thread { id, exit_code: None, control: control.clone() }), control)
+    let object = Object::new(Kind::Thread { id, exit_code: None, control: control.clone() });
+    let mut threads = THREADS.lock().unwrap();
+    threads.retain(|(_, object)| object.strong_count() > 0);
+    threads.push((id, Arc::downgrade(&object)));
+    (id, object, control)
 }
 
 /// Prepares the current macOS thread to run Windows code.
@@ -235,6 +245,7 @@ pub fn exit(code: u32) -> ! {
         exit_process(code);
     }
     crate::user32::thread_ended();
+    crate::kernel32::process::thread_ended();
     loader::notify_thread(loader::THREAD_DETACH);
     // From here on the thread cannot be suspended.
     if let Some(control) = CONTROL.take() {
@@ -272,6 +283,10 @@ unsafe extern "win64" fn CreateThread(
     }
 }
 unsafe extern "win64" fn ExitThread(code: u32) {
+    exit(code)
+}
+/// DLLs stay loaded, so only the thread ends.
+unsafe extern "win64" fn FreeLibraryAndExitThread(_module: Handle, code: u32) {
     exit(code)
 }
 unsafe extern "win64" fn GetCurrentThreadId() -> u32 {
@@ -493,7 +508,7 @@ thread_local! {
     static VALUES: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-unsafe extern "win64" fn TlsAlloc() -> u32 {
+pub unsafe extern "win64" fn TlsAlloc() -> u32 {
     for (i, slot) in GENERATION.iter().enumerate() {
         let now = slot.load(SeqCst);
         if now % 2 == 0 && slot.compare_exchange(now, now + 1, SeqCst, SeqCst).is_ok() {
@@ -502,7 +517,7 @@ unsafe extern "win64" fn TlsAlloc() -> u32 {
     }
     fail(ERROR_NOT_ENOUGH_MEMORY, u32::MAX)
 }
-unsafe extern "win64" fn TlsFree(index: u32) -> Bool {
+pub unsafe extern "win64" fn TlsFree(index: u32) -> Bool {
     let Some(slot) = GENERATION.get(index as usize) else { return fail(ERROR_INVALID_PARAMETER, 0) };
     let now = slot.load(SeqCst);
     if now % 2 == 1 && slot.compare_exchange(now, now + 1, SeqCst, SeqCst).is_ok() {
@@ -511,7 +526,7 @@ unsafe extern "win64" fn TlsFree(index: u32) -> Bool {
         fail(ERROR_INVALID_PARAMETER, 0)
     }
 }
-unsafe extern "win64" fn TlsGetValue(index: u32) -> usize {
+pub unsafe extern "win64" fn TlsGetValue(index: u32) -> usize {
     let index = index as usize;
     let Some(slot) = GENERATION.get(index) else { return fail(ERROR_INVALID_PARAMETER, 0) };
     let stored = VALUES.with_borrow(|v| v.get(index).copied());
@@ -519,7 +534,7 @@ unsafe extern "win64" fn TlsGetValue(index: u32) -> usize {
     // Zero is a valid value, so success clears the last error.
     fail(0, value)
 }
-unsafe extern "win64" fn TlsSetValue(index: u32, value: usize) -> Bool {
+pub unsafe extern "win64" fn TlsSetValue(index: u32, value: usize) -> Bool {
     let index = index as usize;
     let Some(slot) = GENERATION.get(index) else { return fail(ERROR_INVALID_PARAMETER, 0) };
     VALUES.with_borrow_mut(|v| {

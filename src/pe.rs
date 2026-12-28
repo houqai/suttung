@@ -2,6 +2,7 @@
 
 pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
+pub const DIR_RESOURCE: usize = 2;
 pub const DIR_EXCEPTION: usize = 3;
 pub const DIR_RELOC: usize = 5;
 pub const DIR_TLS: usize = 9;

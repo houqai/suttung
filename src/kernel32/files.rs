@@ -1,0 +1,612 @@
+//! Paths, searching folders, properties of files, and files mapped into memory.
+use super::system::{copy_or_size, wide};
+use super::{create_file, fail, fail_errno, file_time, str_a, str_w, to_fd, unix_path, windows_path, Bool};
+use super::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, INVALID_HANDLE};
+use crate::modules::{api, Handle};
+use crate::sync::{self, Kind};
+use crate::sys;
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fs::Metadata;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_HANDLE_EOF: u32 = 38;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const MAX_PATH: usize = 260;
+
+api! {
+    FindFirstFileA FindFirstFileW FindFirstFileExW FindNextFileA FindNextFileW FindClose
+    GetFileAttributesExA GetFileAttributesExW SetFileAttributesA SetFileAttributesW SetFileTime
+    GetFullPathNameA GetFullPathNameW GetLongPathNameW GetShortPathNameW GetTempPathA GetTempPathW GetTempPath2W
+    GetSystemDirectoryA GetSystemDirectoryW GetWindowsDirectoryA GetWindowsDirectoryW GetSystemWindowsDirectoryW
+    SetCurrentDirectoryA SetCurrentDirectoryW RemoveDirectoryA RemoveDirectoryW
+    MoveFileA MoveFileW MoveFileExA MoveFileExW CopyFileA CopyFileW ReplaceFileW
+    GetDiskFreeSpaceExA GetDiskFreeSpaceExW GetDriveTypeA GetDriveTypeW GetLogicalDrives
+    GetFinalPathNameByHandleW ReOpenFile GetFileInformationByHandle
+    CreateFileMappingA CreateFileMappingW MapViewOfFile MapViewOfFileEx UnmapViewOfFile FlushViewOfFile
+}
+
+extern "C" {
+    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+    fn dup(fd: c_int) -> c_int;
+    fn ftruncate(fd: c_int, len: i64) -> c_int;
+    fn mkstemp(template: *mut c_char) -> c_int;
+    fn msync(p: *mut c_void, len: usize, flags: c_int) -> c_int;
+    fn statvfs(path: *const c_char, out: *mut FileSystem) -> c_int;
+    fn futimes(fd: c_int, times: *const [[i64; 2]; 2]) -> c_int;
+}
+
+fn std_path(path: &str) -> Option<PathBuf> {
+    let path = unix_path(path).or_else(|| fail(ERROR_PATH_NOT_FOUND, None))?;
+    Some(PathBuf::from(path.to_string_lossy().into_owned()))
+}
+fn done(result: std::io::Result<()>) -> Bool {
+    match result {
+        Ok(()) => 1,
+        Err(_) => fail_errno(0),
+    }
+}
+
+// --- Overlapped reading and writing. It happens at once, so nothing is ever pending. ---
+
+#[repr(C)]
+pub struct Overlapped {
+    status: usize,
+    count: usize,
+    offset: u64,
+    event: Handle,
+}
+const STATUS_END_OF_FILE: usize = 0xc000_0011;
+
+/// Reads or writes at the position in `o`, and signals its event.
+pub unsafe fn overlapped(h: Handle, buf: *mut c_void, n: u32, done: *mut u32, o: *mut Overlapped, write: bool) -> Bool {
+    extern "C" {
+        fn pread(fd: c_int, buf: *mut c_void, n: usize, at: i64) -> isize;
+        fn pwrite(fd: c_int, buf: *const c_void, n: usize, at: i64) -> isize;
+    }
+    let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let at = (*o).offset as i64;
+    let count = if write { pwrite(fd, buf, n as usize, at) } else { pread(fd, buf, n as usize, at) };
+    if count < 0 {
+        return fail_errno(0);
+    }
+    let at_end = !write && count == 0 && n > 0;
+    ((*o).status, (*o).count) = (if at_end { STATUS_END_OF_FILE } else { 0 }, count as usize);
+    if !done.is_null() {
+        *done = count as u32;
+    }
+    if (*o).event != 0 {
+        sync::set_event((*o).event, true);
+    }
+    if at_end {
+        return fail(ERROR_HANDLE_EOF, 0);
+    }
+    super::pool::completed(h, count as u32, o as usize);
+    1
+}
+pub unsafe fn overlapped_result(o: *const Overlapped, done: *mut u32) -> Bool {
+    *done = (*o).count as u32;
+    if (*o).status == STATUS_END_OF_FILE { fail(ERROR_HANDLE_EOF, 0) } else { 1 }
+}
+
+// --- Properties ---
+
+pub fn attributes_of(data: &Metadata) -> u32 {
+    const READONLY: u32 = 1;
+    const DIRECTORY: u32 = 0x10;
+    const NORMAL: u32 = 0x80;
+    match data {
+        d if d.is_dir() => DIRECTORY,
+        d if d.permissions().readonly() => READONLY,
+        _ => NORMAL,
+    }
+}
+/// The attributes, the times of creation, access and change, and the size: high half first.
+fn properties(data: &Metadata) -> [u32; 9] {
+    let time = |t: std::io::Result<std::time::SystemTime>| t.map_or(0, file_time);
+    let [created, used, written] = [data.created(), data.accessed(), data.modified()].map(time);
+    let size = if data.is_dir() { 0 } else { data.len() };
+    let [c, u, w] = [created, used, written].map(|t| [t as u32, (t >> 32) as u32]);
+    [attributes_of(data), c[0], c[1], u[0], u[1], w[0], w[1], (size >> 32) as u32, size as u32]
+}
+unsafe fn get_attributes(path: &str, out: *mut [u32; 9]) -> Bool {
+    let Some(path) = std_path(path) else { return 0 };
+    let Ok(data) = std::fs::metadata(path) else { return fail_errno(0) };
+    out.write_unaligned(properties(&data));
+    1
+}
+unsafe extern "win64" fn GetFileAttributesExA(path: *const i8, _level: u32, out: *mut [u32; 9]) -> Bool {
+    get_attributes(&str_a(path), out)
+}
+unsafe extern "win64" fn GetFileAttributesExW(path: *const u16, _level: u32, out: *mut [u32; 9]) -> Bool {
+    get_attributes(&str_w(path), out)
+}
+/// Only "read-only" exists on macOS too.
+fn set_attributes(path: &str, attributes: u32) -> Bool {
+    let Some(path) = std_path(path) else { return 0 };
+    let Ok(data) = std::fs::metadata(&path) else { return fail_errno(0) };
+    let mut permissions = data.permissions();
+    let readonly = attributes & 1 != 0;
+    if data.is_dir() || permissions.readonly() == readonly {
+        return 1;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let mode = permissions.mode();
+    permissions.set_mode(if readonly { mode & !0o222 } else { mode | 0o200 });
+    done(std::fs::set_permissions(path, permissions))
+}
+unsafe extern "win64" fn SetFileAttributesA(path: *const i8, attributes: u32) -> Bool {
+    set_attributes(&str_a(path), attributes)
+}
+unsafe extern "win64" fn SetFileAttributesW(path: *const u16, attributes: u32) -> Bool {
+    set_attributes(&str_w(path), attributes)
+}
+/// The time of creation stays as it is.
+unsafe extern "win64" fn SetFileTime(h: Handle, _created: *const u64, used: *const u64, written: *const u64) -> Bool {
+    let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let Some(data) = super::system::metadata(h) else { return 0 };
+    let unix = |given: *const u64, old: std::io::Result<std::time::SystemTime>| {
+        let time = if given.is_null() { old.map_or(0, file_time) } else { given.read_unaligned() };
+        let micros = (time as i64 - super::UNIX_EPOCH as i64) / 10;
+        [micros.div_euclid(1_000_000), micros.rem_euclid(1_000_000)]
+    };
+    let times = [unix(used, data.accessed()), unix(written, data.modified())];
+    if futimes(fd, &times) == 0 { 1 } else { fail_errno(0) }
+}
+#[repr(C)]
+struct FileInformation {
+    attributes_and_times: [u32; 7],
+    volume: u32,
+    size: [u32; 2],
+    links: u32,
+    index: [u32; 2],
+}
+unsafe extern "win64" fn GetFileInformationByHandle(h: Handle, out: *mut FileInformation) -> Bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(data) = super::system::metadata(h) else { return 0 };
+    let p = properties(&data);
+    out.write(FileInformation {
+        attributes_and_times: p[..7].try_into().unwrap(),
+        volume: data.dev() as u32,
+        size: [p[7], p[8]],
+        links: data.nlink() as u32,
+        index: [(data.ino() >> 32) as u32, data.ino() as u32],
+    });
+    1
+}
+
+// --- Searching a folder ---
+
+/// `*` is any text and `?` any character. Case does not matter.
+fn matches(pattern: &[char], name: &[char]) -> bool {
+    match (pattern.first(), name.first()) {
+        (None, None) => true,
+        (Some('*'), _) => matches(&pattern[1..], name) || !name.is_empty() && matches(pattern, &name[1..]),
+        (Some('?'), Some(_)) => matches(&pattern[1..], &name[1..]),
+        (Some(a), Some(b)) if a.to_lowercase().eq(b.to_lowercase()) => matches(&pattern[1..], &name[1..]),
+        _ => false,
+    }
+}
+struct Found {
+    name: String,
+    properties: [u32; 9],
+}
+/// What is left to report, last one first.
+type Search = Vec<Found>;
+
+fn search(path: &str) -> Option<Search> {
+    let path = path.replace('\\', "/");
+    let (dir, pattern) = path.rsplit_once('/').map_or((".", &path[..]), |(d, p)| (if d.is_empty() { "/" } else { d }, p));
+    let dir = std_path(&if dir.ends_with(':') { format!("{dir}/") } else { dir.to_owned() })?;
+    let found = |name: &str, path: &Path| {
+        let data = std::fs::metadata(path).ok()?;
+        Some(Found { name: name.to_owned(), properties: properties(&data) })
+    };
+    let mut all = Vec::new();
+    if pattern.contains(['*', '?']) {
+        let pattern: Vec<char> = if pattern == "*.*" { vec!['*'] } else { pattern.chars().collect() };
+        let fits = |name: &str| matches(&pattern, &name.chars().collect::<Vec<_>>());
+        let Ok(entries) = std::fs::read_dir(&dir) else { return fail(ERROR_PATH_NOT_FOUND, None) };
+        for name in [".", ".."] {
+            all.extend(fits(name).then(|| found(name, &dir.join(name))).flatten());
+        }
+        let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort_by_cached_key(|n| n.to_lowercase());
+        all.extend(names.iter().filter(|n| fits(n)).filter_map(|n| found(n, &dir.join(n))));
+    } else {
+        all.extend(found(pattern, &dir.join(pattern)));
+    }
+    all.reverse();
+    if all.is_empty() { fail(ERROR_FILE_NOT_FOUND, None) } else { Some(all) }
+}
+/// Writes WIN32_FIND_DATA, for both kinds of text.
+unsafe fn write_found<T: Copy + Default>(found: &Found, name: &[T], out: *mut u8) {
+    const HEADER: usize = 44;
+    const SHORT_NAME: usize = 14;
+    std::ptr::write_bytes(out, 0, HEADER + (MAX_PATH + SHORT_NAME) * size_of::<T>());
+    (out as *mut [u32; 9]).write_unaligned(found.properties);
+    std::ptr::copy_nonoverlapping(name.as_ptr(), out.add(HEADER) as *mut T, name.len().min(MAX_PATH - 1));
+}
+unsafe fn write_found_w(found: &Found, out: *mut u8) {
+    write_found(found, &wide(&found.name), out)
+}
+unsafe fn write_found_a(found: &Found, out: *mut u8) {
+    write_found(found, found.name.as_bytes(), out)
+}
+unsafe fn find_first(path: &str, out: *mut u8, write: unsafe fn(&Found, *mut u8)) -> Handle {
+    let Some(mut search) = search(path) else { return INVALID_HANDLE };
+    write(&search.pop().expect("a search is never empty"), out);
+    Box::into_raw(Box::new(search)) as Handle
+}
+unsafe fn find_next(h: Handle, out: *mut u8, write: unsafe fn(&Found, *mut u8)) -> Bool {
+    if h == 0 || h == INVALID_HANDLE {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    let Some(found) = (*(h as *mut Search)).pop() else { return fail(ERROR_NO_MORE_FILES, 0) };
+    write(&found, out);
+    1
+}
+unsafe extern "win64" fn FindFirstFileA(path: *const i8, out: *mut u8) -> Handle {
+    find_first(&str_a(path), out, write_found_a)
+}
+unsafe extern "win64" fn FindFirstFileW(path: *const u16, out: *mut u8) -> Handle {
+    find_first(&str_w(path), out, write_found_w)
+}
+unsafe extern "win64" fn FindFirstFileExW(
+    path: *const u16, _level: u32, out: *mut u8, _operation: u32, _filter: usize, _flags: u32,
+) -> Handle {
+    find_first(&str_w(path), out, write_found_w)
+}
+unsafe extern "win64" fn FindNextFileA(h: Handle, out: *mut u8) -> Bool {
+    find_next(h, out, write_found_a)
+}
+unsafe extern "win64" fn FindNextFileW(h: Handle, out: *mut u8) -> Bool {
+    find_next(h, out, write_found_w)
+}
+unsafe extern "win64" fn FindClose(h: Handle) -> Bool {
+    if h == 0 || h == INVALID_HANDLE {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    drop(Box::from_raw(h as *mut Search));
+    1
+}
+
+// --- Paths ---
+
+/// Makes a path absolute, and removes "." and "..". The file does not have to exist.
+pub fn full_path(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    let (drive, rest) = match path.as_bytes() {
+        [b'\\', b'\\', ..] => return path,
+        [d, b':', ..] => (format!("{}:", *d as char), path[2..].to_owned()),
+        [b'\\', ..] => ("Z:".to_owned(), path),
+        _ => ("Z:".to_owned(), format!("{}\\{path}", &super::system::current_directory()[2..])),
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part),
+        }
+    }
+    let end = if rest.ends_with('\\') && !parts.is_empty() { "\\" } else { "" };
+    format!("{drive}\\{}{end}", parts.join("\\"))
+}
+/// `name` gets the address of the last part of the path, if there is one.
+unsafe fn write_full_path<T: Copy + Default + PartialEq + From<u8>>(
+    full: &[T], room: u32, out: *mut T, name: *mut *mut T,
+) -> u32 {
+    let len = copy_or_size(full, out, room);
+    if !name.is_null() {
+        let start = full.iter().rposition(|c| *c == T::from(b'\\')).map_or(0, |i| i + 1);
+        let fits = len < room && start < full.len();
+        *name = if fits { out.add(start) } else { std::ptr::null_mut() };
+    }
+    len
+}
+unsafe extern "win64" fn GetFullPathNameA(path: *const i8, room: u32, out: *mut u8, name: *mut *mut u8) -> u32 {
+    write_full_path(full_path(&str_a(path)).as_bytes(), room, out, name)
+}
+unsafe extern "win64" fn GetFullPathNameW(path: *const u16, room: u32, out: *mut u16, name: *mut *mut u16) -> u32 {
+    write_full_path(&wide(&full_path(&str_w(path))), room, out, name)
+}
+/// There are no short names, so this only checks that the file exists.
+unsafe extern "win64" fn GetLongPathNameW(path: *const u16, out: *mut u16, room: u32) -> u32 {
+    let path = str_w(path);
+    let Some(unix) = std_path(&path) else { return 0 };
+    if std::fs::metadata(unix).is_err() { fail_errno(0) } else { copy_or_size(&wide(&path), out, room) }
+}
+unsafe extern "win64" fn GetShortPathNameW(path: *const u16, out: *mut u16, room: u32) -> u32 {
+    GetLongPathNameW(path, out, room)
+}
+pub fn temporary_folder() -> String {
+    let path = windows_path(&std::env::temp_dir());
+    if path.ends_with('\\') { path } else { path + "\\" }
+}
+unsafe extern "win64" fn GetTempPathA(room: u32, out: *mut u8) -> u32 {
+    copy_or_size(temporary_folder().as_bytes(), out, room)
+}
+unsafe extern "win64" fn GetTempPathW(room: u32, out: *mut u16) -> u32 {
+    copy_or_size(&wide(&temporary_folder()), out, room)
+}
+unsafe extern "win64" fn GetTempPath2W(room: u32, out: *mut u16) -> u32 {
+    GetTempPathW(room, out)
+}
+unsafe extern "win64" fn GetSystemDirectoryA(out: *mut u8, room: u32) -> u32 {
+    copy_or_size(b"C:\\Windows\\System32", out, room)
+}
+unsafe extern "win64" fn GetSystemDirectoryW(out: *mut u16, room: u32) -> u32 {
+    copy_or_size(&wide("C:\\Windows\\System32"), out, room)
+}
+unsafe extern "win64" fn GetWindowsDirectoryA(out: *mut u8, room: u32) -> u32 {
+    copy_or_size(b"C:\\Windows", out, room)
+}
+unsafe extern "win64" fn GetWindowsDirectoryW(out: *mut u16, room: u32) -> u32 {
+    copy_or_size(&wide("C:\\Windows"), out, room)
+}
+unsafe extern "win64" fn GetSystemWindowsDirectoryW(out: *mut u16, room: u32) -> u32 {
+    GetWindowsDirectoryW(out, room)
+}
+
+// --- Changing folders and files ---
+
+fn change_directory(path: &str) -> Bool {
+    std_path(path).map_or(0, |path| done(std::env::set_current_dir(path)))
+}
+unsafe extern "win64" fn SetCurrentDirectoryA(path: *const i8) -> Bool {
+    change_directory(&str_a(path))
+}
+unsafe extern "win64" fn SetCurrentDirectoryW(path: *const u16) -> Bool {
+    change_directory(&str_w(path))
+}
+unsafe extern "win64" fn RemoveDirectoryA(path: *const i8) -> Bool {
+    std_path(&str_a(path)).map_or(0, |path| done(std::fs::remove_dir(path)))
+}
+unsafe extern "win64" fn RemoveDirectoryW(path: *const u16) -> Bool {
+    std_path(&str_w(path)).map_or(0, |path| done(std::fs::remove_dir(path)))
+}
+fn move_file(from: &str, to: &str, flags: u32) -> Bool {
+    const REPLACE_EXISTING: u32 = 1;
+    let (Some(from), Some(to)) = (std_path(from), std_path(to)) else { return 0 };
+    // Changing only the case of a name is not a conflict.
+    let same = || std::fs::canonicalize(&from).ok() == std::fs::canonicalize(&to).ok();
+    if flags & REPLACE_EXISTING == 0 && to.exists() && !same() {
+        return fail(ERROR_ALREADY_EXISTS, 0);
+    }
+    done(std::fs::rename(from, to))
+}
+unsafe extern "win64" fn MoveFileA(from: *const i8, to: *const i8) -> Bool {
+    move_file(&str_a(from), &str_a(to), 0)
+}
+unsafe extern "win64" fn MoveFileW(from: *const u16, to: *const u16) -> Bool {
+    move_file(&str_w(from), &str_w(to), 0)
+}
+unsafe extern "win64" fn MoveFileExA(from: *const i8, to: *const i8, flags: u32) -> Bool {
+    move_file(&str_a(from), &str_a(to), flags)
+}
+unsafe extern "win64" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> Bool {
+    move_file(&str_w(from), &str_w(to), flags)
+}
+unsafe extern "win64" fn ReplaceFileW(
+    to: *const u16, from: *const u16, backup: *const u16, _flags: u32, _exclude: usize, _reserved: usize,
+) -> Bool {
+    if !backup.is_null() && move_file(&str_w(to), &str_w(backup), 1) == 0 {
+        return 0;
+    }
+    move_file(&str_w(from), &str_w(to), 1)
+}
+fn copy_file(from: &str, to: &str, keep: Bool) -> Bool {
+    let (Some(from), Some(to)) = (std_path(from), std_path(to)) else { return 0 };
+    if keep != 0 && to.exists() {
+        return fail(super::ERROR_FILE_EXISTS, 0);
+    }
+    done(std::fs::copy(from, to).map(drop))
+}
+unsafe extern "win64" fn CopyFileA(from: *const i8, to: *const i8, keep: Bool) -> Bool {
+    copy_file(&str_a(from), &str_a(to), keep)
+}
+unsafe extern "win64" fn CopyFileW(from: *const u16, to: *const u16, keep: Bool) -> Bool {
+    copy_file(&str_w(from), &str_w(to), keep)
+}
+
+// --- Drives ---
+
+#[repr(C)]
+#[derive(Default)]
+struct FileSystem {
+    block: u64,
+    unit: u64,
+    blocks: u32,
+    free: u32,
+    available: u32,
+    others: [u32; 3],
+    id: u64,
+    flags: u64,
+    name_max: u64,
+}
+unsafe fn free_space(path: &str, available: *mut u64, all: *mut u64, free: *mut u64) -> Bool {
+    let Some(path) = unix_path(path) else { return fail(ERROR_PATH_NOT_FOUND, 0) };
+    let mut data = FileSystem::default();
+    if statvfs(path.as_ptr(), &mut data) != 0 {
+        return fail_errno(0);
+    }
+    for (out, blocks) in [(available, data.available), (all, data.blocks), (free, data.free)] {
+        if !out.is_null() {
+            out.write_unaligned(u64::from(blocks) * data.unit);
+        }
+    }
+    1
+}
+unsafe extern "win64" fn GetDiskFreeSpaceExA(path: *const i8, available: *mut u64, all: *mut u64, free: *mut u64) -> Bool {
+    let path = if path.is_null() { ".".into() } else { str_a(path) };
+    free_space(&path, available, all, free)
+}
+unsafe extern "win64" fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, all: *mut u64, free: *mut u64) -> Bool {
+    let path = if path.is_null() { ".".into() } else { str_w(path) };
+    free_space(&path, available, all, free)
+}
+const DRIVE_NO_ROOT_DIR: u32 = 1;
+const DRIVE_FIXED: u32 = 3;
+unsafe extern "win64" fn GetDriveTypeA(path: *const i8) -> u32 {
+    if path.is_null() || unix_path(&str_a(path)).is_some() { DRIVE_FIXED } else { DRIVE_NO_ROOT_DIR }
+}
+unsafe extern "win64" fn GetDriveTypeW(path: *const u16) -> u32 {
+    if path.is_null() || unix_path(&str_w(path)).is_some() { DRIVE_FIXED } else { DRIVE_NO_ROOT_DIR }
+}
+/// Only drive Z.
+unsafe extern "win64" fn GetLogicalDrives() -> u32 {
+    1 << 25
+}
+
+// --- Open files ---
+
+fn path_of(h: Handle) -> Option<PathBuf> {
+    const F_GETPATH: c_int = 50;
+    let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, None) };
+    let mut buf = [0 as c_char; 1024];
+    if unsafe { fcntl(fd, F_GETPATH, buf.as_mut_ptr()) } < 0 {
+        return fail_errno(None);
+    }
+    Some(PathBuf::from(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()))
+}
+unsafe extern "win64" fn GetFinalPathNameByHandleW(h: Handle, out: *mut u16, room: u32, _flags: u32) -> u32 {
+    let Some(path) = path_of(h) else { return 0 };
+    copy_or_size(&wide(&format!("\\\\?\\{}", windows_path(&path))), out, room)
+}
+unsafe extern "win64" fn ReOpenFile(h: Handle, access: u32, _share: u32, flags: u32) -> Handle {
+    const OPEN_EXISTING: u32 = 3;
+    let Some(path) = path_of(h) else { return INVALID_HANDLE };
+    create_file(&windows_path(&path), access, OPEN_EXISTING, flags)
+}
+
+// --- Files in memory ---
+
+struct Section {
+    fd: c_int,
+    size: usize,
+    writable: bool,
+}
+impl Drop for Section {
+    fn drop(&mut self) {
+        unsafe { sys::close(self.fd) };
+    }
+}
+/// The mapped views: start and length.
+static VIEWS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+/// A file without a name, for memory that is not from a file.
+fn unnamed_file() -> Option<c_int> {
+    let path = std::env::temp_dir().join("suttung-XXXXXX");
+    let path = CString::new(path.to_string_lossy().into_owned()).ok()?.into_raw();
+    unsafe {
+        let fd = mkstemp(path);
+        let path = CString::from_raw(path);
+        if fd < 0 {
+            return fail_errno(None);
+        }
+        let _ = std::fs::remove_file(path.to_string_lossy().as_ref());
+        Some(fd)
+    }
+}
+fn create_mapping(file: Handle, protect: u32, size: usize, name: Option<String>) -> Handle {
+    const ERROR_FILE_INVALID: u32 = 1006;
+    let writable = matches!(protect & 0xff, 0x04 | 0x40); // PAGE_READWRITE and PAGE_EXECUTE_READWRITE
+    let (fd, old) = if file == INVALID_HANDLE {
+        if size == 0 {
+            return fail(ERROR_INVALID_PARAMETER, 0);
+        }
+        let Some(fd) = unnamed_file() else { return 0 };
+        (fd, 0)
+    } else {
+        let Some(data) = super::system::metadata(file) else { return 0 };
+        let fd = to_fd(file).map_or(-1, |fd| unsafe { dup(fd) });
+        (fd, data.len() as usize)
+    };
+    let section = Section { fd, size: if size == 0 { old } else { size }, writable };
+    if section.size == 0 {
+        return fail(ERROR_FILE_INVALID, 0);
+    }
+    if section.size > old && unsafe { ftruncate(fd, section.size as i64) } != 0 {
+        return fail_errno(0);
+    }
+    sync::create(name, Kind::Other(Arc::new(section)))
+}
+unsafe extern "win64" fn CreateFileMappingA(
+    file: Handle, _security: usize, protect: u32, high: u32, low: u32, name: *const i8,
+) -> Handle {
+    let size = (high as usize) << 32 | low as usize;
+    create_mapping(file, protect, size, (!name.is_null()).then(|| str_a(name)))
+}
+unsafe extern "win64" fn CreateFileMappingW(
+    file: Handle, _security: usize, protect: u32, high: u32, low: u32, name: *const u16,
+) -> Handle {
+    let size = (high as usize) << 32 | low as usize;
+    create_mapping(file, protect, size, (!name.is_null()).then(|| str_w(name)))
+}
+unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, low: u32, size: usize, _at: usize) -> usize {
+    const FILE_MAP_COPY: u32 = 1;
+    const FILE_MAP_WRITE: u32 = 2;
+    const FILE_MAP_EXECUTE: u32 = 0x20;
+    const MAP_SHARED: c_int = 1;
+    let Some(section) = sync::other::<Section>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let offset = (high as usize) << 32 | low as usize;
+    if offset % 0x1_0000 != 0 || offset >= section.size || size > section.size - offset {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let len = if size == 0 { section.size - offset } else { size };
+    let copy = access & FILE_MAP_COPY != 0;
+    let mut protection = sys::PROT_READ;
+    if copy || access & FILE_MAP_WRITE != 0 && section.writable {
+        protection |= sys::PROT_WRITE;
+    }
+    if access & FILE_MAP_EXECUTE != 0 {
+        protection |= sys::PROT_EXEC;
+    }
+    let flags = if copy { sys::MAP_PRIVATE } else { MAP_SHARED };
+    let at = sys::mmap(std::ptr::null_mut(), len, protection, flags, section.fd, offset as i64);
+    if at as isize == -1 {
+        return fail_errno(0);
+    }
+    VIEWS.lock().unwrap().insert(at as usize, len);
+    at as usize
+}
+unsafe extern "win64" fn MapViewOfFile(h: Handle, access: u32, high: u32, low: u32, size: usize) -> usize {
+    MapViewOfFileEx(h, access, high, low, size, 0)
+}
+unsafe extern "win64" fn UnmapViewOfFile(at: usize) -> Bool {
+    let Some(len) = VIEWS.lock().unwrap().remove(&at) else { return fail(ERROR_INVALID_ADDRESS, 0) };
+    sys::munmap(at as *mut c_void, len);
+    1
+}
+unsafe extern "win64" fn FlushViewOfFile(at: usize, size: usize) -> Bool {
+    const MS_SYNC: c_int = 0x10;
+    let view = VIEWS.lock().unwrap().range(..=at).next_back().map(|(b, n)| (*b, *n));
+    let Some((base, len)) = view.filter(|(b, n)| at - b < *n) else { return fail(ERROR_INVALID_ADDRESS, 0) };
+    let start = at & !0xfff;
+    let end = if size == 0 { base + len } else { (at + size).min(base + len) };
+    if msync(start as *mut c_void, end - start, MS_SYNC) == 0 { 1 } else { fail_errno(0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns() {
+        let fits = |p: &str, n: &str| matches(&p.chars().collect::<Vec<_>>(), &n.chars().collect::<Vec<_>>());
+        assert!(fits("*.PAK", "game.pak") && fits("a?c*", "abc") && fits("*", ""));
+        assert!(!fits("*.pak", "game.pak.sig") && !fits("a?", "a"));
+    }
+
+    #[test]
+    fn full_paths() {
+        assert_eq!(full_path(r"Z:\a\.\b/..\c\"), r"Z:\a\c\");
+        assert_eq!(full_path(r"C:\..\x"), r"C:\x");
+        assert_eq!(full_path(r"\tmp"), r"Z:\tmp");
+        assert!(full_path("x").ends_with(r"\x"));
+    }
+}

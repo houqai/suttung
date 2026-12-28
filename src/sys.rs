@@ -82,6 +82,13 @@ pub fn map_anon(hint: usize, len: usize, prot: c_int) -> Option<usize> {
     (p as isize != -1).then_some(p as usize)
 }
 
+/// Replaces pages by new ones that cannot be used yet.
+pub fn replace_with_empty(at: usize, len: usize) -> bool {
+    const MAP_FIXED: c_int = 0x0010;
+    let flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
+    unsafe { mmap(at as *mut c_void, len, PROT_NONE, flags, -1, 0) as usize == at }
+}
+
 pub struct Region {
     pub start: usize,
     pub size: usize,

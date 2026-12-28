@@ -87,6 +87,16 @@ impl Class for Shader {
     }
 }
 impl Shader {
+    /// The function of a vertex shader together with the geometry shader after it. It needs the
+    /// same resources as the vertex shader alone.
+    pub fn joined(&self, geometry: &Shader) -> Result<Obj, String> {
+        let (Some(own), Some(other)) = (&self.parsed, &geometry.parsed) else { return Err("a shader could not be read".into()) };
+        let Translated { source, .. } = msl::translate(&dxbc::join(own, other)?, false)?;
+        if std::env::var_os("GUNNLOD_DUMP").is_some() {
+            eprintln!("{source}");
+        }
+        metal::compile(&source, msl::ENTRY)
+    }
     pub fn compiled(&self, dual_source: bool) -> Option<&Compiled> {
         let compile = || {
             let parsed = self.parsed.as_ref()?;
@@ -144,7 +154,19 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
         let _pool = Pool::new();
         shader.compiled(false);
     } else {
-        once(format!("{stage:?} shaders are not supported, what they draw is missing"));
+        if let (Some(p), true) = (&shader.parsed, std::env::var_os("GUNNLOD_DUMP").is_some()) {
+            eprintln!("{stage:?} shader {}: {:?} -> {:?}", shader.id, p.inputs, p.outputs);
+            for i in &p.code {
+                let operands: Vec<String> = i.operands.iter()
+                    .map(|o| format!("{:?}{:?} mask {} swizzle {:?}", o.file, o.index.iter().map(|x| x.offset).collect::<Vec<_>>(), o.mask, o.swizzle))
+                    .collect();
+                eprintln!("  {} ({:#x}) {} {:?}", i.op, i.token, operands.join(", "), i.rest);
+            }
+        }
+        // Simple geometry shaders are joined with a vertex shader later.
+        if stage != Stage::Geometry {
+            once(format!("{stage:?} shaders are not supported, what they draw is missing"));
+        }
     }
     shader.give_to(out);
     S_OK

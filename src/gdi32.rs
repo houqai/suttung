@@ -36,7 +36,7 @@ api! {
     SetROP2 GetROP2 SetPolyFillMode SetStretchBltMode GetStretchBltMode SetBrushOrgEx SetGraphicsMode
     SetMapMode GetMapMode SetViewportOrgEx GetViewportOrgEx SetWindowOrgEx GetWindowOrgEx OffsetViewportOrgEx
     SetViewportExtEx SetWindowExtEx DPtoLP LPtoDP
-    CreateRectRgn CreateRectRgnIndirect SetRectRgn CombineRgn OffsetRgn EqualRgn GetRgnBox PtInRegion FillRgn
+    CreateRectRgn CreateRoundRectRgn CreateRectRgnIndirect SetRectRgn CombineRgn OffsetRgn EqualRgn GetRgnBox PtInRegion FillRgn
     SelectClipRgn ExtSelectClipRgn IntersectClipRect ExcludeClipRect GetClipBox GetClipRgn PtVisible RectVisible
     ChoosePixelFormat SetPixelFormat GetPixelFormat DescribePixelFormat SwapBuffers
 }
@@ -1619,6 +1619,10 @@ pub fn set_region(handle: Handle, new: Region) -> i32 {
 }
 unsafe extern "win64" fn CreateRectRgn(left: i32, top: i32, right: i32, bottom: i32) -> Handle {
     add_region(Rect::new(left, top, right, bottom).normalized().into())
+}
+/// The corners stay sharp.
+unsafe extern "win64" fn CreateRoundRectRgn(left: i32, top: i32, right: i32, bottom: i32, _w: i32, _h: i32) -> Handle {
+    CreateRectRgn(left, top, right, bottom)
 }
 unsafe extern "win64" fn CreateRectRgnIndirect(r: *const Rect) -> Handle {
     add_region((*r).normalized().into())

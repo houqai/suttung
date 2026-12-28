@@ -4,6 +4,7 @@
 //! until something else is needed, and clearing waits for the next drawing to the same target.
 use crate::com::*;
 use crate::device::{Device, Owner};
+use crate::dxbc::Stage;
 use crate::format::{self, Kind as Numbers};
 use crate::memory::{Gpu, Memory};
 use crate::metal::{self, ClearColor, Id, Obj, Origin, Pool, Range, Size};
@@ -118,7 +119,8 @@ struct Clear {
 /// What decides about a render pipeline.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PipelineKey {
-    shaders: [u64; 2],
+    /// Vertex, pixel and geometry shader.
+    shaders: [u64; 3],
     layout: u64,
     blend: u64,
     strides: [u32; VERTEX_BUFFERS],
@@ -440,6 +442,49 @@ impl Context {
         };
         if let Some(serial) = wait_for {
             self.gpu.wait(serial);
+        }
+        if let Some(folder) = std::env::var_os("GUNNLOD_FRAMES") {
+            self.save_frame(source, std::path::Path::new(&folder));
+        }
+    }
+    /// For looking into problems: saves one frame of each second, named after its number.
+    fn save_frame(&self, source: &Ref<Resource>, folder: &std::path::Path) {
+        static LAST: Mutex<(u64, Option<std::time::Instant>)> = Mutex::new((0, None));
+        let mut last = LAST.lock().unwrap();
+        last.0 += 1;
+        if last.1.is_some_and(|t| t.elapsed().as_secs() < 1) {
+            return;
+        }
+        last.1 = Some(std::time::Instant::now());
+        let (width, height) = (source.desc.width, source.desc.height);
+        let row = (width as usize * 4).next_multiple_of(256);
+        let size = row * height as usize;
+        let place = Place { offset: 0, row, slice: size, width, height, depth: 1, rows: height as usize };
+        let region = Region { left: 0, top: 0, front: 0, right: width, bottom: height, back: 1 };
+        let Some(memory) = self.gpu.allocate(size) else { return };
+        let serial = {
+            let mut state = self.lock();
+            state.download(source, 0, 0, &memory, &place, &region);
+            let serial = state.gpu.open.load(SeqCst);
+            state.commit();
+            serial
+        };
+        self.gpu.wait(serial);
+        let format = source.desc.format;
+        let mut out = format!("P6 {width} {height} 255\n").into_bytes();
+        for y in 0..height as usize {
+            let line = unsafe { std::slice::from_raw_parts((memory.contents() as *const u8).add(y * row), width as usize * 4) };
+            for texel in line.chunks_exact(4) {
+                let number = u32::from_le_bytes(texel.try_into().unwrap());
+                out.extend(match format {
+                    format::R10G10B10A2_UNORM => [(number >> 2) as u8, (number >> 12) as u8, (number >> 22) as u8],
+                    format::B8G8R8A8_UNORM | format::B8G8R8A8_UNORM_SRGB => [texel[2], texel[1], texel[0]],
+                    _ => [texel[0], texel[1], texel[2]],
+                });
+            }
+        }
+        if let Err(e) = std::fs::write(folder.join(format!("{:06}.ppm", last.0)), out) {
+            once(format!("cannot save a frame: {e}"));
         }
     }
 
@@ -985,8 +1030,10 @@ impl State {
                 return None;
             }
         };
-        if self.bound.stages[2..COMPUTE].iter().any(|s| s.shader.is_some()) {
-            return None; // geometry shaders and tessellation
+        const TRIANGLES: usize = 3;
+        let joinable = |s: &Ref<Shader>| s.stage == Stage::Geometry && class == TRIANGLES;
+        if self.bound.stages[2..COMPUTE].iter().flat_map(|s| &s.shader).any(|s| !joinable(s)) {
+            return None; // tessellation and the like
         }
         if self.bound.viewports.is_empty() || self.bound.sample_mask == 0 {
             return None;
@@ -1011,9 +1058,10 @@ impl State {
         let b = &self.bound;
         let vertex = b.stages[VERTEX].shader.as_ref()?;
         let pixel = b.stages[PIXEL].shader.as_ref();
+        let geometry = b.stages[2..COMPUTE].iter().find_map(|s| s.shader.as_ref());
         let blend: &Blend = b.blend.as_deref().unwrap_or(Blend::default());
         let mut key = PipelineKey {
-            shaders: [vertex.id, pixel.map_or(0, |p| p.id)],
+            shaders: [vertex.id, pixel.map_or(0, |p| p.id), geometry.map_or(0, |g| g.id)],
             layout: b.layout.as_ref().map_or(0, |l| l.id),
             blend: blend.id,
             strides: [0; VERTEX_BUFFERS],
@@ -1029,7 +1077,7 @@ impl State {
             return Some(());
         }
         if !self.pipelines.contains_key(&key) {
-            let pipeline = new_pipeline(self.gpu.device, &key, vertex, pixel, b.layout.as_deref(), blend);
+            let pipeline = new_pipeline(self.gpu.device, &key, [Some(vertex), pixel, geometry], b.layout.as_deref(), blend);
             self.pipelines.insert(key.clone(), pipeline.map_err(once).ok());
         }
         let pipeline = self.pipelines[&key].as_ref()?;
@@ -1420,12 +1468,16 @@ fn set_layers(pass: Id, slices: u32) {
 }
 
 fn new_pipeline(
-    device: Id, key: &PipelineKey, vertex: &Shader, pixel: Option<&Ref<Shader>>, layout: Option<&InputLayout>, blend: &Blend,
+    device: Id, key: &PipelineKey, [vertex, pixel, geometry]: [Option<&Ref<Shader>>; 3], layout: Option<&InputLayout>, blend: &Blend,
 ) -> Result<Obj, String> {
     let broken = || String::from("something is not drawn because of its shader");
     let d = metal::new(c"MTLRenderPipelineDescriptor");
-    let compiled = vertex.compiled(false).ok_or_else(broken)?;
-    msg!(d.0, "setVertexFunction:", compiled.function.0 => Id; ());
+    let vertex = vertex.ok_or_else(broken)?;
+    let mut function = Obj::retain(vertex.compiled(false).ok_or_else(broken)?.function.0);
+    if let Some(geometry) = geometry {
+        function = Some(vertex.joined(geometry).map_err(|e| format!("something is not drawn: {e}"))?);
+    }
+    msg!(d.0, "setVertexFunction:", function.ok_or_else(broken)?.0 => Id; ());
     if let Some(pixel) = pixel {
         msg!(d.0, "setFragmentFunction:", pixel.compiled(blend.dual_source).ok_or_else(broken)?.function.0 => Id; ());
     }

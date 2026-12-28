@@ -603,7 +603,7 @@ fn whole(kind: ViewKind, r: &Desc) -> [u32; 6] {
     let is_srv = kind == ViewKind::ShaderResource;
     let (dimension, numbers) = match (r.dimension, r.array > 1, r.samples > 1) {
         (Dimension::Buffer, ..) => (dim::BUFFER, [0, r.width / r.stride.max(1), 0, 0]),
-        (Dimension::D3, ..) => (dim::D3, [0, ALL, ALL, 0]),
+        (Dimension::D3, ..) => (dim::D3, if is_srv { [0, ALL, 0, 0] } else { [0, 0, ALL, 0] }),
         _ if is_srv && r.misc & misc::TEXTURE_CUBE != 0 => {
             if r.array > 6 { (dim::CUBE_ARRAY, [0, ALL, 0, r.array / 6]) } else { (dim::CUBE, [0, ALL, 0, 0]) }
         }

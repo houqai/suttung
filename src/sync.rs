@@ -4,9 +4,10 @@
 //! atomic, as Windows requires. Each waiting thread has its own condition variable,
 //! so a signal wakes only the threads that wait for that object.
 #![allow(non_snake_case)]
-use crate::kernel32::{fail, str_a, str_w, Bool};
+use crate::kernel32::{fail, file_time, str_a, str_w, Bool};
 use crate::modules::{api, Handle};
 use crate::thread::{self, Control};
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -33,6 +34,8 @@ api! {
     CreateMutexA CreateMutexW OpenMutexA OpenMutexW ReleaseMutex
     CreateSemaphoreA CreateSemaphoreW OpenSemaphoreA OpenSemaphoreW ReleaseSemaphore
     WaitForSingleObject WaitForSingleObjectEx WaitForMultipleObjects WaitForMultipleObjectsEx
+    CreateEventExA CreateEventExW CreateMutexExW CreateSemaphoreExW SignalObjectAndWait
+    CreateWaitableTimerA CreateWaitableTimerW CreateWaitableTimerExW SetWaitableTimer CancelWaitableTimer
     DuplicateHandle GetCurrentProcess GetCurrentThread
 }
 
@@ -41,6 +44,9 @@ pub enum Kind {
     Mutex { owner: u32, count: u32, abandoned: bool },
     Semaphore { count: i32, max: i32 },
     Thread { id: u32, exit_code: Option<u32>, control: Arc<Control> },
+    Timer { manual: bool, due: Option<Instant>, period: Duration },
+    /// Something that belongs to another part, and that is never ready.
+    Other(Arc<dyn Any + Send + Sync>),
 }
 
 /// The state is only touched while `Objects` is locked, so the inner lock is never contended.
@@ -59,6 +65,15 @@ impl Object {
             Kind::Mutex { owner, .. } => owner == 0 || owner == thread,
             Kind::Semaphore { count, .. } => count > 0,
             Kind::Thread { exit_code, .. } => exit_code.is_some(),
+            Kind::Timer { due, .. } => due.is_some_and(|due| due <= Instant::now()),
+            Kind::Other(_) => false,
+        }
+    }
+    /// When the object becomes ready by itself.
+    fn due(&self) -> Option<Instant> {
+        match *self.kind() {
+            Kind::Timer { due, .. } => due,
+            _ => None,
         }
     }
     /// Takes a ready object. Returns true if it is a mutex whose owner has died.
@@ -71,7 +86,11 @@ impl Object {
                 return std::mem::take(abandoned);
             }
             Kind::Semaphore { count, .. } => *count -= 1,
-            Kind::Thread { .. } => {}
+            // A timer that resets itself starts again, or stops.
+            Kind::Timer { manual: false, due, period } => {
+                *due = (!period.is_zero()).then(|| Instant::now() + *period);
+            }
+            Kind::Timer { .. } | Kind::Thread { .. } | Kind::Other(_) => {}
         }
         false
     }
@@ -110,6 +129,9 @@ impl Objects {
             // Windows ignores the lowest two bits.
             _ => self.handles.get(&(handle & !3)).cloned(),
         }
+    }
+    pub fn count(&self) -> usize {
+        self.handles.len()
     }
     /// Call after an object may have become ready.
     pub fn wake(&self, object: &Arc<Object>) {
@@ -166,10 +188,13 @@ pub fn wait(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32) -> u32 {
             break i as u32 + if list[i].acquire(thread) { WAIT_ABANDONED } else { 0 };
         }
 
-        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        if left == Some(Duration::ZERO) {
+        let now = Instant::now();
+        if deadline.is_some_and(|d| d <= now) {
             break WAIT_TIMEOUT;
         }
+        // Wakes up for timers too. One that is due already waits for the others.
+        let next = list.iter().filter_map(|o| o.due()).filter(|d| *d > now).chain(deadline).min();
+        let left = next.map(|d| d - now);
         let wake = wake.get_or_insert_with(|| {
             let wake = Arc::new(Condvar::new());
             objects.waiters.push(Waiter { objects: list.clone(), wake: wake.clone() });
@@ -187,7 +212,7 @@ pub fn wait(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32) -> u32 {
 }
 
 /// Creates an object, or opens the existing one with that name.
-fn create(name: Option<String>, kind: Kind) -> Handle {
+pub fn create(name: Option<String>, kind: Kind) -> Handle {
     let mut objects = objects();
     if let Some(name) = name {
         if let Some(existing) = objects.names.get(&name).and_then(Weak::upgrade) {
@@ -202,6 +227,15 @@ fn create(name: Option<String>, kind: Kind) -> Handle {
     }
     // Programs check for ERROR_ALREADY_EXISTS after success, so clear the last error.
     fail(0, objects.add(Object::new(kind)))
+}
+/// What another part has stored with `Kind::Other`.
+pub fn other<T: Any + Send + Sync>(handle: Handle) -> Option<Arc<T>> {
+    let object = objects().get(handle)?;
+    let found = match &*object.kind() {
+        Kind::Other(thing) => thing.clone().downcast().ok(),
+        _ => None,
+    };
+    found
 }
 unsafe fn name_a(p: *const i8) -> Option<String> {
     (!p.is_null()).then(|| str_a(p))
@@ -347,6 +381,72 @@ unsafe extern "win64" fn ReleaseSemaphore(handle: Handle, add: i32, previous: *m
         }
         _ => None,
     })
+}
+
+const MANUAL_RESET: u32 = 1;
+const INITIAL_SET: u32 = 2;
+unsafe extern "win64" fn CreateEventExA(_security: usize, name: *const i8, flags: u32, _access: u32) -> Handle {
+    create(name_a(name), Kind::Event { manual: flags & MANUAL_RESET != 0, set: flags & INITIAL_SET != 0 })
+}
+unsafe extern "win64" fn CreateEventExW(_security: usize, name: *const u16, flags: u32, _access: u32) -> Handle {
+    create(name_w(name), Kind::Event { manual: flags & MANUAL_RESET != 0, set: flags & INITIAL_SET != 0 })
+}
+unsafe extern "win64" fn CreateMutexExW(_security: usize, name: *const u16, flags: u32, _access: u32) -> Handle {
+    create_mutex((flags & 1) as Bool, name_w(name))
+}
+unsafe extern "win64" fn CreateSemaphoreExW(
+    _security: usize, count: i32, max: i32, name: *const u16, _flags: u32, _access: u32,
+) -> Handle {
+    create_semaphore(count, max, name_w(name))
+}
+
+fn new_timer(manual: bool, name: Option<String>) -> Handle {
+    create(name, Kind::Timer { manual, due: None, period: Duration::ZERO })
+}
+unsafe extern "win64" fn CreateWaitableTimerA(_security: usize, manual: Bool, name: *const i8) -> Handle {
+    new_timer(manual != 0, name_a(name))
+}
+unsafe extern "win64" fn CreateWaitableTimerW(_security: usize, manual: Bool, name: *const u16) -> Handle {
+    new_timer(manual != 0, name_w(name))
+}
+unsafe extern "win64" fn CreateWaitableTimerExW(_security: usize, name: *const u16, flags: u32, _access: u32) -> Handle {
+    new_timer(flags & MANUAL_RESET != 0, name_w(name))
+}
+/// A negative time counts from now. A function to call at that time is not supported.
+unsafe extern "win64" fn SetWaitableTimer(
+    handle: Handle, time: *const i64, period_ms: i32, _f: usize, _argument: usize, _resume: Bool,
+) -> Bool {
+    let time = time.read_unaligned();
+    let now = file_time(std::time::SystemTime::now()) as i64;
+    let after = if time < 0 { time.unsigned_abs() } else { time.saturating_sub(now).max(0) as u64 };
+    let start = Instant::now() + Duration::from_nanos(after.saturating_mul(100).min(1 << 60));
+    change(handle, |kind| match kind {
+        Kind::Timer { due, period, .. } => {
+            (*due, *period) = (Some(start), Duration::from_millis(period_ms.max(0) as u64));
+            Some(Ok(()))
+        }
+        _ => None,
+    })
+}
+unsafe extern "win64" fn CancelWaitableTimer(handle: Handle) -> Bool {
+    change(handle, |kind| match kind {
+        Kind::Timer { due, .. } => {
+            *due = None;
+            Some(Ok(()))
+        }
+        _ => None,
+    })
+}
+/// Signals one object, and waits for another one.
+unsafe extern "win64" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u32, _alertable: Bool) -> u32 {
+    let object = objects().get(signal);
+    let (event, semaphore) = object.map_or((false, false), |o| (is_event(&o.kind()), is_semaphore(&o.kind())));
+    let done = match (event, semaphore) {
+        (true, _) => SetEvent(signal),
+        (_, true) => ReleaseSemaphore(signal, 1, std::ptr::null_mut()),
+        _ => ReleaseMutex(signal),
+    };
+    if done == 0 { WAIT_FAILED } else { WaitForSingleObject(wait, ms) }
 }
 
 unsafe extern "win64" fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32) -> u32 {

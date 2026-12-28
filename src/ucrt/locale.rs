@@ -113,7 +113,7 @@ unsafe extern "win64" fn wcsnlen(s: *const u16, n: usize) -> usize {
 fn convert(ch: u16, f: impl Fn(char) -> Option<char>) -> u16 {
     char::from_u32(ch.into()).and_then(f).and_then(|c| u16::try_from(c as u32).ok()).unwrap_or(ch)
 }
-unsafe extern "win64" fn towupper(ch: u16) -> u16 {
+pub unsafe extern "win64" fn towupper(ch: u16) -> u16 {
     convert(ch, |c| c.to_uppercase().next().filter(|_| c.to_uppercase().len() == 1))
 }
 unsafe extern "win64" fn towlower(ch: u16) -> u16 {
@@ -130,7 +130,7 @@ const BLANK: u16 = 0x40;
 const HEX: u16 = 0x80;
 const ALPHA: u16 = 0x100;
 
-fn classes(ch: u16) -> u16 {
+pub fn classes(ch: u16) -> u16 {
     let Some(c) = char::from_u32(ch.into()) else { return 0 };
     let mut found = 0;
     for (class, yes) in [
@@ -150,7 +150,7 @@ fn classes(ch: u16) -> u16 {
     }
     found
 }
-unsafe extern "win64" fn wctype(name: Str) -> u16 {
+pub unsafe extern "win64" fn wctype(name: Str) -> u16 {
     match str_a(name).as_str() {
         "alnum" => ALPHA | DIGIT,
         "alpha" => ALPHA,
@@ -168,7 +168,7 @@ unsafe extern "win64" fn wctype(name: Str) -> u16 {
         _ => 0,
     }
 }
-unsafe extern "win64" fn iswctype(ch: u16, class: u16) -> c_int {
+pub unsafe extern "win64" fn iswctype(ch: u16, class: u16) -> c_int {
     const PRINT: u16 = ALPHA | DIGIT | PUNCT | BLANK;
     if ch == b'\t' as u16 && class & PRINT == PRINT {
         return 0;

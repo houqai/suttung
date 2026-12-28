@@ -6,7 +6,7 @@ use crate::modules::api;
 use crate::{sys, wasapi};
 use gunnlod::com;
 use std::cell::Cell;
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr};
 
 const S_OK: u32 = 0;
 const S_FALSE: u32 = 1;
@@ -21,7 +21,19 @@ api! {
     CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree PropVariantClear
     CLSIDFromString IIDFromString StringFromGUID2 CoCreateGuid IsEqualGUID
     SysAllocString SysAllocStringLen SysFreeString SysStringLen SysStringByteLen
+    PropVariantCopy VariantInit VariantClear VariantCopy
+    RegisterDragDrop RevokeDragDrop ReleaseStgMedium
 }
+pub const OLEAUT32_ORDINALS: &[(u16, &str)] = &[
+    (2, "SysAllocString"),
+    (4, "SysAllocStringLen"),
+    (6, "SysFreeString"),
+    (7, "SysStringLen"),
+    (8, "VariantInit"),
+    (9, "VariantClear"),
+    (10, "VariantCopy"),
+    (149, "SysStringByteLen"),
+];
 
 type Guid = [u8; 16];
 
@@ -107,6 +119,48 @@ unsafe extern "win64" fn PropVariantClear(value: *mut [usize; 3]) -> u32 {
     S_OK
 }
 
+unsafe extern "win64" fn PropVariantCopy(out: *mut [usize; 3], value: *const [usize; 3]) -> u32 {
+    const VT_BSTR: u16 = 8;
+    const VT_LPSTR: u16 = 30;
+    const VT_LPWSTR: u16 = 31;
+    const VT_BLOB: u16 = 65;
+    let copy = |p: usize, len: usize| {
+        let new = CoTaskMemAlloc(len);
+        std::ptr::copy_nonoverlapping(p as *const u8, new as *mut u8, len);
+        new as usize
+    };
+    let mut new = *value;
+    match new[0] as u16 {
+        VT_BSTR => new[1] = SysAllocStringLen(new[1] as *const u16, SysStringLen(new[1] as *const u16)) as usize,
+        VT_LPSTR => new[1] = copy(new[1], CStr::from_ptr(new[1] as *const i8).to_bytes_with_nul().len()),
+        VT_LPWSTR => new[1] = copy(new[1], ((0..).take_while(|&i| *(new[1] as *const u16).add(i) != 0).count() + 1) * 2),
+        VT_BLOB => new[2] = copy(new[2], new[1] as u32 as usize),
+        _ => {}
+    }
+    *out = new;
+    S_OK
+}
+// A VARIANT looks the same, but only texts can own something here.
+unsafe extern "win64" fn VariantInit(value: *mut [usize; 3]) {
+    *value = [0; 3];
+}
+unsafe extern "win64" fn VariantClear(value: *mut [usize; 3]) -> u32 {
+    PropVariantClear(value)
+}
+unsafe extern "win64" fn VariantCopy(out: *mut [usize; 3], value: *const [usize; 3]) -> u32 {
+    PropVariantClear(out);
+    PropVariantCopy(out, value)
+}
+
+// Nothing can be dropped on windows yet.
+unsafe extern "win64" fn RegisterDragDrop(_hwnd: usize, _target: usize) -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn RevokeDragDrop(_hwnd: usize) -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn ReleaseStgMedium(_medium: usize) {}
+
 /// Parses `{00112233-4455-6677-8899-aabbccddeeff}`. The first three numbers are little-endian.
 fn parse_guid(text: &str) -> Option<Guid> {
     let inner = text.strip_prefix('{')?.strip_suffix('}')?;
@@ -127,7 +181,7 @@ fn parse_guid(text: &str) -> Option<Guid> {
     out[6..8].reverse();
     Some(out)
 }
-fn format_guid(mut g: Guid) -> String {
+pub fn format_guid(mut g: Guid) -> String {
     g[..4].reverse();
     g[4..6].reverse();
     g[6..8].reverse();

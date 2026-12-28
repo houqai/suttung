@@ -5,7 +5,7 @@
 #![allow(non_snake_case)]
 use crate::kernel32::{fail, str_w, windows_path, Bool};
 use crate::modules::{api, Handle};
-use crate::{cocoa, sys};
+use crate::{cocoa, ole32, sys};
 use std::path::PathBuf;
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -24,6 +24,18 @@ api! {
     ImmGetContext ImmReleaseContext ImmAssociateContext ImmGetCompositionStringW ImmSetCompositionStringW
     ImmSetCompositionWindow ImmSetCandidateWindow ImmGetCandidateListW ImmNotifyIME ImmGetIMEFileNameA
     InitCommonControls InitCommonControlsEx TaskDialogIndirect
+    SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
+    RegCreateKeyExA RegCreateKeyExW RegSetValueExA RegSetValueExW RegGetValueA RegGetValueW RegDeleteKeyA RegDeleteKeyW
+    RegDeleteValueW RegEnumKeyA RegEnumKeyExW RegEnumValueW RegQueryInfoKeyW
+    GetUserNameA GetUserNameW OpenProcessToken OpenThreadToken LookupPrivilegeValueA LookupPrivilegeValueW
+    AdjustTokenPrivileges AllocateLocallyUniqueId RegisterEventSourceW DeregisterEventSource ReportEventW
+    EventRegister EventUnregister EventWriteTransfer
+    CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom CryptCreateHash CryptEnumProvidersW
+    CryptGetUserKey SystemFunction036
+    OpenSCManagerA OpenSCManagerW OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx
+    StartServiceA StartServiceW ControlService
+    SetupDiGetClassDevsExW SetupDiGetDevicePropertyW SetupDiOpenDevRegKey SetupGetInfDriverStoreLocationW CM_Get_Device_IDW
+    ImmCreateContext ImmDestroyContext ImmGetDescriptionW ImmGetIMEFileNameW ImmGetProperty
 }
 
 // --- shell32 ---
@@ -64,6 +76,36 @@ unsafe extern "win64" fn SHGetFolderPathA(_owner: usize, id: u32, _token: Handle
     std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
     *out.add(text.len()) = 0;
     0
+}
+unsafe extern "win64" fn SHGetSpecialFolderPathW(owner: usize, out: *mut u16, id: u32, _create: Bool) -> Bool {
+    (SHGetFolderPathW(owner, id, 0, 0, out) == 0) as Bool
+}
+unsafe extern "win64" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: u32, _token: Handle, out: *mut *mut u16) -> u32 {
+    const ERROR_FILE_NOT_FOUND: u32 = 0x8007_0002;
+    *out = std::ptr::null_mut();
+    let id = match &ole32::format_guid(*id)[..] {
+        "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}" => 0x10, // the desktop
+        "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}" => 0x05, // documents
+        "{4BD8D571-6D19-48D3-BE97-422220080E43}" => 0x0d, // music
+        "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}" => 0x0e, // videos
+        "{33E28130-4E1E-4676-835A-98395C3BC3BB}" => 0x27, // pictures
+        "{5E6C858F-0E22-4760-9AFE-EA3317B67173}" => 0x28, // the home folder
+        "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}" => 0x23, // for all users
+        "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}" => 0x1a, // settings, in three kinds
+        "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}" | "{A520A1A4-1780-4FF6-BD18-167343C5AF16}" => 0x1c,
+        "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}" => 0x05, // saved games
+        _ => return ERROR_FILE_NOT_FOUND,
+    };
+    let Some(path) = folder(id) else { return ERROR_FILE_NOT_FOUND };
+    let text: Vec<u16> = windows_path(&path).trim_end_matches('\\').encode_utf16().chain([0]).collect();
+    let copy = sys::malloc(text.len() * 2) as *mut u16; // freed with CoTaskMemFree
+    std::ptr::copy_nonoverlapping(text.as_ptr(), copy, text.len());
+    *out = copy;
+    0
+}
+unsafe extern "win64" fn ShellExecuteExW(_info: usize) -> Bool {
+    const ERROR_NO_ASSOCIATION: u32 = 1155;
+    fail(ERROR_NO_ASSOCIATION, 0)
 }
 /// A Windows program must not start programs of macOS, so nothing is opened.
 unsafe extern "win64" fn ShellExecuteW(
@@ -163,6 +205,176 @@ unsafe extern "win64" fn RegCloseKey(_key: Handle) -> u32 {
     ERROR_INVALID_HANDLE
 }
 
+const ERROR_ACCESS_DENIED: u32 = 5;
+unsafe extern "win64" fn RegCreateKeyExW(
+    _key: Handle, _path: usize, _reserved: u32, _class: usize, _options: u32, _access: u32, _security: usize,
+    out: *mut Handle, _new: usize,
+) -> u32 {
+    if !out.is_null() {
+        *out = 0;
+    }
+    ERROR_ACCESS_DENIED
+}
+unsafe extern "win64" fn RegCreateKeyExA(
+    key: Handle, path: usize, reserved: u32, class: usize, options: u32, access: u32, security: usize,
+    out: *mut Handle, new: usize,
+) -> u32 {
+    RegCreateKeyExW(key, path, reserved, class, options, access, security, out, new)
+}
+unsafe extern "win64" fn RegSetValueExW(_key: Handle, _name: usize, _reserved: u32, _kind: u32, _data: usize, _len: u32) -> u32 {
+    ERROR_ACCESS_DENIED
+}
+unsafe extern "win64" fn RegSetValueExA(_key: Handle, _name: usize, _reserved: u32, _kind: u32, _data: usize, _len: u32) -> u32 {
+    ERROR_ACCESS_DENIED
+}
+/// Functions that need an existing key or value.
+macro_rules! nothing_there {
+    ($($name:ident)*) => {
+        $(unsafe extern "win64" fn $name() -> u32 {
+            ERROR_FILE_NOT_FOUND
+        })*
+    };
+}
+nothing_there! {
+    RegGetValueA RegGetValueW RegDeleteKeyA RegDeleteKeyW RegDeleteValueW RegEnumKeyA RegEnumKeyExW RegEnumValueW
+    RegQueryInfoKeyW
+}
+
+/// The name of the user is private, so programs get a made-up one.
+unsafe extern "win64" fn GetUserNameW(out: *mut u16, len: *mut u32) -> Bool {
+    const NAME: [u16; 7] = [b'p' as u16, b'l' as u16, b'a' as u16, b'y' as u16, b'e' as u16, b'r' as u16, 0];
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let room = std::mem::replace(&mut *len, NAME.len() as u32);
+    if (room as usize) < NAME.len() {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::copy_nonoverlapping(NAME.as_ptr(), out, NAME.len());
+    1
+}
+unsafe extern "win64" fn GetUserNameA(out: *mut u8, len: *mut u32) -> Bool {
+    let mut name = [0u16; 16];
+    let mut n = name.len() as u32;
+    GetUserNameW(name.as_mut_ptr(), &mut n);
+    if *len < n {
+        *len = n;
+        return 0;
+    }
+    *len = n;
+    (0..n as usize).for_each(|i| *out.add(i) = name[i] as u8);
+    1
+}
+
+// Programs have no special rights and cannot get any.
+unsafe extern "win64" fn OpenProcessToken(_process: Handle, _access: u32, out: *mut Handle) -> Bool {
+    *out = 0;
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+unsafe extern "win64" fn OpenThreadToken(_thread: Handle, _access: u32, _own: Bool, out: *mut Handle) -> Bool {
+    const ERROR_NO_TOKEN: u32 = 1008;
+    *out = 0;
+    fail(ERROR_NO_TOKEN, 0)
+}
+unsafe extern "win64" fn LookupPrivilegeValueA(_system: usize, _name: usize, _out: usize) -> Bool {
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+unsafe extern "win64" fn LookupPrivilegeValueW(_system: usize, _name: usize, _out: usize) -> Bool {
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+unsafe extern "win64" fn AdjustTokenPrivileges(
+    _token: Handle, _disable: Bool, _new: usize, _len: u32, _old: usize, _needed: usize,
+) -> Bool {
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+/// A number that no one else gets until the next start of the computer.
+unsafe extern "win64" fn AllocateLocallyUniqueId(out: *mut u64) -> Bool {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x1_0000);
+    out.write_unaligned(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    1
+}
+
+// The event log and event tracing do not exist. Programs do not notice.
+unsafe extern "win64" fn RegisterEventSourceW(_server: usize, _name: usize) -> Handle {
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+unsafe extern "win64" fn DeregisterEventSource(_log: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn ReportEventW(
+    _log: Handle, _kind: u16, _category: u16, _id: u32, _user: usize, _strings: u16, _len: u32, _text: usize, _data: usize,
+) -> Bool {
+    1
+}
+unsafe extern "win64" fn EventRegister(_provider: usize, _callback: usize, _argument: usize, out: *mut u64) -> u32 {
+    *out = 0;
+    0
+}
+unsafe extern "win64" fn EventUnregister(_registration: u64) -> u32 {
+    0
+}
+unsafe extern "win64" fn EventWriteTransfer(
+    _registration: u64, _event: usize, _activity: usize, _related: usize, _count: u32, _data: usize,
+) -> u32 {
+    0
+}
+unsafe extern "win64" fn OpenSCManagerA(_computer: usize, _database: usize, _access: u32) -> Handle {
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+unsafe extern "win64" fn OpenSCManagerW(_computer: usize, _database: usize, _access: u32) -> Handle {
+    fail(ERROR_ACCESS_DENIED, 0)
+}
+/// Functions of services. They all need a handle that nobody can have.
+macro_rules! no_services {
+    ($($name:ident)*) => {
+        $(unsafe extern "win64" fn $name() -> Handle {
+            fail(ERROR_INVALID_HANDLE, 0)
+        })*
+    };
+}
+no_services! {
+    OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx StartServiceA StartServiceW
+    ControlService
+}
+
+// Of the old cryptography only random numbers work.
+const NTE_NO_KEY: u32 = 0x8009_000d;
+const CRYPTOGRAPHY: Handle = 0x5ea0_0000;
+unsafe extern "win64" fn CryptAcquireContextW(
+    out: *mut Handle, _container: usize, _provider: usize, _kind: u32, _flags: u32,
+) -> Bool {
+    *out = CRYPTOGRAPHY;
+    1
+}
+unsafe extern "win64" fn CryptAcquireContextA(
+    out: *mut Handle, container: usize, provider: usize, kind: u32, flags: u32,
+) -> Bool {
+    CryptAcquireContextW(out, container, provider, kind, flags)
+}
+unsafe extern "win64" fn CryptReleaseContext(_provider: Handle, _flags: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn CryptGenRandom(_provider: Handle, len: u32, out: *mut u8) -> Bool {
+    SystemFunction036(out, len)
+}
+/// Its other name is RtlGenRandom.
+unsafe extern "win64" fn SystemFunction036(out: *mut u8, len: u32) -> Bool {
+    extern "C" {
+        fn arc4random_buf(p: *mut std::ffi::c_void, n: usize);
+    }
+    arc4random_buf(out as *mut _, len as usize);
+    1
+}
+unsafe extern "win64" fn CryptCreateHash(_provider: Handle, _kind: u32, _key: Handle, _flags: u32, _out: usize) -> Bool {
+    fail(NTE_NO_KEY, 0)
+}
+unsafe extern "win64" fn CryptGetUserKey(_provider: Handle, _kind: u32, _out: usize) -> Bool {
+    fail(NTE_NO_KEY, 0)
+}
+unsafe extern "win64" fn CryptEnumProvidersW(
+    _index: u32, _reserved: usize, _flags: u32, _kind: usize, _name: usize, _len: usize,
+) -> Bool {
+    fail(ERROR_NO_MORE_ITEMS, 0)
+}
+
 // --- version ---
 
 unsafe extern "win64" fn GetFileVersionInfoSizeA(_file: usize, ignored: *mut u32) -> u32 {
@@ -236,7 +448,47 @@ unsafe extern "win64" fn CM_Get_Device_IDA(_device: u32, _out: usize, _len: u32,
     CR_NO_SUCH_DEVNODE
 }
 
+unsafe extern "win64" fn SetupDiGetClassDevsExW(
+    _class: usize, _enumerator: usize, _parent: usize, _flags: u32, _list: Handle, _computer: usize, _reserved: usize,
+) -> Handle {
+    NO_DEVICES
+}
+unsafe extern "win64" fn SetupDiGetDevicePropertyW(
+    _list: Handle, _device: usize, _key: usize, _kind: usize, _out: usize, _len: u32, _needed: usize, _flags: u32,
+) -> Bool {
+    fail(ERROR_INVALID_HANDLE, 0)
+}
+unsafe extern "win64" fn SetupDiOpenDevRegKey(
+    _list: Handle, _device: usize, _scope: u32, _profile: u32, _kind: u32, _access: u32,
+) -> Handle {
+    fail(ERROR_INVALID_HANDLE, usize::MAX)
+}
+unsafe extern "win64" fn SetupGetInfDriverStoreLocationW(
+    _file: usize, _platform: usize, _locale: usize, _out: usize, _len: u32, _needed: usize,
+) -> Bool {
+    fail(ERROR_FILE_NOT_FOUND, 0)
+}
+unsafe extern "win64" fn CM_Get_Device_IDW(_device: u32, _out: usize, _len: u32, _flags: u32) -> u32 {
+    CR_NO_SUCH_DEVNODE
+}
+
 // --- imm32 ---
+
+unsafe extern "win64" fn ImmCreateContext() -> Handle {
+    0
+}
+unsafe extern "win64" fn ImmDestroyContext(_context: Handle) -> Bool {
+    0
+}
+unsafe extern "win64" fn ImmGetDescriptionW(_layout: Handle, _out: usize, _len: u32) -> u32 {
+    0
+}
+unsafe extern "win64" fn ImmGetIMEFileNameW(_layout: Handle, _out: usize, _len: u32) -> u32 {
+    0
+}
+unsafe extern "win64" fn ImmGetProperty(_layout: Handle, _what: u32) -> u32 {
+    0
+}
 
 unsafe extern "win64" fn ImmGetContext(_hwnd: usize) -> Handle {
     0

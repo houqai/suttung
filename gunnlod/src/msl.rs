@@ -137,6 +137,8 @@ struct Writer {
     /// The place of each buffer in the list of sizes.
     sizes: BTreeMap<(Kind, u32), usize>,
     epilogue: String,
+    /// For each `switch` around the current place: whether the block of a case is open.
+    switches: Vec<bool>,
 }
 impl PartialOrd for Kind {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
@@ -613,6 +615,20 @@ impl Writer {
         self.indent = self.indent.saturating_sub(1).max(1);
         self.line(text);
     }
+    /// Ends the block of the case before, if there is one. A case needs a block of its own, since
+    /// no jump may skip the declaration of a variable. The end of a block still falls through.
+    fn end_case(&mut self) {
+        if self.switches.last_mut().is_some_and(std::mem::take) {
+            self.close("}");
+        }
+    }
+    fn start_case(&mut self, label: &str) {
+        self.end_case();
+        self.open(label);
+        if let Some(open) = self.switches.last_mut() {
+            *open = true;
+        }
+    }
     fn leave(&mut self) {
         let text = self.epilogue.clone();
         for line in text.lines() {
@@ -739,18 +755,25 @@ impl Writer {
             SWITCH => {
                 let text = format!("switch ({}) {{", self.source(i.operands.first().ok_or("switch without a value")?, U, &[0])?);
                 self.open(&text);
+                self.switches.push(false);
                 Ok(())
             }
             CASE => {
-                let text = format!("case {:#x}u:", i.operands.first().ok_or("case without a value")?.immediate[0]);
-                self.line(&text);
+                let text = format!("case {:#x}u: {{", i.operands.first().ok_or("case without a value")?.immediate[0]);
+                self.start_case(&text);
                 Ok(())
             }
             DEFAULT => {
-                self.line("default:");
+                self.start_case("default: {");
                 Ok(())
             }
-            ENDIF | ENDLOOP | ENDSWITCH => {
+            ENDSWITCH => {
+                self.end_case();
+                self.switches.pop();
+                self.close("}");
+                Ok(())
+            }
+            ENDIF | ENDLOOP => {
                 self.close("}");
                 Ok(())
             }
@@ -911,6 +934,7 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
         shared: BTreeMap::new(),
         sizes: BTreeMap::new(),
         epilogue: String::new(),
+        switches: Vec::new(),
     };
     let mut bindings = Vec::new();
     let mut parameters: Vec<String> = Vec::new();
@@ -1177,7 +1201,9 @@ pub fn translate(shader: &Shader, dual_source: bool) -> Result<Translated> {
 
     // --- Outputs ---
 
-    let registers = shader.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| e.register + 1).max().unwrap_or(0);
+    // A shader joined with a geometry shader may write to registers that nobody needs.
+    let written = declared_outputs.iter().filter(|o| o.file == File::Output).map(|o| o.register());
+    let registers = shader.outputs.iter().map(|e| e.register).filter(|r| *r != u32::MAX).chain(written).max().map_or(0, |r| r + 1);
     if registers > 0 {
         let _ = writeln!(start, "    uint4 o[{registers}] = {{}};");
     }

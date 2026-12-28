@@ -1,6 +1,7 @@
 //! The state of the computer, the environment, error texts, and more about files.
 use super::{fail, fail_errno, input, output, str_a, str_w, to_fd, unix_path, Bool};
 use super::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
+use super::files::Overlapped;
 use crate::modules::{api, Handle};
 use crate::sys;
 use std::cmp::Ordering;
@@ -20,10 +21,10 @@ const VERSION: (u32, u32, u32) = (10, 0, 19045);
 api! {
     GetFileSize GetFileSizeEx SetFilePointer SetFilePointerEx SetEndOfFile FlushFileBuffers GetFileTime GetFileType
     CreateDirectoryA CreateDirectoryW GetFileAttributesA GetFileAttributesW GetCurrentDirectoryA GetCurrentDirectoryW
-    CancelIo GetOverlappedResult DeviceIoControl
+    CancelIo CancelIoEx GetOverlappedResult DeviceIoControl
     GetEnvironmentVariableA GetEnvironmentVariableW SetEnvironmentVariableA SetEnvironmentVariableW
-    GetSystemInfo GetNativeSystemInfo GlobalMemoryStatusEx GetSystemPowerStatus SetThreadExecutionState
-    GetVersion GetVersionExA GetVersionExW RtlGetVersion VerSetConditionMask VerifyVersionInfoW
+    GetSystemInfo GetNativeSystemInfo GlobalMemoryStatus GlobalMemoryStatusEx GetSystemPowerStatus SetThreadExecutionState
+    GetVersion GetVersionExA GetVersionExW RtlGetVersion VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW
     GlobalAlloc GlobalReAlloc GlobalLock GlobalUnlock GlobalSize GlobalFree LocalAlloc LocalFree
     FormatMessageA FormatMessageW OutputDebugStringW SetErrorMode TerminateProcess
     GetLocaleInfoA GetLocaleInfoW CompareStringA CompareStringW IsDBCSLeadByte
@@ -43,7 +44,7 @@ extern "C" {
 // --- Files ---
 
 /// Reads the properties of an open file, without closing it.
-fn metadata(h: Handle) -> Option<std::fs::Metadata> {
+pub fn metadata(h: Handle) -> Option<std::fs::Metadata> {
     use std::os::fd::FromRawFd;
     let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, None) };
     let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
@@ -145,14 +146,9 @@ unsafe extern "win64" fn CreateDirectoryW(path: *const u16, _security: usize) ->
 }
 fn attributes(path: &str) -> u32 {
     const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
-    const READONLY: u32 = 1;
-    const DIRECTORY: u32 = 0x10;
-    const NORMAL: u32 = 0x80;
     let Some(path) = unix_path(path) else { return fail(ERROR_PATH_NOT_FOUND, INVALID_FILE_ATTRIBUTES) };
     match std::fs::metadata(path.to_string_lossy().as_ref()) {
-        Ok(data) if data.is_dir() => DIRECTORY,
-        Ok(data) if data.permissions().readonly() => READONLY,
-        Ok(_) => NORMAL,
+        Ok(data) => super::files::attributes_of(&data),
         Err(_) => fail_errno(INVALID_FILE_ATTRIBUTES),
     }
 }
@@ -163,7 +159,7 @@ unsafe extern "win64" fn GetFileAttributesW(path: *const u16) -> u32 {
     attributes(&str_w(path))
 }
 /// Copies text with a NUL and returns its length. If it does not fit, returns the needed room.
-unsafe fn copy_or_size<T: Copy + Default>(text: &[T], out: *mut T, room: u32) -> u32 {
+pub unsafe fn copy_or_size<T: Copy + Default>(text: &[T], out: *mut T, room: u32) -> u32 {
     if text.len() >= room as usize {
         return fail(ERROR_INSUFFICIENT_BUFFER, text.len() as u32 + 1);
     }
@@ -171,10 +167,10 @@ unsafe fn copy_or_size<T: Copy + Default>(text: &[T], out: *mut T, room: u32) ->
     *out.add(text.len()) = T::default();
     text.len() as u32
 }
-fn wide(text: &str) -> Vec<u16> {
+pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
-fn current_directory() -> String {
+pub fn current_directory() -> String {
     super::windows_path(&std::env::current_dir().unwrap_or_else(|_| "/".into()))
 }
 unsafe extern "win64" fn GetCurrentDirectoryA(room: u32, out: *mut u8) -> u32 {
@@ -184,13 +180,16 @@ unsafe extern "win64" fn GetCurrentDirectoryW(room: u32, out: *mut u16) -> u32 {
     copy_or_size(&wide(&current_directory()), out, room)
 }
 
-// Overlapped operations and devices do not exist here.
+// Overlapped operations are always done at once. Devices do not exist here.
 unsafe extern "win64" fn CancelIo(_h: Handle) -> Bool {
     1
 }
-unsafe extern "win64" fn GetOverlappedResult(_h: Handle, _overlapped: usize, done: *mut u32, _wait: Bool) -> Bool {
-    *done = 0;
-    fail(ERROR_NOT_SUPPORTED, 0)
+unsafe extern "win64" fn CancelIoEx(_h: Handle, _overlapped: usize) -> Bool {
+    const ERROR_NOT_FOUND: u32 = 1168;
+    fail(ERROR_NOT_FOUND, 0)
+}
+unsafe extern "win64" fn GetOverlappedResult(_h: Handle, overlapped: *const Overlapped, done: *mut u32, _wait: Bool) -> Bool {
+    super::files::overlapped_result(overlapped, done)
 }
 unsafe extern "win64" fn DeviceIoControl(
     _h: Handle, _code: u32, _in: usize, _in_len: u32, _out: usize, _out_len: u32, done: *mut u32, _overlapped: usize,
@@ -204,9 +203,31 @@ unsafe extern "win64" fn DeviceIoControl(
 // --- The environment ---
 
 /// Names are not case-sensitive on Windows.
-fn variable(name: &str) -> Option<(String, String)> {
+pub fn variable(name: &str) -> Option<(String, String)> {
     let all = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
-    all.into_iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).or_else(|| fail(ERROR_ENVVAR_NOT_FOUND, None))
+    all.into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .or_else(|| Some((name.to_owned(), usual_variable(name)?)))
+        .or_else(|| fail(ERROR_ENVVAR_NOT_FOUND, None))
+}
+/// Variables that every Windows has.
+fn usual_variable(name: &str) -> Option<String> {
+    let home = |rest: &str| {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+        Some(super::windows_path(&home.join(rest)).trim_end_matches('\\').to_owned())
+    };
+    Some(match name.to_ascii_uppercase().as_str() {
+        "TEMP" | "TMP" => super::files::temporary_folder().trim_end_matches('\\').to_owned(),
+        "USERPROFILE" => return home(""),
+        "APPDATA" | "LOCALAPPDATA" => return home("Library/Application Support"),
+        "PROGRAMDATA" | "ALLUSERSPROFILE" => "Z:\\Users\\Shared".into(),
+        "SYSTEMROOT" | "WINDIR" => "C:\\Windows".into(),
+        "SYSTEMDRIVE" => "C:".into(),
+        "OS" => "Windows_NT".into(),
+        "PROCESSOR_ARCHITECTURE" => "AMD64".into(),
+        "NUMBER_OF_PROCESSORS" => std::thread::available_parallelism().map_or(1, |n| n.get()).to_string(),
+        _ => return None,
+    })
 }
 /// An empty value is a success with the length 0, so the last error is cleared.
 unsafe extern "win64" fn GetEnvironmentVariableA(name: *const i8, out: *mut u8, room: u32) -> u32 {
@@ -311,6 +332,15 @@ unsafe extern "win64" fn GlobalMemoryStatusEx(out: *mut MemoryStatus) -> Bool {
     });
     1
 }
+/// The older form lacks the last field, and its length does not have to be set.
+unsafe extern "win64" fn GlobalMemoryStatus(out: *mut u8) {
+    const LEN: usize = 56;
+    let mut status: MemoryStatus = std::mem::zeroed();
+    status.len = size_of::<MemoryStatus>() as u32;
+    GlobalMemoryStatusEx(&mut status);
+    status.len = LEN as u32;
+    std::ptr::copy_nonoverlapping(&raw const status as *const u8, out, LEN);
+}
 /// Everything is "unknown".
 unsafe extern "win64" fn GetSystemPowerStatus(out: *mut [u8; 12]) -> Bool {
     *out = [255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255];
@@ -358,6 +388,13 @@ unsafe extern "win64" fn VerSetConditionMask(mask: u64, kinds: u32, condition: u
     (0..8).filter(|i| kinds >> i & 1 != 0).fold(mask, |mask, i| mask | u64::from(condition & 7) << (i * 3))
 }
 unsafe extern "win64" fn VerifyVersionInfoW(wanted: *const u8, kinds: u32, mask: u64) -> Bool {
+    verify_version(wanted, 276, kinds, mask)
+}
+unsafe extern "win64" fn VerifyVersionInfoA(wanted: *const u8, kinds: u32, mask: u64) -> Bool {
+    verify_version(wanted, 148, kinds, mask)
+}
+/// `service_pack` is where that number is. A text of either kind is in front of it.
+unsafe fn verify_version(wanted: *const u8, service_pack: usize, kinds: u32, mask: u64) -> Bool {
     const MINOR: u32 = 0;
     const MAJOR: u32 = 1;
     const BUILD: u32 = 2;
@@ -378,8 +415,8 @@ unsafe extern "win64" fn VerifyVersionInfoW(wanted: *const u8, kinds: u32, mask:
     let parts = [
         (MAJOR, VERSION.0, number(4)),
         (MINOR, VERSION.1, number(8)),
-        (SERVICE_PACK_MAJOR, 0, short(276)),
-        (SERVICE_PACK_MINOR, 0, short(278)),
+        (SERVICE_PACK_MAJOR, 0, short(service_pack)),
+        (SERVICE_PACK_MINOR, 0, short(service_pack + 2)),
     ];
     let asked: Vec<_> = parts.into_iter().filter(|(kind, ..)| kinds >> kind & 1 != 0).collect();
     let order = asked.iter().map(|(_, own, other)| own.cmp(other)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
@@ -505,7 +542,7 @@ fn locale_info(what: u32) -> Option<&'static str> {
 unsafe extern "win64" fn GetLocaleInfoA(_locale: u32, what: u32, out: *mut u8, room: i32) -> i32 {
     locale_info(what).map_or(0, |s| output(&[s.as_bytes(), &[0]].concat(), out, room))
 }
-unsafe extern "win64" fn GetLocaleInfoW(_locale: u32, what: u32, out: *mut u16, room: i32) -> i32 {
+pub unsafe extern "win64" fn GetLocaleInfoW(_locale: u32, what: u32, out: *mut u16, room: i32) -> i32 {
     locale_info(what).map_or(0, |s| output(&[wide(s), vec![0]].concat(), out, room))
 }
 /// 1 is less, 2 is equal, 3 is greater. Compares code points, as `lstrcmpW` does.
@@ -518,12 +555,12 @@ fn compare(flags: u32, a: String, b: String) -> i32 {
 fn text_only<T: Default + PartialEq>(text: &[T], len: i32) -> &[T] {
     if len == -1 { &text[..text.len() - 1] } else { text }
 }
-unsafe extern "win64" fn CompareStringA(_locale: u32, flags: u32, a: *const u8, a_len: i32, b: *const u8, b_len: i32) -> i32 {
+pub unsafe extern "win64" fn CompareStringA(_locale: u32, flags: u32, a: *const u8, a_len: i32, b: *const u8, b_len: i32) -> i32 {
     let (Some(x), Some(y)) = (input(a, a_len), input(b, b_len)) else { return fail(ERROR_INVALID_PARAMETER, 0) };
     let text = |s: &[u8]| String::from_utf8_lossy(s).into_owned();
     compare(flags, text(text_only(x, a_len)), text(text_only(y, b_len)))
 }
-unsafe extern "win64" fn CompareStringW(_locale: u32, flags: u32, a: *const u16, a_len: i32, b: *const u16, b_len: i32) -> i32 {
+pub unsafe extern "win64" fn CompareStringW(_locale: u32, flags: u32, a: *const u16, a_len: i32, b: *const u16, b_len: i32) -> i32 {
     let (Some(x), Some(y)) = (input(a, a_len), input(b, b_len)) else { return fail(ERROR_INVALID_PARAMETER, 0) };
     compare(flags, String::from_utf16_lossy(text_only(x, a_len)), String::from_utf16_lossy(text_only(y, b_len)))
 }

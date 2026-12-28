@@ -449,6 +449,61 @@ static void vertices() {
     context->ClearState();
 }
 
+/// A geometry shader that sends each instance to its own slice of a 3D texture.
+static void layers() {
+    D3D11_TEXTURE3D_DESC d = {2, 2, 3, 1, DXGI_FORMAT_R32_UINT, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET};
+    Ptr<ID3D11Texture3D> target, staging;
+    CHECK(device->CreateTexture3D(&d, nullptr, &target) == S_OK);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}, {"SV_InstanceID", 0, 8, 1, 1, 0x101}},
+             {{"PLACE", 0, 0, 1, 0, 1}, {"SV_Position", 0, 1, 3, 1, 15}, {"UNUSED", 0, 0, 3, 2, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6}).op(96, {to(INPUTS, 1, "x")}, {8});
+    v.op(101, {to(OUTPUT, 0, "x")}).op(103, {to(OUTPUT, 1)}, {1}).op(101, {to(OUTPUT, 2)}).temps(1);
+    v.op(IEQ, {rw(0, "xy"), from(INPUTS, 0, "xxxx"), imm(2, 1, 0, 0)});
+    v.op(MOVC, {to(OUTPUT, 1, "xy"), r(0), flt(3, 3, 0, 0), flt(-1, -1, 0, 0)}).op(MOV, {to(OUTPUT, 1, "zw"), flt(0, 0, 0, 1)});
+    v.op(MOV, {to(OUTPUT, 0, "x"), from(INPUTS, 1, "x")}).op(MOV, {to(OUTPUT, 2), flt(1)}).op(RET);
+    auto geometry = [](bool bad) {
+        const uint32_t TRIANGLES = 3, STRIP = 5, EMIT_STREAM = 117;
+        Shader g{GEOMETRY, {{"PLACE", 0, 0, 1, 0, 0x101}, {"SV_Position", 0, 1, 3, 1, 0xf0f}},
+                 {{"SV_RenderTargetArrayIndex", 0, 4, 1, 0, 1}, {"SV_Position", 0, 1, 3, 1, 15}}};
+        g.op(95, {operand(mask("x"), INPUTS, {3, 0})}).op(97, {operand(mask("xyzw"), INPUTS, {3, 1})}, {1});
+        g.op(93 | TRIANGLES << 11).op(143, {operand(0, STREAM, {0})}).op(92 | STRIP << 11);
+        g.op(103, {to(OUTPUT, 0, "x")}, {4}).op(103, {to(OUTPUT, 1)}, {1}).op(94, {}, {3});
+        for (uint32_t i = 0; i < 3; i++) {
+            g.op(MOV, {to(OUTPUT, 0, "x"), operand(swizzle("x"), INPUTS, {bad ? 0 : i, 0})});
+            g.op(MOV, {to(OUTPUT, 1), operand(swizzle("xyzw"), INPUTS, {i, 1})}).op(EMIT_STREAM, {operand(0, STREAM, {0})});
+        }
+        std::string code = g.op(RET).build();
+        Ptr<ID3D11GeometryShader> gs;
+        CHECK(device->CreateGeometryShader(code.data(), code.size(), nullptr, &gs) == S_OK);
+        return gs;
+    };
+    Shader p{PIXEL, {{"SV_RenderTargetArrayIndex", 0, 4, 1, 0, 0x101}}, {{"SV_Target", 0, 64, 1, 0, 15}}};
+    p.op(100 | 1 << 11, {to(INPUTS, 0, "x")}, {4}).op(101, {to(OUTPUT, 0)}).op(IADD, {to(OUTPUT, 0), from(INPUTS, 0, "x"), imm(10)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    auto gs = geometry(false), unsupported = geometry(true);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->VSSetShader(vs, nullptr, 0), context->GSSetShader(gs, nullptr, 0), context->PSSetShader(ps, nullptr, 0);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(2, 2);
+    context->DrawInstanced(3, 2, 0, 0);
+    context->GSSetShader(unsupported, nullptr, 0);
+    context->DrawInstanced(3, 3, 0, 0); // draws nothing
+    d.Usage = D3D11_USAGE_STAGING, d.BindFlags = 0, d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    CHECK(device->CreateTexture3D(&d, nullptr, &staging) == S_OK);
+    context->CopyResource(staging, target);
+    D3D11_MAPPED_SUBRESOURCE m;
+    CHECK(context->Map(staging, 0, D3D11_MAP_READ, 0, &m) == S_OK);
+    auto at = [&](UINT z) { return *(uint32_t *)((char *)m.pData + z * m.DepthPitch); };
+    CHECK(at(0) == 10 && at(1) == 11 && at(2) == 0);
+    context->Unmap(staging, 0);
+    context->ClearState();
+}
+
 static void depth_and_stencil() {
     Texture target = texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
     Texture depth = texture(4, 4, DXGI_FORMAT_R24G8_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
@@ -796,6 +851,7 @@ int main() {
     buffers_in_shaders();
     textures_in_shaders();
     vertices();
+    layers();
     depth_and_stencil();
     blending_and_samples();
     levels_and_slices();
