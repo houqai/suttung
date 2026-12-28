@@ -1,0 +1,109 @@
+//! The few libSystem functions we need, declared by hand to avoid dependencies.
+use std::ffi::{c_char, c_int, c_void};
+
+pub const PROT_NONE: c_int = 0;
+pub const PROT_READ: c_int = 1;
+pub const PROT_WRITE: c_int = 2;
+pub const PROT_EXEC: c_int = 4;
+pub const MAP_PRIVATE: c_int = 0x0002;
+pub const MAP_ANON: c_int = 0x1000;
+
+pub const O_RDONLY: c_int = 0;
+pub const O_WRONLY: c_int = 1;
+pub const O_RDWR: c_int = 2;
+pub const O_APPEND: c_int = 0x0008;
+pub const O_CREAT: c_int = 0x0200;
+pub const O_TRUNC: c_int = 0x0400;
+pub const O_EXCL: c_int = 0x0800;
+pub const O_CLOEXEC: c_int = 0x0100_0000;
+
+extern "C" {
+    pub fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
+    pub fn munmap(a: *mut c_void, len: usize) -> c_int;
+    pub fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
+    pub fn malloc(n: usize) -> *mut c_void;
+    pub fn calloc(n: usize, size: usize) -> *mut c_void;
+    pub fn free(p: *mut c_void);
+    pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    pub fn close(fd: c_int) -> c_int;
+    pub fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
+    pub fn write(fd: c_int, buf: *const c_void, n: usize) -> isize;
+    pub fn pthread_self() -> *mut c_void;
+    pub fn pthread_attr_init(attributes: *mut c_void) -> c_int;
+    pub fn pthread_attr_destroy(attributes: *mut c_void) -> c_int;
+    pub fn pthread_attr_setdetachstate(attributes: *mut c_void, state: c_int) -> c_int;
+    pub fn pthread_attr_setstacksize(attributes: *mut c_void, size: usize) -> c_int;
+    pub fn pthread_create(
+        thread: *mut *mut c_void, attributes: *const c_void, start: extern "C" fn(*mut c_void) -> *mut c_void,
+        argument: *mut c_void,
+    ) -> c_int;
+    pub fn pthread_kill(t: *mut c_void, signal: c_int) -> c_int;
+    pub fn pthread_setschedparam(t: *mut c_void, policy: c_int, param: *const SchedParam) -> c_int;
+    pub fn sigaltstack(new: *const SignalStack, old: *mut SignalStack) -> c_int;
+    pub fn _exit(code: c_int) -> !;
+    pub fn pthread_exit(result: *mut c_void) -> !;
+    pub fn pthread_get_stackaddr_np(t: *mut c_void) -> *mut c_void;
+    pub fn pthread_get_stacksize_np(t: *mut c_void) -> usize;
+}
+
+#[repr(C)]
+pub struct SchedParam {
+    pub priority: c_int,
+    pub opaque: [u8; 4],
+}
+#[repr(C)]
+pub struct SignalStack {
+    pub base: *mut c_void,
+    pub size: usize,
+    pub flags: c_int,
+}
+
+/// Handlers get (signal, siginfo_t, ucontext_t) and run on the alternate stack. 0 is the default action.
+pub fn set_signal_handler(signal: c_int, handler: usize) {
+    #[repr(C)]
+    struct Action {
+        handler: usize,
+        mask: u32,
+        flags: c_int,
+    }
+    extern "C" {
+        fn sigaction(signal: c_int, new: *const Action, old: *mut Action) -> c_int;
+    }
+    const SA_ONSTACK: c_int = 0x01;
+    const SA_RESTART: c_int = 0x02;
+    const SA_SIGINFO: c_int = 0x40;
+    let action = Action { handler, mask: 0, flags: SA_ONSTACK | SA_RESTART | SA_SIGINFO };
+    unsafe { sigaction(signal, &action, std::ptr::null_mut()) };
+}
+
+/// Anonymous private mapping. `hint` is a wish, not a demand.
+pub fn map_anon(hint: usize, len: usize, prot: c_int) -> Option<usize> {
+    let p = unsafe { mmap(hint as *mut c_void, len, prot, MAP_PRIVATE | MAP_ANON, -1, 0) };
+    (p as isize != -1).then_some(p as usize)
+}
+
+pub struct Region {
+    pub start: usize,
+    pub size: usize,
+    pub prot: c_int,
+}
+
+/// The mapped region that contains `addr`, or the next one after it.
+pub fn region(addr: usize) -> Option<Region> {
+    extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_region(
+            task: u32, addr: *mut u64, size: *mut u64, flavor: c_int, info: *mut c_int, count: *mut u32, object: *mut u32,
+        ) -> c_int;
+    }
+    const VM_REGION_BASIC_INFO_64: c_int = 9;
+    let (mut start, mut size, mut object) = (addr as u64, 0u64, 0u32);
+    let mut info = [0 as c_int; 9]; // the first field is the protection
+    let mut count = info.len() as u32;
+    let status = unsafe {
+        mach_vm_region(
+            mach_task_self_, &mut start, &mut size, VM_REGION_BASIC_INFO_64, info.as_mut_ptr(), &mut count, &mut object,
+        )
+    };
+    (status == 0).then_some(Region { start: start as usize, size: size as usize, prot: info[0] })
+}

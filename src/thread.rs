@@ -1,0 +1,494 @@
+//! Threads and their per-thread data: TEB, TLS and the thread id.
+//!
+//! Windows code finds the TEB through the GS register. macOS keeps its own
+//! per-thread data there, but leaves gs:0x30 (TEB self pointer) and gs:0x58
+//! (TLS array) free for Windows compatibility. Code that reads other fields
+//! straight from GS, such as the PEB at gs:0x60, is not supported.
+#![allow(non_snake_case)]
+pub mod returns;
+
+use crate::exceptions::signals::{self, SIGUSR1};
+use crate::image::Tls;
+use crate::kernel32::{fail, Bool};
+use crate::modules::{api, Handle};
+use crate::sync::{self, objects, Kind, Object};
+use crate::sys;
+use std::arch::asm;
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_SIGNAL_REFUSED: u32 = 156;
+const STILL_ACTIVE: u32 = 259;
+
+const DLL_PROCESS_ATTACH: u32 = 1;
+const DLL_THREAD_ATTACH: u32 = 2;
+const DLL_THREAD_DETACH: u32 = 3;
+
+api! {
+    CreateThread ExitThread GetExitCodeThread GetCurrentThreadId GetThreadId ResumeThread SuspendThread
+    SetThreadPriority GetThreadPriority SwitchToThread
+    TlsAlloc TlsFree TlsGetValue TlsSetValue
+}
+
+/// What every new thread needs to know about the program.
+struct Program {
+    tls: Option<Tls>,
+    stack_size: usize,
+    peb: usize,
+}
+static PROGRAM: OnceLock<Program> = OnceLock::new();
+fn program() -> &'static Program {
+    PROGRAM.get().expect("thread::start_main was not called")
+}
+
+/// Threads that have not ended. The process ends with the last one.
+static ALIVE: AtomicU32 = AtomicU32::new(1);
+/// Thread ids are multiples of 4, as on Windows.
+static NEXT_ID: AtomicU32 = AtomicU32::new(4);
+
+/// Memory that Windows code reaches through GS.
+struct Block {
+    teb: Box<[usize; 0x2000 / 8]>,
+    tls_slots: Box<[usize; 64]>,
+    tls_data: Vec<u128>, // for the alignment
+}
+
+thread_local! {
+    static ID: Cell<u32> = const { Cell::new(0) };
+    static OBJECT: RefCell<Option<Arc<Object>>> = const { RefCell::new(None) };
+    static CONTROL: RefCell<Option<Arc<Control>>> = const { RefCell::new(None) };
+    static STACK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    static BLOCK: RefCell<Option<Block>> = const { RefCell::new(None) };
+}
+
+pub fn current_id() -> u32 {
+    ID.get()
+}
+pub fn current_object() -> Option<Arc<Object>> {
+    OBJECT.with_borrow(Clone::clone)
+}
+
+/// The lowest and the highest address of the current thread's stack.
+pub fn stack_bounds() -> (usize, usize) {
+    STACK.get()
+}
+
+fn new_object(suspended: bool) -> (u32, Arc<Object>, Arc<Control>) {
+    let id = NEXT_ID.fetch_add(4, SeqCst);
+    let control = Control::new(suspended);
+    (id, Object::new(Kind::Thread { id, exit_code: None, control: control.clone() }), control)
+}
+
+/// Prepares the current macOS thread to run Windows code.
+/// Waits until nothing suspends it.
+fn attach(id: u32, object: Arc<Object>, control: Arc<Control>, reason: u32) {
+    let program = program();
+    ID.set(id);
+    OBJECT.set(Some(object));
+    CONTROL.set(Some(control.clone()));
+    signals::install_stack();
+
+    let mut block = Block { teb: Box::new([0; 0x2000 / 8]), tls_slots: Box::new([0; 64]), tls_data: Vec::new() };
+    if let Some(tls) = &program.tls {
+        block.tls_data = vec![0; (tls.len + tls.zero_fill).div_ceil(16).max(1)];
+        let data = block.tls_data.as_mut_ptr() as *mut u8;
+        unsafe { std::ptr::copy_nonoverlapping(tls.start as *const u8, data, tls.len) };
+        block.tls_slots[0] = data as usize;
+    }
+    let (stack_top, stack_size) = unsafe {
+        let t = sys::pthread_self();
+        (sys::pthread_get_stackaddr_np(t) as usize, sys::pthread_get_stacksize_np(t))
+    };
+    STACK.set((stack_top - stack_size, stack_top));
+    let teb = block.teb.as_ptr() as usize;
+    let tls = block.tls_slots.as_ptr() as usize;
+    block.teb[0x08 / 8] = stack_top;
+    block.teb[0x10 / 8] = stack_top - stack_size;
+    block.teb[0x30 / 8] = teb;
+    block.teb[0x40 / 8] = std::process::id() as usize;
+    block.teb[0x48 / 8] = id as usize;
+    block.teb[0x58 / 8] = tls;
+    block.teb[0x60 / 8] = program.peb;
+    BLOCK.set(Some(block));
+    unsafe {
+        asm!("mov gs:[0x30], {}", in(reg) teb, options(nostack, preserves_flags));
+        asm!("mov gs:[0x58], {}", in(reg) tls, options(nostack, preserves_flags));
+    }
+    control.start();
+    run_tls_callbacks(reason);
+}
+
+fn run_tls_callbacks(reason: u32) {
+    if let Some(tls) = &program().tls {
+        for f in &tls.callbacks {
+            let f: extern "win64" fn(usize, u32, usize) = unsafe { std::mem::transmute(*f) };
+            f(tls.module, reason, 0);
+        }
+    }
+}
+
+/// Runs the program's entry point on the current thread.
+pub fn start_main(image_base: usize, entry: usize, tls: Option<Tls>, stack_size: usize) -> ! {
+    let peb = Box::leak(Box::new([0usize; 0x1000 / 8]));
+    peb[0x10 / 8] = image_base;
+    let peb = peb.as_ptr() as usize;
+    let _ = PROGRAM.set(Program { tls, stack_size, peb });
+    let (id, object, control) = new_object(false);
+    attach(id, object, control, DLL_PROCESS_ATTACH);
+    let entry: extern "win64" fn(usize) -> u32 = unsafe { std::mem::transmute(entry) };
+    exit(entry(peb))
+}
+
+type Start = unsafe extern "win64" fn(usize) -> u32;
+struct NewThread {
+    id: u32,
+    object: Arc<Object>,
+    control: Arc<Control>,
+    start: Start,
+    argument: usize,
+}
+
+/// Creates a thread and returns its handle and id.
+pub fn spawn(stack_size: usize, start: Start, argument: usize, suspended: bool) -> Option<(Handle, u32)> {
+    // Our own functions need room too, more than the smallest Windows stacks have.
+    const MIN_STACK: usize = 512 * 1024;
+    let (id, object, control) = new_object(suspended);
+    let handle = objects().add(object.clone());
+    let new = Box::into_raw(Box::new(NewThread { id, object, control, start, argument }));
+
+    let size = if stack_size == 0 { program().stack_size } else { stack_size };
+    let size = (size.max(MIN_STACK) + 0xffff) & !0xffff;
+    ALIVE.fetch_add(1, SeqCst);
+    let created = unsafe {
+        let mut attributes = [0u64; 8]; // pthread_attr_t is 64 bytes
+        let attributes = attributes.as_mut_ptr() as *mut c_void;
+        let mut thread = std::ptr::null_mut();
+        const PTHREAD_CREATE_DETACHED: i32 = 2;
+        sys::pthread_attr_init(attributes);
+        sys::pthread_attr_setdetachstate(attributes, PTHREAD_CREATE_DETACHED);
+        let ok = sys::pthread_attr_setstacksize(attributes, size) == 0
+            && sys::pthread_create(&mut thread, attributes, run, new as *mut c_void) == 0;
+        sys::pthread_attr_destroy(attributes);
+        ok
+    };
+    if !created {
+        ALIVE.fetch_sub(1, SeqCst);
+        drop(unsafe { Box::from_raw(new) });
+        sync::close(handle);
+        return None;
+    }
+    Some((handle, id))
+}
+
+extern "C" fn run(new: *mut c_void) -> *mut c_void {
+    let NewThread { id, object, control, start, argument } = *unsafe { Box::from_raw(new as *mut NewThread) };
+    attach(id, object, control, DLL_THREAD_ATTACH);
+    exit(unsafe { start(argument) })
+}
+
+/// Ends the current thread, and the process if it was the last one.
+pub fn exit(code: u32) -> ! {
+    if ALIVE.fetch_sub(1, SeqCst) == 1 {
+        std::process::exit(code as i32);
+    }
+    run_tls_callbacks(DLL_THREAD_DETACH);
+    // From here on the thread cannot be suspended.
+    if let Some(control) = CONTROL.take() {
+        control.end();
+    }
+    {
+        let mut objects = objects();
+        objects.abandon_mutexes(current_id());
+        if let Some(object) = OBJECT.take() {
+            if let Kind::Thread { exit_code, .. } = &mut *object.kind() {
+                *exit_code = Some(code);
+            }
+            objects.wake(&object);
+        }
+    }
+    drop(BLOCK.take());
+    signals::remove_stack();
+    unsafe { sys::pthread_exit(std::ptr::null_mut()) }
+}
+
+unsafe extern "win64" fn CreateThread(
+    _security: usize, stack_size: usize, start: Option<Start>, argument: usize, flags: u32, id_out: *mut u32,
+) -> Handle {
+    const CREATE_SUSPENDED: u32 = 4;
+    let Some(start) = start else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    match spawn(stack_size, start, argument, flags & CREATE_SUSPENDED != 0) {
+        Some((handle, id)) => {
+            if !id_out.is_null() {
+                *id_out = id;
+            }
+            handle
+        }
+        None => fail(ERROR_NOT_ENOUGH_MEMORY, 0),
+    }
+}
+unsafe extern "win64" fn ExitThread(code: u32) {
+    exit(code)
+}
+unsafe extern "win64" fn GetCurrentThreadId() -> u32 {
+    current_id()
+}
+
+/// Reads the id and the exit code of a thread.
+fn info(handle: Handle) -> Option<(u32, Option<u32>)> {
+    let object = objects().get(handle);
+    let found = match object.as_ref().map(|o| o.kind()).as_deref() {
+        Some(Kind::Thread { id, exit_code, .. }) => Some((*id, *exit_code)),
+        _ => None,
+    };
+    found.or_else(|| fail(ERROR_INVALID_HANDLE, None))
+}
+unsafe extern "win64" fn GetExitCodeThread(handle: Handle, out: *mut u32) -> Bool {
+    let Some((_, code)) = info(handle) else { return 0 };
+    *out = code.unwrap_or(STILL_ACTIVE);
+    1
+}
+unsafe extern "win64" fn GetThreadId(handle: Handle) -> u32 {
+    info(handle).map_or(0, |(id, _)| id)
+}
+
+// --- Suspending and priorities ---
+
+/// Stops and continues one thread.
+///
+/// A thread stops at once if it is in the program's code, by means of a signal. It must not
+/// stop in our code, where it may hold locks that others need. There it goes on until it
+/// returns to the program, or counts as stopped while it is `Blocking`.
+pub struct Control {
+    /// Set once the thread will stop on its return to the program.
+    armed: AtomicBool,
+    state: Mutex<ControlState>,
+    changed: Condvar,
+}
+struct ControlState {
+    suspend_count: u32,
+    priority: i32,
+    place: Place,
+    /// The pthread_t while the thread runs.
+    pthread: usize,
+}
+#[derive(PartialEq)]
+enum Place {
+    Running,
+    /// Will not enter the program's code while the suspend count is above 0.
+    Held,
+    Ended,
+}
+
+impl Control {
+    fn new(suspended: bool) -> Arc<Control> {
+        let state = ControlState { suspend_count: suspended as u32, priority: 0, place: Place::Held, pthread: 0 };
+        Arc::new(Control { armed: AtomicBool::new(false), state: Mutex::new(state), changed: Condvar::new() })
+    }
+    /// Called by the thread itself. Returns once nothing suspends it.
+    fn leave_hold(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.suspend_count > 0 {
+            state = self.changed.wait(state).unwrap();
+        }
+        state.place = Place::Running;
+    }
+    fn hold(&self) {
+        self.state.lock().unwrap().place = Place::Held;
+        self.changed.notify_all();
+    }
+    fn start(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.pthread = unsafe { sys::pthread_self() } as usize;
+        state.apply_priority();
+        drop(state);
+        self.leave_hold();
+    }
+    fn end(&self) {
+        self.state.lock().unwrap().place = Place::Ended;
+        self.changed.notify_all();
+    }
+
+    /// Returns the previous suspend count once the thread has stopped.
+    fn suspend(&self) -> Result<u32, u32> {
+        /// How long to wait for a thread that will stop on its return. It may be reading from a terminal.
+        const PATIENCE: Duration = Duration::from_millis(50);
+        const LONG_PATIENCE: Duration = Duration::from_secs(2);
+        const MAXIMUM_SUSPEND_COUNT: u32 = 127;
+        let start = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let previous = state.suspend_count;
+        if previous >= MAXIMUM_SUSPEND_COUNT {
+            return Err(ERROR_SIGNAL_REFUSED);
+        }
+        state.suspend_count += 1;
+        while state.place == Place::Running {
+            if start.elapsed() > PATIENCE && self.armed.load(SeqCst) {
+                return Ok(previous);
+            }
+            if start.elapsed() > LONG_PATIENCE {
+                state.suspend_count -= 1;
+                self.changed.notify_all();
+                return Err(ERROR_ACCESS_DENIED);
+            }
+            unsafe { sys::pthread_kill(state.pthread as *mut c_void, SIGUSR1) };
+            state = self.changed.wait_timeout(state, Duration::from_millis(1)).unwrap().0;
+        }
+        match state.place {
+            Place::Ended => Err(ERROR_ACCESS_DENIED),
+            _ => Ok(previous),
+        }
+    }
+    fn resume(&self) -> u32 {
+        let mut state = self.state.lock().unwrap();
+        let previous = state.suspend_count;
+        state.suspend_count = previous.saturating_sub(1);
+        self.changed.notify_all();
+        previous
+    }
+}
+impl ControlState {
+    /// Windows priorities are relative to the process, macOS ones go from 15 to 47.
+    fn apply_priority(&self) {
+        const SCHED_OTHER: i32 = 1;
+        let priority = match self.priority {
+            -15 => 15, // THREAD_PRIORITY_IDLE
+            15 => 47,  // THREAD_PRIORITY_TIME_CRITICAL
+            relative => 31 + relative * 5,
+        };
+        if self.pthread != 0 && self.place != Place::Ended {
+            let param = sys::SchedParam { priority, opaque: [0; 4] };
+            unsafe { sys::pthread_setschedparam(self.pthread as *mut c_void, SCHED_OTHER, &param) };
+        }
+    }
+}
+
+/// Marks the current thread as waiting in our code, without any lock that others need.
+/// Dropping it waits until the thread is no longer suspended.
+pub struct Blocking(Option<Arc<Control>>);
+impl Blocking {
+    pub fn enter() -> Blocking {
+        let control = CONTROL.with_borrow(Clone::clone);
+        if let Some(control) = &control {
+            control.hold();
+        }
+        Blocking(control)
+    }
+}
+impl Drop for Blocking {
+    fn drop(&mut self) {
+        if let Some(control) = &self.0 {
+            control.leave_hold();
+        }
+    }
+}
+/// Call it right before the program continues, or when it was interrupted.
+pub fn stop_if_suspended() {
+    CONTROL.with_borrow(|c| c.iter().for_each(|c| c.armed.store(false, SeqCst)));
+    drop(Blocking::enter());
+}
+/// For the signal handler, after it has interrupted our code with the stack pointer `sp`.
+pub fn stop_on_return(sp: usize) {
+    CONTROL.with(|c| {
+        // Fails if the thread is just starting or ending.
+        if let Ok(Some(control)) = c.try_borrow().as_deref() {
+            if returns::arm(sp) {
+                control.armed.store(true, SeqCst);
+            }
+        }
+    });
+}
+
+fn control(handle: Handle) -> Option<Arc<Control>> {
+    let object = objects().get(handle);
+    let found = match object.as_ref().map(|o| o.kind()).as_deref() {
+        Some(Kind::Thread { control, .. }) => Some(control.clone()),
+        _ => None,
+    };
+    found.or_else(|| fail(ERROR_INVALID_HANDLE, None))
+}
+
+/// Returns the previous suspend count, or -1.
+pub unsafe extern "win64" fn ResumeThread(handle: Handle) -> u32 {
+    control(handle).map_or(u32::MAX, |c| c.resume())
+}
+unsafe extern "win64" fn SuspendThread(handle: Handle) -> u32 {
+    let Some(target) = control(handle) else { return u32::MAX };
+    let own = CONTROL.with_borrow(|own| own.as_ref().is_some_and(|own| Arc::ptr_eq(own, &target)));
+    // A thread that suspends itself stops when `_blocking` is dropped.
+    let _blocking = own.then(Blocking::enter);
+    target.suspend().unwrap_or_else(|code| fail(code, u32::MAX))
+}
+
+unsafe extern "win64" fn SetThreadPriority(handle: Handle, priority: i32) -> Bool {
+    let Some(control) = control(handle) else { return 0 };
+    if !matches!(priority, -15 | -2..=2 | 15) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut state = control.state.lock().unwrap();
+    state.priority = priority;
+    state.apply_priority();
+    1
+}
+unsafe extern "win64" fn GetThreadPriority(handle: Handle) -> i32 {
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+    control(handle).map_or(THREAD_PRIORITY_ERROR_RETURN, |c| c.state.lock().unwrap().priority)
+}
+unsafe extern "win64" fn SwitchToThread() -> Bool {
+    std::thread::yield_now();
+    1
+}
+
+// --- TlsAlloc slots ---
+
+const SLOTS: usize = 1088;
+/// Odd while a slot is in use. It changes on each TlsAlloc and TlsFree, so that a new
+/// owner of a slot never sees values that threads stored for the previous one.
+static GENERATION: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+thread_local! {
+    static VALUES: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+unsafe extern "win64" fn TlsAlloc() -> u32 {
+    for (i, slot) in GENERATION.iter().enumerate() {
+        let now = slot.load(SeqCst);
+        if now % 2 == 0 && slot.compare_exchange(now, now + 1, SeqCst, SeqCst).is_ok() {
+            return i as u32;
+        }
+    }
+    fail(ERROR_NOT_ENOUGH_MEMORY, u32::MAX)
+}
+unsafe extern "win64" fn TlsFree(index: u32) -> Bool {
+    let Some(slot) = GENERATION.get(index as usize) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let now = slot.load(SeqCst);
+    if now % 2 == 1 && slot.compare_exchange(now, now + 1, SeqCst, SeqCst).is_ok() {
+        1
+    } else {
+        fail(ERROR_INVALID_PARAMETER, 0)
+    }
+}
+unsafe extern "win64" fn TlsGetValue(index: u32) -> usize {
+    let index = index as usize;
+    let Some(slot) = GENERATION.get(index) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let stored = VALUES.with_borrow(|v| v.get(index).copied());
+    let value = stored.filter(|(generation, _)| *generation == slot.load(SeqCst)).map_or(0, |(_, value)| value);
+    // Zero is a valid value, so success clears the last error.
+    fail(0, value)
+}
+unsafe extern "win64" fn TlsSetValue(index: u32, value: usize) -> Bool {
+    let index = index as usize;
+    let Some(slot) = GENERATION.get(index) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    VALUES.with_borrow_mut(|v| {
+        if v.len() <= index {
+            v.resize(index + 1, (0, 0));
+        }
+        v[index] = (slot.load(SeqCst), value);
+    });
+    1
+}

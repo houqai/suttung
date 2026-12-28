@@ -1,0 +1,4 @@
+# The loaded Windows code is x86_64, so the host process must be x86_64 too.
+# On Apple Silicon it runs under Rosetta 2.
+[build]
+target = "x86_64-apple-darwin"

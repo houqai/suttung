@@ -1,0 +1,613 @@
+//! Our kernel32: Windows functions on top of macOS ones.
+//!
+//! To add a function, write it as `unsafe extern "win64" fn` and list it in `api!`.
+#![allow(non_snake_case)]
+use crate::modules::{api, Handle, Module};
+use crate::{sync, sys, thread};
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::ffi::{c_void, CStr, CString};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+pub type Bool = i32;
+
+const INVALID_HANDLE: Handle = usize::MAX;
+
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_INVALID_HANDLE: u32 = 6;
+const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+const ERROR_BAD_LENGTH: u32 = 24;
+const ERROR_GEN_FAILURE: u32 = 31;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+const ERROR_INVALID_ADDRESS: u32 = 487;
+const ERROR_NO_UNICODE_TRANSLATION: u32 = 1113;
+
+api! {
+    ExitProcess GetLastError SetLastError GetCommandLineA GetCommandLineW
+    GetStdHandle CreateFileA CreateFileW ReadFile WriteFile CloseHandle
+    DeleteFileA DeleteFileW WriteConsoleA WriteConsoleW
+    GetProcessHeap HeapAlloc HeapFree VirtualAlloc VirtualFree VirtualProtect
+    GetModuleHandleA GetModuleHandleW LoadLibraryA LoadLibraryW FreeLibrary GetProcAddress
+    Sleep GetTickCount64 QueryPerformanceCounter QueryPerformanceFrequency GetSystemTimeAsFileTime
+    GetCurrentProcessId GetTickCount GetProcessAffinityMask IsDebuggerPresent OutputDebugStringA VirtualQuery
+    MultiByteToWideChar WideCharToMultiByte lstrlenA lstrlenW lstrcmpW
+}
+
+struct Process {
+    base: usize,
+    image_size: usize,
+    command_line_a: CString,
+    command_line_w: Vec<u16>,
+    start: Instant,
+}
+thread_local! {
+    static LAST_ERROR: Cell<u32> = const { Cell::new(0) };
+}
+static PROCESS: OnceLock<Process> = OnceLock::new();
+/// VirtualAlloc regions: base address to size. VirtualFree is not told the size.
+static REGIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+pub fn init(base: usize, image_size: usize, args: &[String]) {
+    // The first use of a lock allocates memory, which `is_program_code` must not do in a signal handler.
+    drop(REGIONS.lock());
+    let line = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
+    let _ = PROCESS.set(Process {
+        base,
+        image_size,
+        command_line_w: line.encode_utf16().chain([0]).collect(),
+        command_line_a: CString::new(line).expect("arguments cannot contain NUL"),
+        start: Instant::now(),
+    });
+}
+
+/// Whether an address belongs to the program: its image, or memory it has allocated for code.
+/// Safe to call from a signal handler.
+pub fn is_program_code(at: usize) -> bool {
+    let Some(process) = PROCESS.get() else { return false };
+    if (process.base..process.base + process.image_size).contains(&at) {
+        return true;
+    }
+    // If this thread was interrupted while it held the lock, it was in our code. So give up after a while.
+    for _ in 0..1000 {
+        if let Ok(regions) = REGIONS.try_lock() {
+            return regions.range(..=at).next_back().is_some_and(|(base, size)| at - base < *size);
+        }
+        std::thread::yield_now();
+    }
+    false
+}
+
+fn process() -> &'static Process {
+    PROCESS.get().expect("winapi::init was not called")
+}
+
+/// Quotes one argument the way Windows programs expect to parse it back.
+fn quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.into();
+    }
+    let mut out = String::from("\"");
+    let mut slashes = 0;
+    for c in arg.chars() {
+        if c == '"' {
+            // Backslashes before a quote are doubled, and the quote is escaped.
+            out.push_str(&"\\".repeat(slashes + 1));
+        }
+        slashes = if c == '\\' { slashes + 1 } else { 0 };
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(slashes));
+    out.push('"');
+    out
+}
+
+/// `Z:\` is the macOS root, as in Wine. Other drives do not exist.
+pub fn unix_path(path: &str) -> Option<CString> {
+    let path = path.replace('\\', "/");
+    let path = match path.as_bytes() {
+        [b'z' | b'Z', b':', rest @ ..] if rest.first() == Some(&b'/') => &path[2..],
+        [_, b':', ..] => return None,
+        _ => &path[..],
+    };
+    CString::new(path).ok()
+}
+
+/// Sets the last error of the thread and returns `value`.
+pub fn fail<T>(code: u32, value: T) -> T {
+    LAST_ERROR.set(code);
+    value
+}
+fn fail_errno<T>(value: T) -> T {
+    let code = match std::io::Error::last_os_error().raw_os_error() {
+        Some(2) => ERROR_FILE_NOT_FOUND,
+        Some(9) => ERROR_INVALID_HANDLE,
+        Some(12) => ERROR_NOT_ENOUGH_MEMORY,
+        Some(1 | 13) => ERROR_ACCESS_DENIED,
+        Some(17) => ERROR_FILE_EXISTS,
+        _ => ERROR_GEN_FAILURE,
+    };
+    fail(code, value)
+}
+
+pub unsafe fn str_a(p: *const i8) -> String {
+    CStr::from_ptr(p).to_string_lossy().into_owned()
+}
+pub unsafe fn str_w(p: *const u16) -> String {
+    let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+}
+
+// Handles are file descriptors, shifted so that no valid handle is 0.
+pub fn to_handle(fd: i32) -> Handle {
+    (fd as usize + 1) * 4
+}
+pub fn to_fd(h: Handle) -> Option<i32> {
+    (h != 0 && h % 4 == 0).then(|| i32::try_from(h / 4 - 1).ok()).flatten()
+}
+
+// --- Process ---
+
+unsafe extern "win64" fn ExitProcess(code: u32) {
+    std::process::exit(code as i32)
+}
+unsafe extern "win64" fn GetLastError() -> u32 {
+    LAST_ERROR.get()
+}
+unsafe extern "win64" fn SetLastError(code: u32) {
+    LAST_ERROR.set(code)
+}
+unsafe extern "win64" fn GetCommandLineA() -> *const i8 {
+    process().command_line_a.as_ptr()
+}
+unsafe extern "win64" fn GetCommandLineW() -> *const u16 {
+    process().command_line_w.as_ptr()
+}
+unsafe extern "win64" fn GetCurrentProcessId() -> u32 {
+    std::process::id()
+}
+
+/// One bit for each processor.
+unsafe extern "win64" fn GetProcessAffinityMask(_process: Handle, process: *mut usize, system: *mut usize) -> Bool {
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(64);
+    let mask = usize::MAX >> (64 - n);
+    (*process, *system) = (mask, mask);
+    1
+}
+unsafe extern "win64" fn IsDebuggerPresent() -> Bool {
+    0
+}
+unsafe extern "win64" fn OutputDebugStringA(_text: *const i8) {}
+
+// --- Files and console ---
+
+unsafe extern "win64" fn GetStdHandle(which: u32) -> Handle {
+    match which as i32 {
+        -10 => to_handle(0),
+        -11 => to_handle(1),
+        -12 => to_handle(2),
+        _ => fail(ERROR_INVALID_HANDLE, INVALID_HANDLE),
+    }
+}
+
+fn create_file(path: &str, access: u32, disposition: u32) -> Handle {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    let Some(path) = unix_path(path) else {
+        return fail(ERROR_FILE_NOT_FOUND, INVALID_HANDLE);
+    };
+    let mode = match (access & GENERIC_READ != 0, access & GENERIC_WRITE != 0) {
+        (true, true) => sys::O_RDWR,
+        (false, true) => sys::O_WRONLY,
+        _ => sys::O_RDONLY,
+    };
+    let create = match disposition {
+        1 => sys::O_CREAT | sys::O_EXCL,  // CREATE_NEW
+        2 => sys::O_CREAT | sys::O_TRUNC, // CREATE_ALWAYS
+        3 => 0,                           // OPEN_EXISTING
+        4 => sys::O_CREAT,                // OPEN_ALWAYS
+        5 => sys::O_TRUNC,                // TRUNCATE_EXISTING
+        _ => return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE),
+    };
+    match unsafe { sys::open(path.as_ptr(), mode | create | sys::O_CLOEXEC, 0o644) } {
+        -1 => fail_errno(INVALID_HANDLE),
+        fd => to_handle(fd),
+    }
+}
+unsafe extern "win64" fn CreateFileA(
+    path: *const i8, access: u32, _share: u32, _security: usize, disposition: u32, _flags: u32, _template: Handle,
+) -> Handle {
+    create_file(&str_a(path), access, disposition)
+}
+unsafe extern "win64" fn CreateFileW(
+    path: *const u16, access: u32, _share: u32, _security: usize, disposition: u32, _flags: u32, _template: Handle,
+) -> Handle {
+    create_file(&str_w(path), access, disposition)
+}
+
+unsafe extern "win64" fn ReadFile(h: Handle, buf: *mut c_void, n: u32, done: *mut u32, overlapped: usize) -> Bool {
+    if !done.is_null() {
+        *done = 0;
+    }
+    if overlapped != 0 {
+        return fail(ERROR_NOT_SUPPORTED, 0);
+    }
+    let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let _blocking = thread::Blocking::enter();
+    let got = sys::read(fd, buf, n as usize);
+    if got < 0 {
+        return fail_errno(0);
+    }
+    if !done.is_null() {
+        *done = got as u32;
+    }
+    1
+}
+
+/// Writes everything, or returns None with the last error set.
+unsafe fn write_all(h: Handle, buf: *const u8, n: usize) -> Option<()> {
+    let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, None) };
+    let mut sent = 0;
+    while sent < n {
+        match sys::write(fd, buf.add(sent) as *const c_void, n - sent) {
+            r if r <= 0 => return fail_errno(None),
+            r => sent += r as usize,
+        }
+    }
+    Some(())
+}
+unsafe fn report(result: Option<()>, n: u32, done: *mut u32) -> Bool {
+    if !done.is_null() {
+        *done = if result.is_some() { n } else { 0 };
+    }
+    result.is_some() as Bool
+}
+unsafe extern "win64" fn WriteFile(h: Handle, buf: *const u8, n: u32, done: *mut u32, overlapped: usize) -> Bool {
+    if overlapped != 0 {
+        return fail(ERROR_NOT_SUPPORTED, 0);
+    }
+    report(write_all(h, buf, n as usize), n, done)
+}
+unsafe extern "win64" fn WriteConsoleA(h: Handle, buf: *const u8, n: u32, done: *mut u32, _reserved: usize) -> Bool {
+    report(write_all(h, buf, n as usize), n, done)
+}
+unsafe extern "win64" fn WriteConsoleW(h: Handle, buf: *const u16, n: u32, done: *mut u32, _reserved: usize) -> Bool {
+    if n == 0 {
+        return report(Some(()), 0, done);
+    }
+    let text = String::from_utf16_lossy(std::slice::from_raw_parts(buf, n as usize));
+    report(write_all(h, text.as_ptr(), text.len()), n, done)
+}
+
+unsafe extern "win64" fn CloseHandle(h: Handle) -> Bool {
+    if sync::close(h) {
+        return 1;
+    }
+    match to_fd(h) {
+        // The loader shares these with the program, so they stay open.
+        Some(0..=2) => 1,
+        Some(fd) if sys::close(fd) == 0 => 1,
+        _ => fail(ERROR_INVALID_HANDLE, 0),
+    }
+}
+
+fn delete_file(path: &str) -> Bool {
+    let Some(path) = unix_path(path) else { return fail(ERROR_FILE_NOT_FOUND, 0) };
+    match std::fs::remove_file(path.to_string_lossy().as_ref()) {
+        Ok(()) => 1,
+        Err(_) => fail_errno(0),
+    }
+}
+unsafe extern "win64" fn DeleteFileA(path: *const i8) -> Bool {
+    delete_file(&str_a(path))
+}
+unsafe extern "win64" fn DeleteFileW(path: *const u16) -> Bool {
+    delete_file(&str_w(path))
+}
+
+// --- Memory ---
+
+unsafe extern "win64" fn GetProcessHeap() -> Handle {
+    1
+}
+unsafe extern "win64" fn HeapAlloc(_heap: Handle, flags: u32, n: usize) -> *mut c_void {
+    const HEAP_ZERO_MEMORY: u32 = 8;
+    if flags & HEAP_ZERO_MEMORY != 0 {
+        sys::calloc(1, n.max(1))
+    } else {
+        sys::malloc(n.max(1))
+    }
+}
+unsafe extern "win64" fn HeapFree(_heap: Handle, _flags: u32, p: *mut c_void) -> Bool {
+    sys::free(p);
+    1
+}
+
+fn unix_protection(protect: u32) -> Option<i32> {
+    use sys::{PROT_EXEC as X, PROT_NONE, PROT_READ as R, PROT_WRITE as W};
+    Some(match protect & 0xff {
+        0x01 => PROT_NONE,
+        0x02 => R,
+        0x04 | 0x08 => R | W,
+        0x10 | 0x20 => R | X,
+        0x40 | 0x80 => R | W | X,
+        _ => return None,
+    })
+}
+fn page_span(addr: usize, size: usize) -> (usize, usize) {
+    let start = addr & !0xfff;
+    (start, ((addr + size + 0xfff) & !0xfff) - start)
+}
+
+unsafe extern "win64" fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const GRANULARITY: usize = 0x1_0000;
+    let Some(prot) = unix_protection(protect) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    if size == 0 || size > 1 << 46 || kind & (MEM_COMMIT | MEM_RESERVE) == 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let mut regions = REGIONS.lock().unwrap();
+
+    // Committing part of an earlier reservation.
+    if addr != 0 && kind & MEM_RESERVE == 0 {
+        let (start, len) = page_span(addr, size);
+        let inside = regions.range(..=start).next_back().is_some_and(|(b, n)| start + len <= b + n);
+        if !inside {
+            return fail(ERROR_INVALID_PARAMETER, 0);
+        }
+        return if sys::mprotect(start as *mut c_void, len, prot) == 0 { start } else { fail_errno(0) };
+    }
+    if addr != 0 {
+        return fail(ERROR_NOT_SUPPORTED, 0); // a reservation at a fixed address
+    }
+
+    // Windows aligns reservations to 64 KiB: map extra, then trim both ends.
+    let (_, len) = page_span(0, size);
+    let prot = if kind & MEM_COMMIT != 0 { prot } else { sys::PROT_NONE };
+    let Some(raw) = sys::map_anon(0, len + GRANULARITY, prot) else { return fail(ERROR_NOT_ENOUGH_MEMORY, 0) };
+    let base = (raw + GRANULARITY - 1) & !(GRANULARITY - 1);
+    if base > raw {
+        sys::munmap(raw as *mut c_void, base - raw);
+    }
+    sys::munmap((base + len) as *mut c_void, raw + GRANULARITY - base);
+    regions.insert(base, len);
+    base
+}
+
+unsafe extern "win64" fn VirtualFree(addr: usize, _size: usize, kind: u32) -> Bool {
+    const MEM_RELEASE: u32 = 0x8000;
+    if kind != MEM_RELEASE {
+        return fail(ERROR_NOT_SUPPORTED, 0);
+    }
+    match REGIONS.lock().unwrap().remove(&addr) {
+        Some(len) if sys::munmap(addr as *mut c_void, len) == 0 => 1,
+        _ => fail(ERROR_INVALID_PARAMETER, 0),
+    }
+}
+
+unsafe extern "win64" fn VirtualProtect(addr: usize, size: usize, protect: u32, old: *mut u32) -> Bool {
+    let Some(prot) = unix_protection(protect) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    if old.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let (start, len) = page_span(addr, size);
+    let previous = match sys::region(start) {
+        Some(r) if r.start <= start => windows_protection(r.prot),
+        _ => return fail(ERROR_INVALID_ADDRESS, 0),
+    };
+    if sys::mprotect(start as *mut c_void, len, prot) != 0 {
+        return fail_errno(0);
+    }
+    *old = previous;
+    1
+}
+
+fn windows_protection(prot: i32) -> u32 {
+    use sys::{PROT_EXEC as X, PROT_READ as R, PROT_WRITE as W};
+    match (prot & R != 0, prot & W != 0, prot & X != 0) {
+        (false, false, false) => 0x01,
+        (true, false, false) => 0x02,
+        (_, true, false) => 0x04,
+        (false, false, true) => 0x10,
+        (true, false, true) => 0x20,
+        (_, true, true) => 0x40,
+    }
+}
+
+#[repr(C)]
+struct MemoryBasicInformation {
+    base: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    partition: u16,
+    size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+}
+unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformation, len: usize) -> usize {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_FREE: u32 = 0x1_0000;
+    const MEM_PRIVATE: u32 = 0x2_0000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    let n = size_of::<MemoryBasicInformation>();
+    if len < n {
+        return fail(ERROR_BAD_LENGTH, 0);
+    }
+    let base = addr & !0xfff;
+    let Some(region) = sys::region(base) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let mut info = MemoryBasicInformation {
+        base,
+        allocation_base: 0,
+        allocation_protect: 0,
+        partition: 0,
+        size: region.start.wrapping_sub(base),
+        state: MEM_FREE,
+        protect: PAGE_NOACCESS,
+        kind: 0,
+    };
+    if region.start <= base {
+        let protect = windows_protection(region.prot);
+        let known = REGIONS.lock().unwrap().range(..=base).next_back().map(|(b, n)| (*b, *n));
+        info.allocation_base = match known {
+            Some((b, n)) if base < b + n => b,
+            _ if base >= process().base && base < process().base + process().image_size => process().base,
+            _ => region.start,
+        };
+        info.allocation_protect = protect;
+        info.size = region.start + region.size - base;
+        info.state = MEM_COMMIT;
+        info.protect = protect;
+        info.kind = MEM_PRIVATE;
+    }
+    out.write(info);
+    n
+}
+
+// --- Modules ---
+
+fn module(name: &str) -> Handle {
+    Module::by_name(name).map(|m| m as Handle).unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0))
+}
+unsafe extern "win64" fn GetModuleHandleA(name: *const i8) -> Handle {
+    if name.is_null() { process().base } else { module(&str_a(name)) }
+}
+unsafe extern "win64" fn GetModuleHandleW(name: *const u16) -> Handle {
+    if name.is_null() { process().base } else { module(&str_w(name)) }
+}
+unsafe extern "win64" fn LoadLibraryA(name: *const i8) -> Handle {
+    module(&str_a(name))
+}
+unsafe extern "win64" fn LoadLibraryW(name: *const u16) -> Handle {
+    module(&str_w(name))
+}
+unsafe extern "win64" fn FreeLibrary(_module: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn GetProcAddress(module: Handle, name: *const i8) -> usize {
+    // A small "pointer" is an ordinal, which we do not support.
+    let found = match Module::by_handle(module) {
+        Some(m) if name as usize >= 0x1_0000 => m.lookup(&str_a(name)),
+        _ => None,
+    };
+    found.unwrap_or_else(|| fail(ERROR_PROC_NOT_FOUND, 0))
+}
+
+// --- Time ---
+
+unsafe extern "win64" fn Sleep(ms: u32) {
+    let _blocking = thread::Blocking::enter();
+    std::thread::sleep(std::time::Duration::from_millis(ms.into()))
+}
+unsafe extern "win64" fn GetTickCount() -> u32 {
+    GetTickCount64() as u32
+}
+unsafe extern "win64" fn GetTickCount64() -> u64 {
+    process().start.elapsed().as_millis() as u64
+}
+unsafe extern "win64" fn QueryPerformanceCounter(out: *mut i64) -> Bool {
+    *out = (process().start.elapsed().as_nanos() / 100) as i64;
+    1
+}
+unsafe extern "win64" fn QueryPerformanceFrequency(out: *mut i64) -> Bool {
+    *out = 10_000_000;
+    1
+}
+
+/// 100 ns units since 1601.
+unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
+    const UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    out.write_unaligned(UNIX_EPOCH + (now.as_nanos() / 100) as u64)
+}
+
+// --- Text ---
+//
+// Every code page is treated as UTF-8, which Windows also allows as the system one.
+
+/// An input string given as a pointer and a length, where -1 means NUL-terminated.
+/// Then the terminator is part of the text.
+unsafe fn input<'a, T: Copy + Default + PartialEq>(p: *const T, len: i32) -> Option<&'a [T]> {
+    let len = match len {
+        _ if p.is_null() => return None,
+        -1 => (0..).take_while(|&i| *p.add(i) != T::default()).count() + 1,
+        n if n > 0 => n as usize,
+        _ => return None,
+    };
+    Some(std::slice::from_raw_parts(p, len))
+}
+/// With no room, returns the needed size.
+unsafe fn output<T: Copy>(text: &[T], out: *mut T, room: i32) -> i32 {
+    if room == 0 {
+        return text.len() as i32;
+    }
+    if room < 0 || out.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len().min(room as usize));
+    if text.len() > room as usize {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    text.len() as i32
+}
+unsafe extern "win64" fn MultiByteToWideChar(_cp: u32, flags: u32, p: *const u8, len: i32, out: *mut u16, room: i32) -> i32 {
+    const MB_ERR_INVALID_CHARS: u32 = 8;
+    let Some(text) = input(p, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    if flags & MB_ERR_INVALID_CHARS != 0 && std::str::from_utf8(text).is_err() {
+        return fail(ERROR_NO_UNICODE_TRANSLATION, 0);
+    }
+    let units: Vec<u16> = String::from_utf8_lossy(text).encode_utf16().collect();
+    output(&units, out, room)
+}
+unsafe extern "win64" fn WideCharToMultiByte(
+    _cp: u32, flags: u32, p: *const u16, len: i32, out: *mut u8, room: i32, _default: usize, used_default: *mut Bool,
+) -> i32 {
+    const WC_ERR_INVALID_CHARS: u32 = 0x80;
+    let Some(text) = input(p, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    if flags & WC_ERR_INVALID_CHARS != 0 && String::from_utf16(text).is_err() {
+        return fail(ERROR_NO_UNICODE_TRANSLATION, 0);
+    }
+    if !used_default.is_null() {
+        *used_default = 0;
+    }
+    output(String::from_utf16_lossy(text).as_bytes(), out, room)
+}
+unsafe extern "win64" fn lstrlenA(p: *const u8) -> i32 {
+    input(p, -1).map_or(0, |s| s.len() as i32 - 1)
+}
+unsafe extern "win64" fn lstrlenW(p: *const u16) -> i32 {
+    input(p, -1).map_or(0, |s| s.len() as i32 - 1)
+}
+/// Compares code units. Windows uses the rules of the user's language.
+unsafe extern "win64" fn lstrcmpW(a: *const u16, b: *const u16) -> i32 {
+    input(a, -1).cmp(&input(b, -1)) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote("plain"), "plain");
+        assert_eq!(quote(""), "\"\"");
+        assert_eq!(quote("two words"), "\"two words\"");
+        assert_eq!(quote(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quote(r"a b\"), r#""a b\\""#);
+    }
+
+    #[test]
+    fn paths() {
+        let p = |s| unix_path(s).map(|c| c.into_string().unwrap());
+        assert_eq!(p(r"dir\file.txt").as_deref(), Some("dir/file.txt"));
+        assert_eq!(p(r"Z:\tmp\x").as_deref(), Some("/tmp/x"));
+        assert_eq!(p(r"C:\Windows"), None);
+    }
+}

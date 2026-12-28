@@ -1,0 +1,167 @@
+//! Turns processor faults, which macOS reports as signals, into Windows exceptions.
+use super::context::{Context, RSP};
+use super::{dispatch, Record};
+use crate::kernel32::is_program_code;
+use crate::{sys, thread};
+use std::cell::RefCell;
+use std::ffi::{c_int, c_void};
+
+const SIGILL: c_int = 4;
+const SIGTRAP: c_int = 5;
+const SIGFPE: c_int = 8;
+const SIGBUS: c_int = 10;
+const SIGSEGV: c_int = 11;
+/// Sent to a thread by SuspendThread.
+pub const SIGUSR1: c_int = 30;
+
+/// The start of the macOS `struct __darwin_mcontext64`.
+#[repr(C)]
+pub struct MachineContext {
+    trap: u16,
+    cpu: u16,
+    error: u32,
+    fault_address: u64,
+    /// rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8 to r15
+    regs: [u64; 16],
+    pub rip: u64,
+    rflags: u64,
+    segments: [u64; 3],
+    reserved: [u32; 2],
+    fx: [u8; 512],
+}
+#[repr(C)]
+pub struct UserContext {
+    on_stack: c_int,
+    mask: u32,
+    stack: [usize; 3],
+    link: usize,
+    size: usize,
+    pub machine: *mut MachineContext,
+}
+/// Position in `MachineContext::regs` for each processor register number.
+const ORDER: [usize; 16] = [0, 2, 3, 1, 7, 6, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15];
+
+impl MachineContext {
+    pub fn sp(&self) -> u64 {
+        self.regs[ORDER[RSP]]
+    }
+    fn to_windows(&self) -> Context {
+        let mut context = Context::new();
+        for (register, from) in ORDER.into_iter().enumerate() {
+            context.regs[register] = self.regs[from];
+        }
+        context.rip = self.rip;
+        context.eflags = self.rflags as u32;
+        context.fx = self.fx;
+        context.mxcsr = u32::from_le_bytes(self.fx[24..28].try_into().unwrap());
+        context
+    }
+}
+
+thread_local! {
+    /// Handlers run on their own stack, since the fault may come from a bad stack pointer.
+    static STACK: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+const STACK_SIZE: usize = 64 * 1024;
+
+/// Must be called on every thread that runs Windows code.
+pub fn install_stack() {
+    STACK.with_borrow_mut(|stack| {
+        stack.resize(STACK_SIZE, 0);
+        let new = sys::SignalStack { base: stack.as_mut_ptr() as *mut c_void, size: STACK_SIZE, flags: 0 };
+        unsafe { sys::sigaltstack(&new, std::ptr::null_mut()) };
+    });
+}
+/// Must be called before the thread ends, because its stack is freed then.
+pub fn remove_stack() {
+    const SS_DISABLE: c_int = 4;
+    let none = sys::SignalStack { base: std::ptr::null_mut(), size: STACK_SIZE, flags: SS_DISABLE };
+    unsafe { sys::sigaltstack(&none, std::ptr::null_mut()) };
+}
+pub fn install_handlers() {
+    for signal in [SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV] {
+        sys::set_signal_handler(signal, on_fault as *const () as usize);
+    }
+    sys::set_signal_handler(SIGUSR1, on_suspend as *const () as usize);
+}
+
+fn to_record(signal: c_int, machine: &MachineContext, context: &mut Context) -> Record {
+    let at = |code, info: &[u64]| Record::new(code, machine.rip, info);
+    match signal {
+        SIGSEGV | SIGBUS => {
+            const WRITE: u32 = 0x02;
+            let kind = match machine {
+                m if m.fault_address == m.rip => 8, // executing
+                m if m.error & WRITE != 0 => 1,
+                _ => 0,
+            };
+            at(0xc000_0005, &[kind, machine.fault_address])
+        }
+        SIGFPE => {
+            const DIVIDE_ERROR: u16 = 0;
+            if machine.trap == DIVIDE_ERROR { at(0xc000_0094, &[]) } else { at(0xc000_0090, &[]) }
+        }
+        SIGTRAP => {
+            const BREAKPOINT: u16 = 3;
+            if machine.trap != BREAKPOINT {
+                return at(0x8000_0004, &[]); // single step
+            }
+            // Windows reports the position of the instruction, macOS the one after it.
+            context.rip -= 1;
+            Record::new(0x8000_0003, context.rip, &[0])
+        }
+        _ => at(0xc000_001d, &[]),
+    }
+}
+
+/// What the interrupted thread gets on its stack.
+#[repr(C, align(16))]
+struct Payload {
+    context: Context,
+    record: Record,
+}
+
+unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut UserContext) {
+    let machine = &mut *(*user).machine;
+    let sp = machine.sp();
+    let (low, high) = thread::stack_bounds();
+
+    // A call through a bad pointer leaves rip outside of all code, but the caller on the stack.
+    let bad_call = machine.fault_address == machine.rip && (low..high).contains(&(sp as usize));
+    if !is_program_code(machine.rip as usize)
+        && !(bad_call && is_program_code(*(sp as *const u64) as usize))
+    {
+        // A bug of ours, or a bad argument to one of our functions. Let macOS report it.
+        eprintln!("suttung: signal {signal} in our own code at {:#x}, address {:#x}", machine.rip, machine.fault_address);
+        sys::set_signal_handler(signal, 0);
+        return;
+    }
+    // Handling the exception needs some room itself, so it cannot be delivered here.
+    const ROOM: usize = 0x1_0000;
+    let guard = low.saturating_sub(ROOM)..low + ROOM;
+    if guard.contains(&(sp as usize)) || guard.contains(&(machine.fault_address as usize)) {
+        eprintln!("suttung: stack overflow at {:#x}", machine.rip);
+        sys::_exit(0xfd); // the low byte of STATUS_STACK_OVERFLOW
+    }
+
+    // Continue in `on_thread`, on the stack of the thread and outside of the signal handler.
+    let payload = ((sp - size_of::<Payload>() as u64) & !63) as *mut Payload;
+    let mut context = machine.to_windows();
+    let record = to_record(signal, machine, &mut context);
+    payload.write(Payload { context, record });
+    machine.regs[ORDER[1]] = payload as u64; // rcx, the first argument
+    machine.regs[ORDER[RSP]] = payload as u64 - 0x28; // shadow space and a return address
+    machine.rip = on_thread as *const () as u64;
+}
+/// Stops the thread here if it was in the program's code, else when it returns there.
+unsafe extern "C" fn on_suspend(_signal: c_int, _info: *const c_void, user: *mut UserContext) {
+    let machine = &*(*user).machine;
+    if is_program_code(machine.rip as usize) {
+        thread::stop_if_suspended();
+    } else {
+        thread::stop_on_return(machine.sp() as usize);
+    }
+}
+unsafe extern "win64" fn on_thread(payload: *mut Payload) -> ! {
+    dispatch(&mut (*payload).record, &mut (*payload).context)
+}
