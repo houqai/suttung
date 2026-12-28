@@ -30,7 +30,7 @@ const ID3D11_QUERY: Guid = guid(0xd6c00747, 0x87b7, 0x425e, 0xb84d_44d108560afd)
 const ID3D11_PREDICATE: Guid = guid(0x9eb576dd, 0x9f77, 0x4d86, 0x81aa_8bab5fe490e2);
 
 /// A number that no other object gets.
-fn new_id() -> u64 {
+pub fn new_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, SeqCst)
 }
@@ -92,6 +92,18 @@ impl Class for Shader {
     }
 }
 impl Code {
+    pub fn new(stage: Stage, parsed: Option<dxbc::Shader>) -> Code {
+        Code {
+            stage,
+            inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs.clone()),
+            parsed,
+            compiled: [OnceLock::new(), OnceLock::new()],
+        }
+    }
+    /// The register and the space that a slot of the bindings stands for.
+    pub fn register(&self, slot: u32) -> (u32, u32) {
+        self.parsed.as_ref().map_or((slot, 0), |p| p.registers.of(slot))
+    }
     /// The function of a vertex shader together with the geometry shader after it. It needs the
     /// same resources as the vertex shader alone.
     pub fn joined(&self, geometry: &Code)-> Result<Obj, String> {
@@ -127,7 +139,7 @@ impl Code {
     }
 }
 /// Reads the bytes of a compiled shader.
-unsafe fn code(p: *const u8, len: usize) -> Option<&'static [u8]> {
+pub unsafe fn code(p: *const u8, len: usize) -> Option<&'static [u8]> {
     if p.is_null() || len < 32 {
         return None;
     }
@@ -151,12 +163,7 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
         owner: Owner::new(&this.object()),
         id: new_id(),
         stage,
-        code: Arc::new(Code {
-            stage,
-            inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs.clone()),
-            parsed,
-            compiled: [OnceLock::new(), OnceLock::new()],
-        }),
+        code: Arc::new(Code::new(stage, parsed)),
     });
     // Compiling is slow, and games make shaders right before they need them.
     if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
@@ -228,7 +235,7 @@ impl Attribute {
         self.name == e.name && self.index == e.index
     }
 }
-/// D3D11_INPUT_ELEMENT_DESC
+/// D3D11_INPUT_ELEMENT_DESC and D3D12_INPUT_ELEMENT_DESC
 #[repr(C)]
 pub struct InputElement {
     name: *const c_char,
@@ -239,21 +246,18 @@ pub struct InputElement {
     per_instance: u32,
     step: u32,
 }
-pub unsafe extern "win64" fn CreateInputLayout(
-    this: This<Device>, elements: *const InputElement, count: u32, code_: *const u8, len: usize, out: *mut usize,
-) -> Hresult {
-    let Some(code) = code(code_, len) else { return E_INVALIDARG };
-    let Ok(inputs) = dxbc::inputs(code) else { return E_INVALIDARG };
+/// Reads the description of an input layout. None if something in it is wrong.
+pub unsafe fn attributes(elements: *const InputElement, count: u32) -> Option<Vec<Attribute>> {
     let mut ends = [0; 32];
     let mut attributes = Vec::new();
     for i in 0..count as usize {
         let e = &*elements.add(i);
         let Some(format) = format(e.format).filter(|f| f.vertex != 0) else {
             once(format!("vertices with the format {} are not supported", e.format));
-            return E_INVALIDARG;
+            return None;
         };
         if e.name.is_null() || e.slot >= 32 {
-            return E_INVALIDARG;
+            return None;
         }
         const APPEND: u32 = u32::MAX;
         let end = &mut ends[e.slot as usize];
@@ -269,6 +273,14 @@ pub unsafe extern "win64" fn CreateInputLayout(
             step: e.step,
         });
     }
+    Some(attributes)
+}
+pub unsafe extern "win64" fn CreateInputLayout(
+    this: This<Device>, elements: *const InputElement, count: u32, code_: *const u8, len: usize, out: *mut usize,
+) -> Hresult {
+    let Some(code) = code(code_, len) else { return E_INVALIDARG };
+    let Ok(inputs) = dxbc::inputs(code) else { return E_INVALIDARG };
+    let Some(attributes) = attributes(elements, count) else { return E_INVALIDARG };
     let layout = InputLayout { owner: Owner::new(&this.object()), id: new_id(), attributes: Arc::new(attributes) };
     let is_complete = inputs.iter().all(|e| e.system != 0 || layout.attributes.iter().any(|a| a.is(e)));
     if !is_complete {
@@ -340,11 +352,7 @@ impl Class for Blend {
 }
 impl Blend {
     fn new(owner: Option<Owner>, desc: BlendDesc<TargetBlend>) -> Blend {
-        const SECOND_SOURCE: std::ops::RangeInclusive<u32> = 16..=19;
-        let first = &desc.targets[0];
-        let factors = [first.color[0], first.color[1], first.alpha[0], first.alpha[1]];
-        let dual_source = first.enabled != 0 && factors.iter().any(|f| SECOND_SOURCE.contains(f));
-        Blend { owner, id: new_id(), desc, dual_source }
+        Blend { owner, id: new_id(), desc, dual_source: desc.is_dual_source() }
     }
     /// What counts if the program has set none.
     pub fn default() -> &'static Blend {
@@ -355,6 +363,12 @@ impl Blend {
     }
 }
 impl BlendDesc<TargetBlend> {
+    pub fn is_dual_source(&self) -> bool {
+        const SECOND_SOURCE: std::ops::RangeInclusive<u32> = 16..=19;
+        let first = &self.targets[0];
+        let factors = [first.color[0], first.color[1], first.alpha[0], first.alpha[1]];
+        first.enabled != 0 && factors.iter().any(|f| SECOND_SOURCE.contains(f))
+    }
     pub fn target(&self, i: usize) -> &TargetBlend {
         &self.targets[if self.independent != 0 { i } else { 0 }]
     }
@@ -445,6 +459,10 @@ impl DepthDesc {
     };
     /// Neither tests nor writes.
     pub const OFF: DepthDesc = DepthDesc { enabled: 0, ..DepthDesc::DEFAULT };
+    pub fn is_valid(&self) -> bool {
+        let ok = |n: u32| (1..=8).contains(&n);
+        (self.enabled == 0 || ok(self.compare)) && (self.stencil == 0 || self.faces.as_flattened().iter().all(|n| ok(*n)))
+    }
     /// The numbers of Metal are the same, but start from 0.
     pub fn object(&self, device: Id) -> Option<Obj> {
         let _pool = Pool::new();
@@ -477,8 +495,7 @@ pub unsafe extern "win64" fn CreateDepthStencilState(this: This<Device>, desc: *
         return E_INVALIDARG;
     }
     let desc = *desc;
-    let ok = |n: u32| (1..=8).contains(&n);
-    if (desc.enabled != 0 && !ok(desc.compare)) || (desc.stencil != 0 && !desc.faces.as_flattened().iter().all(|n| ok(*n))) {
+    if !desc.is_valid() {
         return E_INVALIDARG;
     }
     if out.is_null() {
@@ -560,14 +577,20 @@ pub unsafe extern "win64" fn CreateRasterizerState(this: This<Device>, desc: *co
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SamplerDesc {
-    filter: u32,
-    address: [u32; 3],
-    bias: f32,
-    anisotropy: u32,
-    compare: u32,
-    border: [f32; 4],
-    min_lod: f32,
-    max_lod: f32,
+    pub filter: u32,
+    pub address: [u32; 3],
+    pub bias: f32,
+    pub anisotropy: u32,
+    pub compare: u32,
+    pub border: [f32; 4],
+    pub min_lod: f32,
+    pub max_lod: f32,
+}
+impl SamplerDesc {
+    pub fn is_valid(&self) -> bool {
+        const COMPARES: u32 = 0x80;
+        self.address.iter().all(|a| (1..=5).contains(a)) && (self.filter & COMPARES == 0 || (1..=8).contains(&self.compare))
+    }
 }
 pub struct Sampler {
     owner: Owner,
@@ -635,14 +658,10 @@ impl SamplerDesc {
     }
 }
 pub unsafe extern "win64" fn CreateSamplerState(this: This<Device>, desc: *const SamplerDesc, out: *mut usize) -> Hresult {
-    const COMPARES: u32 = 0x80;
-    if desc.is_null() {
+    if desc.is_null() || !(*desc).is_valid() {
         return E_INVALIDARG;
     }
     let desc = *desc;
-    if !desc.address.iter().all(|a| (1..=5).contains(a)) || (desc.filter & COMPARES != 0 && !(1..=8).contains(&desc.compare)) {
-        return E_INVALIDARG;
-    }
     if out.is_null() {
         return S_FALSE;
     }

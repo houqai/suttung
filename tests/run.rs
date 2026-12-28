@@ -209,6 +209,13 @@ fn direct3d_11() {
 }
 
 #[test]
+fn direct3d_12() {
+    let exe = build("d3d12.cpp", &["-static", "-std=c++17", "-ld3d12", "-ldxgi", "-lgdi32", "-luser32", "-luuid", "-ldxguid"]);
+    let out = suttung(&[exe.to_str().unwrap()]);
+    assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
+}
+
+#[test]
 fn movies() {
     let flags = ["-static", "-municode", "-std=c++17", "-lmfplat", "-lmf", "-lmfuuid", "-lole32", "-luuid"];
     let exe = build("movie.cpp", &flags);

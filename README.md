@@ -3,9 +3,9 @@
 Runs Windows x64 programs on macOS. Written from scratch in Rust, without dependencies.
 
 Early stage: programs built with mingw-w64 work, on the console and with simple windows of
-their own. SDL2 works, and draws through the first version of Direct3D 11 on Metal. That part is
-called Gunnlod. The first real game runs too: Severed Steel, made with Unreal Engine 4, gets into
-its first level with `-dx11`, and its movies play.
+their own. SDL2 works, and draws through Direct3D 11 on Metal. That part is called Gunnlod, and
+has Direct3D 12 as well. The first real game runs too: Severed Steel, made with Unreal Engine 4,
+gets into its first level with `-dx11` and with `-dx12`, and its movies play.
 
 ## Usage
 
@@ -34,6 +34,8 @@ and exits with code 127.
 - Movies through media sessions and sample grabbers of Media Foundation, decoded by macOS.
 - Direct3D 11 with feature level 11.0: vertex, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, multisampling, queries, swap chains.
+- Direct3D 12 with feature level 11.0 and shaders up to model 5.1: command lists and queues,
+  fences, heaps, descriptor tables, root signatures 1.0 and 1.1, indirect drawing, queries.
 
 ## What is missing
 
@@ -44,6 +46,10 @@ and exits with code 127.
 - In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output, deferred contexts, atomic
   functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
   have no effect. What needs one of these is not drawn, and Gunnlod says so once.
+- In Direct3D 12: shaders of model 6 (DXIL), which many newer games need, ray tracing, mesh
+  shaders, tessellation, stream output, predication, reserved resources, clearing a part of a target,
+  indirect commands that change arguments, and pipeline libraries.
+  Textures in a heap do not share its memory. The debug layer does not exist.
 - OpenGL, and all other versions of Direct3D.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
 - The registry (it is always empty), services, fibers, and starting other programs.
@@ -97,6 +103,8 @@ are drawn in every frame may be missing from a few frames.
 | `gunnlod/src/dxbc.rs`, `gunnlod/src/msl.rs` | Reading shaders, and translating them for Metal |
 | `gunnlod/src/device.rs`, `resource.rs`, `state.rs` | The device and the objects that it makes |
 | `gunnlod/src/calls.rs`, `context.rs` | Drawing |
+| `gunnlod/src/work.rs` | Compiling shaders and pipelines in the background |
+| `gunnlod/src/d3d12/` | Direct3D 12: `list.rs` records commands, and `player.rs` gives them to Metal |
 | `gunnlod/src/dxgi.rs` | The graphics card, the screen and swap chains |
 
 ## License

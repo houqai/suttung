@@ -41,30 +41,56 @@ pub fn init(entry_offset: usize) {
     ENTRY_OFFSET.store(entry_offset, SeqCst);
 }
 
-/// Copies machine code to executable memory, where it stays.
-fn code(bytes: &[u8]) -> usize {
-    extern "C" {
-        fn mmap(a: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
-        fn mprotect(a: *mut c_void, len: usize, prot: i32) -> i32;
+/// Small functions that differ only in two numbers, which are kept outside of the code.
+///
+/// Rosetta does not allow writing to a page while another thread runs code on it. So a page is
+/// filled with copies of the function at once, and never changes after that.
+struct Copies {
+    /// The first unused copy, and how many there are.
+    free: Mutex<(usize, usize)>,
+}
+impl Copies {
+    /// The size of the code, a page of the processor. The numbers follow it.
+    const PAGE: usize = 0x4000;
+    const SIZE: usize = 32;
+
+    const fn new() -> Copies {
+        Copies { free: Mutex::new((0, 0)) }
     }
-    const PAGE: usize = 0x1000;
-    /// The rest of the current page.
-    static FREE: Mutex<(usize, usize)> = Mutex::new((0, 0));
-    let mut free = FREE.lock().unwrap();
-    unsafe {
-        if free.1 < bytes.len() {
-            let p = mmap(std::ptr::null_mut(), PAGE, 5, 0x1002, -1, 0);
-            assert!(p as isize != -1, "no memory for code");
-            *free = (p as usize, PAGE);
+    /// The code consists of pieces. After each one comes the distance to a number, if it has one.
+    fn get(&self, pieces: &[(&[u8], usize)], numbers: [usize; 2]) -> usize {
+        extern "C" {
+            fn mmap(a: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+            fn mprotect(a: *mut c_void, len: usize, prot: i32) -> i32;
         }
-        // Other code on the page may be running, so it stays executable.
-        let (at, page) = (free.0, free.0 & !(PAGE - 1));
-        mprotect(page as *mut c_void, PAGE, 7);
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-        mprotect(page as *mut c_void, PAGE, 5);
-        let used = bytes.len().next_multiple_of(16).min(free.1);
-        *free = (at + used, free.1 - used);
-        at
+        /// Two numbers of 8 bytes.
+        const NUMBERS: usize = 16;
+        let mut free = self.free.lock().unwrap();
+        unsafe {
+            if free.1 == 0 {
+                let page = mmap(std::ptr::null_mut(), 2 * Self::PAGE, 3, 0x1002, -1, 0);
+                assert!(page as isize != -1, "no memory for code");
+                let count = Self::PAGE / Self::SIZE;
+                for i in 0..count {
+                    let mut bytes = Vec::with_capacity(Self::SIZE);
+                    for (piece, number) in pieces {
+                        bytes.extend(*piece);
+                        let next = i * Self::SIZE + bytes.len() + 4;
+                        bytes.extend(((Self::PAGE + i * NUMBERS + number * 8 - next) as u32).to_le_bytes());
+                    }
+                    assert!(bytes.len() <= Self::SIZE);
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), page.cast::<u8>().add(i * Self::SIZE), bytes.len());
+                }
+                assert_eq!(mprotect(page, Self::PAGE, 5), 0, "no memory for code");
+                *free = (page as usize, count);
+            }
+            let (at, left) = *free;
+            let i = Self::PAGE / Self::SIZE - left;
+            let page = at - i * Self::SIZE;
+            ((page + Self::PAGE + i * NUMBERS) as *mut [usize; 2]).write(numbers);
+            *free = (at + Self::SIZE, left - 1);
+            at
+        }
     }
 }
 /// Notes the stack pointer and jumps to a function.
@@ -76,10 +102,9 @@ pub fn entry(function: usize) -> usize {
     let mut bytes = vec![0x65, 0x4c, 0x8b, 0x1c, 0x25, 0x30, 0, 0, 0]; // mov r11, gs:[0x30]
     bytes.extend([0x49, 0x89, 0xa3]); // mov [r11 + offset], rsp
     bytes.extend((offset as u32).to_le_bytes());
-    bytes.extend([0x48, 0xb8]); // mov rax, function
-    bytes.extend(function.to_le_bytes());
-    bytes.extend([0xff, 0xe0]); // jmp rax
-    code(&bytes)
+    bytes.extend([0xff, 0x25]); // jmp [function]
+    static COPIES: Copies = Copies::new();
+    COPIES.get(&[(&bytes, 0)], [function, 0])
 }
 /// A method that only reports that it is missing.
 pub fn missing(class: &'static str, method: &'static str) -> usize {
@@ -91,12 +116,9 @@ pub fn missing(class: &'static str, method: &'static str) -> usize {
         E_NOTIMPL
     }
     let name = Box::leak(Box::new((class, method, AtomicU32::new(0)))) as *const _ as usize;
-    let mut bytes = vec![0x48, 0xb9]; // mov rcx, name
-    bytes.extend(name.to_le_bytes());
-    bytes.extend([0x48, 0xb8]); // mov rax, report
-    bytes.extend((report as *const () as usize).to_le_bytes());
-    bytes.extend([0xff, 0xe0]); // jmp rax
-    code(&bytes)
+    static COPIES: Copies = Copies::new();
+    // mov rcx, [name]; jmp [report]
+    COPIES.get(&[(&[0x48, 0x8b, 0x0d], 0), (&[0xff, 0x25], 1)], [name, report as *const () as usize])
 }
 
 // --- Objects ---
@@ -451,5 +473,28 @@ mod tests {
             drop(own);
             assert_eq!(state.load(SeqCst), 107);
         }
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    /// Rosetta stopped the program when code was added to a page that was running.
+    #[test]
+    fn methods_are_made_while_others_run() {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let mut made: Vec<unsafe extern "win64" fn() -> Hresult> = Vec::new();
+                    for _ in 0..500 {
+                        made.push(unsafe { std::mem::transmute(missing("Test", "Method")) });
+                        for method in made.iter().rev().take(20) {
+                            assert_eq!(unsafe { method() }, E_NOTIMPL);
+                        }
+                    }
+                });
+            }
+        });
     }
 }

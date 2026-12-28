@@ -93,6 +93,7 @@ struct Shader {
     Stage stage;
     std::vector<Signature> inputs, outputs;
     std::vector<uint32_t> code;
+    uint32_t model = 0x50;
 
     Shader &op(uint32_t op, std::initializer_list<Operand> operands = {}, std::initializer_list<uint32_t> rest = {}) {
         size_t start = code.size();
@@ -130,7 +131,7 @@ struct Shader {
             return s + names;
         };
         std::string body;
-        word(body, stage << 16 | 0x50), word(body, code.size() + 2);
+        word(body, stage << 16 | model), word(body, code.size() + 2);
         for (uint32_t w : code) word(body, w);
         std::string parts[3] = {signature(inputs), signature(outputs), body}, all;
         size_t size = 32 + 3 * 4;

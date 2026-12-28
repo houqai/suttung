@@ -52,6 +52,16 @@ pub struct Shader {
     pub inputs: Vec<Element>,
     pub outputs: Vec<Element>,
     pub code: Vec<Instruction>,
+    pub registers: Registers,
+}
+
+/// The register and the space of each slot, if they are different from the slot and 0.
+#[derive(Clone, Debug, Default)]
+pub struct Registers(std::collections::BTreeMap<u32, (u32, u32)>);
+impl Registers {
+    pub fn of(&self, slot: u32) -> (u32, u32) {
+        self.0.get(&slot).copied().unwrap_or((slot, 0))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +161,11 @@ fn parts(data: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
     (0..count).map(part).collect()
 }
 
+/// The contents of one part.
+pub fn part<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    parts(data).ok()?.into_iter().find(|(n, _)| n == name).map(|(_, body)| body)
+}
+
 /// `size` is that of an element. Later forms have more fields at the start or at the end.
 fn signature(data: &[u8], size: usize, first: usize) -> Result<Vec<Element>> {
     let count = word(data, 0)? as usize;
@@ -222,7 +237,60 @@ pub fn parse(data: &[u8]) -> Result<Shader> {
         code.push(instruction);
         at = next;
     }
-    Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, code })
+    const MODEL_5_1: u32 = 0x51;
+    let registers = if version & 0xff == MODEL_5_1 { number_resources(&mut code)? } else { Registers::default() };
+    Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, code, registers })
+}
+
+/// In shader model 5.1 a declaration names a range of registers in a space, and instructions
+/// use a register of a range. Here every register that is used gets a slot, so that the rest of
+/// the code looks like in model 5.0.
+fn number_resources(code: &mut Vec<Instruction>) -> Result<Registers> {
+    use super::op::*;
+    let is_resource = |file| matches!(file, File::ConstantBuffer | File::Resource | File::Sampler | File::Uav);
+    let is_declaration = |op| {
+        matches!(op, DCL_RESOURCE | DCL_CONSTANT_BUFFER | DCL_SAMPLER | DCL_UAV_TYPED..=DCL_UAV_STRUCTURED
+            | DCL_RESOURCE_RAW | DCL_RESOURCE_STRUCTURED)
+    };
+    /// Kind, range and register. The place in the list is the slot.
+    type Used = Vec<(File, u32, u32)>;
+    fn number(o: &mut Operand, used: &mut Used, is_resource: &impl Fn(File) -> bool) -> Result<()> {
+        if is_resource(o.file) && o.index.len() >= 2 {
+            if o.index[1].relative.is_some() {
+                return Err("choosing a resource with a calculated number is not supported".into());
+            }
+            let what = (o.file, o.index[0].offset, o.index[1].offset);
+            let slot = used.iter().position(|u| *u == what).unwrap_or_else(|| {
+                used.push(what);
+                used.len() - 1
+            });
+            o.index.remove(0);
+            o.index[0].offset = slot as u32;
+        }
+        o.index.iter_mut().flat_map(|i| &mut i.relative).try_for_each(|r| number(r, used, is_resource))
+    }
+    let mut used = Used::new();
+    for i in code.iter_mut().filter(|i| !is_declaration(i.op)) {
+        i.operands.iter_mut().try_for_each(|o| number(o, &mut used, &is_resource))?;
+    }
+    let mut registers = Registers::default();
+    for i in std::mem::take(code) {
+        if !is_declaration(i.op) {
+            code.push(i);
+            continue;
+        }
+        let operand = i.operands.first().ok_or("a declaration without an operand")?;
+        let space = *i.rest.last().ok_or("a declaration without a space")?;
+        for (slot, (file, range, register)) in used.iter().enumerate() {
+            if (*file, *range) == (operand.file, operand.register()) {
+                registers.0.insert(slot as u32, (*register, space));
+                let mut copy = i.clone();
+                copy.operands[0].index = vec![Index { offset: slot as u32, relative: None }];
+                code.push(copy);
+            }
+        }
+    }
+    Ok(registers)
 }
 
 /// Joins a geometry shader that only copies each triangle, perhaps to another layer, with the

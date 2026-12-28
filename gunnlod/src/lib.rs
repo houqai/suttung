@@ -1,4 +1,4 @@
-//! Gunnlod: Direct3D 11 on top of Metal, and the COM objects that Suttung uses elsewhere too.
+//! Gunnlod: Direct3D 11 and 12 on top of Metal, and the COM objects that Suttung uses elsewhere too.
 #![allow(clippy::missing_safety_doc, non_snake_case)]
 use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
@@ -10,6 +10,7 @@ pub mod com;
 pub mod metal;
 mod calls;
 mod context;
+mod d3d12;
 mod device;
 mod dxbc;
 mod dxgi;
@@ -21,6 +22,9 @@ mod resource;
 mod state;
 mod work;
 
+pub use d3d12::{
+    D3D12CreateDevice, D3D12GetDebugInterface, D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature,
+};
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
 pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2};
 
@@ -42,6 +46,10 @@ pub struct Host {
     pub monitor: usize,
     /// Makes an event object that stays set.
     pub set_event: fn() -> usize,
+    /// Sets an event object of the program. May be called on any thread.
+    pub signal: fn(event: usize),
+    /// The clock of the program, which counts units of 100 ns.
+    pub clock: fn() -> u64,
     /// Runs something that waits.
     pub blocking: fn(&mut dyn FnMut()),
 }

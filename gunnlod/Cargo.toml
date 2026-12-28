@@ -3,6 +3,6 @@ name = "gunnlod"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "Direct3D 11 on top of Metal"
+description = "Direct3D 11 and 12 on top of Metal"
 
 [dependencies]

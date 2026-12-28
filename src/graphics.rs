@@ -1,12 +1,17 @@
-//! d3d11.dll and dxgi.dll. The work is done by Gunnlod, which gets its windows from here.
+//! d3d11.dll, d3d12.dll and dxgi.dll. The work is done by Gunnlod, which gets its windows from here.
 #![allow(non_snake_case)]
 use crate::modules::api;
 use crate::thread::{self, Blocking};
-use crate::{cocoa, sync, user32};
+use crate::{cocoa, kernel32, sync, user32};
 use gunnlod::{CreateDXGIFactory, CreateDXGIFactory as CreateDXGIFactory1, CreateDXGIFactory2};
 use gunnlod::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain, Host};
+use gunnlod::{D3D12CreateDevice, D3D12GetDebugInterface, D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature};
 
 api! { lookup_d3d11: D3D11CreateDevice D3D11CreateDeviceAndSwapChain }
+api! {
+    lookup_d3d12: D3D12CreateDevice D3D12GetDebugInterface D3D12SerializeRootSignature D3D12SerializeVersionedRootSignature
+}
+pub const D3D12_ORDINALS: &[(u16, &str)] = &[(101, "D3D12CreateDevice"), (102, "D3D12GetDebugInterface")];
 api! { lookup_dxgi: CreateDXGIFactory CreateDXGIFactory1 CreateDXGIFactory2 }
 
 pub fn init() {
@@ -25,6 +30,10 @@ pub fn init() {
         },
         monitor: user32::graphics::MONITOR,
         set_event: || sync::new_event(true),
+        signal: |event| {
+            sync::set_event(event, true);
+        },
+        clock: kernel32::performance_counter,
         blocking: |f| {
             let _blocking = Blocking::enter();
             f();

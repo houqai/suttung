@@ -1,10 +1,11 @@
 //! DXGI: the graphics card, the screen, and swap chains, which show frames in windows.
 use crate::com::*;
 use crate::context::LAYER_FORMAT;
-use crate::device::{Device, Owner};
+use crate::d3d12::{Device as Device12, Queue, Resource as Resource12, ID3D12_COMMAND_QUEUE};
+use crate::device::Device;
 use crate::format;
 use crate::metal::{self, Id, Obj, Pool};
-use crate::resource::{bind, create, create_view, Desc, Dimension, GetSubObjectDevice, HasOwner, Resource, View, ViewKind};
+use crate::resource::{bind, create, create_view, Desc, Dimension, Resource, View, ViewKind};
 use crate::HOST;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
@@ -141,7 +142,7 @@ pub unsafe extern "win64" fn CreateDXGIFactory(id: *const Guid, out: *mut usize)
 
 // --- The graphics card ---
 
-const LUID: u64 = 0x5a7e;
+pub const LUID: u64 = 0x5a7e;
 pub struct Adapter;
 pub fn default_adapter() -> Ref<Adapter> {
     Ref::new(Adapter)
@@ -365,9 +366,20 @@ pub struct SwapDesc1 {
     alpha: u32,
     flags: u32,
 }
+/// What the frames are drawn with.
+enum Source {
+    Eleven(Ref<Device>),
+    Twelve(Ref<Queue>),
+}
+#[derive(Clone)]
+enum Buffers {
+    /// There is only one, which keeps its contents. Metal has the others.
+    Eleven(Ref<Resource>),
+    /// Programs count them, and use them one after another.
+    Twelve(Vec<Ref<Resource12>>),
+}
 pub struct Chain {
-    owner: Owner,
-    device: Ref<Device>,
+    source: Source,
     window: usize,
     /// Where the frames go. None if the window is not shown.
     layer: Option<Obj>,
@@ -384,25 +396,21 @@ impl Drop for Chain {
 struct ChainState {
     desc: SwapDesc1,
     refresh: [u32; 2],
-    /// There is only one, which keeps its contents. Metal has the others.
-    buffer: Ref<Resource>,
+    buffers: Buffers,
+    /// The buffer that the program draws to, in Direct3D 12.
+    current: u32,
     fullscreen: bool,
     presents: u32,
     rotation: u32,
     latency: u32,
     background: [f32; 4],
 }
-impl HasOwner for Chain {
-    fn owner(&self) -> &Owner {
-        &self.owner
-    }
-}
 impl Class for Chain {
     fn interfaces(&self) -> &'static [Interface] {
         interfaces!(Chain, "IDXGISwapChain";
             [IDXGI_SWAP_CHAIN, IDXGI_SWAP_CHAIN1, IDXGI_SWAP_CHAIN2, IDXGI_SWAP_CHAIN3, IDXGI_DEVICE_SUB_OBJECT, IDXGI_OBJECT] {
                 (set_private::<Chain>) (set_private_interface::<Chain>) (get_private::<Chain>) GetChainParent
-                (GetSubObjectDevice::<Chain>) Present GetBuffer SetFullscreenState GetFullscreenState GetDesc ResizeBuffers
+                GetChainDevice Present GetBuffer SetFullscreenState GetFullscreenState GetDesc ResizeBuffers
                 ResizeTarget GetContainingOutput GetFrameStatistics GetLastPresentCount GetDesc1 GetFullscreenDesc GetHwnd
                 "GetCoreWindow" Present1 IsTemporaryMonoSupported GetRestrictToOutput SetBackgroundColor GetBackgroundColor
                 SetRotation GetRotation "SetSourceSize" GetSourceSize SetChainLatency GetChainLatency
@@ -412,8 +420,8 @@ impl Class for Chain {
     }
 }
 
-/// Makes a back buffer. A size of zero stands for that of the window.
-unsafe fn new_buffer(device: &Ref<Device>, window: usize, desc: &mut SwapDesc1) -> Result<Ref<Resource>, Hresult> {
+/// Makes back buffers. A size of zero stands for that of the window.
+unsafe fn new_buffers(source: &Source, window: usize, desc: &mut SwapDesc1) -> Result<Buffers, Hresult> {
     if desc.width == 0 || desc.height == 0 {
         let (width, height) = (HOST.get().unwrap().client_size)(window);
         if desc.width == 0 {
@@ -426,6 +434,14 @@ unsafe fn new_buffer(device: &Ref<Device>, window: usize, desc: &mut SwapDesc1) 
     const SHADER_INPUT: u32 = 0x10;
     const UNORDERED_ACCESS: u32 = 0x400;
     const SHADER_RESOURCE: u32 = 8;
+    let device = match source {
+        Source::Eleven(device) => device,
+        Source::Twelve(queue) => {
+            let can_access = desc.usage & UNORDERED_ACCESS != 0;
+            let make = |_| queue.new_buffer(desc.width, desc.height, desc.format, can_access);
+            return (0..desc.count.max(1)).map(make).collect::<Result<_, _>>().map(Buffers::Twelve);
+        }
+    };
     let mut flags = bind::RENDER_TARGET;
     if desc.usage & SHADER_INPUT != 0 {
         flags |= SHADER_RESOURCE;
@@ -452,31 +468,32 @@ unsafe fn new_buffer(device: &Ref<Device>, window: usize, desc: &mut SwapDesc1) 
                 release(view);
             }
             release(buffer);
-            Ok(own)
+            Ok(Buffers::Eleven(own))
         }
         e => Err(e),
     }
 }
 
-unsafe fn new_chain(device: &Ref<Device>, window: usize, mut desc: SwapDesc1, refresh: [u32; 2]) -> Result<Ref<Chain>, Hresult> {
+unsafe fn new_chain(source: Source, window: usize, mut desc: SwapDesc1, refresh: [u32; 2]) -> Result<Ref<Chain>, Hresult> {
     const LAST_EFFECT: u32 = 4;
     let host = HOST.get().unwrap();
     if window == 0 || desc.effect > LAST_EFFECT || desc.count > 16 || desc.stereo != 0 {
         return Err(DXGI_ERROR_INVALID_CALL);
     }
     let _pool = Pool::new();
-    let buffer = new_buffer(device, window, &mut desc)?;
+    let buffers = new_buffers(&source, window, &mut desc)?;
     let layer = if (host.hidden)() { None } else { (host.layer)(window) };
-    if let Some(layer) = &layer {
-        msg!(layer.0, "setDevice:", device.gpu.device => Id; ());
+    if let (Some(layer), Some(device)) = (&layer, metal::device()) {
+        msg!(layer.0, "setDevice:", device => Id; ());
         msg!(layer.0, "setPixelFormat:", LAYER_FORMAT => usize; ());
     }
+    // Direct3D 11 has a latency for the device, which counts until the program sets another one.
+    let latency = if let Source::Twelve(_) = source { 3 } else { 1 };
     let state = ChainState {
-        desc, refresh, buffer, fullscreen: false, presents: 0, rotation: 1, latency: 1, background: [0.0; 4],
+        desc, refresh, buffers, current: 0, fullscreen: false, presents: 0, rotation: 1, latency, background: [0.0; 4],
     };
     Ok(Ref::new(Chain {
-        owner: Owner::new(device),
-        device: device.clone(),
+        source,
         window,
         layer,
         layer_place: AtomicUsize::new(0),
@@ -484,42 +501,47 @@ unsafe fn new_chain(device: &Ref<Device>, window: usize, mut desc: SwapDesc1, re
     }))
 }
 pub unsafe fn new_swap_chain(device: &Ref<Device>, desc: &SwapDesc) -> Result<Ref<Chain>, Hresult> {
+    old_chain(Source::Eleven(device.clone()), desc)
+}
+/// Makes a swap chain from the older description.
+unsafe fn old_chain(source: Source, desc: &SwapDesc) -> Result<Ref<Chain>, Hresult> {
     let [width, height, rate, base, format, ..] = desc.mode;
     let desc1 = SwapDesc1 {
         width, height, format, stereo: 0, samples: desc.samples, usage: desc.usage, count: desc.count, scaling: 0,
         effect: desc.effect, alpha: 0, flags: desc.flags,
     };
-    let chain = new_chain(device, desc.window, desc1, [rate, base])?;
+    let chain = new_chain(source, desc.window, desc1, [rate, base])?;
     if desc.windowed == 0 {
         SetFullscreenState(from_address(chain.address()), 1, 0);
     }
     Ok(chain)
 }
-/// The device from any of its interfaces.
-unsafe fn device_of(object: usize) -> Option<Ref<Device>> {
-    if object == 0 {
-        return None;
+/// A device of Direct3D 11 or a queue of Direct3D 12, from any of its interfaces.
+unsafe fn source_of(object: usize) -> Option<Source> {
+    /// Asks for an interface that only this class has.
+    unsafe fn ask<T: Class>(object: &Unknown, id: &Guid) -> Option<Ref<T>> {
+        let methods = *(object.0 as *const *const usize);
+        let query: unsafe extern "win64" fn(usize, *const Guid, *mut usize) -> Hresult = std::mem::transmute(*methods);
+        let mut out = 0;
+        if query(object.0, id, &mut out) != S_OK {
+            return None;
+        }
+        let found = from_address::<T>(out);
+        let own = found.object();
+        release(found);
+        Some(own)
     }
-    // A program may pass a device of another API, so ask for something only ours has.
-    let device = Unknown::new(object)?;
-    let methods = *(device.0 as *const *const usize);
-    let ask: unsafe extern "win64" fn(usize, *const Guid, *mut usize) -> Hresult = std::mem::transmute(*methods);
-    let mut out = 0;
-    if ask(object, &IDXGI_DEVICE, &mut out) != S_OK {
-        return None;
-    }
-    let device = from_address::<Device>(out);
-    let own = device.object();
-    release(device);
-    Some(own)
+    let object = Unknown::new(object)?;
+    let eleven = ask(&object, &IDXGI_DEVICE).map(Source::Eleven);
+    eleven.or_else(|| ask(&object, &ID3D12_COMMAND_QUEUE).map(Source::Twelve))
 }
 unsafe extern "win64" fn CreateSwapChain(_this: This<Factory>, device: usize, desc: *const SwapDesc, out: *mut usize) -> Hresult {
     if desc.is_null() || out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
     *out = 0;
-    let Some(device) = device_of(device) else { return DXGI_ERROR_INVALID_CALL };
-    match new_swap_chain(&device, &*desc) {
+    let Some(source) = source_of(device) else { return DXGI_ERROR_INVALID_CALL };
+    match old_chain(source, &*desc) {
         Ok(chain) => {
             chain.give_to(out);
             S_OK
@@ -535,9 +557,9 @@ unsafe extern "win64" fn CreateSwapChainForHwnd(
         return DXGI_ERROR_INVALID_CALL;
     }
     *out = 0;
-    let Some(device) = device_of(device) else { return DXGI_ERROR_INVALID_CALL };
+    let Some(source) = source_of(device) else { return DXGI_ERROR_INVALID_CALL };
     let refresh = fullscreen.as_ref().map_or([0, 1], |f| [f[0], f[1]]);
-    match new_chain(&device, window, *desc, refresh) {
+    match new_chain(source, window, *desc, refresh) {
         Ok(chain) => {
             if fullscreen.as_ref().is_some_and(|f| f[4] == 0) {
                 SetFullscreenState(from_address(chain.address()), 1, 0);
@@ -560,16 +582,29 @@ unsafe extern "win64" fn Present(this: This<Chain>, interval: u32, flags: u32) -
     if flags & TEST != 0 {
         return S_OK;
     }
-    let buffer = {
+    let (buffers, current, latency) = {
         let mut state = this.state.lock().unwrap();
         state.presents += 1;
-        state.buffer.clone()
+        let current = state.current;
+        state.current = (current + 1) % state.desc.count.max(1);
+        (state.buffers.clone(), current as usize, state.latency as usize)
     };
     if let Some(layer) = &this.layer {
         (HOST.get().unwrap().place_layer)(this.window, layer, &this.layer_place);
     }
-    this.device.context().present(&buffer, this.layer.as_ref().map(|l| l.0), interval);
+    let layer = this.layer.as_ref().map(|l| l.0);
+    match (&this.source, &buffers) {
+        (Source::Eleven(device), Buffers::Eleven(buffer)) => device.context().present(buffer, layer, interval),
+        (Source::Twelve(queue), Buffers::Twelve(all)) => queue.present(&all[current], layer, interval, latency),
+        _ => {}
+    }
     S_OK
+}
+unsafe extern "win64" fn GetChainDevice(this: This<Chain>, id: *const Guid, out: *mut usize) -> Hresult {
+    match &this.source {
+        Source::Eleven(device) => query(from_address::<Device>(device.address()), id, out),
+        Source::Twelve(queue) => query(from_address::<Device12>(queue.device.get().address()), id, out),
+    }
 }
 unsafe extern "win64" fn Present1(this: This<Chain>, interval: u32, flags: u32, _parameters: usize) -> Hresult {
     Present(this, interval, flags)
@@ -579,9 +614,12 @@ unsafe extern "win64" fn GetBuffer(this: This<Chain>, index: u32, id: *const Gui
     if index >= state.desc.count.max(1) {
         return DXGI_ERROR_INVALID_CALL;
     }
-    let buffer = state.buffer.clone();
+    let buffers = state.buffers.clone();
     drop(state);
-    query(from_address::<Resource>(buffer.address()), id, out)
+    match &buffers {
+        Buffers::Eleven(buffer) => query(from_address::<Resource>(buffer.address()), id, out),
+        Buffers::Twelve(all) => query(from_address::<Resource12>(all[index as usize].address()), id, out),
+    }
 }
 unsafe extern "win64" fn ResizeBuffers(this: This<Chain>, count: u32, width: u32, height: u32, format: u32, flags: u32) -> Hresult {
     let mut desc = this.state.lock().unwrap().desc;
@@ -592,13 +630,14 @@ unsafe extern "win64" fn ResizeBuffers(this: This<Chain>, count: u32, width: u32
     if count != 0 {
         desc.count = count;
     }
-    let buffer = match new_buffer(&this.device, this.window, &mut desc) {
-        Ok(buffer) => buffer,
+    let buffers = match new_buffers(&this.source, this.window, &mut desc) {
+        Ok(buffers) => buffers,
         Err(e) => return e,
     };
     let mut state = this.state.lock().unwrap();
     state.desc = desc;
-    let old = std::mem::replace(&mut state.buffer, buffer);
+    state.current = 0;
+    let old = std::mem::replace(&mut state.buffers, buffers);
     drop(state);
     drop(old);
     S_OK
@@ -716,7 +755,9 @@ unsafe extern "win64" fn SetChainLatency(this: This<Chain>, frames: u32) -> Hres
         return DXGI_ERROR_INVALID_CALL;
     }
     this.state.lock().unwrap().latency = frames;
-    this.device.latency.store(frames, SeqCst);
+    if let Source::Eleven(device) = &this.source {
+        device.latency.store(frames, SeqCst);
+    }
     S_OK
 }
 unsafe extern "win64" fn GetChainLatency(this: This<Chain>, out: *mut u32) -> Hresult {
@@ -727,8 +768,11 @@ unsafe extern "win64" fn GetChainLatency(this: This<Chain>, out: *mut u32) -> Hr
 unsafe extern "win64" fn GetFrameLatencyWaitableObject(_this: This<Chain>) -> usize {
     (HOST.get().unwrap().set_event)()
 }
-unsafe extern "win64" fn GetCurrentBackBufferIndex(_this: This<Chain>) -> u32 {
-    0
+unsafe extern "win64" fn GetCurrentBackBufferIndex(this: This<Chain>) -> u32 {
+    match this.source {
+        Source::Eleven(_) => 0,
+        Source::Twelve(_) => this.state.lock().unwrap().current,
+    }
 }
 unsafe extern "win64" fn CheckColorSpaceSupport(_this: This<Chain>, space: u32, out: *mut u32) -> Hresult {
     const SRGB: u32 = 0;

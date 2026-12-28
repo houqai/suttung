@@ -246,7 +246,8 @@ pub fn row_bytes(f: &Format, width: u32) -> usize {
     (width.div_ceil(f.block) * f.bytes) as usize
 }
 
-fn new_texture(device: &Device, desc: &Desc) -> Option<Vec<Obj>> {
+/// Makes a texture for each plane.
+pub fn new_texture(device: Id, desc: &Desc) -> Option<Vec<Obj>> {
     let _pool = Pool::new();
     let mut planes = Vec::new();
     for plane in 0..desc.planes() {
@@ -287,7 +288,7 @@ fn new_texture(device: &Device, desc: &Desc) -> Option<Vec<Obj>> {
         msg!(d.0, "setArrayLength:", desc.array as usize => usize; ());
         msg!(d.0, "setStorageMode:", PRIVATE => usize; ());
         msg!(d.0, "setUsage:", usage => usize; ());
-        planes.push(Obj::owned(msg!(device.gpu.device, "newTextureWithDescriptor:", d.0 => Id; Id))?);
+        planes.push(Obj::owned(msg!(device, "newTextureWithDescriptor:", d.0 => Id; Id))?);
     }
     Some(planes)
 }
@@ -388,7 +389,7 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: *const Data, ou
         }
         Storage::Linear(memory)
     } else {
-        let Some(planes) = new_texture(device, &desc) else { return E_INVALIDARG };
+        let Some(planes) = new_texture(device.gpu.device, &desc) else { return E_INVALIDARG };
         if !data.is_null() && desc.samples == 1 {
             fill(device, &desc, &planes, data);
         }

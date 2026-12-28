@@ -1,0 +1,527 @@
+//! Heaps, buffers and textures, and where they are in the address space of the graphics card.
+use super::*;
+use crate::format::{self, format};
+use crate::metal::{self, Id, Obj, Pool};
+use crate::once;
+use crate::resource::{bind, new_texture, Desc, Dimension};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+
+const ID3D12_HEAP: Guid = guid(0x6b3b2502, 0x6e51, 0x45b3, 0x90ee_9884265e8df3);
+const ID3D12_RESOURCE: Guid = guid(0x696442be, 0xa72e, 0x4059, 0xbc79_5b5c98040fad);
+
+/// D3D12_RESOURCE_DESC
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ResourceDesc {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array: u16,
+    pub mips: u16,
+    pub format: u32,
+    pub samples: [u32; 2],
+    pub layout: u32,
+    pub flags: u32,
+}
+const BUFFER: u32 = 1;
+pub const ALLOW_RENDER_TARGET: u32 = 1;
+pub const ALLOW_DEPTH_STENCIL: u32 = 2;
+pub const ALLOW_UNORDERED_ACCESS: u32 = 4;
+
+impl ResourceDesc {
+    /// The same in the words of Direct3D 11. None if it is wrong.
+    fn read(&self) -> Option<Desc> {
+        let dimension = match self.dimension {
+            BUFFER => return None,
+            2 => Dimension::D1,
+            3 => Dimension::D2,
+            4 => Dimension::D3,
+            _ => return None,
+        };
+        let is_3d = dimension == Dimension::D3;
+        let n = u32::from(self.depth_or_array).max(1);
+        let has = |flag: u32, bind: u32| if self.flags & flag != 0 { bind } else { 0 };
+        let mut desc = Desc {
+            dimension,
+            width: u32::try_from(self.width).ok()?,
+            height: self.height,
+            depth: if is_3d { n } else { 1 },
+            mips: self.mips.into(),
+            array: if is_3d { 1 } else { n },
+            format: self.format,
+            samples: self.samples[0].max(1),
+            quality: self.samples[1],
+            usage: 0,
+            bind: has(ALLOW_RENDER_TARGET, bind::RENDER_TARGET) | has(ALLOW_DEPTH_STENCIL, bind::DEPTH_STENCIL)
+                | has(ALLOW_UNORDERED_ACCESS, bind::UNORDERED_ACCESS),
+            cpu: 0,
+            misc: 0,
+            stride: 0,
+        };
+        let most = if is_3d { 2048 } else { 16384 };
+        if desc.width == 0 || desc.height == 0 || desc.width > most || desc.height > most || desc.depth > 2048 || desc.array > 2048 {
+            return None;
+        }
+        if desc.mips == 0 {
+            desc.mips = desc.full_mips();
+        }
+        if format(desc.format).is_none_or(|f| f.pixel == 0) {
+            once(format!("textures of the format {} are not supported", desc.format));
+            return None;
+        }
+        let is_wrong = desc.mips > desc.full_mips()
+            || (self.flags & ALLOW_DEPTH_STENCIL != 0 && format::depth(desc.format).is_none())
+            || (desc.samples > 1 && (desc.mips != 1 || !crate::device::has_samples(metal::device()?, desc.samples)));
+        (!is_wrong).then_some(desc)
+    }
+}
+
+// --- Memory ---
+
+/// A Metal buffer that the processor sees too. New ones are full of zeros.
+pub struct Block {
+    pub buffer: Obj,
+    pub contents: usize,
+}
+impl Block {
+    pub fn new(size: usize) -> Option<Arc<Block>> {
+        const SHARED: usize = 0;
+        let size = size.max(1).next_multiple_of(256);
+        let device = metal::device()?;
+        let make = || msg!(device, "newBufferWithLength:options:", size => usize, SHARED => usize; Id);
+        let buffer = Obj::owned(crate::timed("new memory", make))?;
+        let contents = msg!(buffer.0, "contents"; usize);
+        Some(Arc::new(Block { buffer, contents }))
+    }
+}
+
+pub enum Storage {
+    Buffer { block: Arc<Block>, offset: usize, size: usize },
+    /// One texture for each plane, but depth and stencil share one.
+    Texture { planes: Vec<Obj>, desc: Desc },
+}
+/// The part of a resource that commands and descriptors refer to.
+pub struct Body {
+    pub storage: Storage,
+    /// Where it starts for the graphics card. Textures have none.
+    pub address: u64,
+    /// Views belong to the resource, since programs leave old descriptors behind.
+    views: Mutex<HashMap<[usize; 8], Obj>>,
+    drawn: Mutex<(u64, u32)>,
+}
+
+static BUFFERS: RwLock<BTreeMap<u64, Weak<Body>>> = RwLock::new(BTreeMap::new());
+
+/// A place in a buffer.
+#[derive(Clone)]
+pub struct Place {
+    pub body: Arc<Body>,
+    pub offset: usize,
+}
+/// Finds the buffer that an address belongs to.
+pub fn find(address: u64) -> Option<Place> {
+    if address == 0 {
+        return None;
+    }
+    let buffers = BUFFERS.read().unwrap();
+    let (start, body) = buffers.range(..=address).next_back().map(|(start, body)| (*start, body.upgrade()))?;
+    drop(buffers); // letting the body go may need the list
+    let body = body?;
+    let offset = (address - start) as usize;
+    (offset < body.size()).then_some(Place { body, offset })
+}
+
+impl Body {
+    fn new(storage: Storage) -> Arc<Body> {
+        const ALIGNMENT: u64 = 0x1_0000;
+        static NEXT: AtomicU64 = AtomicU64::new(0x10_0000_0000);
+        let mut address = 0;
+        if let Storage::Buffer { size, .. } = &storage {
+            address = NEXT.fetch_add((*size as u64).next_multiple_of(ALIGNMENT) + ALIGNMENT, SeqCst);
+        }
+        let body = Arc::new(Body { storage, address, views: Mutex::default(), drawn: Mutex::default() });
+        if address != 0 {
+            BUFFERS.write().unwrap().insert(address, Arc::downgrade(&body));
+        }
+        body
+    }
+    /// A buffer of our own.
+    pub fn hidden(block: Arc<Block>, size: usize) -> Arc<Body> {
+        Body::new(Storage::Buffer { block, offset: 0, size })
+    }
+    /// The size of a buffer, or 0 for a texture.
+    pub fn size(&self) -> usize {
+        match &self.storage {
+            Storage::Buffer { size, .. } => *size,
+            Storage::Texture { .. } => 0,
+        }
+    }
+    /// The Metal buffer and where this one starts in it.
+    pub fn buffer(&self) -> Option<(Id, usize)> {
+        match &self.storage {
+            Storage::Buffer { block, offset, .. } => Some((block.buffer.0, *offset)),
+            Storage::Texture { .. } => None,
+        }
+    }
+    pub fn contents(&self) -> *mut u8 {
+        match &self.storage {
+            Storage::Buffer { block, offset, .. } => (block.contents + offset) as *mut u8,
+            Storage::Texture { .. } => std::ptr::null_mut(),
+        }
+    }
+    pub fn desc(&self) -> Option<&Desc> {
+        match &self.storage {
+            Storage::Buffer { .. } => None,
+            Storage::Texture { desc, .. } => Some(desc),
+        }
+    }
+    pub fn texture(&self, plane: usize) -> Option<Id> {
+        match &self.storage {
+            Storage::Buffer { .. } => None,
+            Storage::Texture { planes, .. } => planes.get(plane.min(planes.len() - 1)).map(|t| t.0),
+        }
+    }
+    /// A view that lives as long as the resource does.
+    pub fn view(&self, key: [usize; 8], make: impl FnOnce() -> Option<Obj>) -> Option<Id> {
+        let mut views = self.views.lock().unwrap();
+        if let Some(view) = views.get(&key) {
+            return Some(view.0);
+        }
+        let _pool = Pool::new();
+        let view = make()?;
+        let id = view.0;
+        views.insert(key, view);
+        Some(id)
+    }
+    /// Remembers that it is a target in the frame with this number.
+    pub fn note_drawing(&self, frame: u64) {
+        const GAP: u64 = 2;
+        let mut drawn = self.drawn.lock().unwrap();
+        let (last, streak) = *drawn;
+        if last != frame {
+            *drawn = (frame, if frame <= last + GAP { streak + 1 } else { 1 });
+        }
+    }
+    /// Whether it has been a target in all of the last frames.
+    pub fn is_always_drawn(&self) -> bool {
+        self.drawn.lock().unwrap().1 >= 10
+    }
+}
+impl Drop for Body {
+    fn drop(&mut self) {
+        if self.address != 0 {
+            BUFFERS.write().unwrap().remove(&self.address);
+        }
+    }
+}
+
+// --- Heaps ---
+
+/// D3D12_HEAP_DESC
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HeapDesc {
+    size: u64,
+    properties: [u32; 5],
+    alignment: u64,
+    flags: u32,
+}
+/// Buffers in a heap share its memory. Textures get memory of their own, so they do not
+/// overlap with anything.
+pub struct Heap {
+    device: Back<Device>,
+    desc: HeapDesc,
+    block: OnceLock<Option<Arc<Block>>>,
+}
+impl Child for Heap {
+    fn device(&self) -> &Back<Device> {
+        &self.device
+    }
+}
+impl Class for Heap {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Heap, "ID3D12Heap"; [ID3D12_HEAP, ID3D12_PAGEABLE, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
+            (get_private::<Heap>) (set_private::<Heap>) (set_private_interface::<Heap>) (SetName::<Heap>)
+            (GetDevice::<Heap>) GetHeapDesc
+        })
+    }
+    fn used(&self, yes: bool) {
+        self.device.used(yes);
+    }
+}
+unsafe extern "win64" fn GetHeapDesc(this: This<Heap>, out: *mut HeapDesc) -> *mut HeapDesc {
+    out.write(this.desc);
+    out
+}
+pub unsafe extern "win64" fn CreateHeap(this: This<Device>, desc: *const HeapDesc, id: *const Guid, out: *mut usize) -> Hresult {
+    if desc.is_null() || (*desc).size == 0 {
+        return E_INVALIDARG;
+    }
+    let mut desc = *desc;
+    if desc.alignment == 0 {
+        desc.alignment = 0x1_0000;
+    }
+    give(Ref::new(Heap { device: Back::new(&this.object()), desc, block: OnceLock::new() }), id, out)
+}
+
+// --- Resources ---
+
+pub struct Resource {
+    device: Back<Device>,
+    pub desc: ResourceDesc,
+    properties: [u32; 5],
+    heap_flags: u32,
+    pub body: Arc<Body>,
+}
+impl Child for Resource {
+    fn device(&self) -> &Back<Device> {
+        &self.device
+    }
+}
+impl Class for Resource {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Resource, "ID3D12Resource"; [ID3D12_RESOURCE, ID3D12_PAGEABLE, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
+            (get_private::<Resource>) (set_private::<Resource>) (set_private_interface::<Resource>) (SetName::<Resource>)
+            (GetDevice::<Resource>) Map Unmap GetDesc GetGPUVirtualAddress "WriteToSubresource" "ReadFromSubresource"
+            GetHeapProperties
+        })
+    }
+    fn used(&self, yes: bool) {
+        self.device.used(yes);
+    }
+}
+unsafe extern "win64" fn Map(this: This<Resource>, _sub: u32, _read: *const [usize; 2], out: *mut *mut u8) -> Hresult {
+    const DEFAULT: u32 = 1;
+    let memory = this.body.contents();
+    if !out.is_null() {
+        if memory.is_null() || this.properties[0] == DEFAULT {
+            *out = std::ptr::null_mut();
+            return E_INVALIDARG;
+        }
+        *out = memory;
+    }
+    S_OK
+}
+unsafe extern "win64" fn Unmap(_this: This<Resource>, _sub: u32, _written: *const [usize; 2]) {}
+unsafe extern "win64" fn GetDesc(this: This<Resource>, out: *mut ResourceDesc) -> *mut ResourceDesc {
+    out.write(this.desc);
+    out
+}
+unsafe extern "win64" fn GetGPUVirtualAddress(this: This<Resource>) -> u64 {
+    this.body.address
+}
+unsafe extern "win64" fn GetHeapProperties(this: This<Resource>, properties: *mut [u32; 5], flags: *mut u32) -> Hresult {
+    if !properties.is_null() {
+        *properties = this.properties;
+    }
+    if !flags.is_null() {
+        *flags = this.heap_flags;
+    }
+    S_OK
+}
+
+/// Makes a resource, in a heap or with memory of its own.
+pub fn new_resource(
+    device: &Ref<Device>, desc: &ResourceDesc, properties: [u32; 5], heap_flags: u32, heap: Option<(&Heap, u64)>,
+) -> Result<Ref<Resource>, Hresult> {
+    let mut desc = *desc;
+    if desc.alignment == 0 {
+        desc.alignment = if desc.samples[0] > 1 { 0x40_0000 } else { 0x1_0000 };
+    }
+    let storage = if desc.dimension == BUFFER {
+        let size = usize::try_from(desc.width).map_err(|_| E_INVALIDARG)?;
+        if size == 0 {
+            return Err(E_INVALIDARG);
+        }
+        let (block, offset) = match heap {
+            Some((heap, offset)) => {
+                if offset.checked_add(desc.width).is_none_or(|end| end > heap.desc.size) {
+                    return Err(E_INVALIDARG);
+                }
+                (heap.block.get_or_init(|| Block::new(heap.desc.size as usize)).clone(), offset as usize)
+            }
+            None => (Block::new(size), 0),
+        };
+        Storage::Buffer { block: block.ok_or(E_OUTOFMEMORY)?, offset, size }
+    } else {
+        let texture = desc.read().ok_or(E_INVALIDARG)?;
+        desc.mips = texture.mips as u16;
+        let planes = metal::device().and_then(|d| new_texture(d, &texture)).ok_or(E_OUTOFMEMORY)?;
+        Storage::Texture { planes, desc: texture }
+    };
+    Ok(Ref::new(Resource { device: Back::new(device), desc, properties, heap_flags, body: Body::new(storage) }))
+}
+unsafe fn give_resource(resource: Result<Ref<Resource>, Hresult>, id: *const Guid, out: *mut usize) -> Hresult {
+    match resource {
+        Ok(resource) => give(resource, id, out),
+        Err(e) => {
+            if !out.is_null() {
+                *out = 0;
+            }
+            e
+        }
+    }
+}
+pub unsafe extern "win64" fn CreateCommittedResource(
+    this: This<Device>, properties: *const [u32; 5], flags: u32, desc: *const ResourceDesc, _state: u32, _clear: usize,
+    id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if properties.is_null() || desc.is_null() {
+        return E_INVALIDARG;
+    }
+    give_resource(new_resource(&this.object(), &*desc, *properties, flags, None), id, out)
+}
+pub unsafe extern "win64" fn CreatePlacedResource(
+    this: This<Device>, heap: This<Heap>, offset: u64, desc: *const ResourceDesc, _state: u32, _clear: usize, id: *const Guid,
+    out: *mut usize,
+) -> Hresult {
+    let Some(heap) = heap.get() else { return E_INVALIDARG };
+    if desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let (properties, flags) = (heap.desc.properties, heap.desc.flags);
+    give_resource(new_resource(&this.object(), &*desc, properties, flags, Some((&heap, offset))), id, out)
+}
+
+// --- Where the parts of textures are in buffers ---
+
+/// Which part of a texture a number stands for.
+#[derive(Clone, Copy, Debug)]
+pub struct Sub {
+    pub level: u32,
+    pub slice: u32,
+    pub plane: usize,
+}
+impl Sub {
+    pub fn of(desc: &Desc, n: u32) -> Sub {
+        let (mips, array) = (desc.mips.max(1), desc.array.max(1));
+        Sub { level: n % mips, slice: n / mips % array, plane: (n / mips / array) as usize }
+    }
+}
+/// The number of planes that Direct3D counts.
+pub fn planes(dxgi: u32) -> u32 {
+    if dxgi == format::NV12 || matches!(dxgi, 19..=22 | 44..=47) { 2 } else { 1 }
+}
+/// The format, the size and the bytes of a texel or block of one part.
+pub struct Part {
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub bytes: u32,
+    pub block: u32,
+}
+impl Part {
+    pub fn of(desc: &Desc, sub: Sub) -> Option<Part> {
+        const R8_TYPELESS: u32 = 60;
+        const R8G8_TYPELESS: u32 = 48;
+        const R32_TYPELESS: u32 = 39;
+        let (mut width, mut height, depth) = desc.size(sub.level);
+        let format = match (desc.format, sub.plane) {
+            (format::NV12, 0) => R8_TYPELESS,
+            (format::NV12, _) => {
+                (width, height) = (width.div_ceil(2), height.div_ceil(2));
+                R8G8_TYPELESS
+            }
+            (19..=22 | 44..=47, 0) => R32_TYPELESS,
+            (19..=22 | 44..=47, _) => R8_TYPELESS,
+            (other, _) => other,
+        };
+        let f = crate::format::format(format)?;
+        Some(Part { format, width, height, depth, bytes: f.bytes, block: f.block })
+    }
+    fn row(&self) -> usize {
+        (self.width.div_ceil(self.block) * self.bytes) as usize
+    }
+    fn rows(&self) -> u32 {
+        self.height.div_ceil(self.block)
+    }
+}
+/// D3D12_PLACED_SUBRESOURCE_FOOTPRINT
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Footprint {
+    pub offset: u64,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row: u32,
+}
+pub unsafe extern "win64" fn GetCopyableFootprints(
+    _this: This<Device>, desc: *const ResourceDesc, first: u32, count: u32, base: u64, layouts: *mut Footprint, rows: *mut u32,
+    row_sizes: *mut u64, total: *mut u64,
+) {
+    const ROW_ALIGNMENT: usize = 256;
+    const OFFSET_ALIGNMENT: u64 = 512;
+    let resource = &*desc;
+    let texture = resource.read();
+    let (mut offset, mut end) = (base, base);
+    let mut failed = false;
+    for i in 0..count as usize {
+        let part = match &texture {
+            Some(desc) => Part::of(desc, Sub::of(desc, first + i as u32)),
+            None if resource.dimension == BUFFER => {
+                Some(Part { format: 0, width: resource.width as u32, height: 1, depth: 1, bytes: 1, block: 1 })
+            }
+            None => None,
+        };
+        let Some(p) = part else {
+            failed = true;
+            break;
+        };
+        offset = offset.next_multiple_of(OFFSET_ALIGNMENT);
+        let row = p.row().next_multiple_of(ROW_ALIGNMENT);
+        if !layouts.is_null() {
+            let whole = |n: u32| n.next_multiple_of(p.block);
+            let (width, height) = (whole(p.width), whole(p.height));
+            layouts.add(i).write(Footprint { offset, format: p.format, width, height, depth: p.depth, row: row as u32 });
+        }
+        if !rows.is_null() {
+            *rows.add(i) = p.rows();
+        }
+        if !row_sizes.is_null() {
+            *row_sizes.add(i) = p.row() as u64;
+        }
+        let all_rows = u64::from(p.rows()) * u64::from(p.depth);
+        // The last row does not have to be a full one.
+        end = offset + (all_rows - 1) * row as u64 + p.row() as u64;
+        offset += all_rows * row as u64;
+    }
+    if !total.is_null() {
+        *total = if failed { u64::MAX } else { end - base };
+    }
+}
+
+/// Size and alignment of resources that are placed in a heap one after another.
+pub unsafe extern "win64" fn GetResourceAllocationInfo(
+    _this: This<Device>, out: *mut [u64; 2], _mask: u32, count: u32, descs: *const ResourceDesc,
+) -> *mut [u64; 2] {
+    const SMALL: u64 = 0x1000;
+    const NORMAL: u64 = 0x1_0000;
+    const SAMPLES: u64 = 0x40_0000;
+    let (mut end, mut most) = (0u64, SMALL);
+    for i in 0..count as usize {
+        let desc = &*descs.add(i);
+        let size = match desc.read() {
+            _ if desc.dimension == BUFFER => desc.width,
+            Some(texture) => texture.linear_size() as u64 * u64::from(texture.samples),
+            None => {
+                *out = [u64::MAX, NORMAL];
+                return out;
+            }
+        };
+        let alignment = match desc.alignment {
+            _ if desc.samples[0] > 1 => SAMPLES,
+            SMALL if size <= NORMAL && desc.dimension != BUFFER => SMALL,
+            _ => NORMAL,
+        };
+        end = end.next_multiple_of(alignment) + size.next_multiple_of(alignment);
+        most = most.max(alignment);
+    }
+    *out = [end, most];
+    out
+}

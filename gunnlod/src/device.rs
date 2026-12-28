@@ -4,7 +4,7 @@ use crate::context::Context;
 use crate::dxgi::{self, Adapter};
 use crate::format::{self, format};
 use crate::memory::Gpu;
-use crate::metal::{self, Pool};
+use crate::metal::{self, Id, Pool};
 use crate::resource::{self, create, Data, Desc, Dimension};
 use crate::state::*;
 use crate::once;
@@ -94,8 +94,11 @@ impl Device {
         self.context.get().unwrap()
     }
     pub fn has_samples(&self, count: u32) -> bool {
-        msg!(self.gpu.device, "supportsTextureSampleCount:", count as usize => usize; bool)
+        has_samples(self.gpu.device, count)
     }
+}
+pub fn has_samples(device: Id, count: u32) -> bool {
+    msg!(device, "supportsTextureSampleCount:", count as usize => usize; bool)
 }
 
 pub unsafe extern "win64" fn Nothing<T: Class>(_this: This<T>) {}
@@ -163,11 +166,11 @@ unsafe extern "win64" fn CheckFormatSupport(this: This<Device>, dxgi: u32, out: 
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = support(&this, dxgi).0;
+    *out = support(this.gpu.device, dxgi).0;
     if *out == 0 { E_FAIL } else { S_OK }
 }
-/// D3D11_FORMAT_SUPPORT and D3D11_FORMAT_SUPPORT2
-fn support(device: &Device, dxgi: u32) -> (u32, u32) {
+/// D3D11_FORMAT_SUPPORT and D3D11_FORMAT_SUPPORT2, which are the same in Direct3D 12.
+pub fn support(device: Id, dxgi: u32) -> (u32, u32) {
     const BUFFER: u32 = 1;
     const VERTEX: u32 = 2;
     const INDEX: u32 = 4;
@@ -219,7 +222,7 @@ fn support(device: &Device, dxgi: u32) -> (u32, u32) {
         if f.kind == format::Kind::Float {
             all |= BLEND;
         }
-        if device.has_samples(4) {
+        if has_samples(device, 4) {
             all |= MULTI;
         }
         if !is_srgb && !matches!(dxgi, 85 | 86) {
@@ -239,10 +242,12 @@ unsafe extern "win64" fn CheckMultisampleQualityLevels(this: This<Device>, dxgi:
     if out.is_null() || samples == 0 {
         return E_INVALIDARG;
     }
-    const MULTI: u32 = 0x20_0000;
-    let ok = samples <= 32 && support(&this, dxgi).0 & MULTI != 0 && this.has_samples(samples);
-    *out = (ok || samples == 1) as u32;
+    *out = supports_samples(this.gpu.device, dxgi, samples) as u32;
     S_OK
+}
+pub fn supports_samples(device: Id, dxgi: u32, samples: u32) -> bool {
+    const MULTI: u32 = 0x20_0000;
+    samples == 1 || (samples <= 32 && support(device, dxgi).0 & MULTI != 0 && has_samples(device, samples))
 }
 unsafe extern "win64" fn CheckCounterInfo(_this: This<Device>, out: *mut [u32; 3]) {
     *out = [0; 3];
@@ -252,7 +257,7 @@ unsafe extern "win64" fn CheckFeatureSupport(this: This<Device>, feature: u32, o
         if len != 8 {
             return E_INVALIDARG;
         }
-        let (first, second) = support(&this, *out);
+        let (first, second) = support(this.gpu.device, *out);
         *out.add(1) = if feature == 2 { first } else { second };
         return if first == 0 { E_FAIL } else { S_OK };
     }

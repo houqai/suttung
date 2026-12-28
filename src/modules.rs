@@ -47,7 +47,7 @@ const fn dll(names: &'static [&'static str], lookup: fn(&str) -> Option<usize>) 
 }
 const KERNEL32: usize = 0;
 const UCRT: usize = 1;
-static BUILTINS: [Builtin; 33] = [
+static BUILTINS: [Builtin; 34] = [
     dll(&["kernel32", "kernelbase", "ntdll", "psapi"], |name| {
         kernel32::lookup(name)
             .or_else(|| sync::lookup(name))
@@ -68,6 +68,7 @@ static BUILTINS: [Builtin; 33] = [
     dll(&["imm32"], shell::lookup),
     dll(&["comctl32"], shell::lookup),
     dll(&["d3d11"], graphics::lookup_d3d11),
+    Builtin { names: &["d3d12"], lookup: graphics::lookup_d3d12, ordinals: graphics::D3D12_ORDINALS },
     dll(&["dxgi"], graphics::lookup_dxgi),
     Builtin { names: &["ws2_32", "wsock32"], lookup: net::lookup, ordinals: net::ORDINALS },
     dll(&["winhttp"], net::lookup),

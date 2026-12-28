@@ -1,0 +1,1008 @@
+//! Turns the notes of command lists into commands of Metal.
+use super::descriptors::{Descriptor, Slot, Target, STEP};
+use super::list::{COMPUTE, *};
+use super::memory::{find, Block, Body, Footprint, Place, Sub};
+use super::pipeline::{Graphics, Part, Pipeline, Work};
+use super::root::{RootSignature, Source};
+use super::*;
+use crate::context::*;
+use crate::format::{self, format, Kind as Numbers};
+use crate::metal::{self, Id, Obj, Origin, Range, Size};
+use crate::msl::Kind;
+use crate::resource::Dimension;
+use crate::state::{DepthDesc, SamplerDesc};
+use crate::{once, HOST};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The number of frames shown so far.
+pub static SHOWN: AtomicU64 = AtomicU64::new(0);
+/// Some program counts samples, so that passes need memory for it.
+pub static COUNTS_SAMPLES: AtomicBool = AtomicBool::new(false);
+
+enum Encoder {
+    None,
+    Render(Obj),
+    Compute(Obj),
+    Blit(Obj),
+}
+struct Clear {
+    /// Keeps the texture.
+    _body: Arc<Body>,
+    target: Target,
+    color: [f32; 4],
+    depth: Option<f32>,
+    stencil: Option<u8>,
+}
+enum Bound {
+    None,
+    Table(usize),
+    Numbers(Vec<u32>),
+    Address(Option<Place>),
+}
+#[derive(Default)]
+struct Root {
+    signature: Option<Ref<RootSignature>>,
+    arguments: Vec<Bound>,
+}
+type Targets = [Option<Target>; TARGETS + 1];
+/// What a command list has set. The next one starts anew.
+struct Set {
+    pipeline: Option<Ref<Pipeline>>,
+    roots: [Root; 2],
+    topology: u32,
+    viewports: Vec<[f32; 6]>,
+    scissors: Vec<[i32; 4]>,
+    blend_factor: [f32; 4],
+    stencil_reference: u32,
+    /// The buffer and MTLIndexType.
+    indices: Option<(Place, usize)>,
+    vertices: [Option<(Place, u32)>; VERTEX_BUFFERS],
+    /// The last one is for depth and stencil.
+    targets: Targets,
+    bodies: Vec<Arc<Body>>,
+}
+impl Default for Set {
+    fn default() -> Set {
+        Set {
+            pipeline: None,
+            roots: Default::default(),
+            topology: 0,
+            viewports: Vec::new(),
+            scissors: Vec::new(),
+            blend_factor: [1.0; 4],
+            stencil_reference: 0,
+            indices: None,
+            vertices: [const { None }; VERTEX_BUFFERS],
+            targets: [None; TARGETS + 1],
+            bodies: Vec::new(),
+        }
+    }
+}
+
+pub struct Player {
+    queue: Obj,
+    commands: Option<Obj>,
+    /// To find out whether the graphics card had a problem.
+    last: Option<Obj>,
+    encoder: Encoder,
+    clears: Vec<Clear>,
+    set: Set,
+    changed: bool,
+    told: Told,
+    current_pipeline: Option<(u64, PipelineKey)>,
+    /// The targets of the current pass.
+    pass: Targets,
+    pass_bodies: Vec<Arc<Body>>,
+    pass_size: (u32, u32),
+    /// Shaders of the current pass write to more than its targets.
+    pass_writes: bool,
+    pass_counts: bool,
+    /// Queries that count samples at the moment.
+    counting: Vec<(Ref<QueryHeap>, u32)>,
+    counts: Option<(Arc<Block>, usize)>,
+    /// Takes the place of buffers that are missing.
+    zeros: Arc<Block>,
+    default_sampler: Obj,
+    no_depth: Obj,
+    clear_shaders: HashMap<(usize, u8), Option<Obj>>,
+    helpers: HashMap<&'static str, Option<Obj>>,
+    show: Show,
+    /// What is left of PATIENCE for this frame.
+    pub patience: Duration,
+}
+
+const ZEROS: usize = 65536;
+/// Of a buffer for numbers of samples.
+const ROOM: usize = 65536;
+
+impl Player {
+    pub fn new(queue: Obj) -> Option<Player> {
+        let device = metal::device()?;
+        Some(Player {
+            queue,
+            commands: None,
+            last: None,
+            encoder: Encoder::None,
+            clears: Vec::new(),
+            set: Set::default(),
+            changed: true,
+            told: Told::default(),
+            current_pipeline: None,
+            pass: [None; TARGETS + 1],
+            pass_bodies: Vec::new(),
+            pass_size: (0, 0),
+            pass_writes: false,
+            pass_counts: false,
+            counting: Vec::new(),
+            counts: None,
+            zeros: Block::new(ZEROS)?,
+            default_sampler: SamplerDesc::DEFAULT.object(device)?,
+            no_depth: DepthDesc::OFF.object(device)?,
+            clear_shaders: HashMap::new(),
+            helpers: HashMap::new(),
+            show: Show::default(),
+            patience: PATIENCE,
+        })
+    }
+
+    // --- Encoders ---
+
+    pub fn commands(&mut self) -> Id {
+        if self.commands.is_none() {
+            self.commands = Obj::retain(msg!(self.queue.0, "commandBuffer"; Id));
+        }
+        self.commands.as_ref().expect("Metal makes no command buffer").0
+    }
+    pub fn end_encoder(&mut self) {
+        match std::mem::replace(&mut self.encoder, Encoder::None) {
+            Encoder::None => {}
+            Encoder::Render(e) | Encoder::Compute(e) | Encoder::Blit(e) => msg!(e.0, "endEncoding"; ()),
+        }
+        self.current_pipeline = None;
+        self.changed = true;
+        self.pass_writes = false;
+        self.pass_counts = false;
+        self.pass_bodies.clear();
+    }
+    /// Sends off everything so far.
+    pub fn commit(&mut self) {
+        self.end_encoder();
+        self.finish_clears();
+        let Some(commands) = self.commands.take() else { return };
+        msg!(commands.0, "commit"; ());
+        const ERROR: usize = 5;
+        if let Some(last) = self.last.replace(commands) {
+            if msg!(last.0, "status"; usize) == ERROR {
+                once(format!("the graphics card had a problem: {}", metal::error(msg!(last.0, "error"; Id))));
+            }
+        }
+    }
+    fn blit(&mut self) -> Id {
+        if let Encoder::Blit(e) = &self.encoder {
+            return e.0;
+        }
+        self.end_encoder();
+        self.finish_clears();
+        let commands = self.commands();
+        let e = Obj::retain(msg!(commands, "blitCommandEncoder"; Id)).expect("Metal makes no encoder");
+        let id = e.0;
+        self.encoder = Encoder::Blit(e);
+        id
+    }
+    fn compute(&mut self) -> Id {
+        if let Encoder::Compute(e) = &self.encoder {
+            return e.0;
+        }
+        self.end_encoder();
+        self.finish_clears();
+        self.told = Told::default();
+        let commands = self.commands();
+        let e = Obj::retain(msg!(commands, "computeCommandEncoder"; Id)).expect("Metal makes no encoder");
+        let id = e.0;
+        self.encoder = Encoder::Compute(e);
+        id
+    }
+
+    // --- Playing ---
+
+    pub fn play(&mut self, list: &List) {
+        self.set = Set::default();
+        self.changed = true;
+        for command in list.commands().iter() {
+            self.command(command);
+        }
+        // Queries do not go on in the next list.
+        self.counting.clear();
+        self.count_samples();
+        self.set = Set::default();
+    }
+    fn command(&mut self, command: &Command) {
+        match command {
+            Command::Draw { count, instances, first, first_instance } => {
+                if *count == 0 || *instances == 0 {
+                    return;
+                }
+                let Some((e, primitive)) = self.prepare() else { return };
+                msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", primitive => usize,
+                    *first as usize => usize, *count as usize => usize, *instances as usize => usize,
+                    *first_instance as usize => usize; ());
+            }
+            Command::DrawIndexed { count, instances, first, base, first_instance } => {
+                if *count == 0 || *instances == 0 {
+                    return;
+                }
+                let Some((e, primitive)) = self.prepare() else { return };
+                let Some((buffer, offset, kind)) = self.indices() else { return };
+                msg!(e,
+                    "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+                    primitive => usize, *count as usize => usize, kind => usize, buffer => Id,
+                    offset + *first as usize * (2 << kind) => usize, *instances as usize => usize, *base as isize => isize,
+                    *first_instance as usize => usize; ());
+            }
+            Command::Dispatch([x, y, z]) => {
+                if *x == 0 || *y == 0 || *z == 0 {
+                    return;
+                }
+                let Some((e, threads)) = self.prepare_compute() else { return };
+                let groups = Size { width: *x as usize, height: *y as usize, depth: *z as usize };
+                msg!(e, "dispatchThreadgroups:threadsPerThreadgroup:", groups => Size, threads => Size; ());
+            }
+            Command::Indirect { signature, most, arguments, count } => self.indirect(signature, *most, arguments, count.as_ref()),
+
+            Command::CopyBytes { to, from, len } => self.copy_bytes(to, from, *len as usize),
+            Command::CopyTexture { to, corner, from, region } => self.copy_texture(to, *corner, from, *region),
+            Command::CopyAll { to, from } => self.copy_all(to, from),
+            Command::Resolve { to, from } => self.resolve(to, from),
+            Command::Write(address, value) => {
+                let (Some(place), Some(block)) = (find(*address), Block::new(4)) else { return };
+                unsafe { (block.contents as *mut u32).write(*value) };
+                let from = Body::hidden(block, 4);
+                self.copy_bytes(&(place.body, place.offset as u64), &(from, 0), 4);
+            }
+
+            Command::Topology(topology) => self.change(|s| s.topology = *topology),
+            Command::Viewports(all) => self.change(|s| s.viewports.clone_from(all)),
+            Command::Scissors(all) => self.change(|s| s.scissors.clone_from(all)),
+            Command::BlendFactor(factor) => self.change(|s| s.blend_factor = *factor),
+            Command::StencilReference(reference) => self.change(|s| s.stencil_reference = *reference),
+            Command::Pipeline(pipeline) => self.change(|s| s.pipeline = Some(pipeline.clone())),
+            Command::EndTarget(body) => {
+                if self.pass_bodies.iter().any(|b| Arc::ptr_eq(b, body)) {
+                    self.end_encoder();
+                }
+            }
+            Command::EndWrites => {
+                if self.pass_writes {
+                    self.end_encoder();
+                }
+            }
+            Command::Bundle(bundle) => bundle.commands().iter().for_each(|c| self.command(c)),
+            Command::Root(which, signature) => self.change(|s| {
+                let root = &mut s.roots[*which];
+                if root.signature.as_ref() != Some(signature) {
+                    let arguments = (0..signature.layout.parameters()).map(|_| Bound::None).collect();
+                    *root = Root { signature: Some(signature.clone()), arguments };
+                }
+            }),
+            Command::Argument(which, parameter, argument) => self.change(|s| {
+                let Some(bound) = s.roots[*which].arguments.get_mut(*parameter as usize) else { return };
+                match argument {
+                    Argument::Table(first) => *bound = Bound::Table(*first),
+                    Argument::Address(address) => *bound = Bound::Address(find(*address)),
+                    Argument::Numbers(at, new) => {
+                        if !matches!(bound, Bound::Numbers(_)) {
+                            *bound = Bound::Numbers(Vec::new());
+                        }
+                        let Bound::Numbers(numbers) = bound else { return };
+                        let (start, end) = (*at as usize, *at as usize + new.len());
+                        if numbers.len() < end {
+                            numbers.resize(end, 0);
+                        }
+                        numbers[start..end].copy_from_slice(new);
+                    }
+                }
+            }),
+            Command::Indices(view) => self.change(|s| {
+                s.indices = view.and_then(|(address, _, dxgi)| Some((find(address)?, (dxgi == format::R32_UINT) as usize)));
+            }),
+            Command::Vertices(start, views) => self.change(|s| {
+                for (slot, (address, stride)) in s.vertices.iter_mut().skip(*start as usize).zip(views) {
+                    *slot = find(*address).map(|place| (place, *stride));
+                }
+            }),
+            Command::Targets(colors, depth) => self.change(|s| {
+                s.targets = [None; TARGETS + 1];
+                s.bodies.clear();
+                let colors = colors.iter().take(TARGETS).enumerate();
+                for (i, slot) in colors.chain([(TARGETS, depth)]) {
+                    let Some(d) = slot else { continue };
+                    if let (Some(target), Some(body)) = (d.target, d.body()) {
+                        s.targets[i] = Some(target);
+                        s.bodies.push(body);
+                    }
+                }
+            }),
+
+            Command::Clear { target, color, depth, stencil } => {
+                let (Some(body), Some(target)) = (target.body(), target.target) else { return };
+                self.clear(Clear { _body: body, target, color: *color, depth: *depth, stencil: *stencil });
+            }
+            Command::ClearAccess { view, values, is_float } => self.clear_access(view, *values, *is_float),
+
+            Command::BeginQuery(heap, index) => {
+                if heap.kind == QueryHeap::OCCLUSION {
+                    heap.results.lock().unwrap()[*index as usize] = QueryResult::default();
+                    self.counting.push((heap.clone(), *index));
+                    self.count_samples();
+                }
+            }
+            Command::EndQuery(heap, index) => {
+                if heap.kind == QueryHeap::OCCLUSION {
+                    self.counting.retain(|(h, i)| h != heap || i != index);
+                    self.count_samples();
+                } else {
+                    // Metal cannot tell the time between commands of a pass, so this is when they
+                    // were sent off.
+                    heap.results.lock().unwrap()[*index as usize].time = (HOST.get().unwrap().clock)();
+                }
+            }
+            Command::ResolveQueries { heap, first, count, to } => self.resolve_queries(heap, *first, *count, to),
+        }
+    }
+    fn change(&mut self, f: impl FnOnce(&mut Set)) {
+        self.changed = true;
+        f(&mut self.set);
+    }
+
+    // --- Clearing ---
+
+    fn clear(&mut self, mut new: Clear) {
+        // Drawing that came before has to stay before.
+        if let Encoder::Render(_) = self.encoder {
+            self.end_encoder();
+        }
+        if let Some(i) = self.clears.iter().position(|c| is_same(&c.target, &new.target)) {
+            let old = self.clears.remove(i);
+            new.depth = new.depth.or(old.depth);
+            new.stencil = new.stencil.or(old.stencil);
+        }
+        self.clears.push(new);
+    }
+    /// Clears in passes of their own.
+    fn finish_clears(&mut self) {
+        for clear in std::mem::take(&mut self.clears) {
+            let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+            let target = &clear.target;
+            if format::is_depth(target.attachment.pixel) {
+                target.attachment.depth(pass, clear.depth, clear.stencil);
+            } else {
+                target.attachment.color(pass, 0, Some(clear.color));
+            }
+            set_layers(pass, target.slices);
+            let commands = self.commands();
+            let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+            msg!(e, "endEncoding"; ());
+        }
+    }
+    fn clear_access(&mut self, view: &Descriptor, mut values: [u32; 4], is_float: bool) {
+        let Some(_body) = view.body() else { return };
+        if let (true, Some((buffer, start, len))) = (view.is_raw, view.buffer) {
+            let len = len & !3;
+            let [value, ..] = values;
+            let byte = value as u8;
+            if len == 0 {
+                return;
+            }
+            if value == u32::from_ne_bytes([byte; 4]) {
+                let blit = self.blit();
+                msg!(blit, "fillBuffer:range:value:", buffer as Id => Id, Range { start, len } => Range, byte => u8; ());
+            } else if let Some(block) = Block::new(len) {
+                unsafe { std::slice::from_raw_parts_mut(block.contents as *mut u32, len / 4).fill(value) };
+                let blit = self.blit();
+                copy_buffer(blit, (block.buffer.0, 0), (buffer as Id, start), len);
+            }
+            return;
+        }
+        let Some(f) = format(view.format).filter(|_| view.texture != 0) else { return };
+        let texture = view.texture as Id;
+        let metal_type = msg!(texture, "textureType"; usize);
+        let shader = self.clear_shaders.entry((metal_type, f.kind as u8)).or_insert_with(|| clear_shader(metal_type, f.kind));
+        let Some(shader) = shader.clone() else { return };
+        if is_float && f.kind != Numbers::Float {
+            values = values.map(|v| f32::from_bits(v) as i32 as u32);
+        }
+        let e = self.compute();
+        clear_texture(e, &shader, texture, values);
+        self.told = Told::default();
+        self.changed = true;
+    }
+
+    // --- Copying ---
+
+    /// A small shader of our own.
+    fn helper(&mut self, name: &'static str) -> Option<Obj> {
+        const SOURCE: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buffer(1)]], constant ulong2& at [[buffer(2)]],
+                 uint i [[thread_position_in_grid]]) { to[at.x + i] = from[at.y + i]; }
+kernel void add(device ulong& to [[buffer(0)]], const device ulong& from [[buffer(1)]]) { to += from; }
+kernel void limit(device uint* to [[buffer(0)]], const device uint* from [[buffer(1)]], const device uint& count [[buffer(2)]],
+                  constant uint& stride [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    to[i] = i / stride < count ? from[i] : 0u;
+}
+";
+        self.helpers.entry(name).or_insert_with(|| compute_pipeline(SOURCE, name)).clone()
+    }
+    /// Runs one for a number of threads.
+    fn run_helper(&mut self, name: &'static str, buffers: &[(Id, usize)], numbers: &[u32], threads: usize) {
+        let Some(shader) = self.helper(name) else { return };
+        let e = self.compute();
+        msg!(e, "setComputePipelineState:", shader.0 => Id; ());
+        for (i, (buffer, offset)) in buffers.iter().enumerate() {
+            msg!(e, "setBuffer:offset:atIndex:", *buffer => Id, *offset => usize, i => usize; ());
+        }
+        if !numbers.is_empty() {
+            msg!(e, "setBytes:length:atIndex:", numbers.as_ptr() => *const u32, numbers.len() * 4 => usize,
+                buffers.len() => usize; ());
+        }
+        let size = |width| Size { width, height: 1, depth: 1 };
+        msg!(e, "dispatchThreads:threadsPerThreadgroup:", size(threads) => Size, size(32) => Size; ());
+        self.told = Told::default();
+        self.changed = true;
+    }
+    fn copy_bytes(&mut self, to: &(Arc<Body>, u64), from: &(Arc<Body>, u64), len: usize) {
+        let (Some((a, a_start)), Some((b, b_start))) = (to.0.buffer(), from.0.buffer()) else { return };
+        let (to_at, from_at) = (to.1 as usize, from.1 as usize);
+        let len = len.min(to.0.size().saturating_sub(to_at)).min(from.0.size().saturating_sub(from_at));
+        let (to_at, from_at) = (a_start + to_at, b_start + from_at);
+        // Metal copies units of 4 bytes.
+        let whole = if (to_at | from_at) % 4 == 0 { len & !3 } else { 0 };
+        if whole > 0 {
+            let blit = self.blit();
+            copy_buffer(blit, (b, from_at), (a, to_at), whole);
+        }
+        if len > whole {
+            let at = [to_at + whole, from_at + whole].map(|n| n as u64);
+            let numbers = at.map(|n| [n as u32, (n >> 32) as u32]);
+            self.run_helper("copy", &[(a, 0), (b, 0)], numbers.as_flattened(), len - whole);
+        }
+    }
+    fn copy_texture(&mut self, to: &Location, corner: [u32; 3], from: &Location, region: Option<Region>) {
+        match (to, from) {
+            (Location::Buffer(a, ap), Location::Buffer(b, bp)) => {
+                // The same as copying bytes, if the rows are the same.
+                if ap.row == bp.row && region.is_none() && corner == [0; 3] {
+                    let Some(f) = format(ap.format) else { return };
+                    let len = ap.row as usize * ap.height.div_ceil(f.block) as usize * ap.depth as usize;
+                    return self.copy_bytes(&(a.clone(), ap.offset), &(b.clone(), bp.offset), len);
+                }
+                once("copying a part of a texture between buffers is not supported".into());
+            }
+            (Location::Texture(body, sub), Location::Buffer(buffer, p)) => {
+                let all = Region { left: 0, top: 0, front: 0, right: p.width, bottom: p.height, back: p.depth };
+                self.upload(body, *sub, corner, buffer, p, region.unwrap_or(all));
+            }
+            (Location::Buffer(buffer, p), Location::Texture(body, sub)) => {
+                let Some((width, height, depth)) = level_size(body, *sub) else { return };
+                let all = Region { left: 0, top: 0, front: 0, right: width, bottom: height, back: depth };
+                self.download(body, *sub, region.unwrap_or(all), buffer, p, corner);
+            }
+            (Location::Texture(a, a_sub), Location::Texture(b, b_sub)) => {
+                let Some((width, height, depth)) = level_size(b, *b_sub) else { return };
+                let all = Region { left: 0, top: 0, front: 0, right: width, bottom: height, back: depth };
+                self.copy_part(a, *a_sub, corner, b, *b_sub, region.unwrap_or(all));
+            }
+        }
+    }
+    fn upload(&mut self, body: &Arc<Body>, sub: Sub, to: [u32; 3], buffer: &Arc<Body>, p: &Footprint, from: Region) {
+        let (Some(texture), Some((memory, start)), Some(f)) = (body.texture(sub.plane), buffer.buffer(), format(p.format)) else {
+            return;
+        };
+        let Some((width, height, depth)) = level_size(body, sub) else { return };
+        if to[0] >= width || to[1] >= height || to[2] >= depth || is_empty(&from) {
+            return;
+        }
+        let size = Size {
+            width: (from.right - from.left).min(width - to[0]) as usize,
+            height: (from.bottom - from.top).min(height - to[1]) as usize,
+            depth: (from.back - from.front).min(depth - to[2]) as usize,
+        };
+        let slice = p.row as usize * p.height.div_ceil(f.block) as usize;
+        let offset = start + place(p, &f, [from.left, from.top, from.front]);
+        let blit = self.blit();
+        msg!(blit,
+            "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
+            memory => Id, offset => usize, p.row as usize => usize, slice => usize, size => Size, texture => Id,
+            sub.slice as usize => usize, sub.level as usize => usize, origin(to) => Origin,
+            plane_option(texture, sub.plane) => usize; ());
+    }
+    fn download(&mut self, body: &Arc<Body>, sub: Sub, from: Region, buffer: &Arc<Body>, p: &Footprint, to: [u32; 3]) {
+        let (Some(texture), Some((memory, start)), Some(f)) = (body.texture(sub.plane), buffer.buffer(), format(p.format)) else {
+            return;
+        };
+        let Some((width, height, depth)) = level_size(body, sub) else { return };
+        let from = Region { right: from.right.min(width), bottom: from.bottom.min(height), back: from.back.min(depth), ..from };
+        if is_empty(&from) {
+            return;
+        }
+        let slice = p.row as usize * p.height.div_ceil(f.block) as usize;
+        let offset = start + place(p, &f, to);
+        let blit = self.blit();
+        msg!(blit,
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:",
+            texture => Id, sub.slice as usize => usize, sub.level as usize => usize,
+            origin([from.left, from.top, from.front]) => Origin, size(&from) => Size, memory => Id, offset => usize,
+            p.row as usize => usize, slice => usize, plane_option(texture, sub.plane) => usize; ());
+    }
+    /// Copies a part of a texture to another one.
+    fn copy_part(&mut self, to: &Arc<Body>, to_sub: Sub, corner: [u32; 3], from: &Arc<Body>, from_sub: Sub, region: Region) {
+        let (Some(a), Some(b)) = (to.texture(to_sub.plane), from.texture(from_sub.plane)) else { return };
+        let (Some(to_size), Some(from_size)) = (level_size(to, to_sub), level_size(from, from_sub)) else { return };
+        let (Some(a_desc), Some(b_desc)) = (to.desc(), from.desc()) else { return };
+        let (Some(af), Some(bf)) = (format(a_desc.format), format(b_desc.format)) else { return };
+        let [x, y, z] = corner;
+        let mut region = Region {
+            right: region.right.min(from_size.0), bottom: region.bottom.min(from_size.1), back: region.back.min(from_size.2),
+            ..region
+        };
+        if af.block == bf.block {
+            region.right = region.right.min(region.left + to_size.0.saturating_sub(x));
+            region.bottom = region.bottom.min(region.top + to_size.1.saturating_sub(y));
+        }
+        region.back = region.back.min(region.front + to_size.2.saturating_sub(z));
+        if is_empty(&region) {
+            return;
+        }
+        if msg!(a, "pixelFormat"; usize) == msg!(b, "pixelFormat"; usize) {
+            let blit = self.blit();
+            return msg!(blit,
+                "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                b => Id, from_sub.slice as usize => usize, from_sub.level as usize => usize,
+                origin([region.left, region.top, region.front]) => Origin, size(&region) => Size,
+                a => Id, to_sub.slice as usize => usize, to_sub.level as usize => usize, origin(corner) => Origin; ());
+        }
+        // Metal only copies between equal formats, but memory has none.
+        if a_desc.samples != 1 || af.bytes != bf.bytes {
+            return once("copying between these formats is not supported".into());
+        }
+        let blocks = |n: u32| n.div_ceil(bf.block);
+        let (width, height, depth) = (blocks(region.right - region.left), blocks(region.bottom - region.top), region.back - region.front);
+        let row = (width * bf.bytes).next_multiple_of(256);
+        let Some(block) = Block::new((row * height * depth) as usize) else { return };
+        let len = (row * height * depth) as usize;
+        let memory = Body::hidden(block, len);
+        let print = |dxgi: u32, block: u32| Footprint {
+            offset: 0, format: dxgi, width: width * block, height: height * block, depth, row,
+        };
+        self.download(from, from_sub, region, &memory, &print(b_desc.format, bf.block), [0; 3]);
+        let all = Region { left: 0, top: 0, front: 0, right: width * af.block, bottom: height * af.block, back: depth };
+        self.upload(to, to_sub, corner, &memory, &print(a_desc.format, af.block), all);
+    }
+    fn copy_all(&mut self, to: &Arc<Body>, from: &Arc<Body>) {
+        let (Some(a), Some(b)) = (to.desc(), from.desc()) else {
+            return self.copy_bytes(&(to.clone(), 0), &(from.clone(), 0), to.size());
+        };
+        for plane in 0..a.planes().min(b.planes()) {
+            for slice in 0..a.array.min(b.array) {
+                for level in 0..a.mips.min(b.mips) {
+                    let sub = Sub { level, slice, plane };
+                    let Some((right, bottom, back)) = level_size(from, sub) else { return };
+                    let all = Region { left: 0, top: 0, front: 0, right, bottom, back };
+                    self.copy_part(to, sub, [0; 3], from, sub, all);
+                }
+            }
+        }
+    }
+    fn resolve(&mut self, to: &(Arc<Body>, Sub), from: &(Arc<Body>, Sub)) {
+        let (Some(a), Some(b)) = (to.0.texture(to.1.plane), from.0.texture(from.1.plane)) else { return };
+        if msg!(b, "sampleCount"; usize) == 1 {
+            let Some((right, bottom, back)) = level_size(&from.0, from.1) else { return };
+            let all = Region { left: 0, top: 0, front: 0, right, bottom, back };
+            return self.copy_part(&to.0, to.1, [0; 3], &from.0, from.1, all);
+        }
+        let pixel = msg!(a, "pixelFormat"; usize);
+        if pixel != msg!(b, "pixelFormat"; usize) || format::is_depth(pixel as u32) {
+            return once("resolving between these formats is not supported".into());
+        }
+        self.end_encoder();
+        self.finish_clears();
+        const LOAD: usize = 1;
+        const STORE_AND_RESOLVE: usize = 3;
+        let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+        let c = msg!(msg!(pass, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+        msg!(c, "setTexture:", b => Id; ());
+        msg!(c, "setSlice:", from.1.slice as usize => usize; ());
+        msg!(c, "setResolveTexture:", a => Id; ());
+        msg!(c, "setResolveSlice:", to.1.slice as usize => usize; ());
+        msg!(c, "setResolveLevel:", to.1.level as usize => usize; ());
+        msg!(c, "setLoadAction:", LOAD => usize; ());
+        msg!(c, "setStoreAction:", STORE_AND_RESOLVE => usize; ());
+        let commands = self.commands();
+        let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+        msg!(e, "endEncoding"; ());
+    }
+
+    // --- Queries ---
+
+    /// Called when queries start or end, and with each new pass.
+    fn count_samples(&mut self) {
+        const DISABLED: usize = 0;
+        const COUNTING: usize = 2;
+        let Encoder::Render(e) = &self.encoder else { return };
+        if self.counting.is_empty() {
+            if self.pass_counts {
+                msg!(e.0, "setVisibilityResultMode:offset:", DISABLED => usize, 0 => usize; ());
+            }
+            return;
+        }
+        match &mut self.counts {
+            Some((block, used)) if self.pass_counts && *used + 8 <= ROOM => {
+                msg!(e.0, "setVisibilityResultMode:offset:", COUNTING => usize, *used => usize; ());
+                for (heap, index) in &self.counting {
+                    heap.results.lock().unwrap()[*index as usize].counts.push((block.clone(), *used));
+                }
+                *used += 8;
+            }
+            // The pass has no memory for it. The next one gets some.
+            _ => self.end_encoder(),
+        }
+    }
+    fn resolve_queries(&mut self, heap: &Ref<QueryHeap>, first: u32, count: u32, to: &(Arc<Body>, u64)) {
+        let Some((buffer, start)) = to.0.buffer() else { return };
+        let (at, size) = (start + to.1 as usize, heap.size());
+        let len = count as usize * size;
+        if to.1 as usize + len > to.0.size() || len == 0 {
+            return;
+        }
+        let results = heap.results.lock().unwrap()[first as usize..][..count as usize].to_vec();
+        if heap.kind != QueryHeap::OCCLUSION {
+            let Some(block) = Block::new(len) else { return };
+            if size == 8 {
+                for (i, result) in results.iter().enumerate() {
+                    unsafe { (block.contents as *mut u64).add(i).write(result.time) };
+                }
+            }
+            let blit = self.blit();
+            return copy_buffer(blit, (block.buffer.0, 0), (buffer, at), len);
+        }
+        let blit = self.blit();
+        for (i, result) in results.iter().enumerate() {
+            match result.counts.first() {
+                Some((block, offset)) => copy_buffer(blit, (block.buffer.0, *offset), (buffer, at + i * 8), 8),
+                None => msg!(blit, "fillBuffer:range:value:", buffer => Id, Range { start: at + i * 8, len: 8 } => Range, 0 => u8; ()),
+            }
+        }
+        // Queries over several passes have a number for each.
+        for (i, result) in results.iter().enumerate() {
+            for (block, offset) in result.counts.iter().skip(1) {
+                self.run_helper("add", &[(buffer, at + i * 8), (block.buffer.0, *offset)], &[], 1);
+            }
+        }
+    }
+
+    // --- Drawing ---
+
+    fn begin_pass(&mut self) -> Option<Id> {
+        self.end_encoder();
+        let targets = self.set.targets;
+        // Clears of other targets cannot be a part of this pass.
+        let is_mine = |c: &Clear| targets.iter().flatten().any(|t| is_same(t, &c.target));
+        let (mine, others): (Vec<Clear>, _) = std::mem::take(&mut self.clears).into_iter().partition(is_mine);
+        self.clears = others;
+        self.finish_clears();
+
+        let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+        let (mut width, mut height, mut slices) = (u32::MAX, u32::MAX, u32::MAX);
+        for (i, target) in targets.iter().enumerate() {
+            let Some(target) = target else { continue };
+            let clear = mine.iter().find(|c| is_same(target, &c.target));
+            if i < TARGETS {
+                target.attachment.color(pass, i, clear.map(|c| c.color));
+            } else {
+                target.attachment.depth(pass, clear.and_then(|c| c.depth), clear.and_then(|c| c.stencil));
+            }
+            (width, height, slices) = (width.min(target.size.0), height.min(target.size.1), slices.min(target.slices));
+        }
+        if width == u32::MAX {
+            // Only writes to unordered access views.
+            let [_, _, w, h, ..] = *self.set.viewports.first()?;
+            (width, height, slices) = ((w as u32).clamp(1, 16384), (h as u32).clamp(1, 16384), 1);
+            msg!(pass, "setRenderTargetWidth:", width as usize => usize; ());
+            msg!(pass, "setRenderTargetHeight:", height as usize => usize; ());
+            msg!(pass, "setDefaultRasterSampleCount:", 1 => usize; ());
+        }
+        set_layers(pass, slices);
+        if COUNTS_SAMPLES.load(SeqCst) {
+            const RESERVE: usize = 4096;
+            if self.counts.as_ref().is_none_or(|(_, used)| used + RESERVE > ROOM) {
+                // Passes without counting still write to the first place.
+                self.counts = Block::new(ROOM).map(|block| (block, 8));
+            }
+            if let Some((block, _)) = &self.counts {
+                msg!(pass, "setVisibilityResultBuffer:", block.buffer.0 => Id; ());
+                self.pass_counts = true;
+            }
+        }
+        let commands = self.commands();
+        let e = Obj::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id))?;
+        let id = e.0;
+        self.encoder = Encoder::Render(e);
+        self.told = Told::default();
+        self.pass = targets;
+        self.pass_size = (width, height);
+        self.pass_bodies.clone_from(&self.set.bodies);
+        let frame = SHOWN.load(SeqCst);
+        self.pass_bodies.iter().for_each(|b| b.note_drawing(frame));
+        self.count_samples();
+        Some(id)
+    }
+
+    /// Gets everything ready. Returns the encoder and the MTLPrimitiveType.
+    fn prepare(&mut self) -> Option<(Id, usize)> {
+        let primitive = match self.set.topology {
+            n @ 1..=5 => n as usize - 1,
+            other => {
+                once(format!("primitives of the kind {other} are not supported"));
+                return None;
+            }
+        };
+        let pipeline = self.set.pipeline.clone()?;
+        let Work::Graphics(graphics) = &pipeline.work else { return None };
+        if self.set.viewports.is_empty() || graphics.sample_mask == 0 {
+            return None;
+        }
+        let e = match &self.encoder {
+            Encoder::Render(e) if self.pass == self.set.targets => e.0,
+            _ => self.begin_pass()?,
+        };
+        if !self.changed {
+            return Some((e, primitive));
+        }
+        self.set_pipeline(e, &pipeline, graphics)?;
+        let set = &self.set;
+        set_raster(e, &graphics.raster);
+        let depth = if set.targets[TARGETS].is_some() { &graphics.depth } else { &self.no_depth };
+        msg!(e, "setDepthStencilState:", depth.0 => Id; ());
+        msg!(e, "setStencilReferenceValue:", set.stencil_reference => u32; ());
+        let [red, green, blue, alpha] = set.blend_factor;
+        msg!(e, "setBlendColorRed:green:blue:alpha:", red => f32, green => f32, blue => f32, alpha => f32; ());
+        set_viewports(e, &set.viewports, Some(&set.scissors), self.pass_size);
+        self.bind(e, VERTEX, &pipeline, &graphics.vertex);
+        if let Some(pixel) = &graphics.pixel {
+            self.bind(e, PIXEL, &pipeline, pixel);
+        }
+        for a in graphics.attributes.iter() {
+            let (buffer, offset) = self.set.vertices[a.slot as usize].as_ref()
+                .and_then(|(place, _)| place.body.buffer().map(|(b, start)| (b, start + place.offset)))
+                .unwrap_or((self.zeros.buffer.0, 0));
+            self.told.buffer(e, VERTEX, vertex_index(a.slot), buffer, offset);
+        }
+        self.changed = false;
+        Some((e, primitive))
+    }
+    fn set_pipeline(&mut self, e: Id, pipeline: &Ref<Pipeline>, graphics: &Graphics) -> Option<()> {
+        let set = &self.set;
+        let pixel = |t: &Option<Target>| t.map_or(0, |t| t.attachment.pixel);
+        let mut key = PipelineKey {
+            shaders: [0; 3],
+            layout: 0,
+            blend: 0,
+            strides: [0; VERTEX_BUFFERS],
+            colors: std::array::from_fn(|i| pixel(&set.targets[i])),
+            depth: pixel(&set.targets[TARGETS]),
+            samples: set.targets.iter().flatten().next().map_or(1, |t| t.samples),
+            topology: graphics.topology,
+        };
+        for a in graphics.attributes.iter() {
+            key.strides[a.slot as usize] = set.vertices[a.slot as usize].as_ref().map_or(0, |(_, stride)| *stride);
+        }
+        let new = (pipeline.id(), key);
+        if self.current_pipeline.as_ref() == Some(&new) {
+            return Some(());
+        }
+        // Like in Direct3D 11, objects of a scene may be missing from a few frames until their
+        // pipeline is ready. Everything else has to wait for it.
+        let depth_body = if set.targets[TARGETS].is_some() { set.bodies.last() } else { None };
+        let can_wait = depth_body.is_some_and(|b| b.is_always_drawn());
+        let later = graphics.made(new.1.clone());
+        let patience = if can_wait { Some(&mut self.patience) } else { None };
+        let name = if can_wait { "waiting for an object" } else { "waiting for an effect" };
+        let made = crate::timed(name, || later.get(patience))??;
+        msg!(e, "setRenderPipelineState:", made.0 => Id; ());
+        self.current_pipeline = Some(new);
+        Some(())
+    }
+    /// The Metal buffer, the offset and MTLIndexType.
+    fn indices(&self) -> Option<(Id, usize, usize)> {
+        let (place, kind) = self.set.indices.as_ref()?;
+        let (buffer, start) = place.body.buffer()?;
+        Some((buffer, start + place.offset, *kind))
+    }
+    fn prepare_compute(&mut self) -> Option<(Id, Size)> {
+        let pipeline = self.set.pipeline.clone()?;
+        let Work::Compute(part) = &pipeline.work else { return None };
+        let compiled = crate::timed("waiting for a compute shader", || part.compiled())?;
+        let e = self.compute();
+        msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
+        self.bind(e, crate::context::COMPUTE, &pipeline, part);
+        let [x, y, z] = compiled.threads;
+        Some((e, Size { width: x as usize, height: y as usize, depth: z as usize }))
+    }
+
+    /// Hands a shader everything that it uses.
+    fn bind(&mut self, e: Id, stage: usize, pipeline: &Pipeline, part: &Part) {
+        let Some(compiled) = part.compiled() else { return };
+        let sources = part.sources(compiled, &pipeline.root);
+        let which = if stage == crate::context::COMPUTE { COMPUTE } else { GRAPHICS };
+        let arguments = &self.set.roots[which].arguments;
+        let zeros = self.zeros.buffer.0;
+        // In units of 4 bytes, as the shader wants them.
+        let mut sizes: Vec<u32> = Vec::new();
+        for (b, source) in compiled.bindings.iter().zip(sources) {
+            let index = b.index as usize;
+            let argument = |i: u32| arguments.get(i as usize).unwrap_or(&Bound::None);
+            let descriptor: Option<&Descriptor> = match source {
+                Some(Source::Table(parameter, n)) => match argument(*parameter) {
+                    // The program keeps the heap until the commands are done.
+                    Bound::Table(first) if *first != 0 => {
+                        unsafe { &*((*first + *n as usize * STEP) as *const Slot) }.as_deref().filter(|d| d.is_alive())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            // The buffer, the offset and the size.
+            let bytes = || match source {
+                Some(Source::Address(parameter)) => match argument(*parameter) {
+                    Bound::Address(Some(place)) => {
+                        let (buffer, start) = place.body.buffer()?;
+                        Some((buffer, start + place.offset, place.body.size() - place.offset))
+                    }
+                    _ => None,
+                },
+                _ => descriptor?.buffer.map(|(buffer, start, len)| (buffer as Id, start, len)),
+            };
+            match b.kind {
+                Kind::Constants => {
+                    if let Some(Source::Numbers(parameter)) = source {
+                        if let Bound::Numbers(numbers) = argument(*parameter) {
+                            // Shaders read whole registers.
+                            let mut numbers = numbers.clone();
+                            numbers.resize(numbers.len().next_multiple_of(4), 0);
+                            self.told.numbers(e, stage, index, &numbers);
+                            continue;
+                        }
+                    }
+                    let (buffer, offset, _) = bytes().unwrap_or((zeros, 0, 0));
+                    self.told.buffer(e, stage, index, buffer, offset);
+                }
+                Kind::Texture | Kind::UavTexture => {
+                    self.told.texture(e, stage, index, descriptor.map_or(0, |d| d.texture) as Id);
+                }
+                Kind::Sampler => {
+                    let sampler = match source {
+                        Some(Source::Sampler(sampler)) => sampler,
+                        _ => descriptor.and_then(|d| d.sampler.as_ref()).unwrap_or(&self.default_sampler),
+                    };
+                    self.told.sampler(e, stage, index, sampler.0);
+                }
+                Kind::Buffer | Kind::UavBuffer => {
+                    let (buffer, offset, len) = bytes().unwrap_or((zeros, 0, 0));
+                    sizes.push((len / 4).min(u32::MAX as usize) as u32);
+                    self.told.buffer(e, stage, index, buffer, offset);
+                }
+                Kind::Counter => {
+                    // Whatever is counted without a counter goes nowhere.
+                    match descriptor.and_then(Descriptor::counter).and_then(|(body, at)| body.buffer().map(|(b, s)| (b, s + at))) {
+                        Some((buffer, offset)) => self.told.buffer(e, stage, index, buffer, offset),
+                        None => self.told.numbers(e, stage, index, &[0]),
+                    }
+                }
+                Kind::Sizes => self.told.numbers(e, stage, index, &sizes),
+            }
+            if which == GRAPHICS && matches!(b.kind, Kind::UavTexture | Kind::UavBuffer) {
+                self.pass_writes = true;
+            }
+        }
+    }
+
+    // --- Indirect commands ---
+
+    fn indirect(&mut self, signature: &Signature, most: u32, arguments: &(Arc<Body>, u64), count: Option<&(Arc<Body>, u64)>) {
+        let Some((mut buffer, start)) = arguments.0.buffer() else { return };
+        let mut at = start + arguments.1 as usize;
+        let stride = signature.stride as usize;
+        let mut _limited = None;
+        if let Some((counter, counter_start)) = count.and_then(|(body, offset)| Some((body.buffer()?, *offset as usize))) {
+            // Commands after the wanted ones become empty.
+            let words = most as usize * stride / 4;
+            let Some(block) = Block::new(words * 4) else { return };
+            let buffers = [(block.buffer.0, 0), (buffer, at), (counter.0, counter.1 + counter_start)];
+            self.run_helper("limit", &buffers, &[stride as u32 / 4], words);
+            (buffer, at) = (block.buffer.0, 0);
+            _limited = Some(block);
+        }
+        for i in 0..most as usize {
+            let at = at + i * stride;
+            match signature.kind {
+                Indirect::Draw => {
+                    let Some((e, primitive)) = self.prepare() else { return };
+                    msg!(e, "drawPrimitives:indirectBuffer:indirectBufferOffset:", primitive => usize, buffer => Id, at => usize; ());
+                }
+                Indirect::DrawIndexed => {
+                    let Some((e, primitive)) = self.prepare() else { return };
+                    let Some((indices, offset, kind)) = self.indices() else { return };
+                    msg!(e, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
+                        primitive => usize, kind => usize, indices => Id, offset => usize, buffer => Id, at => usize; ());
+                }
+                Indirect::Dispatch => {
+                    let Some((e, threads)) = self.prepare_compute() else { return };
+                    msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+                        buffer => Id, at => usize, threads => Size; ());
+                }
+            }
+        }
+    }
+
+    // --- Showing a frame ---
+
+    pub fn show(&mut self, body: &Body, drawable: Id) {
+        self.end_encoder();
+        self.finish_clears();
+        let (Some(texture), Some(desc)) = (body.texture(0), body.desc()) else { return };
+        let commands = self.commands();
+        self.show.encode(commands, texture, desc.format, drawable);
+    }
+    /// Copies a frame to memory, for looking into problems. Returns the memory and the length of its rows.
+    pub fn save(&mut self, body: &Arc<Body>) -> Option<(Arc<Block>, usize)> {
+        let desc = body.desc()?;
+        let row = (desc.width * 4).next_multiple_of(256);
+        let len = (row * desc.height) as usize;
+        let block = Block::new(len)?;
+        let sub = Sub { level: 0, slice: 0, plane: 0 };
+        let all = Region { left: 0, top: 0, front: 0, right: desc.width, bottom: desc.height, back: 1 };
+        let print = Footprint { offset: 0, format: desc.format, width: desc.width, height: desc.height, depth: 1, row };
+        self.download(body, sub, all, &Body::hidden(block.clone(), len), &print, [0; 3]);
+        self.commit();
+        msg!(self.last.as_ref()?.0, "waitUntilCompleted"; ());
+        Some((block, row as usize))
+    }
+}
+
+/// Whether both draw to the same place. Only one of them may say that it does not write.
+fn is_same(a: &Target, b: &Target) -> bool {
+    a.attachment == b.attachment && a.slices == b.slices
+}
+fn copy_buffer(blit: Id, from: (Id, usize), to: (Id, usize), len: usize) {
+    msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+        from.0 => Id, from.1 => usize, to.0 => Id, to.1 => usize, len => usize; ());
+}
+fn level_size(body: &Body, sub: Sub) -> Option<(u32, u32, u32)> {
+    let desc = body.desc()?;
+    let (width, height, depth) = desc.size(sub.level);
+    let depth = if desc.dimension == Dimension::D3 { depth } else { 1 };
+    let is_half = desc.format == format::NV12 && sub.plane == 1;
+    Some(if is_half { (width.div_ceil(2), height.div_ceil(2), depth) } else { (width, height, depth) })
+}
+/// The byte where a texel is.
+fn place(p: &Footprint, f: &format::Format, [x, y, z]: [u32; 3]) -> usize {
+    let (row, rows) = (p.row as usize, p.height.div_ceil(f.block) as usize);
+    p.offset as usize + (z as usize * rows + (y / f.block) as usize) * row + (x / f.block * f.bytes) as usize
+}
+/// MTLBlitOption: depth and stencil share a texture, but are copied one by one.
+fn plane_option(texture: Id, plane: usize) -> usize {
+    if format::has_stencil(msg!(texture, "pixelFormat"; usize) as u32) { 1 << plane } else { 0 }
+}
+fn is_empty(r: &Region) -> bool {
+    r.left >= r.right || r.top >= r.bottom || r.front >= r.back
+}
+fn origin([x, y, z]: [u32; 3]) -> Origin {
+    Origin { x: x as usize, y: y as usize, z: z as usize }
+}
+fn size(r: &Region) -> Size {
+    Size { width: (r.right - r.left) as usize, height: (r.bottom - r.top) as usize, depth: (r.back - r.front) as usize }
+}
