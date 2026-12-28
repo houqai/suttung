@@ -16,7 +16,7 @@ pub mod signals;
 mod unwind;
 
 use crate::kernel32::is_program_code;
-use crate::loader;
+use crate::{loader, trace};
 use crate::modules::api;
 use crate::thread::{self, returns};
 use context::{restore, with_caller_context, Context, RtlCaptureContext, RAX, RSP};
@@ -30,6 +30,9 @@ api! { raw:
     RaiseException RtlCaptureContext RtlLookupFunctionEntry RtlVirtualUnwind RtlUnwindEx RtlUnwind
     RtlRestoreContext RtlPcToFileHeader SetUnhandledExceptionFilter UnhandledExceptionFilter
     AddVectoredExceptionHandler RemoveVectoredExceptionHandler __C_specific_handler
+    RtlAddVectoredExceptionHandler RtlRemoveVectoredExceptionHandler
+    AddVectoredContinueHandler RemoveVectoredContinueHandler
+    RtlAddVectoredContinueHandler RtlRemoveVectoredContinueHandler
     RtlAddFunctionTable RtlDeleteFunctionTable
     RtlAddGrowableFunctionTable RtlGrowFunctionTable RtlDeleteGrowableFunctionTable
 }
@@ -163,15 +166,15 @@ unsafe extern "win64" fn raise(context: &mut Context, code: u32, flags: u32, cou
 
 /// Offers an exception to all handlers. Continues at one of them, or ends the process.
 pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
+    trace::event(|| {
+        let from = loader::describe(record.address as usize);
+        format!("exception {:#x} at {from}, {:#x} {:#x}", record.code, record.info[0], record.info[1])
+    });
     let mut pointers = ExceptionPointers { record, context };
     let bridge = Bridge::new(context, &0);
-    for i in 0.. {
-        let next = VECTORED.lock().unwrap().get(i).map(|(_, f)| *f);
-        match next {
-            Some(f) if f(&mut pointers) == -1 => resume(context),
-            Some(_) => {}
-            None => break,
-        }
+    if ask(&VECTORED, &mut pointers) {
+        ask(&BEFORE_CONTINUING, &mut pointers);
+        resume(context);
     }
 
     let mut walk = *context;
@@ -208,6 +211,7 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
                 record.code = STATUS_NONCONTINUABLE;
                 break;
             }
+            ask(&BEFORE_CONTINUING, &mut pointers);
             resume(context);
         }
     }
@@ -219,6 +223,7 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
         answer = filter(&mut pointers);
     }
     if answer == -1 && record.flags & NONCONTINUABLE == 0 {
+        ask(&BEFORE_CONTINUING, &mut pointers);
         resume(context);
     }
     drop(bridge);
@@ -244,6 +249,17 @@ unsafe fn report(record: &Record, context: &Context) {
         _ => String::new(),
     };
     eprintln!("suttung: unhandled exception {:#x}{name} at {}{detail}", record.code, loader::describe(record.address as usize));
+    // Rosetta does not know all instructions, such as those of AVX-512.
+    if record.code == 0xc000_001d {
+        let bytes = std::slice::from_raw_parts(record.address as *const u8, 15);
+        eprintln!("  the instruction begins with {bytes:02x?}");
+    }
+    const NAMES: [&str; 16] =
+        ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    for line in [0..8, 8..16] {
+        let texts: Vec<String> = line.map(|i| format!("{} {:#x}", NAMES[i], context.regs[i])).collect();
+        eprintln!("  {}", texts.join(", "));
+    }
     const MOST: usize = 24;
     let mut walk = *context;
     for i in 0..MOST {
@@ -269,19 +285,58 @@ unsafe extern "win64" fn UnhandledExceptionFilter(pointers: *const ExceptionPoin
     report(&*(*pointers).record, &*(*pointers).context);
     1 // EXCEPTION_EXECUTE_HANDLER
 }
-unsafe extern "win64" fn AddVectoredExceptionHandler(first: u32, f: Filter) -> usize {
+type Handlers = Mutex<Vec<(usize, Filter)>>;
+/// Called after some handler decided that the program goes on.
+static BEFORE_CONTINUING: Handlers = Mutex::new(Vec::new());
+
+fn add_handler(list: &Handlers, first: u32, f: Filter) -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let id = NEXT.fetch_add(1, SeqCst);
-    let mut list = VECTORED.lock().unwrap();
+    let mut list = list.lock().unwrap();
     let at = if first != 0 { 0 } else { list.len() };
     list.insert(at, (id, f));
     id
 }
-unsafe extern "win64" fn RemoveVectoredExceptionHandler(id: usize) -> u32 {
-    let mut list = VECTORED.lock().unwrap();
+fn remove_handler(list: &Handlers, id: usize) -> u32 {
+    let mut list = list.lock().unwrap();
     let before = list.len();
     list.retain(|(other, _)| *other != id);
     (list.len() < before) as u32
+}
+/// Asks one after the other until one wants the program to go on. Returns whether one does.
+unsafe fn ask(list: &Handlers, pointers: &mut ExceptionPointers) -> bool {
+    for i in 0.. {
+        // They may add and remove handlers.
+        let Some(f) = list.lock().unwrap().get(i).map(|(_, f)| *f) else { break };
+        if f(pointers) == -1 {
+            return true;
+        }
+    }
+    false
+}
+unsafe extern "win64" fn AddVectoredExceptionHandler(first: u32, f: Filter) -> usize {
+    add_handler(&VECTORED, first, f)
+}
+unsafe extern "win64" fn RemoveVectoredExceptionHandler(id: usize) -> u32 {
+    remove_handler(&VECTORED, id)
+}
+unsafe extern "win64" fn AddVectoredContinueHandler(first: u32, f: Filter) -> usize {
+    add_handler(&BEFORE_CONTINUING, first, f)
+}
+unsafe extern "win64" fn RemoveVectoredContinueHandler(id: usize) -> u32 {
+    remove_handler(&BEFORE_CONTINUING, id)
+}
+unsafe extern "win64" fn RtlAddVectoredExceptionHandler(first: u32, f: Filter) -> usize {
+    add_handler(&VECTORED, first, f)
+}
+unsafe extern "win64" fn RtlRemoveVectoredExceptionHandler(id: usize) -> u32 {
+    remove_handler(&VECTORED, id)
+}
+unsafe extern "win64" fn RtlAddVectoredContinueHandler(first: u32, f: Filter) -> usize {
+    add_handler(&BEFORE_CONTINUING, first, f)
+}
+unsafe extern "win64" fn RtlRemoveVectoredContinueHandler(id: usize) -> u32 {
+    remove_handler(&BEFORE_CONTINUING, id)
 }
 
 // --- Second pass ---

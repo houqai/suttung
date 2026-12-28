@@ -10,11 +10,12 @@ pub mod returns;
 use crate::exceptions::signals::{self, SIGUSR1};
 use crate::kernel32::{command_line, fail, str_w, system::current_directory, Bool};
 use crate::loader::{self, Tls};
-use crate::modules::{api, Handle};
+use crate::modules::{api, Handle, Module};
 use crate::sync::{self, objects, Kind, Object};
 use crate::{peb, sys};
 use std::arch::asm;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -117,6 +118,19 @@ static THREADS: Mutex<Vec<(u32, Weak<Object>)>> = Mutex::new(Vec::new());
 pub fn all_ids() -> Vec<u32> {
     THREADS.lock().unwrap().iter().filter(|(_, object)| object.strong_count() > 0).map(|(id, _)| *id).collect()
 }
+/// By thread id: the address of the TEB, and whether the thread asked to be hidden from debuggers.
+static BLOCKS: Mutex<BTreeMap<u32, (usize, bool)>> = Mutex::new(BTreeMap::new());
+pub fn teb_of(id: u32) -> Option<usize> {
+    BLOCKS.lock().unwrap().get(&id).map(|(teb, _)| *teb)
+}
+pub fn hide(id: u32) {
+    if let Some((_, hidden)) = BLOCKS.lock().unwrap().get_mut(&id) {
+        *hidden = true;
+    }
+}
+pub fn is_hidden(id: u32) -> bool {
+    BLOCKS.lock().unwrap().get(&id).is_some_and(|(_, hidden)| *hidden)
+}
 /// The address of the process environment block.
 pub fn peb() -> usize {
     program().peb
@@ -164,13 +178,35 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
     block[0x58 / 8] = tls;
     block[0x60 / 8] = program().peb;
     TEB.set(Some(block));
+    BLOCKS.lock().unwrap().insert(id, (teb, false));
     unsafe {
         asm!("mov gs:[0x30], {}", in(reg) teb, options(nostack, preserves_flags));
         asm!("mov gs:[0x58], {}", in(reg) tls, options(nostack, preserves_flags));
-        // macOS uses this place only for `localtime`, which nothing here calls.
+        // macOS uses this place only for the result of `localtime`, see `WithoutPeb`.
         asm!("mov gs:[0x60], {}", in(reg) program().peb, options(nostack, preserves_flags));
     }
     control.start();
+}
+
+/// `localtime` of macOS writes to the address in the place where Windows code looks for the PEB.
+/// So this must live during calls to libraries that may call it, such as that of Steam.
+pub struct WithoutPeb(usize);
+thread_local! {
+    static LOCALTIME: Cell<usize> = const { Cell::new(0) };
+}
+fn swap_peb(mut value: usize) -> usize {
+    unsafe { asm!("xchg gs:[0x60], {}", inout(reg) value, options(nostack, preserves_flags)) };
+    value
+}
+impl WithoutPeb {
+    pub fn enter() -> WithoutPeb {
+        WithoutPeb(swap_peb(LOCALTIME.get()))
+    }
+}
+impl Drop for WithoutPeb {
+    fn drop(&mut self) {
+        LOCALTIME.set(swap_peb(self.0));
+    }
 }
 
 /// Starts the main thread of the program.
@@ -196,6 +232,7 @@ unsafe extern "win64" fn run_program(entry: usize) -> u32 {
 /// Ends the process in the ordinary way.
 pub fn exit_process(code: u32) -> ! {
     loader::finish();
+    Module::remove_files();
     std::process::exit(code as i32)
 }
 
@@ -272,6 +309,7 @@ pub fn exit(code: u32) -> ! {
         }
     }
     TLS.lock().unwrap().threads.retain(|t| t.id != current_id());
+    BLOCKS.lock().unwrap().remove(&current_id());
     drop(TEB.take());
     signals::remove_stack();
     unsafe {
@@ -315,12 +353,12 @@ fn info(handle: Handle) -> Option<(u32, Option<u32>)> {
     };
     found.or_else(|| fail(ERROR_INVALID_HANDLE, None))
 }
-unsafe extern "win64" fn GetExitCodeThread(handle: Handle, out: *mut u32) -> Bool {
+pub unsafe extern "win64" fn GetExitCodeThread(handle: Handle, out: *mut u32) -> Bool {
     let Some((_, code)) = info(handle) else { return 0 };
     *out = code.unwrap_or(STILL_ACTIVE);
     1
 }
-unsafe extern "win64" fn GetThreadId(handle: Handle) -> u32 {
+pub unsafe extern "win64" fn GetThreadId(handle: Handle) -> u32 {
     info(handle).map_or(0, |(id, _)| id)
 }
 
@@ -484,7 +522,7 @@ fn control(handle: Handle) -> Option<Arc<Control>> {
 pub unsafe extern "win64" fn ResumeThread(handle: Handle) -> u32 {
     control(handle).map_or(u32::MAX, |c| c.resume())
 }
-unsafe extern "win64" fn SuspendThread(handle: Handle) -> u32 {
+pub unsafe extern "win64" fn SuspendThread(handle: Handle) -> u32 {
     let Some(target) = control(handle) else { return u32::MAX };
     let own = CONTROL.with_borrow(|own| own.as_ref().is_some_and(|own| Arc::ptr_eq(own, &target)));
     // A thread that suspends itself stops when `_blocking` is dropped.

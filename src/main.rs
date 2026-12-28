@@ -22,10 +22,12 @@ mod small;
 mod steam;
 mod sync;
 mod sys;
+mod syscalls;
 mod thread;
 mod trace;
 mod ucrt;
 mod user32;
+mod watch;
 mod wasapi;
 mod winmm;
 
@@ -66,6 +68,7 @@ fn run() -> Result<std::convert::Infallible, String> {
     ucrt::init(&args);
     graphics::init();
     exceptions::signals::install_handlers();
+    syscalls::share_page()?;
     let (entry, stack_size) = loader::load_program(path, relocate)?;
     thread::start_main(entry, stack_size)?;
     // macOS wants all window functions on the first thread of the process, so the program

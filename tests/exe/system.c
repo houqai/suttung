@@ -282,6 +282,22 @@ static void images(void) {
     CHECK(close && close == (void *)GetProcAddress(ntdll, "NtClose"));
     CHECK(((NTSTATUS(WINAPI *)(HANDLE))close)(CreateEventW(NULL, FALSE, FALSE, NULL)) == 0);
 
+    // A system call without ntdll, by the number that is in the code there.
+    CHECK(((BYTE *)close)[0] == 0x4c && ((BYTE *)close)[3] == 0xb8);
+    MEMORY_BASIC_INFORMATION info;
+    register void *address __asm__("r8") = NULL;
+    register void *out __asm__("r9") = &info;
+    LONG_PTR status = 0x23; // NtQueryVirtualMemory in Windows 10
+    __asm__ volatile("sub $0x40, %%rsp\n movq %4, 0x28(%%rsp)\n movq $0, 0x30(%%rsp)\n mov $-1, %%r10\n"
+        "mov %5, %%rdx\n syscall\n add $0x40, %%rsp"
+        : "+a"(status) : "r"(address), "r"(out), "0"(status), "r"(sizeof info), "r"(base + 0x1000)
+        : "rcx", "rdx", "r10", "r11", "memory");
+    CHECK(status == 0 && info.AllocationBase == base && info.Type == MEM_IMAGE);
+    // The page that the kernel shares with all programs.
+    ULONGLONG shared = *(volatile ULONGLONG *)0x7ffe0014, now;
+    GetSystemTimeAsFileTime((FILETIME *)&now);
+    CHECK(*(DWORD *)0x7ffe026c == 10 && now - shared < 10000000);
+
     // The process environment block, and the first two modules in its list.
     BYTE *peb;
     __asm__("mov %%gs:0x60, %0" : "=r"(peb));

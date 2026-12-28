@@ -6,13 +6,14 @@ pub mod files;
 mod locale;
 mod native;
 mod native_files;
+mod native_memory;
 pub mod pool;
 pub mod process;
 pub mod system;
 mod work;
 
 use crate::loader::{self, Symbol};
-use crate::modules::{api, Handle};
+use crate::modules::{api, Handle, Module};
 use crate::{sync, sys, thread};
 use files::Overlapped;
 use std::cell::Cell;
@@ -51,7 +52,7 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| {
             // ntdll has two names for each of these.
             let name = name.strip_prefix("Zw").map_or(name.to_owned(), |rest| format!("Nt{rest}"));
-            native::lookup(&name).or_else(|| native_files::lookup(&name))
+            native::lookup(&name).or_else(|| native_files::lookup(&name)).or_else(|| native_memory::lookup(&name))
         })
 }
 
@@ -132,8 +133,15 @@ fn quote(arg: &str) -> String {
     out
 }
 
-/// `Z:\` is the macOS root, as in Wine. Other drives, devices and servers do not exist.
+/// `Z:\` is the macOS root, as in Wine. On drive C there are only the DLLs that we replace.
+/// Other drives, devices and servers do not exist.
 pub fn unix_path(path: &str) -> Option<CString> {
+    const SYSTEM: &str = "c:/windows/system32/";
+    let lower = path.to_ascii_lowercase().replace('\\', "/");
+    if let Some(name) = lower.trim_start_matches("//?/").strip_prefix(SYSTEM) {
+        let module = Module::by_name(name).filter(|m| m.file_name() == name)?;
+        return CString::new(module.file()?.to_str()?).ok();
+    }
     let path = path.replace('\\', "/");
     let path = path.strip_prefix("//?/").unwrap_or(&path);
     if path.starts_with("//") {
@@ -506,7 +514,7 @@ fn windows_protection(prot: i32) -> u32 {
 }
 
 #[repr(C)]
-struct MemoryBasicInformation {
+pub struct MemoryBasicInformation {
     base: usize,
     allocation_base: usize,
     allocation_protect: u32,
@@ -541,16 +549,17 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
     };
     if region.start <= base {
         let protect = windows_protection(region.prot);
+        let image = loader::containing(base).map(|l| l.image.base).or_else(|| Module::containing(base));
         let known = REGIONS.lock().unwrap().range(..=base).next_back().map(|(b, n)| (*b, *n));
         info.allocation_base = match known {
             Some((b, n)) if base < b + n => b,
-            _ => loader::containing(base).map_or(region.start, |l| l.image.base),
+            _ => image.unwrap_or(region.start),
         };
         info.allocation_protect = protect;
         info.size = region.start + region.size - base;
         info.state = MEM_COMMIT;
         info.protect = protect;
-        info.kind = if loader::containing(base).is_some() { MEM_IMAGE } else { MEM_PRIVATE };
+        info.kind = if image.is_some() { MEM_IMAGE } else { MEM_PRIVATE };
         if region.prot == sys::PROT_NONE {
             (info.state, info.protect) = (MEM_RESERVE, 0);
         }

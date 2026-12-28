@@ -3,6 +3,7 @@ use super::system::{copy_or_size, wide};
 use super::{fail, str_a, str_w, to_fd, Bool};
 use super::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 use super::ERROR_NOT_SUPPORTED;
+use crate::exceptions::context::{Context, RtlCaptureContext, RSP};
 use crate::modules::{api, Handle};
 use crate::sync::{self, objects, Kind, CURRENT_PROCESS};
 use crate::{loader, sys, thread};
@@ -135,7 +136,7 @@ unsafe extern "win64" fn IsBadWritePtr(p: usize, len: usize) -> Bool {
 unsafe extern "win64" fn IsBadCodePtr(p: usize) -> Bool {
     !accessible(p, 1, sys::PROT_READ) as Bool
 }
-unsafe extern "win64" fn ReadProcessMemory(process: Handle, at: usize, out: *mut u8, len: usize, done: *mut usize) -> Bool {
+pub unsafe extern "win64" fn ReadProcessMemory(process: Handle, at: usize, out: *mut u8, len: usize, done: *mut usize) -> Bool {
     const ERROR_PARTIAL_COPY: u32 = 299;
     if !is_own(process) {
         return fail(ERROR_INVALID_HANDLE, 0);
@@ -253,14 +254,14 @@ unsafe extern "win64" fn IsThreadAFiber() -> Bool {
 
 // --- Processors ---
 
-fn processors() -> u32 {
+pub fn processors() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32).min(64)
 }
-fn all_processors() -> usize {
+pub fn all_processors() -> usize {
     usize::MAX >> (64 - processors())
 }
-unsafe extern "win64" fn IsProcessorFeaturePresent(feature: u32) -> Bool {
-    (match feature {
+pub fn has_feature(feature: u32) -> bool {
+    match feature {
         2 | 3 | 6 | 8 | 10 | 12 | 14 => true, // cmpxchg8b, MMX, SSE, rdtsc, SSE2, NX, cmpxchg16b
         13 => is_x86_feature_detected!("sse3"),
         17 => is_x86_feature_detected!("xsave"),
@@ -271,7 +272,10 @@ unsafe extern "win64" fn IsProcessorFeaturePresent(feature: u32) -> Bool {
         39 => is_x86_feature_detected!("avx"),
         40 => is_x86_feature_detected!("avx2"),
         _ => false, // among them __fastfail, which we do not handle
-    }) as Bool
+    }
+}
+unsafe extern "win64" fn IsProcessorFeaturePresent(feature: u32) -> Bool {
+    has_feature(feature) as Bool
 }
 const RELATION_CORE: u32 = 0;
 const RELATION_NUMA_NODE: u32 = 1;
@@ -465,8 +469,43 @@ unsafe extern "win64" fn IsWow64Process(_process: Handle, out: *mut Bool) -> Boo
     *out = 0;
     1
 }
-unsafe extern "win64" fn GetThreadContext(_thread: Handle, _out: usize) -> Bool {
-    fail(ERROR_NOT_SUPPORTED, 0)
+/// Fills those parts that the flags in `out` ask for. All registers are known for the current
+/// thread only. The debug registers are not in use in any thread.
+pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context) -> Bool {
+    const CONTROL: u32 = 1;
+    const INTEGER: u32 = 2;
+    const SEGMENTS: u32 = 4;
+    const FLOATING_POINT: u32 = 8;
+    const DEBUG: u32 = 0x10;
+    let id = thread::GetThreadId(handle);
+    if id == 0 {
+        return 0;
+    }
+    let wanted = (*out).flags & 0x1f;
+    if wanted & !DEBUG != 0 && id != thread::current_id() {
+        gunnlod::once(format!("GetThreadContext: the registers {wanted:#x} of another thread are missing"));
+        return fail(ERROR_NOT_SUPPORTED, 0);
+    }
+    let mut now = Context::new();
+    RtlCaptureContext(&mut now);
+    if wanted & CONTROL != 0 {
+        ((*out).rip, (*out).regs[RSP], (*out).eflags) = (now.rip, now.regs[RSP], now.eflags);
+    }
+    if wanted & INTEGER != 0 {
+        let sp = (*out).regs[RSP];
+        (*out).regs = now.regs;
+        (*out).regs[RSP] = sp;
+    }
+    if wanted & SEGMENTS != 0 {
+        (*out).segments = [0x33, 0x2b, 0x2b, 0x53, 0x2b, 0x2b];
+    }
+    if wanted & FLOATING_POINT != 0 {
+        ((*out).fx, (*out).mxcsr) = (now.fx, now.mxcsr);
+    }
+    if wanted & DEBUG != 0 {
+        (*out).debug = [0; 6];
+    }
+    1
 }
 unsafe extern "win64" fn SetThreadContext(_thread: Handle, _context: usize) -> Bool {
     fail(ERROR_NOT_SUPPORTED, 0)

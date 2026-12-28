@@ -78,6 +78,10 @@ pub fn set_signal_handler(signal: c_int, handler: usize) {
 
 /// Anonymous private mapping. `hint` is a wish, not a demand.
 pub fn map_anon(hint: usize, len: usize, prot: c_int) -> Option<usize> {
+    // macOS would take the lowest free place. Windows keeps the first gigabytes free, and
+    // programs are usually at 0x1_4000_0000.
+    const LOWEST: usize = 0x2_0000_0000;
+    let hint = if hint == 0 { LOWEST } else { hint };
     let p = unsafe { mmap(hint as *mut c_void, len, prot, MAP_PRIVATE | MAP_ANON, -1, 0) };
     (p as isize != -1).then_some(p as usize)
 }

@@ -118,6 +118,12 @@ as frames. `GUNNLOD_HUD=1` shows them from the start.
 picture of each second there. `GUNNLOD_TIMES=1` reports late frames and what they waited for, and
 `SUTTUNG_SOUND=1` gaps in the sound. `MTL_DEBUG_LAYER=1` turns on the checks of Metal itself.
 
+For programs that do not start: `SUTTUNG_MISSING=1` prints functions that a program needs and that
+do not exist here. `SUTTUNG_TRACE=Sleep,TlsGetValue` prints all calls of our functions except the
+listed ones, with the thread, four arguments and the caller, and also system calls and exceptions.
+`SUTTUNG_WATCH=1` prints where a program reads the process environment block, the lists of modules
+or the headers and exports of system DLLs by itself. This is very slow.
+
 Shaders and pipelines are compiled in the background. While a pipeline is not ready, objects that
 are drawn in every frame may be missing from a few frames.
 

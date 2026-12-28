@@ -321,6 +321,9 @@ fn system_value<T: Default>(name: &CStr) -> Option<T> {
         unsafe { sysctlbyname(name.as_ptr(), &mut value as *mut T as *mut c_void, &mut len, std::ptr::null(), 0) };
     (status == 0).then_some(value)
 }
+pub fn physical_memory() -> u64 {
+    system_value(c"hw.memsize").unwrap_or(8 << 30)
+}
 #[repr(C)]
 struct MemoryStatus {
     len: u32,
@@ -334,7 +337,7 @@ unsafe extern "win64" fn GlobalMemoryStatusEx(out: *mut MemoryStatus) -> Bool {
     if (*out).len as usize != size_of::<MemoryStatus>() {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let all: u64 = system_value(c"hw.memsize").unwrap_or(8 << 30);
+    let all = physical_memory();
     // How much is free, in percent.
     let free = system_value::<c_int>(c"kern.memorystatus_level").unwrap_or(50).clamp(1, 100) as u64;
     let memory = [all, all / 100 * free];

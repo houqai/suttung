@@ -1,11 +1,15 @@
 //! Functions of ntdll, those that name a process (only this one is visible), lists of processes,
 //! threads and modules, atoms, and what volumes are called.
+use super::native_files::last_status;
+use super::process::{all_processors, GetThreadContext};
 use super::system::{copy_or_size, wide};
 use super::{fail, str_a, str_w, Bool, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery};
 use super::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, INVALID_HANDLE};
+use crate::exceptions::context::Context;
 use crate::loader::{self, Symbol};
 use crate::modules::{api, Handle};
 use crate::sync::{self, Kind};
+use crate::user32::system::message_box;
 use crate::{sys, thread};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -14,7 +18,8 @@ api! {
     FlushInstructionCache VirtualProtectEx VirtualAllocEx VirtualFreeEx VirtualQueryEx WriteProcessMemory
     CreateRemoteThread CheckRemoteDebuggerPresent GetProcessIdOfThread GetCurrentPackageId GetCurrentPackageFullName
     NtProtectVirtualMemory NtQuerySystemInformation NtQueryInformationProcess NtOpenSection NtClose
-    LdrGetProcedureAddress NtSetInformationThread NtQueryInformationThread
+    NtGetContextThread NtSuspendThread NtResumeThread
+    NtRaiseHardError NtSetInformationProcess LdrGetProcedureAddress NtSetInformationThread NtQueryInformationThread
     RtlInitUnicodeString RtlInitString RtlInitAnsiString RtlFreeUnicodeString RtlDosPathNameToNtPathName_U
     RtlFormatCurrentUserKeyPath RtlNtStatusToDosError
     CreateToolhelp32Snapshot Process32First Process32FirstW Process32Next Process32NextW Thread32First Thread32Next
@@ -35,7 +40,7 @@ const STATUS_PROCEDURE_NOT_FOUND: u32 = 0xc000_007a;
 
 // --- This process, by a handle ---
 
-fn is_own(process: Handle) -> bool {
+pub fn is_own(process: Handle) -> bool {
     super::process::is_own(process) || fail(ERROR_INVALID_HANDLE, false)
 }
 /// The processors keep their instructions up to date themselves.
@@ -57,7 +62,7 @@ unsafe extern "win64" fn VirtualQueryEx(
     if is_own(process) { VirtualQuery(at, out, len) } else { 0 }
 }
 /// Pages that cannot be written are made writable for a moment, as on Windows.
-unsafe extern "win64" fn WriteProcessMemory(process: Handle, at: usize, data: *const u8, len: usize, done: *mut usize) -> Bool {
+pub unsafe extern "win64" fn WriteProcessMemory(process: Handle, at: usize, data: *const u8, len: usize, done: *mut usize) -> Bool {
     if !is_own(process) {
         return 0;
     }
@@ -136,14 +141,61 @@ unsafe fn answer(data: &[u8], out: *mut u8, room: u32, needed: *mut u32) -> u32 
     STATUS_SUCCESS
 }
 unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, room: u32, needed: *mut u32) -> u32 {
+    const BASIC: u32 = 0;
     const KERNEL_DEBUGGER: u32 = 35;
     match class {
+        BASIC => {
+            let pages = (super::system::physical_memory() / 0x1000) as u32;
+            // The length of a tick, the size of a page, the first and the last page, and the granularity.
+            let numbers = [0, 156_250, 0x1000, pages, 1, pages, 0x1_0000, 0];
+            let addresses = [0x1_0000, 0x7fff_fffe_ffff, all_processors() as u64];
+            let mut data = numbers.map(u32::to_le_bytes).concat();
+            data.extend(addresses.map(u64::to_le_bytes).concat());
+            data.extend(u64::from(super::process::processors()).to_le_bytes());
+            answer(&data, out, room, needed)
+        }
         KERNEL_DEBUGGER => answer(&[0, 1], out, room, needed), // not enabled, and not present
         _ => {
             gunnlod::once(format!("NtQuerySystemInformation: class {class} is missing"));
             STATUS_INVALID_INFO_CLASS
         }
     }
+}
+/// Shows a message, either a text of the program or what the status means.
+unsafe extern "win64" fn NtRaiseHardError(
+    status: u32, count: u32, _texts: u32, values: *const usize, _options: u32, response: *mut u32,
+) -> u32 {
+    const SERVICE_NOTIFICATION: u32 = 0x4000_0018;
+    const OVERRIDE: u32 = 0x1000_0000;
+    let shown = if status & !OVERRIDE == SERVICE_NOTIFICATION && count >= 3 {
+        let text = |i: usize| {
+            let text = *values.add(i) as *const NativeText<u16>;
+            if text.is_null() {
+                return String::new();
+            }
+            let units = std::slice::from_raw_parts((*text).text, (*text).len as usize / 2);
+            String::from_utf16_lossy(units).trim_end_matches('\0').to_owned()
+        };
+        message_box(text(0), text(1), *values.add(2) as u32)
+    } else {
+        message_box(format!("The program reports the error {status:#x}."), "Error".into(), 0x10)
+    };
+    if !response.is_null() {
+        // From the numbers of the buttons of a message box.
+        *response = match shown {
+            1 => 6,
+            2 => 3,
+            3 => 2,
+            4 => 7,
+            5 => 4,
+            6 => 8,
+            7 => 5,
+            10 => 9,
+            11 => 10,
+            _ => 1,
+        };
+    }
+    STATUS_SUCCESS
 }
 unsafe extern "win64" fn NtQueryInformationProcess(
     process: Handle, class: u32, out: *mut u8, room: u32, needed: *mut u32,
@@ -162,7 +214,7 @@ unsafe extern "win64" fn NtQueryInformationProcess(
             // The exit status, the PEB, the processors, the priority, and the ids of this process and its parent.
             let id = u64::from(std::process::id());
             let peb = thread::peb() as u64;
-            let data: [u64; 6] = [0x103, peb, u64::MAX, 8, id, u64::from(std::os::unix::process::parent_id())];
+            let data: [u64; 6] = [0x103, peb, all_processors() as u64, 8, id, u64::from(std::os::unix::process::parent_id())];
             answer(&data.map(u64::to_le_bytes).concat(), out, room, needed)
         }
         // No debugger.
@@ -175,23 +227,95 @@ unsafe extern "win64" fn NtQueryInformationProcess(
         }
     }
 }
-unsafe extern "win64" fn NtSetInformationThread(_thread: Handle, class: u32, _data: usize, _len: u32) -> u32 {
+unsafe extern "win64" fn NtSetInformationProcess(process: Handle, class: u32, data: *const usize, len: u32) -> u32 {
+    const HARD_ERROR_MODE: u32 = 12;
+    const AFFINITY_MASK: u32 = 21;
+    const PRIORITY_BOOST: u32 = 22;
+    const INSTRUMENTATION_CALLBACK: u32 = 40;
+    if !is_own(process) {
+        return 0xc000_0008; // STATUS_INVALID_HANDLE
+    }
+    match class {
+        AFFINITY_MASK => check_affinity(data),
+        HARD_ERROR_MODE | PRIORITY_BOOST => STATUS_SUCCESS,
+        // Code to run after each system call. There never is any, so taking it away changes nothing.
+        INSTRUMENTATION_CALLBACK if len == 8 && data.read_unaligned() == 0 => STATUS_SUCCESS,
+        INSTRUMENTATION_CALLBACK if len == 16 && data.add(1).read_unaligned() == 0 => STATUS_SUCCESS,
+        _ => {
+            gunnlod::once(format!("NtSetInformationProcess: class {class} is missing"));
+            STATUS_INVALID_INFO_CLASS
+        }
+    }
+}
+unsafe extern "win64" fn NtGetContextThread(handle: Handle, out: *mut Context) -> u32 {
+    if GetThreadContext(handle, out) != 0 { STATUS_SUCCESS } else { last_status() }
+}
+unsafe extern "win64" fn NtSuspendThread(handle: Handle, before: *mut u32) -> u32 {
+    count_before(thread::SuspendThread(handle), before)
+}
+unsafe extern "win64" fn NtResumeThread(handle: Handle, before: *mut u32) -> u32 {
+    count_before(thread::ResumeThread(handle), before)
+}
+unsafe fn count_before(count: u32, out: *mut u32) -> u32 {
+    if count == u32::MAX {
+        return last_status();
+    }
+    if !out.is_null() {
+        *out = count;
+    }
+    STATUS_SUCCESS
+}
+/// Accepted when the mask names processors that exist. Threads run where macOS puts them.
+unsafe fn check_affinity(mask: *const usize) -> u32 {
+    let mask = mask.read_unaligned();
+    if mask != 0 && mask & !all_processors() == 0 { STATUS_SUCCESS } else { STATUS_INVALID_PARAMETER }
+}
+unsafe extern "win64" fn NtSetInformationThread(handle: Handle, class: u32, data: *const usize, len: u32) -> u32 {
+    const AFFINITY_MASK: u32 = 4;
+    if class == AFFINITY_MASK {
+        return check_affinity(data);
+    }
     const HIDE_FROM_DEBUGGER: u32 = 17; // there never is one
     if class == HIDE_FROM_DEBUGGER {
-        return STATUS_SUCCESS;
+        if len != 0 {
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        return match thread::GetThreadId(handle) {
+            0 => 0xc000_0008, // STATUS_INVALID_HANDLE
+            id => {
+                thread::hide(id);
+                STATUS_SUCCESS
+            }
+        };
     }
     gunnlod::once(format!("NtSetInformationThread: class {class} is missing"));
     STATUS_INVALID_INFO_CLASS
 }
 unsafe extern "win64" fn NtQueryInformationThread(
-    _thread: Handle, class: u32, out: *mut u8, room: u32, needed: *mut u32,
+    handle: Handle, class: u32, out: *mut u8, room: u32, needed: *mut u32,
 ) -> u32 {
+    const BASIC: u32 = 0;
+    const IS_LAST: u32 = 12;
     const HIDE_FROM_DEBUGGER: u32 = 17;
-    if class == HIDE_FROM_DEBUGGER {
-        return answer(&[1], out, room, needed);
+    let mut exit_code = 0;
+    if thread::GetExitCodeThread(handle, &mut exit_code) == 0 {
+        return 0xc000_0008; // STATUS_INVALID_HANDLE
     }
-    gunnlod::once(format!("NtQueryInformationThread: class {class} is missing"));
-    STATUS_INVALID_INFO_CLASS
+    let id = thread::GetThreadId(handle);
+    match class {
+        BASIC => {
+            // The exit status, the TEB, the ids of process and thread, the processors, and two priorities.
+            let teb = thread::teb_of(id).unwrap_or(0) as u64;
+            let data = [exit_code.into(), teb, std::process::id().into(), id.into(), all_processors() as u64, 8 << 32 | 8];
+            answer(&data.map(u64::to_le_bytes).concat(), out, room, needed)
+        }
+        IS_LAST => answer(&u32::from(thread::all_ids().len() == 1).to_le_bytes(), out, room, needed),
+        HIDE_FROM_DEBUGGER => answer(&[thread::is_hidden(id) as u8], out, room, needed),
+        _ => {
+            gunnlod::once(format!("NtQueryInformationThread: class {class} is missing"));
+            STATUS_INVALID_INFO_CLASS
+        }
+    }
 }
 unsafe extern "win64" fn NtOpenSection(_out: usize, _access: u32, _name: usize) -> u32 {
     STATUS_OBJECT_NAME_NOT_FOUND

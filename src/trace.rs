@@ -34,6 +34,13 @@ fn executable(code: &[u8]) -> Option<usize> {
     Some(at)
 }
 
+/// Something else that happens in a thread, such as a system call.
+pub fn event(text: impl FnOnce() -> String) {
+    if left_out().is_some() {
+        eprintln!("{} {}", thread::current_id(), text());
+    }
+}
+
 /// Returns the function itself, or code that prints the call first.
 pub fn wrap(name: &str, function: usize) -> usize {
     let Some(left_out) = left_out() else { return function };

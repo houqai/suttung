@@ -9,7 +9,8 @@ pub struct Context {
     pub mxcsr: u32,
     pub segments: [u16; 6],
     pub eflags: u32,
-    debug: [u64; 6],
+    /// dr0 to dr3, dr6 and dr7
+    pub debug: [u64; 6],
     /// In the order of the processor's register numbers.
     pub regs: [u64; 16],
     pub rip: u64,
@@ -22,6 +23,7 @@ const _: () = assert!(size_of::<Context>() == 0x4d0);
 const _: () = assert!(std::mem::offset_of!(Context, rip) == 0xf8);
 
 pub const RAX: usize = 0;
+pub const RCX: usize = 1;
 pub const RSP: usize = 4;
 const XMM: usize = 160; // offset of xmm0 in `fx`
 

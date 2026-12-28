@@ -21,7 +21,7 @@ struct IoStatus {
     information: usize,
 }
 
-fn last_status() -> u32 {
+pub fn last_status() -> u32 {
     match unsafe { GetLastError() } {
         2 => 0xc000_0034,       // object name not found
         3 => 0xc000_003a,       // object path not found

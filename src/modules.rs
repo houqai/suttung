@@ -3,6 +3,7 @@ use crate::facade::Facade;
 use crate::{exceptions, gdi32, graphics, kernel32, locks, media, net, ole32, registry, shell, small, steam, sync, thread, ucrt, user32, winmm};
 use crate::{peb, trace};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub type Handle = usize;
@@ -67,7 +68,8 @@ fn lookup_system(name: &str) -> Option<usize> {
 }
 const NTDLL: usize = 2;
 static BUILTINS: [Builtin; 40] = [
-    dll(&["kernel32", "kernelbase", "psapi"], lookup_system),
+    // Few know that kernel32 has the functions for the registry too.
+    dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
     dll(&["ntdll"], lookup_system),
     dll(&["user32"], user32::lookup),
@@ -128,6 +130,10 @@ pub fn list(names: &[&'static str]) {
     LISTED.with_borrow_mut(|all| all.extend(names));
 }
 
+fn files_folder() -> PathBuf {
+    std::env::temp_dir().join(format!("suttung-dlls-{}", std::process::id()))
+}
+
 impl Module {
     fn facade(self) -> &'static Facade {
         let mut is_new = false;
@@ -141,7 +147,12 @@ impl Module {
                 names.extend(names.iter().filter_map(second).collect::<Vec<&'static str>>());
             }
             let functions = names.into_iter().filter_map(|name| Some((name, trace::wrap(name, lookup(name)?)))).collect();
-            Facade::new(&self.file_name(), functions).expect("cannot allocate the image of a DLL")
+            let others = match self.0 {
+                KERNEL32 => include_str!("names/kernel32.txt"),
+                NTDLL => include_str!("names/ntdll.txt"),
+                _ => "",
+            };
+            Facade::new(&self.file_name(), functions, others).expect("cannot allocate the image of a DLL")
         });
         if is_new {
             peb::add_module(facade.base, 0, facade.size, &format!("C:\\Windows\\System32\\{}", self.file_name()));
@@ -151,6 +162,15 @@ impl Module {
     /// All that were needed already.
     pub fn loaded() -> impl Iterator<Item = Module> {
         (0..BUILTINS.len()).filter(|i| FACADES[*i].get().is_some()).map(Module)
+    }
+    /// The function for a system call, whose code in ntdll only makes that call.
+    pub fn system_call(name: &str) -> Option<usize> {
+        lookup_system(name)
+    }
+    /// The start of the image that contains an address.
+    pub fn containing(at: usize) -> Option<usize> {
+        let mut images = FACADES.iter().filter_map(OnceLock::get);
+        images.find(|f| (f.base..f.base + f.size).contains(&at)).map(|f| f.base)
     }
     pub fn size(self) -> usize {
         self.facade().size
@@ -185,6 +205,21 @@ impl Module {
             return Some(Module(UCRT));
         }
         BUILTINS.iter().position(|b| b.names.contains(&dll)).map(Module)
+    }
+    /// Some programs also read the file of a DLL. It is made when it is needed, and belongs to
+    /// this process, since the functions are at other addresses in each one.
+    pub fn file(self) -> Option<PathBuf> {
+        let folder = files_folder();
+        let path = folder.join(self.file_name());
+        if !path.exists() {
+            std::fs::create_dir_all(&folder).ok()?;
+            std::fs::write(&path, &self.facade().file).ok()?;
+        }
+        Some(path)
+    }
+    /// Must be called before the process ends.
+    pub fn remove_files() {
+        let _ = std::fs::remove_dir_all(files_folder());
     }
     pub fn is_often_brought_along(self) -> bool {
         OFTEN_BROUGHT_ALONG.contains(&BUILTINS[self.0].names[0])

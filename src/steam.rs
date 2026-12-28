@@ -18,7 +18,7 @@ pub mod setup;
 use crate::kernel32::{str_a, windows_path};
 use crate::modules::api;
 use crate::registry::{Key, Value, CURRENT_USER, LOCAL_MACHINE};
-use crate::thread::{returns::ENTRY_OFFSET, Blocking};
+use crate::thread::{returns::ENTRY_OFFSET, Blocking, WithoutPeb};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -81,6 +81,7 @@ fn library() -> Option<usize> {
             return None;
         };
         let path = CString::new(folder.join("steamclient.dylib").to_str()?).ok()?;
+        let _without_peb = WithoutPeb::enter();
         let library = unsafe { dlopen(path.as_ptr(), NOW) };
         if library.is_null() {
             eprintln!("suttung: the library of Steam does not load: {}", unsafe { str_a(dlerror()) });
@@ -307,6 +308,7 @@ const WORDS: usize = 14;
 /// for floating point numbers.
 unsafe extern "win64" fn call(index: u32, slots: *const u64, floats: *const f64) -> u64 {
     let _blocking = Blocking::enter();
+    let _without_peb = WithoutPeb::enter();
     let object = &*(*slots as *const Object);
     let Some(method) = object.version.methods.get(index as usize) else { return 0 };
     let has = |c: Code| method.codes.contains(&c);
@@ -449,6 +451,7 @@ unsafe extern "win64" fn CreateInterface(name: *const i8, problem: *mut i32) -> 
         return 0;
     };
     let create: unsafe extern "C" fn(*const i8, *mut i32) -> usize = std::mem::transmute(create);
+    let _without_peb = WithoutPeb::enter();
     object(&str_a(name), create(name, problem))
 }
 unsafe extern "win64" fn Steam_IsKnownInterface(name: *const i8) -> bool {
@@ -473,6 +476,7 @@ unsafe extern "win64" fn Steam_BGetCallback(pipe: i32, out: *mut Message, unused
     let _blocking = Blocking::enter();
     let Some(get) = find(c"Steam_BGetCallback") else { return false };
     let get: unsafe extern "C" fn(i32, *mut Message, *mut i32) -> bool = std::mem::transmute(get);
+    let _without_peb = WithoutPeb::enter();
     if !get(pipe, out, unused) {
         return false;
     }
@@ -499,6 +503,7 @@ unsafe extern "win64" fn Steam_FreeLastCallback(pipe: i32) -> bool {
     *LAST.lock().unwrap() = None;
     let Some(free) = find(c"Steam_FreeLastCallback") else { return false };
     let free: unsafe extern "C" fn(i32) -> bool = std::mem::transmute(free);
+    let _without_peb = WithoutPeb::enter();
     free(pipe)
 }
 unsafe extern "win64" fn Steam_GetAPICallResult(
@@ -507,6 +512,7 @@ unsafe extern "win64" fn Steam_GetAPICallResult(
     let _blocking = Blocking::enter();
     let Some(get) = find(c"Steam_GetAPICallResult") else { return false };
     let get: unsafe extern "C" fn(i32, u64, *mut u8, i32, i32, *mut bool) -> bool = std::mem::transmute(get);
+    let _without_peb = WithoutPeb::enter();
     call_result(number, out, room as usize, |out, room| get(pipe, id, out, room as i32, number, has_failed))
 }
 
@@ -517,6 +523,7 @@ macro_rules! same {
             let _blocking = Blocking::enter();
             let Some(function) = find($symbol) else { return 0 };
             let function: unsafe extern "C" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(function);
+            let _without_peb = WithoutPeb::enter();
             function(a, b, c, d)
         })*
     };

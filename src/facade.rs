@@ -2,18 +2,22 @@
 //! read the headers and the list of exported functions of a DLL themselves, or change the first
 //! instructions of a function. So each of our DLLs has an image with headers, exports, and a
 //! short piece of code for each function that jumps to the real one.
-use crate::sys;
+use crate::image::missing_import;
+use crate::{sys, syscalls, watch};
 use std::collections::HashMap;
 
 pub struct Facade {
     pub base: usize,
     pub size: usize,
+    /// The image as it was before the program could change it. Places in the file and in memory
+    /// are the same, so this is also a valid DLL file.
+    pub file: Vec<u8>,
     functions: HashMap<&'static str, usize>,
 }
 
 const PAGE: usize = 0x1000;
 const GRANULARITY: usize = 0x1_0000;
-const STUB: usize = 16;
+const STUB: usize = 32;
 
 fn pages(n: usize) -> usize {
     n.div_ceil(PAGE) * PAGE
@@ -29,9 +33,13 @@ fn put16(image: &mut [u8], at: usize, value: usize) {
 }
 
 impl Facade {
-    /// `functions` are the names and the addresses of the real ones.
-    pub fn new(dll: &str, mut functions: Vec<(&'static str, usize)>) -> Option<Facade> {
-        functions.sort();
+    /// `functions` are the names and the addresses of the real ones, and `others` the names of
+    /// those that Windows has and we do not. Calling one of these ends the program with a message.
+    pub fn new(dll: &str, functions: Vec<(&'static str, usize)>, others: &'static str) -> Option<Facade> {
+        // For a name in both lists, the first one stays.
+        let mut functions: Vec<_> = functions.into_iter().map(|(name, f)| (name, Some(f))).collect();
+        functions.extend(others.lines().map(|name| (name, None)));
+        functions.sort_by_key(|(name, function)| (*name, function.is_none()));
         functions.dedup_by_key(|(name, _)| *name);
         let n = functions.len();
         let texts: usize = functions.iter().map(|(name, _)| name.len() + 1).sum::<usize>() + dll.len() + 1;
@@ -61,7 +69,7 @@ impl Facade {
         put32(image, OPTIONAL + 20, code);
         put(image, OPTIONAL + 24, &base.to_le_bytes());
         put32(image, OPTIONAL + 32, PAGE);
-        put32(image, OPTIONAL + 36, PAGE); // in the file, which does not exist
+        put32(image, OPTIONAL + 36, PAGE); // the same in the file
         put16(image, OPTIONAL + 40, 10); // the version of Windows
         put16(image, OPTIONAL + 48, 10);
         put32(image, OPTIONAL + 56, size);
@@ -88,25 +96,50 @@ impl Facade {
         }
         put(image, text, dll.as_bytes());
         text += dll.len() + 1;
+        let name_function = |image: &mut [u8], i: usize, stub: usize, text: &mut usize, name: &str| {
+            put32(image, addresses + i * 4, stub);
+            put32(image, names + i * 4, *text);
+            put16(image, ordinals + i * 2, i);
+            put(image, *text, name.as_bytes());
+            *text += name.len() + 1;
+        };
         let mut found = HashMap::new();
         for (i, (name, function)) in functions.into_iter().enumerate() {
             let stub = code + i * STUB;
-            put(image, stub, &[0x49, 0xbb]); // mov r11, function
-            put(image, stub + 2, &function.to_le_bytes());
-            put(image, stub + 10, &[0x41, 0xff, 0xe3, 0xcc, 0xcc, 0xcc]); // jmp r11
-            put32(image, addresses + i * 4, stub);
-            put32(image, names + i * 4, text);
-            put16(image, ordinals + i * 2, i);
-            put(image, text, name.as_bytes());
-            text += name.len() + 1;
+            image[stub..stub + STUB].fill(0xcc);
+            let Some(function) = function else {
+                put(image, stub, &[0x48, 0x8d, 0x0d]); // lea rcx, [name]
+                put32(image, stub + 3, text - (stub + 7));
+                put(image, stub + 7, &[0x49, 0xbb]); // mov r11, missing_import
+                put(image, stub + 9, &(missing_import as *const () as usize).to_le_bytes());
+                put(image, stub + 17, &[0x41, 0xff, 0xe3]); // jmp r11
+                name_function(image, i, stub, &mut text, name);
+                continue;
+            };
+            if let Some(number) = syscalls::number(name).filter(|_| dll == "ntdll.dll") {
+                // Exactly as in Windows, since programs read the number here.
+                put(image, stub, &[0x4c, 0x8b, 0xd1, 0xb8]); // mov r10, rcx; mov eax, number
+                put32(image, stub + 4, number as usize);
+                put(image, stub + 8, &[0xf6, 0x04, 0x25, 0x08, 0x03, 0xfe, 0x7f, 0x01]); // test byte ptr [0x7ffe0308], 1
+                put(image, stub + 16, &[0x75, 0x03, 0x0f, 0x05, 0xc3, 0xcd, 0x2e, 0xc3]); // syscall; ret, or int 0x2e; ret
+            } else {
+                put(image, stub, &[0x49, 0xbb]); // mov r11, function
+                put(image, stub + 2, &function.to_le_bytes());
+                put(image, stub + 10, &[0x41, 0xff, 0xe3]); // jmp r11
+            }
+            name_function(image, i, stub, &mut text, name);
             found.insert(name, base + stub);
         }
+        let file = image.to_vec();
         unsafe {
             sys::mprotect(base as *mut _, code, sys::PROT_READ);
             sys::mprotect((base + code) as *mut _, exports - code, sys::PROT_READ | sys::PROT_EXEC);
             sys::mprotect((base + exports) as *mut _, size - exports, sys::PROT_READ);
         }
-        Some(Facade { base, size, functions: found })
+        watch::add(&format!("{dll} headers"), base, code);
+        watch::add(&format!("{dll} code"), base + code, exports - code);
+        watch::add(&format!("{dll} exports"), base + exports, size - exports);
+        Some(Facade { base, size, file, functions: found })
     }
     pub fn function(&self, name: &str) -> Option<usize> {
         self.functions.get(name).copied()
@@ -119,7 +152,7 @@ mod tests {
 
     #[test]
     fn exports() {
-        let facade = Facade::new("test.dll", vec![("Second", 0x2222), ("First", 0x1111)]).unwrap();
+        let facade = Facade::new("test.dll", vec![("Second", 0x2222), ("First", 0x1111)], "First\nZero").unwrap();
         let image = unsafe { std::slice::from_raw_parts(facade.base as *const u8, facade.size) };
         // The same reader that is used for real files.
         let pe = crate::pe::parse(image).unwrap();
@@ -127,12 +160,14 @@ mod tests {
         assert_eq!((pe.image_base, pe.image_size, pe.sections.len()), (facade.base, facade.size, 2));
         let u32_at = |at: usize| u32::from_le_bytes(image[at..at + 4].try_into().unwrap()) as usize;
         let (exports, _) = pe.dirs[0];
-        assert_eq!(u32_at(exports + 24), 2);
+        assert_eq!(u32_at(exports + 24), 3);
         let name = u32_at(u32_at(exports + 32) + 4);
         assert_eq!(&image[name..name + 7], b"Second\0");
         let stub = u32_at(u32_at(exports + 28) + 4);
         assert_eq!(facade.function("Second"), Some(facade.base + stub));
         assert_eq!(image[stub..stub + 4], [0x49, 0xbb, 0x22, 0x22]);
         assert_eq!(facade.function("Third"), None);
+        // Listed, but not there for those who ask us.
+        assert_eq!(facade.function("Zero"), None);
     }
 }

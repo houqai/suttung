@@ -604,7 +604,7 @@ fn unnamed_file() -> Option<c_int> {
         Some(fd)
     }
 }
-fn create_mapping(file: Handle, protect: u32, size: usize, name: Option<String>) -> Handle {
+pub fn create_mapping(file: Handle, protect: u32, size: usize, name: Option<String>) -> Handle {
     const ERROR_FILE_INVALID: u32 = 1006;
     let writable = matches!(protect & 0xff, 0x04 | 0x40); // PAGE_READWRITE and PAGE_EXECUTE_READWRITE
     let (fd, old) = if file == INVALID_HANDLE {
@@ -639,7 +639,7 @@ unsafe extern "win64" fn CreateFileMappingW(
     let size = (high as usize) << 32 | low as usize;
     create_mapping(file, protect, size, (!name.is_null()).then(|| str_w(name)))
 }
-unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, low: u32, size: usize, _at: usize) -> usize {
+pub unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, low: u32, size: usize, _at: usize) -> usize {
     const FILE_MAP_COPY: u32 = 1;
     const FILE_MAP_WRITE: u32 = 2;
     const FILE_MAP_EXECUTE: u32 = 0x20;
@@ -669,7 +669,10 @@ unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, low:
 unsafe extern "win64" fn MapViewOfFile(h: Handle, access: u32, high: u32, low: u32, size: usize) -> usize {
     MapViewOfFileEx(h, access, high, low, size, 0)
 }
-unsafe extern "win64" fn UnmapViewOfFile(at: usize) -> Bool {
+pub fn view_len(at: usize) -> usize {
+    VIEWS.lock().unwrap().get(&at).copied().unwrap_or(0)
+}
+pub unsafe extern "win64" fn UnmapViewOfFile(at: usize) -> Bool {
     let Some(len) = VIEWS.lock().unwrap().remove(&at) else { return fail(ERROR_INVALID_ADDRESS, 0) };
     sys::munmap(at as *mut c_void, len);
     1

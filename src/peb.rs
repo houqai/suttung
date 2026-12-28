@@ -1,9 +1,16 @@
 //! The process environment block, for programs that read it instead of calling functions: the
 //! parameters of the process, and lists of the loaded modules.
-use crate::kernel32;
+use crate::{kernel32, sys, watch};
 use std::sync::{LazyLock, Mutex};
 
-type Block = &'static mut [usize; 0x1000 / 8];
+const PAGE: usize = 0x1000;
+type Block = &'static mut [usize; PAGE / 8];
+
+/// A page of zeros that is never freed.
+fn block() -> Block {
+    let at = sys::map_anon(0, PAGE, sys::PROT_READ | sys::PROT_WRITE).expect("no memory");
+    unsafe { &mut *(at as *mut [usize; PAGE / 8]) }
+}
 
 struct Peb {
     address: usize,
@@ -11,7 +18,6 @@ struct Peb {
     modules: usize,
 }
 static PEB: LazyLock<Mutex<Peb>> = LazyLock::new(|| {
-    let block = || Box::leak(Box::new([0usize; 0x1000 / 8]));
     let (peb, modules): (Block, Block) = (block(), block());
     modules[0] = 0x58 | 1 << 32; // the size, and "initialized"
     for list in LISTS {
@@ -27,6 +33,8 @@ static PEB: LazyLock<Mutex<Peb>> = LazyLock::new(|| {
     peb[0x118 / 8] = major as usize | (minor as usize) << 32;
     peb[0x120 / 8] = build as usize | 2 << 32; // the platform is Windows NT
     peb[0x2c0 / 8] = 1; // the session
+    watch::add("PEB", peb.as_ptr() as usize, PAGE);
+    watch::add("PEB_LDR_DATA", modules.as_ptr() as usize, PAGE);
     Mutex::new(Peb { address: peb.as_ptr() as usize, modules: modules.as_ptr() as usize })
 });
 /// By the order of loading, by the place in memory, and by the order of initializing.
@@ -47,7 +55,7 @@ fn text(text: &str) -> [usize; 2] {
 pub fn add_module(base: usize, entry: usize, size: usize, path: &str) {
     let peb = PEB.lock().unwrap();
     let name = path.rsplit('\\').next().unwrap_or(path);
-    let module: Block = Box::leak(Box::new([0; 0x1000 / 8]));
+    let module = block();
     let start = module.as_ptr() as usize;
     module[0x30 / 8] = base;
     module[0x38 / 8] = entry;
@@ -74,11 +82,12 @@ pub fn add_module(base: usize, entry: usize, size: usize, path: &str) {
             *program = base;
         }
     }
+    watch::add(&format!("module entry of {name}"), start, PAGE);
 }
 
 /// RTL_USER_PROCESS_PARAMETERS. The C runtime looks at its flags before the program ends.
 pub fn set_parameters(program: &str, command_line: &str, folder: &str) {
-    let parameters: Block = Box::leak(Box::new([0; 0x1000 / 8]));
+    let parameters = block();
     const NORMALIZED: usize = 1;
     parameters[0] = 0x1000 << 32 | 0x1000; // sizes
     parameters[1] = NORMALIZED;
@@ -89,5 +98,6 @@ pub fn set_parameters(program: &str, command_line: &str, folder: &str) {
     }
     parameters[0x3f0 / 8] = environment.len() * 2;
     parameters[0x80 / 8] = environment.leak().as_ptr() as usize;
+    watch::add("process parameters", parameters.as_ptr() as usize, PAGE);
     unsafe { *((address() + 0x20) as *mut usize) = parameters.as_ptr() as usize };
 }

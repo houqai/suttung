@@ -17,7 +17,7 @@ pub mod messages;
 mod more;
 mod paint;
 pub mod procedure;
-mod system;
+pub mod system;
 
 use crate::cocoa::{self, Frame, Native};
 use crate::gdi32::bitmap::{Bitmap, Copy};

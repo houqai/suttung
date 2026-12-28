@@ -1,8 +1,8 @@
 //! Turns processor faults, which macOS reports as signals, into Windows exceptions.
-use super::context::{Context, RSP};
+use super::context::{Context, RCX, RSP};
 use super::{dispatch, Record};
 use crate::kernel32::is_program_code;
-use crate::{sys, thread};
+use crate::{loader, sys, syscalls, thread, watch};
 use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
 
@@ -11,6 +11,7 @@ const SIGTRAP: c_int = 5;
 const SIGFPE: c_int = 8;
 const SIGBUS: c_int = 10;
 const SIGSEGV: c_int = 11;
+const SIGSYS: c_int = 12;
 /// Sent to a thread by SuspendThread.
 pub const SIGUSR1: c_int = 30;
 
@@ -20,11 +21,11 @@ pub struct MachineContext {
     trap: u16,
     cpu: u16,
     error: u32,
-    fault_address: u64,
+    pub fault_address: u64,
     /// rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp, r8 to r15
     regs: [u64; 16],
     pub rip: u64,
-    rflags: u64,
+    pub rflags: u64,
     segments: [u64; 3],
     reserved: [u32; 2],
     fx: [u8; 512],
@@ -83,6 +84,22 @@ pub fn install_handlers() {
         sys::set_signal_handler(signal, on_fault as *const () as usize);
     }
     sys::set_signal_handler(SIGUSR1, on_suspend as *const () as usize);
+    sys::set_signal_handler(SIGSYS, on_system_call as *const () as usize);
+}
+
+/// macOS has done nothing but moved the thread behind the instruction. The call is carried out
+/// outside of the signal handler, on the stack of the thread.
+unsafe extern "C" fn on_system_call(_signal: c_int, _info: *const c_void, user: *mut UserContext) {
+    let machine = &mut *(*user).machine;
+    watch::close(machine);
+    let context = ((machine.sp() - size_of::<Context>() as u64) & !63) as *mut Context;
+    context.write(machine.to_windows());
+    machine.regs[ORDER[RCX]] = context as u64;
+    machine.regs[ORDER[RSP]] = context as u64 - 0x28; // shadow space and a return address
+    machine.rip = carry_out_there as *const () as u64;
+}
+unsafe extern "win64" fn carry_out_there(context: *mut Context) -> ! {
+    syscalls::carry_out(&mut *context)
 }
 
 fn to_record(signal: c_int, machine: &MachineContext, context: &mut Context) -> Record {
@@ -121,8 +138,30 @@ struct Payload {
     record: Record,
 }
 
+/// Carries out `rdgsbase` and `rdfsbase`, which Rosetta does not know. In Windows, GS begins at
+/// the TEB, and FS is not in use.
+unsafe fn read_base(machine: &mut MachineContext) -> bool {
+    let code = std::slice::from_raw_parts(machine.rip as *const u8, 5);
+    let (rex, rest) = if code[1] & 0xf0 == 0x40 { (code[1], &code[2..]) } else { (0, &code[1..4]) };
+    if code[0] != 0xf3 || rest[..2] != [0x0f, 0xae] || rest[2] & 0xf0 != 0xc0 {
+        return false;
+    }
+    let base = if rest[2] & 8 != 0 { thread::teb_of(thread::current_id()).unwrap_or(0) as u64 } else { 0 };
+    let register = (rest[2] & 7 | (rex & 1) << 3) as usize;
+    let is_wide = rex & 8 != 0;
+    machine.regs[ORDER[register]] = if is_wide { base } else { base & 0xffff_ffff };
+    machine.rip += if rex != 0 { 5 } else { 4 };
+    true
+}
+
 unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut UserContext) {
     let machine = &mut *(*user).machine;
+    if if signal == SIGTRAP { watch::close(machine) } else { watch::allow(machine) } {
+        return;
+    }
+    if signal == SIGILL && is_program_code(machine.rip as usize) && read_base(machine) {
+        return;
+    }
     let sp = machine.sp();
     let (low, high) = thread::stack_bounds();
 
@@ -133,6 +172,14 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     {
         // A bug of ours, or a bad argument to one of our functions. Let macOS report it.
         eprintln!("suttung: signal {signal} in our own code at {:#x}, address {:#x}", machine.rip, machine.fault_address);
+        // Where the program may have come from: everything on the stack that looks like a return address.
+        if (low..high).contains(&(sp as usize)) {
+            let words = ((high - sp as usize) / 8).min(256);
+            let values = (0..words).map(|i| *(sp as *const usize).add(i));
+            for at in values.filter(|at| is_program_code(*at)).take(12) {
+                eprintln!("  perhaps {}", loader::describe(at));
+            }
+        }
         sys::set_signal_handler(signal, 0);
         return;
     }

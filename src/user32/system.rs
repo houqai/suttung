@@ -260,7 +260,7 @@ unsafe extern "win64" fn EnableNonClientDpiScaling(_hwnd: Hwnd) -> Bool {
 
 // --- Message boxes ---
 
-fn message_box(text: String, title: String, flags: u32) -> i32 {
+pub fn message_box(text: String, title: String, flags: u32) -> i32 {
     const ICON_ERROR: u32 = 0x10;
     let buttons: &[(&str, i32)] = match flags & 15 {
         1 => &[("OK", 1), ("Cancel", 2)],

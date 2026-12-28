@@ -231,7 +231,7 @@ pub fn missing_stub(name: &str) -> Vec<u8> {
     stub.extend([0xff, 0xe0]); // jmp rax
     stub
 }
-unsafe extern "win64" fn missing_import(name: *const c_char) -> ! {
+pub unsafe extern "win64" fn missing_import(name: *const c_char) -> ! {
     eprintln!("suttung: called unimplemented function {}", CStr::from_ptr(name).to_string_lossy());
     std::process::exit(crate::EXIT_LOADER_ERROR);
 }
