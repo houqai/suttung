@@ -258,7 +258,17 @@ unsafe extern "win64" fn QueueUserWorkItem(f: unsafe extern "win64" fn(usize) ->
         f(argument);
     }) as Bool
 }
-/// Interrupting another thread that waits is not supported.
-unsafe extern "win64" fn QueueUserAPC(_f: usize, _thread: Handle, _argument: usize) -> u32 {
-    fail(ERROR_INVALID_PARAMETER, 0)
+/// The thread makes the call when it waits in an alertable way.
+unsafe extern "win64" fn QueueUserAPC(f: unsafe extern "win64" fn(usize), thread: Handle, argument: usize) -> u32 {
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_GEN_FAILURE: u32 = 31;
+    let mut code = 0;
+    if thread::GetExitCodeThread(thread, &mut code) == 0 {
+        return 0;
+    }
+    if code != STILL_ACTIVE {
+        return fail(ERROR_GEN_FAILURE, 0);
+    }
+    sync::call_in(thread::GetThreadId(thread), (f, argument));
+    1
 }

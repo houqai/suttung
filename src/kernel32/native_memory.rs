@@ -116,14 +116,13 @@ unsafe extern "win64" fn NtUnmapViewOfSection(process: Handle, at: usize) -> u32
 }
 
 /// Negative times count from now, in units of 100 ns.
-unsafe extern "win64" fn NtDelayExecution(_alertable: u8, time: *const i64) -> u32 {
+unsafe extern "win64" fn NtDelayExecution(alertable: u8, time: *const i64) -> u32 {
     let ms = match time.read_unaligned() {
         i64::MIN => INFINITE,
         t if t <= 0 => (t.unsigned_abs().div_ceil(10_000)).min(u64::from(INFINITE - 1)) as u32,
         t => ((t as u64).saturating_sub(super::file_time(std::time::SystemTime::now())) / 10_000) as u32,
     };
-    super::Sleep(ms);
-    STATUS_SUCCESS
+    super::SleepEx(ms, alertable.into()) // STATUS_USER_APC is the same number as WAIT_IO_COMPLETION
 }
 unsafe extern "win64" fn NtTerminateProcess(process: Handle, code: u32) -> u32 {
     if process != 0 && !is_own(process) {

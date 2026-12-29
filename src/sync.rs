@@ -8,7 +8,7 @@ use crate::kernel32::{fail, file_time, str_a, str_w, Bool};
 use crate::modules::{api, Handle};
 use crate::thread::{self, Control};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ const ERROR_TOO_MANY_POSTS: u32 = 298;
 
 pub const INFINITE: u32 = u32::MAX;
 const WAIT_ABANDONED: u32 = 0x80;
+pub const WAIT_IO_COMPLETION: u32 = 0xc0;
 pub const WAIT_TIMEOUT: u32 = 0x102;
 const WAIT_FAILED: u32 = u32::MAX;
 
@@ -98,8 +99,12 @@ impl Object {
 
 struct Waiter {
     objects: Vec<Arc<Object>>,
+    /// The thread that waits, if calls from `call_in` may interrupt it.
+    alertable: Option<u32>,
     wake: Arc<Condvar>,
 }
+/// A function of the program and its argument.
+type Call = (unsafe extern "win64" fn(usize), usize);
 
 #[derive(Default)]
 pub struct Objects {
@@ -107,6 +112,8 @@ pub struct Objects {
     names: HashMap<String, Weak<Object>>,
     created: usize,
     waiters: Vec<Waiter>,
+    /// Asynchronous calls that threads will make in their next alertable wait.
+    calls: HashMap<u32, VecDeque<Call>>,
 }
 static OBJECTS: LazyLock<Mutex<Objects>> = LazyLock::new(Mutex::default);
 
@@ -129,6 +136,10 @@ impl Objects {
             // Windows ignores the lowest two bits.
             _ => self.handles.get(&(handle & !3)).cloned(),
         }
+    }
+    /// For a thread that ends.
+    pub fn forget_calls(&mut self, thread: u32) {
+        self.calls.remove(&thread);
     }
     pub fn count(&self) -> usize {
         self.handles.len()
@@ -171,6 +182,33 @@ pub fn deadline(ms: u32) -> Option<Instant> {
 
 /// Waits on objects in one of the two Windows modes.
 pub fn wait(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32) -> u32 {
+    wait_for(objects_to_wait, all, ms, false)
+}
+/// Like `wait`, but asynchronous calls for this thread end it. They are made before this returns
+/// WAIT_IO_COMPLETION.
+pub fn wait_alertable(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32) -> u32 {
+    let result = wait_for(objects_to_wait, all, ms, true);
+    if result == WAIT_IO_COMPLETION {
+        make_calls();
+    }
+    result
+}
+/// Makes all asynchronous calls that wait for this thread, also those that come meanwhile.
+pub fn make_calls() {
+    let thread = thread::current_id();
+    let next = || objects().calls.get_mut(&thread)?.pop_front();
+    while let Some((f, argument)) = next() {
+        unsafe { f(argument) };
+    }
+    objects().calls.remove(&thread);
+}
+/// Lets another thread call a function as soon as it waits for that.
+pub fn call_in(thread: u32, call: Call) {
+    let mut objects = objects();
+    objects.calls.entry(thread).or_default().push_back(call);
+    objects.waiters.iter().filter(|w| w.alertable == Some(thread)).for_each(|w| w.wake.notify_all());
+}
+fn wait_for(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32, alertable: bool) -> u32 {
     let thread = thread::current_id();
     let deadline = deadline(ms);
     // Declared before the lock, so that it is not held while the thread is suspended.
@@ -187,6 +225,9 @@ pub fn wait(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32) -> u32 {
         } else if let Some(i) = list.iter().position(|o| o.is_ready(thread)) {
             break i as u32 + if list[i].acquire(thread) { WAIT_ABANDONED } else { 0 };
         }
+        if alertable && objects.calls.get(&thread).is_some_and(|c| !c.is_empty()) {
+            break WAIT_IO_COMPLETION;
+        }
 
         let now = Instant::now();
         if deadline.is_some_and(|d| d <= now) {
@@ -197,7 +238,8 @@ pub fn wait(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32) -> u32 {
         let left = next.map(|d| d - now);
         let wake = wake.get_or_insert_with(|| {
             let wake = Arc::new(Condvar::new());
-            objects.waiters.push(Waiter { objects: list.clone(), wake: wake.clone() });
+            let alertable = alertable.then_some(thread);
+            objects.waiters.push(Waiter { objects: list.clone(), alertable, wake: wake.clone() });
             wake
         });
         objects = match left {
@@ -438,7 +480,7 @@ unsafe extern "win64" fn CancelWaitableTimer(handle: Handle) -> Bool {
     })
 }
 /// Signals one object, and waits for another one.
-unsafe extern "win64" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u32, _alertable: Bool) -> u32 {
+unsafe extern "win64" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u32, alertable: Bool) -> u32 {
     let object = objects().get(signal);
     let (event, semaphore) = object.map_or((false, false), |o| (is_event(&o.kind()), is_semaphore(&o.kind())));
     let done = match (event, semaphore) {
@@ -446,10 +488,15 @@ unsafe extern "win64" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u
         (_, true) => ReleaseSemaphore(signal, 1, std::ptr::null_mut()),
         _ => ReleaseMutex(signal),
     };
-    if done == 0 { WAIT_FAILED } else { WaitForSingleObject(wait, ms) }
+    if done == 0 { WAIT_FAILED } else { WaitForSingleObjectEx(wait, ms, alertable) }
 }
 
 unsafe extern "win64" fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32) -> u32 {
+    WaitForMultipleObjectsEx(n, handles, all, ms, 0)
+}
+unsafe extern "win64" fn WaitForMultipleObjectsEx(
+    n: u32, handles: *const Handle, all: Bool, ms: u32, alertable: Bool,
+) -> u32 {
     const MAXIMUM_WAIT_OBJECTS: u32 = 64;
     if n == 0 || n > MAXIMUM_WAIT_OBJECTS || handles.is_null() {
         return fail(ERROR_INVALID_PARAMETER, WAIT_FAILED);
@@ -460,21 +507,16 @@ unsafe extern "win64" fn WaitForMultipleObjects(n: u32, handles: *const Handle, 
         handles.iter().map(|h| objects.get(*h)).collect()
     };
     match list {
+        Some(list) if alertable != 0 => wait_alertable(list, all != 0, ms),
         Some(list) => wait(list, all != 0, ms),
         None => fail(ERROR_INVALID_HANDLE, WAIT_FAILED),
     }
 }
 unsafe extern "win64" fn WaitForSingleObject(handle: Handle, ms: u32) -> u32 {
-    WaitForMultipleObjects(1, &handle, 0, ms)
+    WaitForMultipleObjectsEx(1, &handle, 0, ms, 0)
 }
-// Asynchronous calls do not exist here, so an alertable wait is an ordinary one.
-unsafe extern "win64" fn WaitForSingleObjectEx(handle: Handle, ms: u32, _alertable: Bool) -> u32 {
-    WaitForMultipleObjects(1, &handle, 0, ms)
-}
-unsafe extern "win64" fn WaitForMultipleObjectsEx(
-    n: u32, handles: *const Handle, all: Bool, ms: u32, _alertable: Bool,
-) -> u32 {
-    WaitForMultipleObjects(n, handles, all, ms)
+unsafe extern "win64" fn WaitForSingleObjectEx(handle: Handle, ms: u32, alertable: Bool) -> u32 {
+    WaitForMultipleObjectsEx(1, &handle, 0, ms, alertable)
 }
 
 /// Works for the objects of this module and for files.

@@ -103,6 +103,9 @@ static DWORD WINAPI once_thread(void *arg) {
     return InitOnceExecuteOnce(&once, once_callback, NULL, &context) && context == &once_runs;
 }
 
+static void CALLBACK on_call(ULONG_PTR add) { by_mutex += (int)add; }
+static DWORD WINAPI sleeper(void *arg) { return SleepEx(INFINITE, TRUE); }
+
 int main(void) {
     HANDLE h[THREADS], pair[2];
     DWORD id, code;
@@ -112,6 +115,13 @@ int main(void) {
     mutex = CreateMutexA(NULL, FALSE, NULL);
     semaphore = CreateSemaphoreA(NULL, 2, 2, NULL);
     start_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+
+    // An asynchronous call ends an alertable sleep.
+    HANDLE asleep = thread(sleeper, NULL);
+    Sleep(50);
+    CHECK(QueueUserAPC(on_call, asleep, 3) && WaitForSingleObject(asleep, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(asleep, &code) && code == WAIT_IO_COMPLETION && by_mutex == 3 && SleepEx(1, TRUE) == 0);
+    by_mutex = 0;
 
     // Many threads at once.
     for (int i = 0; i < THREADS; i++) h[i] = thread(worker, (void *)(INT_PTR)(i + 1));

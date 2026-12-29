@@ -295,6 +295,7 @@ extern "C" fn run(new: *mut c_void) -> *mut c_void {
     attach(id, object, control);
     if id != MAIN_THREAD {
         loader::notify_thread(loader::THREAD_ATTACH);
+        crate::sync::make_calls();
     }
     exit(unsafe { start(argument) })
 }
@@ -314,6 +315,7 @@ pub fn exit(code: u32) -> ! {
     {
         let mut objects = objects();
         objects.abandon_mutexes(current_id());
+        objects.forget_calls(current_id());
         if let Some(object) = OBJECT.take() {
             if let Kind::Thread { exit_code, .. } = &mut *object.kind() {
                 *exit_code = Some(code);

@@ -690,8 +690,12 @@ unsafe extern "win64" fn Sleep(ms: u32) {
     let _blocking = thread::Blocking::enter();
     std::thread::sleep(std::time::Duration::from_millis(ms.into()))
 }
-/// Asynchronous calls do not exist here, so nothing ends the sleep early.
-unsafe extern "win64" fn SleepEx(ms: u32, _alertable: Bool) -> u32 {
+/// Asynchronous calls for this thread end an alertable sleep.
+unsafe extern "win64" fn SleepEx(ms: u32, alertable: Bool) -> u32 {
+    if alertable != 0 {
+        let is_interrupted = sync::wait_alertable(Vec::new(), false, ms) == sync::WAIT_IO_COMPLETION;
+        return if is_interrupted { sync::WAIT_IO_COMPLETION } else { 0 };
+    }
     Sleep(ms);
     0
 }
