@@ -52,6 +52,7 @@ neither do games that need protection against cheating.
 - The C runtime (UCRT): files, printf, scanf, strings, math, time.
 - Threads, events, mutexes, semaphores, critical sections, SRW locks, condition variables.
 - C++ exceptions, `__try`/`__except`/`__finally`, processor faults as Windows exceptions.
+  A jump to an invalid address reaches Windows exception handlers even after the program clears its stack.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, message boxes.
 - Drawing with GDI: shapes, bitmaps, text, regions.

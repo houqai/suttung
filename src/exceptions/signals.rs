@@ -166,10 +166,12 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     let (low, high) = thread::stack_bounds();
 
     // A call through a bad pointer leaves rip outside of all code, but the caller on the stack.
-    let bad_call = machine.fault_address == machine.rip && (low..high).contains(&(sp as usize));
-    if !is_program_code(machine.rip as usize)
-        && !(bad_call && is_program_code(*(sp as *const u64) as usize))
-    {
+    // A jump after resetting RSP to the Windows stack base leaves no caller at all.
+    let at = sp as usize;
+    let bad_transfer = matches!(signal, SIGSEGV | SIGBUS) && machine.fault_address == machine.rip
+        && low < high && (low..=high).contains(&at)
+        && (at == high || (high - at >= 8 && is_program_code((at as *const usize).read_unaligned())));
+    if !is_program_code(machine.rip as usize) && !bad_transfer {
         // A bug of ours, or a bad argument to one of our functions. Let macOS report it.
         eprintln!("suttung: signal {signal} in our own code at {:#x}, address {:#x}", machine.rip, machine.fault_address);
         // Where the program may have come from: everything on the stack that looks like a return address.

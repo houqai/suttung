@@ -181,7 +181,10 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
     // Only the very first frame may be outside the code: after a call to a bad address.
     let mut next = Some(0);
     let mut first = true;
-    loop {
+    // A thread can discard its entire stack before a fault. Only global handlers remain then.
+    let top = thread::stack_bounds().1 as u64;
+    let empty_stack = walk.regs[RSP] == top;
+    while walk.regs[RSP] != top {
         if !std::mem::take(&mut first) {
             next = cross_bridge(&mut walk);
         }
@@ -230,6 +233,10 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
     if answer != 1 {
         report(record, context);
     }
+    if empty_stack {
+        // The program discarded the host frames too. Native exit handlers can crash on this stack.
+        crate::sys::_exit(record.code as i32);
+    }
     std::process::exit(record.code as i32)
 }
 
@@ -246,6 +253,7 @@ unsafe fn report(record: &Record, context: &Context) {
     let detail = match (record.code, record.info[0]) {
         (0xc000_0005, 0) => format!(", reading {:#x}", record.info[1]),
         (0xc000_0005, 1) => format!(", writing {:#x}", record.info[1]),
+        (0xc000_0005, 8) => format!(", executing {:#x}", record.info[1]),
         _ => String::new(),
     };
     eprintln!("suttung: unhandled exception {:#x}{name} at {}{detail}", record.code, loader::describe(record.address as usize));
@@ -266,7 +274,11 @@ unsafe fn report(record: &Record, context: &Context) {
     }
     const MOST: usize = 24;
     let mut walk = *context;
+    let top = thread::stack_bounds().1 as u64;
     for i in 0..MOST {
+        if walk.regs[RSP] == top {
+            break;
+        }
         // As in `dispatch`, the first frame may be a bad address.
         if i > 0 && cross_bridge(&mut walk).is_none() {
             break;

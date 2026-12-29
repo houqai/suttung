@@ -200,8 +200,21 @@ static NOINLINE int recurse(volatile char *p) {
     return big[0] == 100 && !p ? 0 : recurse(big) + big[0];
 }
 
+// Discard every frame before jumping to an invalid address. There is no return address to read.
+static NOINLINE void empty_stack(void) {
+    __asm__ volatile("movq %%gs:0x30, %%rax\n\t"
+                     "movq 8(%%rax), %%rsp\n\t"
+                     "xor %%eax, %%eax\n\t"
+                     "jmp *%%rax" ::: "rax", "memory");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) {
+        if (!strcmp(argv[1], "empty")) empty_stack();
+        if (!strcmp(argv[1], "empty-filter")) {
+            SetUnhandledExceptionFilter(last_resort);
+            empty_stack();
+        }
         if (!strcmp(argv[1], "overflow")) return recurse(NULL);
         if (!strcmp(argv[1], "filter")) SetUnhandledExceptionFilter(last_resort);
         load((int *)0x10);

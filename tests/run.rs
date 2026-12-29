@@ -147,6 +147,11 @@ fn structured_exceptions() {
     assert_eq!((out.status.code(), &out.stdout[..]), (Some(5), &b"filter c0000005\n"[..]));
     let out = suttung(&[exe_name, "overflow"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("stack overflow"), "{out:?}");
+    let out = suttung(&[exe_name, "empty"]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("executing 0x0"), "{out:?}");
+    let out = suttung(&[exe_name, "empty-filter"]);
+    assert_eq!((out.status.code(), &out.stdout[..]), (Some(5), &b"filter c0000005\n"[..]));
 }
 
 #[test]
