@@ -140,6 +140,8 @@ pub(super) struct Shared {
     front: Option<cocoa::Native>,
     /// The real cursor stays where it is, and only `cursor` moves, see `hold_cursor`.
     held: bool,
+    /// The program has moved the cursor back while it was hidden, as games do that turn a camera.
+    steered: bool,
     /// The cursor set by the program, and how often it was shown minus how often it was hidden.
     shape: usize,
     shown: i32,
@@ -162,6 +164,7 @@ impl Default for Shared {
             active: false,
             front: None,
             held: false,
+            steered: false,
             shape: CURSORS + ARROW,
             shown: 0,
             applied: None,
@@ -917,6 +920,16 @@ unsafe extern "win64" fn GetCursorPos(out: *mut Point) -> Bool {
     1
 }
 unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> Bool {
+    {
+        let mut state = state();
+        if !state.input.steered && state.input.clip.is_some() && !state.input.is_cursor_shown() {
+            state.input.steered = true;
+            state.input.hold_cursor();
+        }
+    }
+    move_cursor(x, y)
+}
+fn move_cursor(x: i32, y: i32) -> Bool {
     let old = {
         let mut state = state();
         std::mem::replace(&mut state.input.cursor, (x, y))
@@ -958,7 +971,7 @@ unsafe extern "win64" fn ClipCursor(r: *const Rect) -> Bool {
     state().input.clip = clip;
     if let Some(clip) = clip.filter(|c| !c.contains(x, y)) {
         let (x, y) = nearest(clip, x, y);
-        SetCursorPos(x, y);
+        move_cursor(x, y);
     } else {
         state().input.cursor = at;
     }
@@ -1001,14 +1014,16 @@ impl Shared {
         let is_drawn = self.shape == CURSORS + ARROW && WITH_OWN_CURSOR.contains(&&crate::loader::program().name[..]);
         self.shape != 0 && self.shown >= 0 && !is_drawn && !self.hidden_shapes.contains(&self.shape)
     }
-    /// Keeps the cursor where the program wants it. Games that turn a camera hide it or choose a single point:
-    /// then only the movements count, and the real cursor is held where it is. One that the user sees moves as
-    /// usual, and macOS watches the edges.
+    /// Keeps the cursor where the program wants it. Games that turn a camera choose a single point, or hide it and
+    /// put it back again and again: then only the movements count, and the real cursor is held where it is.
+    /// Any other one moves as usual, and macOS watches the edges. Being hidden is not enough, since some
+    /// programs hide it for a moment only, and it would get stuck.
     fn hold_cursor(&mut self) {
         let clip = self.clip.filter(|_| self.active || cocoa::hidden());
         let is_point = |r: &Rect| r.width() <= 1 && r.height() <= 1;
         let was_held = self.held;
-        self.held = clip.as_ref().is_some_and(|r| is_point(r) || !self.is_cursor_shown());
+        self.steered &= clip.is_some() && !self.is_cursor_shown();
+        self.held = clip.as_ref().is_some_and(|r| is_point(r) || self.steered);
         cocoa::hold_cursor(self.held);
         if was_held && !self.held && self.active {
             cocoa::move_cursor(self.cursor.0, self.cursor.1);

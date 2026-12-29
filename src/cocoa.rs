@@ -219,10 +219,6 @@ fn owner(view: Id) -> Option<Hwnd> {
     OWNERS.lock().unwrap().as_ref().and_then(|o| o.get(&(view as usize)).copied())
 }
 
-/// Programs that get the real pixels of a Retina screen, as on Windows, and not the points of macOS. Most games
-/// would draw four times as much then. These draw at a size of their own, and only the last step is sharper.
-const WITH_ALL_PIXELS: [&str; 1] = ["hades.exe"];
-
 /// The size of the screen that the program has chosen, if it is not the usual one. The Mac keeps its own
 /// one: everything is stretched instead, so other programs do not notice.
 static MODE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
@@ -231,11 +227,38 @@ static MODE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 fn desktop() -> CgRect {
     unsafe { CGDisplayBounds(CGMainDisplayID()) }
 }
+/// Whether the program has said that it knows about dense screens. As on Windows, it gets the real pixels of a
+/// Retina screen then, and all others get the points of macOS, stretched.
+static KNOWS_DENSITY: AtomicBool = AtomicBool::new(false);
+pub fn knows_density() -> bool {
+    static IN_MANIFEST: OnceLock<bool> = OnceLock::new();
+    KNOWS_DENSITY.load(SeqCst) || *IN_MANIFEST.get_or_init(|| tells_density(&crate::loader::manifest()))
+}
+/// A manifest has `<dpiAware xmlns="...">true/pm</dpiAware>`, or the newer `<dpiAwareness>` with a list.
+fn tells_density(manifest: &str) -> bool {
+    let text = manifest.to_lowercase();
+    let value = |name: &str| {
+        let rest = &text[text.find(name)?..];
+        let rest = &rest[rest.find('>')? + 1..];
+        Some(rest[..rest.find('<')?].trim().to_owned())
+    };
+    let newer = value("dpiawareness").unwrap_or_default();
+    let older = value("dpiaware ").or_else(|| value("dpiaware>")).unwrap_or_default();
+    newer.contains("permonitor") || newer.contains("system") || older.contains("true") || older.contains("per monitor")
+}
+/// Only before there are windows.
+pub fn set_knows_density() {
+    KNOWS_DENSITY.store(true, SeqCst);
+}
 /// How many pixels the usual size has for each point.
-fn density() -> i32 {
+pub fn density() -> i32 {
     static DENSITY: OnceLock<i32> = OnceLock::new();
+    if !knows_density() {
+        return 1;
+    }
     *DENSITY.get_or_init(|| unsafe {
-        if !WITH_ALL_PIXELS.contains(&&crate::loader::program().name.to_lowercase()[..]) {
+        // For slow Macs, and for programs that only say so.
+        if std::env::var_os("SUTTUNG_RETINA").is_some_and(|v| v == "0") {
             return 1;
         }
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
@@ -246,6 +269,10 @@ fn density() -> i32 {
         CFRelease(mode);
         density.max(1) as i32
     })
+}
+/// Pixels per inch, where Windows counts 96 on a usual screen.
+pub fn dpi() -> u32 {
+    96 * density() as u32
 }
 /// The size of the screen until the program chooses another one.
 pub fn usual_size() -> (i32, i32) {
@@ -366,6 +393,21 @@ pub fn caption_height() -> i32 {
     (points * scale().1).round() as i32
 }
 
+/// Asks for movements of the mouse, and for when it leaves. The area follows the size of the view.
+unsafe fn watch_mouse(view: Id) {
+    const ENTERED_MOVED_ALWAYS_VISIBLE_RECT: usize = 1 | 2 | 0x80 | 0x200;
+    let old = send!(view, "trackingAreas");
+    for i in (0..send!(old, "count"; usize)).rev() {
+        send!(view, "removeTrackingArea:", send!(old, "objectAtIndex:", i => usize) => Id; ());
+    }
+    let none = std::ptr::null_mut();
+    let area = send!(class(c"NSTrackingArea"), "alloc");
+    let area = send!(area, "initWithRect:options:owner:userInfo:", CgRect::default() => CgRect,
+        ENTERED_MOVED_ALWAYS_VISIBLE_RECT => usize, view => Id, none => Id);
+    send!(view, "addTrackingArea:", area => Id; ());
+    send!(area, "release"; ());
+}
+
 /// Creates a hidden window. `client` is the area without the title bar.
 pub fn create(hwnd: Hwnd, client: Rect, frame: Frame, title: String) -> Native {
     on_main_sync(|| unsafe {
@@ -392,14 +434,7 @@ pub fn create(hwnd: Hwnd, client: Rect, frame: Frame, title: String) -> Native {
         send!(window, "setDelegate:", view => Id; ());
         send!(window, "makeFirstResponder:", view => Id; bool);
         send!(window, "setLevel:", level(client, frame) => isize; ());
-        // Movements of the mouse, and when it leaves. The area follows the size of the view.
-        const ENTERED_MOVED_ALWAYS_VISIBLE_RECT: usize = 1 | 2 | 0x80 | 0x200;
-        let none = std::ptr::null_mut();
-        let area = send!(class(c"NSTrackingArea"), "alloc");
-        let area = send!(area, "initWithRect:options:owner:userInfo:", CgRect::default() => CgRect,
-            ENTERED_MOVED_ALWAYS_VISIBLE_RECT => usize, view => Id, none => Id);
-        send!(view, "addTrackingArea:", area => Id; ());
-        send!(area, "release"; ());
+        watch_mouse(view);
         send!(window, "setTitle:", string(&title) => Id; ());
         Native { window: window as usize, view: view as usize }
     })
@@ -483,7 +518,8 @@ pub fn set_alpha(native: Native, alpha: f64) {
 pub fn place(native: Native, client: Rect, frame: Frame) {
     on_main_sync(|| unsafe {
         let window = native.window as Id;
-        if send!(window, "styleMask"; usize) != frame.mask() {
+        let has_new_frame = send!(window, "styleMask"; usize) != frame.mask();
+        if has_new_frame {
             send!(window, "setStyleMask:", frame.mask() => usize; ());
             send!(window, "makeFirstResponder:", native.view as Id => Id; bool);
         }
@@ -491,6 +527,11 @@ pub fn place(native: Native, client: Rect, frame: Frame) {
         let f: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
         let outer = f(window, selector("frameRectForContentRect:\0"), to_cocoa(client));
         send!(window, "setFrame:display:", outer => CgRect, false => bool; ());
+        if has_new_frame {
+            // Otherwise no movements arrive after a click has changed the frame, until the user goes to another
+            // window and back.
+            watch_mouse(native.view as Id);
+        }
         send!(send!(native.view as Id, "layer"), "setContentsScale:", scale().0 => f64; ());
     });
 }
@@ -1057,6 +1098,15 @@ pub fn key_for_scan(scan: u8, extended: bool) -> Option<Key> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn manifests_tell_density() {
+        assert!(tells_density(r#"<ms:dpiAware xmlns:ms="http://example">True/PM</ms:dpiAware>"#));
+        assert!(tells_density("<dpiAware>true</dpiAware>"));
+        assert!(tells_density("<dpiAwareness>PerMonitorV2, PerMonitor</dpiAwareness>"));
+        assert!(!tells_density("<dpiAware>false</dpiAware><dpiAwareness>unaware</dpiAwareness>"));
+        assert!(!tells_density("<longPathAware>true</longPathAware>"));
+        assert!(!tells_density(""));
+    }
     #[test]
     fn option_command_1_shows_numbers() {
         const DOWN: usize = 10;

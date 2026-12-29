@@ -108,7 +108,7 @@ int main(int argc, char **argv) {
     HRESULT (WINAPI *monitor_dpi)(HMONITOR, int, UINT *, UINT *) = (void *)GetProcAddress(shcore, "GetDpiForMonitor");
     int aware = -1;
     UINT x = 0, y = 0;
-    CHECK(awareness && awareness(GetCurrentProcess(), &aware) == S_OK && aware == 1);
+    CHECK(awareness && awareness(GetCurrentProcess(), &aware) == S_OK && aware == 0);
     CHECK(monitor_dpi && monitor_dpi(MonitorFromWindow(NULL, MONITOR_DEFAULTTOPRIMARY), 0, &x, &y) == S_OK);
     CHECK(x == GetDpiForSystem() && y == x && FAILED(monitor_dpi(NULL, 0, &x, &y)));
     BOOL (WINAPI *themed)(void) = (void *)GetProcAddress(LoadLibraryW(L"uxtheme.dll"), "IsThemeActive");

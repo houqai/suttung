@@ -554,15 +554,15 @@ unsafe extern "win64" fn GetDeviceCaps(_dc: Handle, what: i32) -> i32 {
     match what {
         0 => 0x4000,                     // DRIVERVERSION
         2 => 1,                          // TECHNOLOGY: a screen
-        4 => screen.width() * 254 / 960, // HORZSIZE in millimetres
-        6 => screen.height() * 254 / 960,
+        4 => screen.width() * 254 / 10 / crate::cocoa::dpi() as i32, // HORZSIZE in millimetres
+        6 => screen.height() * 254 / 10 / crate::cocoa::dpi() as i32,
         8 | 118 => screen.width(),
         10 | 117 => screen.height(),
         12 => 32,        // BITSPIXEL
         14 => 1,         // PLANES
         24 => -1,        // NUMCOLORS
         26 => 0x0e99,    // RASTERCAPS without palettes
-        88 | 90 => 96,   // LOGPIXELSX, LOGPIXELSY
+        88 | 90 => crate::cocoa::dpi() as i32, // LOGPIXELSX, LOGPIXELSY
         116 => 60,       // VREFRESH
         _ => 0,
     }

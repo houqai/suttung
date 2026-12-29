@@ -448,6 +448,18 @@ pub fn resource(module: Handle, kind: &ResourceId, name: &ResourceId) -> Option<
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, image.size - start) };
     Some(at + resource_in(bytes, kind, Some(name))?)
 }
+/// The manifest of the program, which describes it in XML, or an empty text.
+pub fn manifest() -> String {
+    const MANIFEST: u32 = 24;
+    let Some(entry) = resource(0, &ResourceId::Number(MANIFEST), &ResourceId::Number(1)) else { return String::new() };
+    let image = &program().image;
+    let [at, len] = unsafe { (entry as *const [u32; 2]).read_unaligned() }.map(|v| v as usize);
+    if at >= image.size || len > image.size - at {
+        return String::new();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts((image.base + at) as *const u8, len) };
+    String::from_utf8_lossy(bytes).into_owned()
+}
 /// The same in the bytes that the resources start with. Without a name it is the first one of its
 /// kind. Returns the position of the entry.
 pub fn resource_in(bytes: &[u8], kind: &ResourceId, name: Option<&ResourceId>) -> Option<usize> {

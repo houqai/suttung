@@ -11,6 +11,7 @@ use crate::metal::{self, ClearColor, Id, Obj, Origin, Pool, Range, Size};
 use crate::msl::{Kind, Role};
 use crate::once;
 use crate::resource::*;
+use crate::screen::Screen;
 use crate::state::*;
 use crate::work::Later;
 use std::collections::{HashMap, VecDeque};
@@ -616,13 +617,11 @@ impl Context {
     }
 
     /// Shows a texture in a layer. Without a layer it only finishes the frame.
-    pub fn present(&self, source: &Ref<Resource>, layer: Option<Id>, interval: u32) {
+    pub fn present(&self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32) {
         let _pool = Pool::new();
         crate::time_frame("Direct3D 11");
-        let mut drawable: Id = std::ptr::null_mut();
-        if let Some(layer) = layer {
-            drawable = next_drawable(layer, source.desc.width, source.desc.height, interval);
-        }
+        let picture = screen.and_then(|s| s.next(source.desc.width, source.desc.height, interval));
+        let drawable = picture.as_ref().map_or(std::ptr::null_mut(), Obj::id);
         let latency = self.owner.device().latency.load(SeqCst) as usize;
         let wait_for = {
             let mut state = self.lock();
@@ -1572,21 +1571,6 @@ impl Show {
         msg!(e, "endEncoding"; ());
         msg!(commands, "presentDrawable:", drawable => Id; ());
     }
-}
-/// Waits until the screen has taken an earlier picture, and returns the next one to draw.
-pub fn next_drawable(layer: Id, width: u32, height: u32, interval: u32) -> Id {
-    let mut drawable: Id = std::ptr::null_mut();
-    let size = metal::LayerSize { width: width as f64, height: height as f64 };
-    if msg!(layer, "drawableSize"; metal::LayerSize) != size {
-        msg!(layer, "setDrawableSize:", size => metal::LayerSize; ());
-    }
-    if msg!(layer, "displaySyncEnabled"; bool) != (interval != 0) {
-        msg!(layer, "setDisplaySyncEnabled:", interval != 0 => bool; ());
-    }
-    crate::timed("waiting for the screen", || {
-        (crate::HOST.get().unwrap().blocking)(&mut || drawable = msg!(layer, "nextDrawable"; Id))
-    });
-    drawable
 }
 /// For looking into problems: where to save the frame that is shown now. One frame of each
 /// second gets a file, which is named after its number.

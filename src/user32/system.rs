@@ -34,7 +34,6 @@ api! { lookup_shcore:
 }
 
 const ERROR_NOT_SUPPORTED: u32 = 50;
-const DPI: u32 = 96;
 const E_INVALIDARG: u32 = 0x8007_0057;
 
 // --- Metrics ---
@@ -418,24 +417,38 @@ unsafe extern "win64" fn EnumDisplayDevicesW(_device: usize, index: u32, out: *m
     display_device(index, out, |s| s.encode_utf16().collect::<Vec<u16>>())
 }
 
+/// The program can say that it knows about dense screens until it has a window.
+fn set_density_known() {
+    if !cocoa::knows_density() && !state().windows.values().any(|w| w.native.is_some()) {
+        cocoa::set_knows_density();
+        input::screen_changed();
+    }
+}
 unsafe extern "win64" fn SetProcessDPIAware() -> Bool {
+    set_density_known();
     1
 }
 unsafe extern "win64" fn IsProcessDPIAware() -> Bool {
-    1
+    cocoa::knows_density() as Bool
 }
-unsafe extern "win64" fn SetProcessDpiAwarenessContext(_context: isize) -> Bool {
-    1
-}
+const UNAWARE: isize = -1;
 const SYSTEM_AWARE: isize = -2;
+const UNAWARE_BUT_SHARP_TEXT: isize = -5;
+unsafe extern "win64" fn SetProcessDpiAwarenessContext(context: isize) -> Bool {
+    if !matches!(context, UNAWARE | UNAWARE_BUT_SHARP_TEXT) {
+        set_density_known();
+    }
+    1
+}
+/// All threads are alike.
 unsafe extern "win64" fn SetThreadDpiAwarenessContext(_context: isize) -> isize {
-    SYSTEM_AWARE
+    GetThreadDpiAwarenessContext()
 }
 unsafe extern "win64" fn GetThreadDpiAwarenessContext() -> isize {
-    SYSTEM_AWARE
+    if cocoa::knows_density() { SYSTEM_AWARE } else { UNAWARE }
 }
 unsafe extern "win64" fn GetWindowDpiAwarenessContext(_hwnd: Hwnd) -> isize {
-    SYSTEM_AWARE
+    GetThreadDpiAwarenessContext()
 }
 unsafe extern "win64" fn AreDpiAwarenessContextsEqual(a: isize, b: isize) -> Bool {
     (a == b) as Bool
@@ -444,34 +457,41 @@ unsafe extern "win64" fn IsValidDpiAwarenessContext(context: isize) -> Bool {
     (-5..=-1).contains(&context) as Bool
 }
 unsafe extern "win64" fn GetDpiForWindow(_hwnd: Hwnd) -> u32 {
-    DPI
+    cocoa::dpi()
 }
 unsafe extern "win64" fn GetDpiForSystem() -> u32 {
-    DPI
+    cocoa::dpi()
 }
-/// The same answer as `GetThreadDpiAwarenessContext`: PROCESS_SYSTEM_DPI_AWARE.
+/// PROCESS_DPI_UNAWARE or PROCESS_SYSTEM_DPI_AWARE.
 unsafe extern "win64" fn GetProcessDpiAwareness(_process: Handle, out: *mut u32) -> u32 {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = 1;
+    *out = cocoa::knows_density() as u32;
     0
 }
 unsafe extern "win64" fn SetProcessDpiAwareness(awareness: u32) -> u32 {
-    if awareness > 2 { E_INVALIDARG } else { 0 }
+    match awareness {
+        0 => 0,
+        1 | 2 => {
+            set_density_known();
+            0
+        }
+        _ => E_INVALIDARG,
+    }
 }
 unsafe extern "win64" fn GetDpiForMonitor(monitor: Handle, kind: u32, x: *mut u32, y: *mut u32) -> u32 {
     if monitor != MONITOR || kind > 2 || x.is_null() || y.is_null() {
         return E_INVALIDARG;
     }
-    (*x, *y) = (DPI, DPI);
+    (*x, *y) = (cocoa::dpi(), cocoa::dpi());
     0
 }
 unsafe extern "win64" fn GetScaleFactorForMonitor(monitor: Handle, percent: *mut u32) -> u32 {
     if monitor != MONITOR || percent.is_null() {
         return E_INVALIDARG;
     }
-    *percent = 100;
+    *percent = 100 * cocoa::density() as u32;
     0
 }
 /// Messages of other programs are never held back.

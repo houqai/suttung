@@ -343,15 +343,11 @@ fn windows_drawing_and_input() {
     assert_eq!(run_ok(&exe, 42), "done\n");
 }
 
-/// Under this name, a program gets all pixels of a Retina screen.
+/// A program that knows about dense screens gets all pixels of a Retina screen.
 #[test]
 fn windows_in_all_pixels() {
-    let exe = build("window", &["-static", "-lgdi32", "-luser32"]);
-    let dir = exe.with_extension("");
-    std::fs::create_dir_all(&dir).unwrap();
-    let renamed = dir.join("Hades.exe");
-    std::fs::copy(&exe, &renamed).unwrap();
-    assert_eq!(run_ok(&renamed, 42), "done\n");
+    let exe = build("window", &["-static", "-DKNOWS_DENSITY", "-lgdi32", "-luser32"]);
+    assert_eq!(run_ok(&exe, 42), "done\n");
 }
 
 #[test]

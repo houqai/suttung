@@ -4,7 +4,8 @@ use crate::context::LAYER_FORMAT;
 use crate::d3d12::{Device as Device12, Queue, Resource as Resource12, ID3D12_COMMAND_QUEUE};
 use crate::device::Device;
 use crate::format;
-use crate::metal::{self, Id, Obj, Pool};
+use crate::metal::{self, Id, Pool};
+use crate::screen::Screen;
 use crate::resource::{bind, create, create_view, Desc, Dimension, Resource, View, ViewKind};
 use crate::HOST;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -440,14 +441,14 @@ pub struct Chain {
     source: Source,
     window: usize,
     /// Where the frames go. None if the window is not shown.
-    layer: Option<Obj>,
+    screen: Option<Screen>,
     layer_place: AtomicUsize,
     state: Mutex<ChainState>,
 }
 impl Drop for Chain {
     fn drop(&mut self) {
-        if let Some(layer) = self.layer.take() {
-            (HOST.get().unwrap().remove_layer)(layer);
+        if let Some(screen) = self.screen.take() {
+            (HOST.get().unwrap().remove_layer)(screen.layer.clone());
         }
     }
 }
@@ -554,7 +555,7 @@ unsafe fn new_chain(source: Source, window: usize, mut desc: SwapDesc1, refresh:
     Ok(Ref::new(Chain {
         source,
         window,
-        layer,
+        screen: layer.map(Screen::new),
         layer_place: AtomicUsize::new(0),
         state: Mutex::new(state),
     }))
@@ -648,13 +649,13 @@ unsafe extern "win64" fn Present(this: This<Chain>, interval: u32, flags: u32) -
         state.current = (current + 1) % state.desc.count.max(1);
         (state.buffers.clone(), current as usize, state.latency as usize)
     };
-    if let Some(layer) = &this.layer {
-        (HOST.get().unwrap().place_layer)(this.window, layer, &this.layer_place);
+    let screen = this.screen.as_ref();
+    if let Some(screen) = screen {
+        (HOST.get().unwrap().place_layer)(this.window, &screen.layer, &this.layer_place);
     }
-    let layer = this.layer.as_ref().map(|l| l.0);
     match (&this.source, &buffers) {
-        (Source::Eleven(device), Buffers::Eleven(buffer)) => device.context().present(buffer, layer, interval),
-        (Source::Twelve(queue), Buffers::Twelve(all)) => queue.present(&all[current], layer, interval, latency),
+        (Source::Eleven(device), Buffers::Eleven(buffer)) => device.context().present(buffer, screen, interval),
+        (Source::Twelve(queue), Buffers::Twelve(all)) => queue.present(&all[current], screen, interval, latency),
         _ => {}
     }
     S_OK

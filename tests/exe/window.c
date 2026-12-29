@@ -289,7 +289,21 @@ static void display_config(void) {
     CHECK(QueryDisplayConfig(QDC_DATABASE_CURRENT, &n, &path, &m, modes, NULL) == ERROR_INVALID_PARAMETER);
 }
 
+/// Programs that know about dense screens get their pixels, and others the points of the usual size.
+static void density(void) {
+    int width = GetSystemMetrics(SM_CXSCREEN);
+    CHECK(!IsProcessDPIAware() && GetDpiForSystem() == 96);
+#ifdef KNOWS_DENSITY
+    CHECK(SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) && IsProcessDPIAware());
+    HDC dc = GetDC(NULL);
+    CHECK(GetDeviceCaps(dc, LOGPIXELSX) == GetDpiForSystem());
+    ReleaseDC(NULL, dc);
+#endif
+    CHECK(GetSystemMetrics(SM_CXSCREEN) == width * (int)GetDpiForSystem() / 96);
+}
+
 int main(void) {
+    density();
     display_config();
     WNDCLASSW plain = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"STATIC_TEST" };
     CHECK(RegisterClassW(&plain));

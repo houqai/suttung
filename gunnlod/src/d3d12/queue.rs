@@ -5,8 +5,9 @@ use super::memory::{new_resource, reach_from, Resource, ResourceDesc, ALLOW_REND
 use super::player::{Player, SHOWN};
 use super::tiles::{CopyTileMappings, Mappings, UpdateTileMappings};
 use super::*;
-use crate::context::{frame_file, next_drawable, write_frame, PATIENCE};
+use crate::context::{frame_file, write_frame, PATIENCE};
 use crate::metal::{self, Id, Obj, Pool};
+use crate::screen::Screen;
 use crate::{once, HOST};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering::SeqCst;
@@ -146,18 +147,18 @@ impl Queue {
     }
     /// Shows a texture in a layer. Without a layer it only finishes the frame. The program may
     /// be `latency` frames ahead of the screen.
-    pub fn present(&self, source: &Ref<Resource>, layer: Option<Id>, interval: u32, latency: usize) {
+    pub fn present(&self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32, latency: usize) {
         let _pool = Pool::new();
         crate::time_frame("Direct3D 12");
         let Some(desc) = source.body.desc() else { return };
-        let drawable = layer.map(|l| next_drawable(l, desc.width, desc.height, interval)).filter(|d| !d.is_null());
+        let drawable = screen.and_then(|s| s.next(desc.width, desc.height, interval));
         let frame = SHOWN.fetch_add(1, SeqCst) + 1;
         let file = frame_file();
         let mut saved = None;
         {
             let mut player = self.player.lock().unwrap();
-            if let Some(drawable) = drawable {
-                player.show(&source.body, drawable);
+            if let Some(drawable) = &drawable {
+                player.show(&source.body, drawable.0);
             }
             player.end_encoder();
             let commands = player.commands();

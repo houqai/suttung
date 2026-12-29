@@ -137,8 +137,8 @@ neither do games that need protection against cheating.
 - Services, fibers, starting other programs, and the keys that Windows itself has in the registry.
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
   cursors with a picture that are not in files of their own, hooks, dropping files, input methods, and game controllers.
-- All monitors but the main one. On Retina screens one pixel of the program covers several of the screen,
-  except in Hades.
+- All monitors but the main one. On Retina screens, programs that say they know about dense screens get all pixels.
+  For the others one pixel covers several of the screen. `SUTTUNG_RETINA=0` does that for all programs, which is faster.
 - Stack overflow ends the program instead of raising an exception.
 - Exceptions cannot pass through functions of ours that call back into the program, such as
   `qsort` or `DispatchMessage`.

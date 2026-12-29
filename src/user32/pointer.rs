@@ -111,7 +111,7 @@ fn describe(mouse: &Msg) -> (u32, u32, u32) {
 /// Remembers the message that replaces one of the mouse, for GetPointerInfo and DefWindowProc.
 pub(super) fn removed(state: &mut State, mouse: Msg) {
     let (message, flags, change) = describe(&mouse);
-    let himetric = |v: i32| v * 2540 / 96;
+    let himetric = |v: i32| v * 2540 / cocoa::dpi() as i32;
     let at_himetric = (himetric(mouse.at.0), himetric(mouse.at.1));
     let is_wheel = matches!(message, WM_POINTERWHEEL | WM_POINTERHWHEEL);
     let last = &mut own_queue(state).pointer;
