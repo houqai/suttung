@@ -30,7 +30,7 @@ pub use d3d12::{
 };
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
 pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2, LUID};
-pub use hud::toggle_hud;
+pub use hud::{frame_time, toggle_hud};
 
 /// What Gunnlod needs from the rest of the system. Windows are handles as numbers.
 pub struct Host {

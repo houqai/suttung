@@ -34,7 +34,7 @@ pub struct Tls {
 /// A program or DLL that was loaded from a file.
 pub struct Library {
     /// The file name in lower case.
-    name: String,
+    pub name: String,
     path: PathBuf,
     pub image: Image,
     /// The address of the entry point, or 0.

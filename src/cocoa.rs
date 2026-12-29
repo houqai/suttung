@@ -6,15 +6,18 @@
 //!
 //! All coordinates here are as on Windows, with the origin at the top left of the screen.
 mod keys;
+mod presses;
 
 use crate::thread::Blocking;
 use crate::user32::input::{deliver, Button, Event, Key};
 use crate::user32::{Hwnd, Rect};
 use gunnlod::metal::Obj;
+use presses::{Later, Presses};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Id = *mut c_void;
 type Sel = *const c_void;
@@ -52,6 +55,8 @@ extern "C" {
 
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(queue: *const c_void, context: *mut c_void, f: extern "C" fn(*mut c_void));
+    fn dispatch_after_f(when: u64, queue: *const c_void, context: *mut c_void, f: extern "C" fn(*mut c_void));
+    fn dispatch_time(from: u64, nanoseconds: i64) -> u64;
     fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, f: extern "C" fn(*mut c_void));
 
     fn CGMainDisplayID() -> u32;
@@ -665,9 +670,30 @@ extern "C" fn constrain(this: Id, name: Sel, frame: CgRect, screen: Id) -> CgRec
 }
 extern "C" fn nothing(_this: Id, _: Sel) {}
 
+/// The releases that wait are only touched by the main thread.
+static PRESSES: Mutex<Presses> = Mutex::new(Presses::new());
+
 fn report(view: Id, event: Event) {
-    if let Some(hwnd) = owner(view) {
+    /// Without this limit, a key would seem to be held after a long pause.
+    const MOST: Duration = Duration::from_millis(150);
+    let Some(hwnd) = owner(view) else { return };
+    let least = gunnlod::frame_time().min(MOST);
+    let (now, later) = PRESSES.lock().unwrap().take(hwnd, event, Instant::now(), least);
+    for (hwnd, event) in now {
         deliver(hwnd, event);
+    }
+    if let Some(later) = later {
+        extern "C" fn call(context: *mut c_void) {
+            let later = *unsafe { Box::from_raw(context as *mut Later) };
+            let release = PRESSES.lock().unwrap().due(later);
+            if let Some((hwnd, event)) = release {
+                deliver(hwnd, event);
+            }
+        }
+        unsafe {
+            let when = dispatch_time(0, later.wait.as_nanos() as i64);
+            dispatch_after_f(when, &_dispatch_main_q, Box::into_raw(Box::new(later)) as *mut c_void, call);
+        }
     }
 }
 extern "C" fn on_close(this: Id, _: Sel, _window: Id) -> bool {

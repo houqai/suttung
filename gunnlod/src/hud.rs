@@ -109,6 +109,13 @@ pub fn frame(api: &'static str) {
         state.period = None;
     }
 }
+/// How long the last frame took, or nothing if no frames come.
+pub fn frame_time() -> Duration {
+    let state = state();
+    let comes = state.last.is_some_and(|last| last.elapsed() < PAUSE);
+    let last = state.times.back().filter(|_| comes);
+    last.map_or(Duration::ZERO, |ms| Duration::from_secs_f32(ms / 1000.0))
+}
 /// The time until now does not belong to a frame.
 pub fn skip_time() {
     state().last = Some(Instant::now());

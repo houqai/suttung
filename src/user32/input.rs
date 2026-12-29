@@ -961,6 +961,9 @@ unsafe extern "win64" fn GetClipCursor(out: *mut Rect) -> Bool {
 const CURSORS: usize = 0x0184_0000;
 const ARROW: usize = 32512;
 
+/// Programs that draw a cursor of their own, but leave the arrow of Windows visible above it.
+const WITH_OWN_CURSOR: [&str; 1] = ["pragmata_sketchbook.exe"];
+
 fn shape(cursor: usize) -> &'static str {
     match cursor.wrapping_sub(CURSORS) {
         32513 => "IBeamCursor\0",
@@ -980,7 +983,8 @@ impl Shared {
         cocoa::hold_cursor(self.held);
     }
     fn apply_cursor(&mut self) {
-        let visible = self.shape != 0 && self.shown >= 0 && !self.hidden_shapes.contains(&self.shape);
+        let is_drawn = self.shape == CURSORS + ARROW && WITH_OWN_CURSOR.contains(&&crate::loader::program().name[..]);
+        let visible = self.shape != 0 && self.shown >= 0 && !is_drawn && !self.hidden_shapes.contains(&self.shape);
         let wanted = visible.then(|| shape(self.shape));
         if self.applied != Some(wanted) {
             self.applied = Some(wanted);
