@@ -140,6 +140,10 @@ pub fn unix_path(path: &str) -> Option<CString> {
     const SYSTEM: &str = "c:/windows/system32/";
     let lower = path.to_ascii_lowercase().replace('\\', "/");
     if let Some(name) = lower.trim_start_matches("//?/").strip_prefix(SYSTEM) {
+        let real = steam::windows_files().map(|folder| folder.join(name)).filter(|p| steam::is_windows_client(p));
+        if let Some(path) = real {
+            return CString::new(path.to_str()?).ok();
+        }
         let module = Module::by_name(name).filter(|m| m.file_name() == name)?;
         return CString::new(module.file()?.to_str()?).ok();
     }
