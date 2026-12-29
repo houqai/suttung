@@ -11,6 +11,9 @@
 #include <string>
 #include <vector>
 
+// The header of mingw only has it for older versions of Windows.
+extern "C" HRESULT WINAPI MFCreateMFByteStreamOnStream(IStream *stream, IMFByteStream **out);
+
 static int failures;
 #define CHECK(x) ((x) ? (void)0 : (void)(failures++, printf("%s:%d: %s\n", __func__, __LINE__, #x)))
 
@@ -25,6 +28,31 @@ static int failures;
     }
 #define NOT_USED(name, ...) HRESULT STDMETHODCALLTYPE name(__VA_ARGS__) override { return E_NOTIMPL; }
 
+struct Bytes final : IStream {
+    std::vector<char> data;
+    size_t place = 0;
+    UNKNOWN(IID_IStream, IStream)
+    STDMETHODIMP Read(void *out, ULONG len, ULONG *done) override {
+        ULONG n = (ULONG)std::min<size_t>(len, data.size() - place);
+        memcpy(out, data.data() + place, n), place += n;
+        if (done) *done = n;
+        return n == len ? S_OK : S_FALSE;
+    }
+    STDMETHODIMP Seek(LARGE_INTEGER by, DWORD from, ULARGE_INTEGER *at) override {
+        place = (size_t)(by.QuadPart + (from == STREAM_SEEK_CUR ? place : from == STREAM_SEEK_END ? data.size() : 0));
+        if (at) at->QuadPart = place;
+        return S_OK;
+    }
+    STDMETHODIMP Write(const void *, ULONG, ULONG *) override { return E_NOTIMPL; }
+    STDMETHODIMP SetSize(ULARGE_INTEGER) override { return E_NOTIMPL; }
+    STDMETHODIMP CopyTo(IStream *, ULARGE_INTEGER, ULARGE_INTEGER *, ULARGE_INTEGER *) override { return E_NOTIMPL; }
+    STDMETHODIMP Commit(DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP Revert() override { return E_NOTIMPL; }
+    STDMETHODIMP LockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP UnlockRegion(ULARGE_INTEGER, ULARGE_INTEGER, DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP Stat(STATSTG *, DWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP Clone(IStream **) override { return E_NOTIMPL; }
+};
 struct Stream final : IMFByteStream {
     std::vector<BYTE> data;
     QWORD at = 0;
@@ -320,6 +348,25 @@ static void read_samples(const wchar_t *path) {
     }
     CHECK(reader->Flush(VIDEO) == S_OK && WaitForSingleObject(receiver.flushed, 10000) == WAIT_OBJECT_0);
     reader->Release();
+
+    // From an IStream of the program
+    static Bytes bytes;
+    FILE *whole = _wfopen(path, L"rb");
+    for (int c; (c = fgetc(whole)) != EOF;) bytes.data.push_back((char)c);
+    fclose(whole);
+    QWORD len, at;
+    char start[4];
+    ULONG n;
+    BOOL is_over;
+    CHECK(MFCreateMFByteStreamOnStream(&bytes, &file) == S_OK && file->GetLength(&len) == S_OK && len == bytes.data.size());
+    CHECK(file->SetCurrentPosition(len - 2) == S_OK && file->Read((BYTE *)start, 4, &n) == S_OK && n == 2);
+    CHECK(file->IsEndOfStream(&is_over) == S_OK && is_over && file->Seek(msoBegin, 4, 0, &at) == S_OK && at == 4);
+    CHECK(file->Read((BYTE *)start, 4, &n) == S_OK && n == 4 && !memcmp(start, &bytes.data[4], 4));
+    CHECK(MFCreateSourceReaderFromByteStream(file, nullptr, &reader) == S_OK);
+    file->Release();
+    choose(reader, VIDEO, MFMediaType_Video, MFVideoFormat_NV12);
+    CHECK(reader->ReadSample(VIDEO, 0, nullptr, &flags, &time, &sample) == S_OK && sample && !time);
+    sample->Release(), reader->Release();
     UINT32 a, b;
     CHECK(MFAverageTimePerFrameToFrameRate(333667, &a, &b) == S_OK && a == 30000 && b == 1001);
 }

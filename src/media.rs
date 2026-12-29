@@ -224,7 +224,6 @@ macro_rules! not_yet {
 not_yet! {
     MFCreateDXGIDeviceManager(_token);
     MFCreateSinkWriterFromURL(_url, _stream, _attributes);
-    MFCreateMFByteStreamOnStream(_stream);
 }
 
 /// No separate decoders. The readers and sessions here always find what they need.
@@ -702,7 +701,9 @@ unsafe extern "win64" fn CancelObjectCreation(_this: This<Resolver>, _cancel: us
     S_OK
 }
 
-use samples::{MFCreateAlignedMemoryBuffer, MFCreateFile, MFCreateMemoryBuffer, MFCreateSample};
+use samples::{
+    MFCreateAlignedMemoryBuffer, MFCreateFile, MFCreateMFByteStreamOnStream, MFCreateMemoryBuffer, MFCreateSample,
+};
 use session::MFCreateMediaSession;
 use source_reader::{
     MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL,

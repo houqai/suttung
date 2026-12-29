@@ -2,7 +2,7 @@
 use super::attributes::{with_attributes, HasStore, Store};
 use super::*;
 use std::fs::File;
-use std::io::{Read as _, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 
 // --- Buffers ---
 
@@ -238,9 +238,59 @@ unsafe extern "win64" fn CopyToBuffer(this: This<Sample>, to: usize) -> Hresult 
 
 // --- Files ---
 
+/// Where the bytes of a stream come from.
+enum Origin {
+    File(File),
+    /// An IStream of the program.
+    Stream(Unknown),
+}
+impl Origin {
+    fn len(&mut self) -> u64 {
+        if let Origin::File(file) = self {
+            return file.metadata().map_or(0, |m| m.len());
+        }
+        let place = self.stream_position().unwrap_or(0);
+        let len = self.seek(SeekFrom::End(0)).unwrap_or(0);
+        let _ = self.seek(SeekFrom::Start(place));
+        len
+    }
+}
+impl Read for Origin {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        const READ: usize = 3;
+        match self {
+            Origin::File(file) => file.read(out),
+            Origin::Stream(stream) => {
+                let mut done = 0;
+                let len = u32::try_from(out.len()).unwrap_or(u32::MAX);
+                // At the end, this can also be S_FALSE.
+                let status = unsafe { call!(stream.0, READ, out.as_mut_ptr() => *mut u8, len => u32, &mut done => *mut u32) };
+                if status >> 31 != 0 { Err(std::io::ErrorKind::Other.into()) } else { Ok(done as usize) }
+            }
+        }
+    }
+}
+impl Seek for Origin {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        const SEEK: usize = 5;
+        match self {
+            Origin::File(file) => file.seek(to),
+            Origin::Stream(stream) => {
+                let (from, by) = match to {
+                    SeekFrom::Start(n) => (0, n as i64),
+                    SeekFrom::Current(n) => (1, n),
+                    SeekFrom::End(n) => (2, n),
+                };
+                let mut at = 0u64;
+                let status = unsafe { call!(stream.0, SEEK, by => i64, from => u32, &mut at => *mut u64) };
+                if status >> 31 != 0 { Err(std::io::ErrorKind::Other.into()) } else { Ok(at) }
+            }
+        }
+    }
+}
 struct FileStream {
     store: Store,
-    file: Mutex<File>,
+    file: Mutex<Origin>,
 }
 impl HasStore for FileStream {
     fn store(&self) -> &Store {
@@ -268,7 +318,13 @@ pub unsafe extern "win64" fn MFCreateFile(
         return E_NOTIMPL;
     }
     let Some(file) = local_file(&str_w(url)).and_then(|p| File::open(p).ok()) else { return NOT_FOUND };
-    Ref::new(FileStream { store: Store::default(), file: Mutex::new(file) }).give_to(out);
+    Ref::new(FileStream { store: Store::default(), file: Mutex::new(Origin::File(file)) }).give_to(out);
+    S_OK
+}
+pub unsafe extern "win64" fn MFCreateMFByteStreamOnStream(stream: usize, out: *mut usize) -> Hresult {
+    *out = 0;
+    let Some(stream) = Unknown::new(stream) else { return E_POINTER };
+    Ref::new(FileStream { store: Store::default(), file: Mutex::new(Origin::Stream(stream)) }).give_to(out);
     S_OK
 }
 unsafe extern "win64" fn GetCapabilities(_this: This<FileStream>, out: *mut u32) -> Hresult {
@@ -278,7 +334,7 @@ unsafe extern "win64" fn GetCapabilities(_this: This<FileStream>, out: *mut u32)
     S_OK
 }
 unsafe extern "win64" fn GetLength(this: This<FileStream>, out: *mut u64) -> Hresult {
-    *out = this.file.lock().unwrap().metadata().map_or(0, |m| m.len());
+    *out = this.file.lock().unwrap().len();
     S_OK
 }
 unsafe extern "win64" fn GetCurrentPosition(this: This<FileStream>, out: *mut u64) -> Hresult {
@@ -290,7 +346,7 @@ unsafe extern "win64" fn SetCurrentPosition(this: This<FileStream>, to: u64) -> 
 }
 unsafe extern "win64" fn IsEndOfStream(this: This<FileStream>, out: *mut Bool) -> Hresult {
     let mut file = this.file.lock().unwrap();
-    let len = file.metadata().map_or(0, |m| m.len());
+    let len = file.len();
     *out = (file.stream_position().unwrap_or(0) >= len) as Bool;
     S_OK
 }
