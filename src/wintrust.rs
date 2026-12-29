@@ -468,7 +468,7 @@ type End = unsafe extern "C" fn(*mut u8, *mut c_void) -> i32;
 struct Owned(Ref);
 impl Owned {
     fn new(object: Ref) -> Option<Owned> {
-        (!object.is_null()).then_some(Owned(object))
+        (!object.is_null()).then(|| Owned(object))
     }
 }
 impl Drop for Owned {

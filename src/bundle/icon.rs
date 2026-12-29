@@ -59,7 +59,8 @@ const NONE: Ref = std::ptr::null();
 struct Owned(Ref);
 impl Owned {
     fn new(object: Ref) -> Option<Owned> {
-        (!object.is_null()).then_some(Owned(object))
+        // Not `then_some`: it would make the object, and release it, in any case.
+        (!object.is_null()).then(|| Owned(object))
     }
 }
 impl Drop for Owned {
@@ -267,6 +268,16 @@ mod tests {
         let file = draw(&ico(|x, y| if x > 8 && x < 24 && y > 8 && y < 24 { [0, 0, 255, 255] } else { [0; 4] })).unwrap();
         assert_eq!(&file[..4], b"icns");
         assert!(draw(&[]).is_none() && draw(b"no icon").is_none() && draw(&ico(|_, _| [0; 4])).is_none());
+        // One of two pictures cannot be read.
+        let good = ico(|_, _| [0, 0, 255, 255]);
+        let mut file = good[..22].to_vec();
+        file[4] = 2;
+        file[18] += 16;
+        file.extend([32, 32, 0, 0, 1, 0, 32, 0, 9, 0, 0, 0]);
+        file.extend((good.len() as u32 + 16).to_le_bytes());
+        file.extend(&good[22..]);
+        file.extend(*b"no image.");
+        assert!(draw(&file).is_some());
     }
     #[test]
     fn looks() {

@@ -34,7 +34,7 @@ extern "C" {
 struct Owned(Raw);
 impl Owned {
     fn new(raw: Raw) -> Option<Owned> {
-        (!raw.is_null()).then_some(Owned(raw))
+        (!raw.is_null()).then(|| Owned(raw))
     }
 }
 impl Drop for Owned {
