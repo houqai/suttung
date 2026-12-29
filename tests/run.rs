@@ -171,6 +171,31 @@ fn dlls() {
     }
 }
 
+#[test]
+fn steam_dependencies() {
+    let dir = &Path::new(env!("CARGO_TARGET_TMPDIR")).join("steam_files");
+    let steam = "Library/Application Support/Suttung/steam";
+    std::fs::create_dir_all(dir.join(steam)).unwrap();
+    compile(dir, "library.c", &[], "first.o");
+    compile(dir, "steam.c", &["-DCLIENT"], "client.o");
+    compile(dir, "steam.c", &[], "steam.o");
+    link(dir, &["-shared", "first.o", "-o", "first.dll", "-Wl,--out-implib,libfirst.a"]);
+    link(dir, &["-shared", "client.o", "libfirst.a", "-o", &format!("{steam}/steamclient64.dll")]);
+    link(dir, &["steam.o", "-o", "steam.exe"]);
+    for flags in [&[][..], &["--relocate"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_suttung"))
+            .current_dir(dir)
+            .env("HOME", dir)
+            .env("SUTTUNG_HIDDEN", "1")
+            .env("SteamAppId", "0")
+            .args(flags)
+            .arg("steam.exe")
+            .output().unwrap();
+        assert_eq!(out.status.code(), Some(42), "{out:?}");
+        assert_eq!(out.stdout, b"first detached\n");
+    }
+}
+
 /// The compiler's own DLLs, with exceptions that cross from one to another.
 #[test]
 fn cpp_with_runtime_dlls() {

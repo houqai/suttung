@@ -39,6 +39,7 @@ turns this part of Steam on. A copy of the settings from before is in
 
 Some games look into the file `steamclient64.dll` of Steam for Windows. If it is in
 `~/Library/Application Support/Suttung/steam`, they get it in `C:\Program Files (x86)\Steam`.
+Suttung loads its dependencies and initializes them without running the Windows client's entry point.
 
 Games talk to the running Steam through a bridge in Suttung: the user, ownership, achievements
 and the rest of the Steam API. Their messages go to `~/Library/Logs/Suttung`. The overlay, Steam

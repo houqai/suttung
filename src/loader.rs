@@ -178,18 +178,12 @@ fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String>
         Module::load_first();
     }
 
-    if steam::is_windows_client(&library.path) {
-        // Its own code never runs, so it needs nothing else.
-        library.initialized.store(true, SeqCst);
-        library.wants_threads.store(false, SeqCst);
-        library.redirect_exports(steam::redirection)?;
-        library.image.protect(pe)?;
-        return Ok(library);
-    }
-
+    let is_client = steam::is_windows_client(&library.path);
     let finish = || {
-        // Before the imports, which may load DLLs: compilers can rely on the program having index 0.
-        if let Some(mut tls) = library.image.tls(pe)? {
+        // Set up TLS before imports, because compilers can rely on the program having index 0.
+        if is_client {
+            library.redirect_exports(steam::redirection)?;
+        } else if let Some(mut tls) = library.image.tls(pe)? {
             let _ = library.tls_callbacks.set(std::mem::take(&mut tls.callbacks));
             thread::add_tls(tls)?;
         }
@@ -197,7 +191,10 @@ fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String>
         library.image.protect(pe)
     };
     finish().inspect_err(|_| library.failed.store(true, SeqCst))?;
-    ORDER.lock().unwrap().push(library);
+    // Steam's dependencies need normal initialization, but the bridge never runs the Windows client.
+    if !is_client {
+        ORDER.lock().unwrap().push(library);
+    }
     Ok(library)
 }
 
