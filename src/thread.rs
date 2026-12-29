@@ -7,6 +7,7 @@
 #![allow(non_snake_case)]
 pub mod returns;
 
+use crate::exceptions::context::{Registers, RSP};
 use crate::exceptions::signals::{self, SIGUSR1};
 use crate::kernel32::{command_line, fail, str_w, system::current_directory, Bool};
 use crate::loader::{self, Tls};
@@ -17,7 +18,7 @@ use std::arch::asm;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -52,7 +53,12 @@ const MAIN_THREAD: u32 = 4;
 
 /// Memory that Windows code reaches through GS.
 #[repr(align(0x1000))]
-struct TebBlock([usize; 0x2000 / 8]);
+struct TebBlock([usize; TEB_SIZE / 8]);
+/// Values of `TlsAlloc`: the first 64, a pointer to the others, and our place for those.
+const TEB_SLOTS: usize = 0x1480;
+const TEB_MORE_SLOTS_POINTER: usize = 0x1780;
+const TEB_MORE_SLOTS: usize = 0x2000;
+const TEB_SIZE: usize = TEB_MORE_SLOTS + 1024 * 8;
 type Teb = Box<TebBlock>;
 
 /// The thread-local variables of all modules for all threads. A DLL may be loaded while
@@ -169,7 +175,7 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
         (sys::pthread_get_stackaddr_np(t) as usize, sys::pthread_get_stacksize_np(t))
     };
     STACK.set((stack_top - stack_size, stack_top));
-    let mut teb_block: Teb = Box::new(TebBlock([0; 0x2000 / 8]));
+    let mut teb_block: Teb = Box::new(TebBlock([0; TEB_SIZE / 8]));
     let block = &mut teb_block.0;
     let teb = block.as_ptr() as usize;
     let tls = attach_tls(id);
@@ -180,6 +186,7 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
     block[0x48 / 8] = id as usize;
     block[0x58 / 8] = tls;
     block[0x60 / 8] = program().peb;
+    block[TEB_MORE_SLOTS_POINTER / 8] = teb + TEB_MORE_SLOTS;
     TEB.set(Some(teb_block));
     // The second page is written at every call, see `returns`.
     watch::add("TEB", teb, 0x1000);
@@ -238,6 +245,7 @@ unsafe extern "win64" fn run_program(entry: usize) -> u32 {
 pub fn exit_process(code: u32) -> ! {
     loader::finish();
     Module::remove_files();
+    crate::registry::save();
     std::process::exit(code as i32)
 }
 
@@ -386,6 +394,8 @@ struct ControlState {
     place: Place,
     /// The pthread_t while the thread runs.
     pthread: usize,
+    /// From the last time when it stopped, or was about to.
+    registers: Option<Registers>,
 }
 #[derive(PartialEq)]
 enum Place {
@@ -397,7 +407,8 @@ enum Place {
 
 impl Control {
     fn new(suspended: bool) -> Arc<Control> {
-        let state = ControlState { suspend_count: suspended as u32, priority: 0, place: Place::Held, pthread: 0 };
+        let suspend_count = suspended as u32;
+        let state = ControlState { suspend_count, priority: 0, place: Place::Held, pthread: 0, registers: None };
         Arc::new(Control { armed: AtomicBool::new(false), state: Mutex::new(state), changed: Condvar::new() })
     }
     /// Called by the thread itself. Returns once nothing suspends it.
@@ -408,8 +419,10 @@ impl Control {
         }
         state.place = Place::Running;
     }
-    fn hold(&self) {
-        self.state.lock().unwrap().place = Place::Held;
+    fn hold(&self, registers: Registers) {
+        let mut state = self.state.lock().unwrap();
+        (state.place, state.registers) = (Place::Held, Some(registers));
+        drop(state);
         self.changed.notify_all();
     }
     fn start(&self) {
@@ -482,10 +495,13 @@ impl ControlState {
 /// Dropping it waits until the thread is no longer suspended.
 pub struct Blocking(Option<Arc<Control>>);
 impl Blocking {
+    /// A part of the function that waits, see `Registers::here`.
+    #[inline(always)]
     pub fn enter() -> Blocking {
         let control = CONTROL.with_borrow(Clone::clone);
+        let registers = Registers::here();
         if let Some(control) = &control {
-            control.hold();
+            control.hold(registers);
         }
         Blocking(control)
     }
@@ -497,21 +513,51 @@ impl Drop for Blocking {
         }
     }
 }
-/// Call it right before the program continues, or when it was interrupted.
+/// Call it right before the program continues.
 pub fn stop_if_suspended() {
     CONTROL.with_borrow(|c| c.iter().for_each(|c| c.armed.store(false, SeqCst)));
     drop(Blocking::enter());
 }
-/// For the signal handler, after it has interrupted our code with the stack pointer `sp`.
-pub fn stop_on_return(sp: usize) {
+/// For the signal handler, after it has interrupted the program.
+pub fn stop_here(registers: Registers) {
+    CONTROL.with_borrow(|c| {
+        if let Some(control) = c {
+            control.armed.store(false, SeqCst);
+            control.hold(registers);
+            control.leave_hold();
+        }
+    });
+}
+/// For the signal handler, after it has interrupted our code. The program's registers are
+/// still in those, or in the stack above, and stay there until the return.
+pub fn stop_on_return(registers: Registers) {
     CONTROL.with(|c| {
         // Fails if the thread is just starting or ending.
-        if let Ok(Some(control)) = c.try_borrow().as_deref() {
-            if returns::arm(sp) {
+        let Ok(Some(control)) = c.try_borrow().as_deref().map(|c| c.clone()) else { return };
+        if returns::arm(registers.regs[RSP] as usize) {
+            // The interrupted code may hold the lock. Then the next signal has better luck.
+            if let Ok(mut state) = control.state.try_lock() {
+                state.registers = Some(registers);
                 control.armed.store(true, SeqCst);
             }
         }
     });
+}
+/// The registers of a thread that is suspended.
+pub fn registers(handle: Handle) -> Option<Registers> {
+    let control = control(handle)?;
+    let mut state = control.state.lock().unwrap();
+    for _ in 0..1000 {
+        if state.place == Place::Held || control.armed.load(SeqCst) {
+            return state.registers;
+        }
+        if state.place == Place::Ended || state.suspend_count == 0 {
+            break;
+        }
+        // It has just come to the end of our code, and stops any moment.
+        state = control.changed.wait_timeout(state, Duration::from_millis(1)).unwrap().0;
+    }
+    None
 }
 
 fn control(handle: Handle) -> Option<Arc<Control>> {
@@ -531,7 +577,7 @@ pub unsafe extern "win64" fn SuspendThread(handle: Handle) -> u32 {
     let Some(target) = control(handle) else { return u32::MAX };
     let own = CONTROL.with_borrow(|own| own.as_ref().is_some_and(|own| Arc::ptr_eq(own, &target)));
     // A thread that suspends itself stops when `_blocking` is dropped.
-    let _blocking = own.then(Blocking::enter);
+    let _blocking = if own { Some(Blocking::enter()) } else { None };
     target.suspend().unwrap_or_else(|code| fail(code, u32::MAX))
 }
 
@@ -556,48 +602,57 @@ unsafe extern "win64" fn SwitchToThread() -> Bool {
 
 // --- TlsAlloc slots ---
 
-const SLOTS: usize = 1088;
-/// Odd while a slot is in use. It changes on each TlsAlloc and TlsFree, so that a new
-/// owner of a slot never sees values that threads stored for the previous one.
-static GENERATION: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
-thread_local! {
-    static VALUES: RefCell<Vec<(u32, usize)>> = const { RefCell::new(Vec::new()) };
+// The values are in the TEB, at the same places as on Windows: Mono reads them from there.
+
+const FIRST_SLOTS: usize = 64;
+const SLOTS: usize = FIRST_SLOTS + 1024;
+/// Whether a slot is in use.
+static USED: [AtomicBool; SLOTS] = [const { AtomicBool::new(false) }; SLOTS];
+
+/// The place of a value in a TEB.
+fn tls_value(teb: usize, index: usize) -> *const AtomicUsize {
+    let offset = if index < FIRST_SLOTS { TEB_SLOTS + index * 8 } else { TEB_MORE_SLOTS + (index - FIRST_SLOTS) * 8 };
+    (teb + offset) as *const AtomicUsize
+}
+/// The TEB of this thread, or 0 if it does not run Windows code.
+fn teb() -> usize {
+    let teb: usize;
+    unsafe { asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, preserves_flags, readonly)) };
+    teb
 }
 
 pub unsafe extern "win64" fn TlsAlloc() -> u32 {
-    for (i, slot) in GENERATION.iter().enumerate() {
-        let now = slot.load(SeqCst);
-        if now % 2 == 0 && slot.compare_exchange(now, now + 1, SeqCst, SeqCst).is_ok() {
-            return i as u32;
-        }
-    }
-    fail(ERROR_NOT_ENOUGH_MEMORY, u32::MAX)
+    let free = USED.iter().position(|slot| !slot.swap(true, SeqCst));
+    free.map_or_else(|| fail(ERROR_NOT_ENOUGH_MEMORY, u32::MAX), |i| i as u32)
 }
 pub unsafe extern "win64" fn TlsFree(index: u32) -> Bool {
-    let Some(slot) = GENERATION.get(index as usize) else { return fail(ERROR_INVALID_PARAMETER, 0) };
-    let now = slot.load(SeqCst);
-    if now % 2 == 1 && slot.compare_exchange(now, now + 1, SeqCst, SeqCst).is_ok() {
-        1
-    } else {
-        fail(ERROR_INVALID_PARAMETER, 0)
+    let index = index as usize;
+    if !USED.get(index).is_some_and(|slot| slot.load(SeqCst)) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
     }
+    // The next owner of the slot must not see old values.
+    for (teb, _) in BLOCKS.lock().unwrap().values() {
+        (*tls_value(*teb, index)).store(0, SeqCst);
+    }
+    USED[index].store(false, SeqCst);
+    1
 }
 pub unsafe extern "win64" fn TlsGetValue(index: u32) -> usize {
     let index = index as usize;
-    let Some(slot) = GENERATION.get(index) else { return fail(ERROR_INVALID_PARAMETER, 0) };
-    let stored = VALUES.with_borrow(|v| v.get(index).copied());
-    let value = stored.filter(|(generation, _)| *generation == slot.load(SeqCst)).map_or(0, |(_, value)| value);
+    if index >= SLOTS {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let teb = teb();
+    let value = if teb == 0 { 0 } else { (*tls_value(teb, index)).load(Relaxed) };
     // Zero is a valid value, so success clears the last error.
     fail(0, value)
 }
 pub unsafe extern "win64" fn TlsSetValue(index: u32, value: usize) -> Bool {
     let index = index as usize;
-    let Some(slot) = GENERATION.get(index) else { return fail(ERROR_INVALID_PARAMETER, 0) };
-    VALUES.with_borrow_mut(|v| {
-        if v.len() <= index {
-            v.resize(index + 1, (0, 0));
-        }
-        v[index] = (slot.load(SeqCst), value);
-    });
+    let teb = teb();
+    if index >= SLOTS || teb == 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    (*tls_value(teb, index)).store(value, Relaxed);
     1
 }

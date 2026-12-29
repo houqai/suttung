@@ -477,13 +477,31 @@ unsafe extern "win64" fn WaitForMultipleObjectsEx(
     WaitForMultipleObjects(n, handles, all, ms)
 }
 
-/// Works for the objects of this module, not for files.
+/// Works for the objects of this module and for files.
 unsafe extern "win64" fn DuplicateHandle(
     _from: Handle, handle: Handle, _to: Handle, out: *mut Handle, _access: u32, _inherit: Bool, options: u32,
 ) -> Bool {
+    extern "C" {
+        fn dup(fd: i32) -> i32;
+    }
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     let mut objects = objects();
-    let Some(object) = objects.get(handle) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let Some(object) = objects.get(handle) else {
+        drop(objects);
+        let copy = crate::kernel32::to_fd(handle).map_or(-1, |fd| dup(fd));
+        if copy < 0 {
+            return fail(ERROR_INVALID_HANDLE, 0);
+        }
+        if options & DUPLICATE_CLOSE_SOURCE != 0 {
+            crate::kernel32::CloseHandle(handle);
+        }
+        if out.is_null() {
+            crate::sys::close(copy);
+        } else {
+            *out = crate::kernel32::to_handle(copy);
+        }
+        return 1;
+    };
     if options & DUPLICATE_CLOSE_SOURCE != 0 {
         objects.handles.remove(&(handle & !3));
     }

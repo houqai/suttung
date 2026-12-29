@@ -55,7 +55,12 @@ neither do games that need protection against cheating.
 - Drawing with GDI: shapes, bitmaps, text, regions.
 - Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.
-- Visual C++ runtime DLLs that a program brings along.
+- Visual C++ runtime DLLs that a program brings along. If it does not, they come from the installer
+  of Microsoft that Steam downloads with many games. It is unpacked once, into
+  `~/Library/Application Support/Suttung/visual-c++`, and never runs.
+- A registry that all programs share, in `~/Library/Application Support/Suttung/registry`.
+- What Mono needs, and so games made with Unity: thread-local values in the TEB, the registers of
+  suspended threads, and heaps with code.
 - Movies through media sessions and sample grabbers of Media Foundation, decoded by macOS.
 - Direct3D 11 with feature level 11.0: vertex, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, multisampling, queries, swap chains.
@@ -69,7 +74,7 @@ neither do games that need protection against cheating.
 
 ## What is missing
 
-- Our own Visual C++ runtime, for programs that do not bring one along.
+- Our own Visual C++ runtime, for programs that find none in the ways above.
 - The network: programs are told that there is none.
 - In Media Foundation: sinks that belong to the program, its own sound output, the source reader,
   recording, and cameras.
@@ -87,7 +92,7 @@ neither do games that need protection against cheating.
   Textures in a heap do not share its memory. The debug layer does not exist.
 - OpenGL, and all other versions of Direct3D.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
-- The registry (it only has a few keys about Steam, and cannot be changed), services, fibers, and starting other programs.
+- Services, fibers, starting other programs, and the keys that Windows itself has in the registry.
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
   cursors with a picture, hooks, dropping files, input methods, and game controllers.
 - Other screen resolutions, and all monitors but the main one. On Retina screens one pixel

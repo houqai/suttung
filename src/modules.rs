@@ -94,7 +94,7 @@ static BUILTINS: [Builtin; 40] = [
     dll(&["d3d9"], small::lookup),
     dll(&["dwmapi"], small::lookup),
     dll(&["uiautomationcore"], small::lookup),
-    Builtin { names: &["shlwapi"], lookup: small::lookup, ordinals: small::SHLWAPI_ORDINALS },
+    Builtin { names: &["shlwapi"], lookup: |name| small::lookup(name).or_else(|| registry::lookup(name)), ordinals: small::SHLWAPI_ORDINALS },
     dll(&["dinput8"], small::lookup),
     dll(&["hid"], small::lookup),
     dll(&["propsys"], small::lookup),

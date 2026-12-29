@@ -247,7 +247,10 @@ unsafe extern "win64" fn CheckMultisampleQualityLevels(this: This<Device>, dxgi:
 }
 pub fn supports_samples(device: Id, dxgi: u32, samples: u32) -> bool {
     const MULTI: u32 = 0x20_0000;
-    samples == 1 || (samples <= 32 && support(device, dxgi).0 & MULTI != 0 && has_samples(device, samples))
+    // A depth buffer without a type is asked about, too: it gets one in its views.
+    let is_depth = || format(dxgi).is_some_and(|f| format::is_depth(f.pixel));
+    let can = || support(device, dxgi).0 & MULTI != 0 || is_depth();
+    samples == 1 || (samples <= 32 && can() && has_samples(device, samples))
 }
 unsafe extern "win64" fn CheckCounterInfo(_this: This<Device>, out: *mut [u32; 3]) {
     *out = [0; 3];

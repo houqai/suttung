@@ -52,6 +52,7 @@ fn suttung(args: &[&str]) -> Output {
     std::fs::create_dir_all(&dir).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_suttung"))
         .args(args)
+        .env("SUTTUNG_REGISTRY", dir.join("registry"))
         .current_dir(dir)
         .env("SUTTUNG_TEST", "yes")
         .env("SUTTUNG_HIDDEN", "yes")

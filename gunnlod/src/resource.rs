@@ -747,14 +747,19 @@ pub unsafe fn create_view(
         (view.first_slice, view.slices) = (first, slices);
 
         let is_target = matches!(kind, ViewKind::RenderTarget | ViewKind::DepthStencil);
+        let is_multi = matches!(dimension, dim::MULTI | dim::MULTI_ARRAY);
+        if !is_target && is_multi && r.samples == 1 {
+            // Metal has no such views, and shaders for several samples cannot read this one.
+            crate::once("a view for several samples of a texture with one is not supported".into());
+        }
         let metal_type = if is_target {
             r.metal_type()
         } else {
             match dimension {
                 dim::D1 | dim::D2 => 2,
                 dim::D1_ARRAY | dim::D2_ARRAY => 3,
-                dim::MULTI => 4,
-                dim::MULTI_ARRAY => 8,
+                dim::MULTI => if r.samples > 1 { 4 } else { 2 },
+                dim::MULTI_ARRAY => if r.samples > 1 { 8 } else { 3 },
                 dim::D3 => 7,
                 dim::CUBE => 5,
                 _ => 6,

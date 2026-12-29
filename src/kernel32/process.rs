@@ -1,6 +1,6 @@
 //! Heaps, the process and its threads, processors, resources, and the console.
 use super::system::{copy_or_size, wide};
-use super::{fail, str_a, str_w, to_fd, Bool};
+use super::{fail, heap, str_a, str_w, to_fd, Bool};
 use super::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 use super::ERROR_NOT_SUPPORTED;
 use crate::exceptions::context::{Context, RtlCaptureContext, RSP};
@@ -32,6 +32,9 @@ api! {
     K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleInformation K32GetProcessMemoryInfo
     EnumProcessModules GetModuleFileNameExA GetModuleFileNameExW GetModuleBaseNameA GetModuleBaseNameW
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
+    RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile OpenFileMappingW
+    GetSystemTimes SetThreadStackGuarantee CancelSynchronousIo
+    CreatePipe InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
     SetThreadContext PeekNamedPipe FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
     FindResourceA FindResourceW FindResourceExW LoadResource LockResource SizeofResource FreeResource
     GetComputerNameA GetComputerNameW SetDllDirectoryA SetDllDirectoryW GetDllDirectoryW SetDefaultDllDirectories
@@ -51,21 +54,40 @@ extern "C" {
     fn isatty(fd: c_int) -> c_int;
 }
 
-// --- Heaps. All of them are the one of macOS. ---
+// --- Heaps. All of them are the one of macOS, except for those in `heap`. ---
 
-unsafe extern "win64" fn HeapCreate(_flags: u32, _size: usize, _max: usize) -> Handle {
+unsafe extern "win64" fn HeapCreate(flags: u32, _size: usize, _max: usize) -> Handle {
+    const ENABLE_EXECUTE: u32 = 0x4_0000;
     static CREATED: AtomicUsize = AtomicUsize::new(2);
-    CREATED.fetch_add(1, SeqCst)
+    if flags & ENABLE_EXECUTE != 0 { heap::create() } else { CREATED.fetch_add(1, SeqCst) }
 }
 /// Programs may destroy a heap instead of freeing its blocks. Those are lost.
-unsafe extern "win64" fn HeapDestroy(_heap: Handle) -> Bool {
+unsafe extern "win64" fn HeapDestroy(heap: Handle) -> Bool {
+    if heap::is_executable(heap) && !heap::destroy(heap) {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
     1
 }
-unsafe extern "win64" fn HeapReAlloc(_heap: Handle, flags: u32, p: *mut c_void, n: usize) -> *mut c_void {
+unsafe extern "win64" fn HeapReAlloc(heap: Handle, flags: u32, p: *mut c_void, n: usize) -> *mut c_void {
     const ZERO_MEMORY: u32 = 8;
     const IN_PLACE_ONLY: u32 = 0x10;
     if p.is_null() {
         return std::ptr::null_mut();
+    }
+    if heap::is_executable(heap) {
+        let Some(old) = heap::size(heap, p as usize) else { return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut()) };
+        if flags & IN_PLACE_ONLY != 0 {
+            return if n <= old { p } else { std::ptr::null_mut() };
+        }
+        let new = heap::allocate(heap, n) as *mut u8;
+        if !new.is_null() {
+            std::ptr::copy_nonoverlapping(p as *const u8, new, old.min(n));
+            if flags & ZERO_MEMORY != 0 && n > old {
+                new.add(old).write_bytes(0, n - old);
+            }
+            heap::free(heap, p as usize);
+        }
+        return new as *mut c_void;
     }
     let old = malloc_size(p);
     if flags & IN_PLACE_ONLY != 0 {
@@ -77,7 +99,10 @@ unsafe extern "win64" fn HeapReAlloc(_heap: Handle, flags: u32, p: *mut c_void, 
     }
     new
 }
-unsafe extern "win64" fn HeapSize(_heap: Handle, _flags: u32, p: *mut c_void) -> usize {
+unsafe extern "win64" fn HeapSize(heap: Handle, _flags: u32, p: *mut c_void) -> usize {
+    if heap::is_executable(heap) {
+        return heap::size(heap, p as usize).unwrap_or(usize::MAX);
+    }
     if p.is_null() { usize::MAX } else { malloc_size(p) }
 }
 unsafe extern "win64" fn HeapValidate(_heap: Handle, _flags: u32, _p: usize) -> Bool {
@@ -433,6 +458,58 @@ unsafe extern "win64" fn GetProcessTimes(
     }
     1
 }
+/// The time that all processors have spent since the start of the Mac. That of the kernel
+/// contains the idle time.
+unsafe extern "win64" fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> Bool {
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(host: u32, what: c_int, out: *mut u32, len: *mut u32) -> c_int;
+    }
+    const HOST_CPU_LOAD_INFO: c_int = 3;
+    const UNITS_PER_TICK: u64 = 100_000;
+    static HOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let (mut ticks, mut len) = ([0u32; 4], 4);
+    if host_statistics(*HOST.get_or_init(|| mach_host_self()), HOST_CPU_LOAD_INFO, ticks.as_mut_ptr(), &mut len) != 0 {
+        return fail(ERROR_NOT_SUPPORTED, 0);
+    }
+    let [of_user, of_system, of_idle, of_nice] = ticks.map(|t| u64::from(t) * UNITS_PER_TICK);
+    for (out, value) in [(idle, of_idle), (kernel, of_system + of_idle), (user, of_user + of_nice)] {
+        if !out.is_null() {
+            out.write_unaligned(value);
+        }
+    }
+    1
+}
+/// Reports the usual size. The stack has room for handlers anyway.
+unsafe extern "win64" fn SetThreadStackGuarantee(size: *mut u32) -> Bool {
+    if size.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    *size = 0;
+    1
+}
+/// Only apps from the store are ever told to sleep.
+unsafe extern "win64" fn RegisterAppStateChangeNotification(_function: usize, _context: usize, out: *mut usize) -> u32 {
+    *out = 1;
+    0
+}
+unsafe extern "win64" fn UnregisterAppStateChangeNotification(_registration: usize) {}
+/// Locks only matter between programs that use the same file, and those do not see each other.
+unsafe extern "win64" fn LockFile(file: Handle, _low: u32, _high: u32, _len_low: u32, _len_high: u32) -> Bool {
+    if to_fd(file).is_some() { 1 } else { fail(ERROR_INVALID_HANDLE, 0) }
+}
+unsafe extern "win64" fn UnlockFile(file: Handle, low: u32, high: u32, len_low: u32, len_high: u32) -> Bool {
+    LockFile(file, low, high, len_low, len_high)
+}
+/// No other program shares memory by name.
+unsafe extern "win64" fn OpenFileMappingW(_access: u32, _inherit: Bool, _name: *const u16) -> Handle {
+    fail(ERROR_FILE_NOT_FOUND, 0)
+}
+/// Nothing waits in the way that this could end.
+unsafe extern "win64" fn CancelSynchronousIo(_thread: Handle) -> Bool {
+    const ERROR_NOT_FOUND: u32 = 1168;
+    fail(ERROR_NOT_FOUND, 0)
+}
 /// The time of the current thread. Others seem to have used none.
 unsafe extern "win64" fn GetThreadTimes(
     thread: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64,
@@ -469,8 +546,8 @@ unsafe extern "win64" fn IsWow64Process(_process: Handle, out: *mut Bool) -> Boo
     *out = 0;
     1
 }
-/// Fills those parts that the flags in `out` ask for. All registers are known for the current
-/// thread only. The debug registers are not in use in any thread.
+/// Fills those parts that the flags in `out` ask for. Another thread must be suspended, and its
+/// floating-point registers are not known. The debug registers are not in use in any thread.
 pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context) -> Bool {
     const CONTROL: u32 = 1;
     const INTEGER: u32 = 2;
@@ -482,12 +559,20 @@ pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context)
         return 0;
     }
     let wanted = (*out).flags & 0x1f;
-    if wanted & !DEBUG != 0 && id != thread::current_id() {
-        gunnlod::once(format!("GetThreadContext: the registers {wanted:#x} of another thread are missing"));
-        return fail(ERROR_NOT_SUPPORTED, 0);
-    }
     let mut now = Context::new();
-    RtlCaptureContext(&mut now);
+    if id == thread::current_id() {
+        RtlCaptureContext(&mut now);
+    } else if wanted & !DEBUG != 0 {
+        let Some(registers) = thread::registers(handle) else {
+            gunnlod::once("GetThreadContext: the thread is not suspended".into());
+            return fail(ERROR_NOT_SUPPORTED, 0);
+        };
+        (now.regs, now.rip, now.eflags) = (registers.regs, registers.rip, registers.eflags);
+        now.mxcsr = 0x1f80;
+        if wanted & FLOATING_POINT != 0 {
+            gunnlod::once("GetThreadContext: the floating-point registers of another thread are missing".into());
+        }
+    }
     if wanted & CONTROL != 0 {
         ((*out).rip, (*out).regs[RSP], (*out).eflags) = (now.rip, now.regs[RSP], now.eflags);
     }
@@ -527,6 +612,34 @@ unsafe extern "win64" fn SetThreadErrorMode(_mode: u32, old: *mut u32) -> Bool {
 unsafe extern "win64" fn GetErrorMode() -> u32 {
     0
 }
+unsafe extern "win64" fn CreatePipe(read: *mut Handle, write: *mut Handle, _security: usize, _size: u32) -> Bool {
+    extern "C" {
+        fn pipe(ends: *mut c_int) -> c_int;
+    }
+    let mut ends = [0; 2];
+    if pipe(ends.as_mut_ptr()) != 0 {
+        return super::fail_errno(0);
+    }
+    (*read, *write) = (super::to_handle(ends[0]), super::to_handle(ends[1]));
+    1
+}
+/// More settings for a new process. They are accepted, see `CreateProcessW`.
+unsafe extern "win64" fn InitializeProcThreadAttributeList(list: *mut u8, count: u32, _flags: u32, size: *mut usize) -> Bool {
+    let needed = 24 + count as usize * 24;
+    let room = std::mem::replace(&mut *size, needed);
+    if list.is_null() || room < needed {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    list.write_bytes(0, needed);
+    1
+}
+unsafe extern "win64" fn UpdateProcThreadAttribute(
+    _list: usize, _flags: u32, _attribute: usize, _value: usize, _size: usize, _previous: usize, _returned: usize,
+) -> Bool {
+    1
+}
+unsafe extern "win64" fn DeleteProcThreadAttributeList(_list: usize) {}
+
 /// A program cannot start another one yet.
 unsafe extern "win64" fn CreateProcessA(
     _name: usize, _line: usize, _security: usize, _thread_security: usize, _inherit: Bool, _flags: u32,

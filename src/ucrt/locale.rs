@@ -1,6 +1,6 @@
 //! The "C" locale: the only one supported, and the one every program starts with.
 //! In it, a narrow character is one byte with the same value as the wide one.
-use crate::kernel32::str_a;
+use crate::kernel32::{str_a, str_w};
 use crate::modules::api;
 use crate::ucrt::{set_errno, wcscmp, wcslen, Str};
 use std::ffi::{c_char, c_int};
@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_int};
 const EILSEQ: c_int = 42;
 
 api! {
-    setlocale localeconv ___mb_cur_max_func ___lc_codepage_func mbrtowc wcrtomb mbsrtowcs
+    _wsetlocale _create_locale _wcreate_locale _free_locale setlocale localeconv ___mb_cur_max_func ___lc_codepage_func mbrtowc wcrtomb mbsrtowcs
     strcoll strxfrm wcscoll wcsxfrm strnlen wcsnlen towupper towlower wctype iswctype
 }
 
@@ -16,6 +16,19 @@ api! {
 unsafe extern "win64" fn setlocale(_category: c_int, name: Str) -> Str {
     if name.is_null() || matches!(str_a(name).as_str(), "" | "C") { c"C".as_ptr() } else { std::ptr::null() }
 }
+
+unsafe extern "win64" fn _wsetlocale(_category: c_int, name: *const u16) -> *const u16 {
+    static C: [u16; 2] = [b'C' as u16, 0];
+    if name.is_null() || matches!(str_w(name).as_str(), "" | "C") { C.as_ptr() } else { std::ptr::null() }
+}
+/// Functions with a locale ignore it, so any address will do.
+unsafe extern "win64" fn _create_locale(category: c_int, name: Str) -> *const c_char {
+    if name.is_null() { name } else { setlocale(category, name) }
+}
+unsafe extern "win64" fn _wcreate_locale(category: c_int, name: *const u16) -> *const u16 {
+    if name.is_null() { name } else { _wsetlocale(category, name) }
+}
+unsafe extern "win64" fn _free_locale(_locale: usize) {}
 
 /// The Windows `struct lconv`: 10 strings, 8 numbers, then wide copies of 8 strings.
 #[repr(C)]

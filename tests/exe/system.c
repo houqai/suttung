@@ -215,8 +215,6 @@ static void other(void) {
     CHECK(n == 3 && !wcscmp(words[0], L"a b") && !wcscmp(words[1], L"c\"d") && !wcscmp(words[2], L"e f"));
     LocalFree(words);
     CHECK(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, folder) == S_OK && GetFileAttributesW(folder) == FILE_ATTRIBUTE_DIRECTORY);
-    HKEY key;
-    CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, &key) == ERROR_FILE_NOT_FOUND);
 
     // The masks of a bitmap of the screen's kind. The second call fills them in.
     struct { BITMAPINFOHEADER header; DWORD masks[3]; } info = {{sizeof(BITMAPINFOHEADER)}};
@@ -226,6 +224,77 @@ static void other(void) {
     GetDIBits(dc, bitmap, 0, 1, NULL, (BITMAPINFO *)&info, DIB_RGB_COLORS);
     CHECK(info.header.biCompression == BI_BITFIELDS && info.header.biBitCount == 32 && info.masks[0] == 0xff0000);
     DeleteObject(bitmap), ReleaseDC(NULL, dc);
+}
+
+static void registry(void) {
+    HKEY key, same, below;
+    DWORD how, kind, number = 7, len, keys, values;
+    WCHAR text[20];
+    char narrow[20];
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Suttung test");
+    CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Suttung test", 0, KEY_READ, &key) == ERROR_FILE_NOT_FOUND && !key);
+    CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Suttung test", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &key, &how) == 0);
+    CHECK(how == REG_CREATED_NEW_KEY);
+    CHECK(RegQueryValueExW(key, L"a", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
+    CHECK(RegSetValueExW(key, L"Number", 0, REG_DWORD, (BYTE *)&number, 4) == 0);
+    CHECK(RegSetValueExA(key, "Text", 0, REG_SZ, (BYTE *)"gr\xc3\xb6\xc3\x9f" "e", 8) == 0);
+    CHECK(RegCreateKeyA(key, "Below\\Deep", &below) == 0 && RegCloseKey(below) == 0);
+
+    CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "SOFTWARE\\suttung TEST\\", 0, KEY_READ, &same) == 0);
+    len = sizeof text;
+    CHECK(RegQueryValueExW(same, L"tExt", NULL, &kind, (BYTE *)text, &len) == 0);
+    CHECK(kind == REG_SZ && len == 12 && !wcscmp(text, L"gr\xf6\xdf" L"e"));
+    len = 3;
+    CHECK(RegQueryValueExA(same, "Text", NULL, &kind, (BYTE *)narrow, &len) == ERROR_MORE_DATA && len == 8);
+    len = 4, number = 0;
+    CHECK(RegGetValueW(HKEY_CURRENT_USER, L"Software\\Suttung test", L"Number", RRF_RT_REG_DWORD, NULL, &number, &len) == 0);
+    CHECK(number == 7);
+    CHECK(RegGetValueW(key, NULL, L"Number", RRF_RT_REG_SZ, NULL, NULL, NULL) == ERROR_UNSUPPORTED_TYPE);
+
+    CHECK(RegQueryInfoKeyW(key, NULL, NULL, NULL, &keys, &len, NULL, &values, NULL, NULL, NULL, NULL) == 0);
+    CHECK(keys == 1 && len == 5 && values == 2);
+    len = 20;
+    CHECK(RegEnumKeyExW(key, 0, text, &len, NULL, NULL, NULL, NULL) == 0 && len == 5 && !wcscmp(text, L"Below"));
+    CHECK(RegEnumKeyExW(key, 1, text, &len, NULL, NULL, NULL, NULL) == ERROR_NO_MORE_ITEMS);
+    len = 20;
+    CHECK(RegEnumValueA(key, 1, narrow, &len, NULL, &kind, NULL, NULL) == 0 && len == 4 && !strcmp(narrow, "Text"));
+
+    CHECK(RegDeleteValueW(key, L"number") == 0 && RegDeleteValueW(key, L"number") == ERROR_FILE_NOT_FOUND);
+    CHECK(RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Suttung test") == ERROR_ACCESS_DENIED);
+    CHECK(RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Suttung test") == 0);
+    CHECK(RegSetValueExW(key, L"Number", 0, REG_DWORD, (BYTE *)&number, 4) == ERROR_KEY_DELETED);
+    CHECK(RegCloseKey(key) == 0 && RegCloseKey(same) == 0 && RegCloseKey(key) == ERROR_INVALID_HANDLE);
+}
+
+/// What Mono relies on: a copy of a pipe, and values of TlsAlloc at their places in the TEB.
+static void for_mono(void) {
+    HANDLE read, write, copy;
+    char text[4] = "";
+    DWORD n;
+    CHECK(CreatePipe(&read, &write, NULL, 0));
+    CHECK(DuplicateHandle(GetCurrentProcess(), write, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CHECK(CloseHandle(write) && WriteFile(copy, "abc", 3, &n, NULL) && CloseHandle(copy));
+    CHECK(ReadFile(read, text, 3, &n, NULL) && n == 3 && !strcmp(text, "abc") && CloseHandle(read));
+
+    // Code in a heap: mov eax, 42; ret
+    HANDLE heap = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0);
+    BYTE *code = HeapAlloc(heap, HEAP_ZERO_MEMORY, 100);
+    memcpy(code, "\xb8\x2a\0\0\0\xc3", 6);
+    code = HeapReAlloc(heap, HEAP_ZERO_MEMORY, code, 3000000);
+    CHECK(code && HeapSize(heap, 0, code) == 3000000 && !code[2999999] && ((int (*)(void))code)() == 42);
+    CHECK(HeapFree(heap, 0, code) && !HeapFree(heap, 0, code) && HeapDestroy(heap));
+
+    DWORD slots[70];
+    BYTE *teb = (BYTE *)NtCurrentTeb();
+    for (int i = 0; i < 70; i++) {
+        slots[i] = TlsAlloc();
+        CHECK(TlsSetValue(slots[i], (void *)(INT_PTR)(i + 1)));
+        void **place = slots[i] < 64 ? (void **)(teb + 0x1480) + slots[i] : *(void ***)(teb + 0x1780) + slots[i] - 64;
+        CHECK(*place == (void *)(INT_PTR)(i + 1) && TlsGetValue(slots[i]) == *place);
+    }
+    for (int i = 0; i < 70; i++) CHECK(TlsFree(slots[i]));
+    DWORD again = TlsAlloc();
+    CHECK(!TlsGetValue(again) && TlsFree(again) && !TlsFree(again));
 }
 
 static LONG worked, ticked, waited;
@@ -311,6 +380,8 @@ static void images(void) {
 int main(void) {
     pool();
     images();
+    registry();
+    for_mono();
     clipboard();
     sound();
     newer_sound();

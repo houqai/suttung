@@ -16,6 +16,7 @@ mod net;
 mod ole32;
 mod pe;
 mod peb;
+mod redist;
 mod registry;
 mod shell;
 mod small;

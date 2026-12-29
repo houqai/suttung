@@ -21,13 +21,15 @@ api! {
     SetupDiGetClassDevsA SetupDiGetClassDevsW SetupDiEnumDeviceInfo SetupDiEnumDeviceInterfaces
     SetupDiGetDeviceInterfaceDetailA SetupDiGetDeviceInterfaceDetailW SetupDiGetDeviceRegistryPropertyA
     SetupDiDestroyDeviceInfoList CM_Locate_DevNodeA CM_Get_Parent CM_Get_Device_IDA
+    ImmAssociateContextEx ImmGetConversionStatus
     ImmGetContext ImmReleaseContext ImmAssociateContext ImmGetCompositionStringW ImmSetCompositionStringW
     ImmSetCompositionWindow ImmSetCandidateWindow ImmGetCandidateListW ImmNotifyIME ImmGetIMEFileNameA
     InitCommonControls InitCommonControlsEx TaskDialogIndirect
     SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
     GetUserNameA GetUserNameW OpenProcessToken OpenThreadToken LookupPrivilegeValueA LookupPrivilegeValueW
     AdjustTokenPrivileges AllocateLocallyUniqueId RegisterEventSourceW DeregisterEventSource ReportEventW
-    EventRegister EventUnregister EventWriteTransfer
+    RegisterTraceGuidsW RegisterTraceGuidsA UnregisterTraceGuids GetTraceLoggerHandle GetTraceEnableLevel
+    GetTraceEnableFlags TraceMessage EventRegister EventUnregister EventWriteTransfer
     CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom CryptCreateHash CryptEnumProvidersW
     CryptGetUserKey SystemFunction036
     OpenSCManagerA OpenSCManagerW OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx
@@ -274,6 +276,33 @@ unsafe extern "win64" fn EventRegister(_provider: usize, _callback: usize, _argu
     *out = 0;
     0
 }
+// The older kind of events. Nobody listens to those either.
+unsafe extern "win64" fn RegisterTraceGuidsW(
+    _callback: usize, _context: usize, _provider: usize, _count: u32, _guids: usize, _path: usize, _name: usize, out: *mut u64,
+) -> u32 {
+    *out = 0;
+    0
+}
+unsafe extern "win64" fn RegisterTraceGuidsA(
+    callback: usize, context: usize, provider: usize, count: u32, guids: usize, path: usize, name: usize, out: *mut u64,
+) -> u32 {
+    RegisterTraceGuidsW(callback, context, provider, count, guids, path, name, out)
+}
+unsafe extern "win64" fn UnregisterTraceGuids(_registration: u64) -> u32 {
+    0
+}
+unsafe extern "win64" fn GetTraceLoggerHandle(_buffer: usize) -> u64 {
+    fail(ERROR_INVALID_HANDLE, u64::MAX)
+}
+unsafe extern "win64" fn GetTraceEnableLevel(_session: u64) -> u8 {
+    0
+}
+unsafe extern "win64" fn GetTraceEnableFlags(_session: u64) -> u32 {
+    0
+}
+unsafe extern "win64" fn TraceMessage(_session: u64, _flags: u32, _guid: usize, _number: u16) -> u32 {
+    0
+}
 unsafe extern "win64" fn EventSetInformation(_registration: u64, _class: u32, _data: usize, _len: u32) -> u32 {
     0
 }
@@ -511,6 +540,17 @@ unsafe extern "win64" fn ImmReleaseContext(_hwnd: usize, _context: Handle) -> Bo
 }
 unsafe extern "win64" fn ImmAssociateContext(_hwnd: usize, _context: Handle) -> Handle {
     0
+}
+unsafe extern "win64" fn ImmAssociateContextEx(_hwnd: usize, _context: Handle, _flags: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn ImmGetConversionStatus(_context: Handle, conversion: *mut u32, sentence: *mut u32) -> Bool {
+    for out in [conversion, sentence] {
+        if !out.is_null() {
+            *out = 0;
+        }
+    }
+    1
 }
 unsafe extern "win64" fn ImmGetCompositionStringW(_context: Handle, _what: u32, _out: usize, _len: u32) -> i32 {
     0

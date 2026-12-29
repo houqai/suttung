@@ -6,10 +6,27 @@ api! {
     GetWindowDisplayAffinity SetWindowDisplayAffinity DisableProcessWindowsGhosting
     GetTouchInputInfo CloseTouchInputHandle RegisterTouchWindow UnregisterTouchWindow IsTouchWindow
     RegisterHotKey UnregisterHotKey LoadCursorFromFileW
+    EnableMouseInPointer IsMouseInPointerEnabled GetPointerInfo GetKeyboardLayoutNameW
     DialogBoxParamA DialogBoxParamW SetDlgItemTextA SetDlgItemTextW DrawStateW LoadStringA LoadStringW
 }
 
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
+
+/// The mouse only sends its own messages, never those of pointers.
+unsafe extern "win64" fn EnableMouseInPointer(enable: Bool) -> Bool {
+    if enable != 0 { fail(ERROR_CALL_NOT_IMPLEMENTED, 0) } else { 1 }
+}
+unsafe extern "win64" fn IsMouseInPointerEnabled() -> Bool {
+    0
+}
+unsafe extern "win64" fn GetPointerInfo(_pointer: u32, _out: usize) -> Bool {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    fail(ERROR_INVALID_PARAMETER, 0)
+}
+unsafe extern "win64" fn GetKeyboardLayoutNameW(out: *mut u16) -> Bool {
+    "00000409\0".encode_utf16().enumerate().for_each(|(i, c)| *out.add(i) = c);
+    1
+}
 
 #[repr(C)]
 struct WindowInfo {

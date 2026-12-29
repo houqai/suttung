@@ -6,7 +6,7 @@ use crate::image::Image;
 use crate::kernel32::{fail, unix_path, windows_path};
 use crate::modules::{Handle, Module};
 use crate::thread::{self, Blocking};
-use crate::{pe, pe::Pe, peb, steam, trace};
+use crate::{pe, pe::Pe, peb, redist, steam, trace};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -273,7 +273,8 @@ fn open(name: &str) -> Result<&'static Library, Failure> {
         match added {
             _ if beside.exists() => beside,
             Some(added) if added.exists() => added,
-            _ => PathBuf::from(&name),
+            _ if Path::new(&name).exists() => PathBuf::from(&name),
+            _ => redist::find(&lower, &program().path).ok_or(Failure::Missing)?,
         }
     };
     let path = std::fs::canonicalize(path).map_err(|_| Failure::Missing)?;
@@ -352,6 +353,9 @@ impl Library {
         Ok(())
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
     pub fn entry(&self) -> usize {
         self.entry
     }

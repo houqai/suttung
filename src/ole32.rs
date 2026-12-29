@@ -24,6 +24,7 @@ api! {
     PropVariantCopy VariantInit VariantClear VariantCopy
     RegisterDragDrop RevokeDragDrop ReleaseStgMedium
     CoInitializeSecurity CoSetProxyBlanket RoInitialize RoUninitialize RoGetActivationFactory RoActivateInstance
+    WindowsDuplicateString WindowsCompareStringOrdinal
     WindowsCreateString WindowsCreateStringReference WindowsDeleteString WindowsGetStringRawBuffer WindowsGetStringLen
 }
 pub const OLEAUT32_ORDINALS: &[(u16, &str)] = &[
@@ -382,6 +383,23 @@ unsafe extern "win64" fn WindowsCreateString(text: *const u16, len: u32, out: *m
         *new = RuntimeText { owned: 1, len, text: copy };
         *out = new;
     }
+    S_OK
+}
+unsafe extern "win64" fn WindowsDuplicateString(text: *const RuntimeText, out: *mut *mut RuntimeText) -> u32 {
+    let mut len = 0;
+    let start = WindowsGetStringRawBuffer(text, &mut len);
+    WindowsCreateString(start, len, out)
+}
+unsafe extern "win64" fn WindowsCompareStringOrdinal(a: *const RuntimeText, b: *const RuntimeText, out: *mut i32) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let [a, b] = [a, b].map(|text| {
+        let mut len = 0;
+        let start = WindowsGetStringRawBuffer(text, &mut len);
+        std::slice::from_raw_parts(start, len as usize)
+    });
+    *out = a.cmp(b) as i32;
     S_OK
 }
 unsafe extern "win64" fn WindowsDeleteString(text: *mut RuntimeText) -> u32 {

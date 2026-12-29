@@ -1,5 +1,5 @@
 //! Turns processor faults, which macOS reports as signals, into Windows exceptions.
-use super::context::{Context, RCX, RSP};
+use super::context::{Context, Registers, RCX, RSP};
 use super::{dispatch, Record};
 use crate::kernel32::is_program_code;
 use crate::{loader, sys, syscalls, thread, watch};
@@ -203,10 +203,15 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
 /// Stops the thread here if it was in the program's code, else when it returns there.
 unsafe extern "C" fn on_suspend(_signal: c_int, _info: *const c_void, user: *mut UserContext) {
     let machine = &*(*user).machine;
+    let registers = Registers {
+        regs: ORDER.map(|from| machine.regs[from]),
+        rip: machine.rip,
+        eflags: machine.rflags as u32,
+    };
     if is_program_code(machine.rip as usize) {
-        thread::stop_if_suspended();
+        thread::stop_here(registers);
     } else {
-        thread::stop_on_return(machine.sp() as usize);
+        thread::stop_on_return(registers);
     }
 }
 unsafe extern "win64" fn on_thread(payload: *mut Payload) -> ! {

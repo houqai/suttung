@@ -101,6 +101,47 @@ static void suspending(void) {
     finish(h);
 }
 
+#define MARK 0x1234567890abcdefull
+static void do_spin(void) { spin(NULL); }
+static void do_allocate(void) { allocate(NULL); }
+static void do_wait(void) { wait(NULL); }
+/// Calls a function while the mark is in rbx and nowhere else.
+static DWORD WINAPI with_mark(void *function) {
+    unsigned long long inverted = ~MARK;
+    asm volatile("mov %1, %%rbx\n not %%rbx\n sub $32, %%rsp\n call *%0\n add $32, %%rsp\n xor %%ebx, %%ebx"
+        : "+a"(function), "+c"(inverted) :: "rbx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5");
+    return 5;
+}
+/// Garbage collectors look for addresses in the registers of a stopped thread, and in its stack.
+static void registers(void) {
+    void (*functions[])(void) = {do_spin, do_allocate, do_wait};
+    for (int k = 0; k < 3; k++) {
+        stop = 0;
+        counter = 0;
+        ResetEvent(event);
+        HANDLE h = CreateThread(NULL, 0, with_mark, functions[k], 0, NULL);
+        while (k < 2 && !counter) Sleep(1);
+        Sleep(5);
+        for (int i = 0; i < 50; i++) {
+            CONTEXT context = {.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER};
+            CHECK(SuspendThread(h) == 0 && GetThreadContext(h, &context));
+            int found = context.Rbx == MARK || context.Rbp == MARK || context.Rsi == MARK || context.Rdi == MARK
+                || context.R12 == MARK || context.R13 == MARK || context.R14 == MARK || context.R15 == MARK;
+            MEMORY_BASIC_INFORMATION stack;
+            CHECK(context.Rip && VirtualQuery((void *)context.Rsp, &stack, sizeof stack));
+            ULONG64 *end = (ULONG64 *)((BYTE *)stack.BaseAddress + stack.RegionSize);
+            for (ULONG64 *at = (ULONG64 *)(context.Rsp & ~7ull); at < end; at++) found |= *at == MARK;
+            CHECK(found);
+            CHECK(ResumeThread(h) == 1);
+            if (k < 2) Sleep(0);
+        }
+        stop = 1;
+        SetEvent(event);
+        finish(h);
+    }
+}
+
 static void priorities(void) {
     HANDLE me = GetCurrentThread();
     CHECK(GetThreadPriority(me) == THREAD_PRIORITY_NORMAL);
@@ -143,6 +184,7 @@ static void files(void) {
 
 int main(void) {
     suspending();
+    registers();
     priorities();
     files();
     puts(failures ? "failed" : "done");

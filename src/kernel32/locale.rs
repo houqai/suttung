@@ -14,7 +14,7 @@ api! {
     GetTimeZoneInformation GetDynamicTimeZoneInformation
     FileTimeToDosDateTime DosDateTimeToFileTime EnumCalendarInfoA GetDateFormatA GetTimeFormatA
     GetDateFormatW GetDateFormatEx GetTimeFormatW GetTimeFormatEx GetNumberFormatEx GetCurrencyFormatEx
-    GetACP GetOEMCP GetCPInfo IsValidCodePage AreFileApisANSI
+    GetACP GetOEMCP GetCPInfo GetCPInfoExW IsValidCodePage AreFileApisANSI
     GetThreadLocale SetThreadLocale GetUserDefaultLCID GetSystemDefaultLCID GetUserDefaultLangID GetSystemDefaultLangID
     GetUserDefaultUILanguage GetSystemDefaultUILanguage GetUserDefaultLocaleName GetSystemDefaultLocaleName
     GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName EnumSystemLocalesW
@@ -340,6 +340,14 @@ unsafe extern "win64" fn GetCPInfo(page: u32, out: *mut u8) -> Bool {
     std::ptr::write_bytes(out, 0, SIZE);
     *(out as *mut u32) = if matches!(page, 0 | 1 | 3 | UTF8) { 4 } else { 1 };
     *out.add(4) = b'?';
+    1
+}
+unsafe extern "win64" fn GetCPInfoExW(page: u32, _flags: u32, out: *mut u8) -> Bool {
+    let name = "65001 (UTF-8)\0".encode_utf16();
+    GetCPInfo(page, out);
+    (out.add(18) as *mut u16).write_unaligned(b'?'.into());
+    (out.add(20) as *mut u32).write_unaligned(UTF8);
+    name.enumerate().for_each(|(i, c)| (out.add(24) as *mut u16).add(i).write_unaligned(c));
     1
 }
 unsafe extern "win64" fn IsValidCodePage(page: u32) -> Bool {

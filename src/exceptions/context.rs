@@ -77,6 +77,50 @@ pub unsafe extern "win64" fn RtlCaptureContext(context: *mut Context) {
     )
 }
 
+/// The registers that a thread had when it stopped, for `GetThreadContext`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Registers {
+    pub regs: [u64; 16],
+    pub rip: u64,
+    pub eflags: u32,
+}
+impl Registers {
+    /// The registers here. Values of the program may be in them, or in the stack above, where
+    /// our functions have saved them. So the function that calls this must not return while they
+    /// are in use, and this is always a part of it. Those that calls may change are missing.
+    #[inline(always)]
+    pub fn here() -> Registers {
+        let mut registers = Registers::default();
+        unsafe { capture(&mut registers) };
+        registers
+    }
+}
+impl From<&Context> for Registers {
+    fn from(context: &Context) -> Registers {
+        Registers { regs: context.regs, rip: context.rip, eflags: context.eflags }
+    }
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn capture(registers: *mut Registers) {
+    naked_asm!(
+        "mov [rcx + 0x18], rbx",
+        "lea rax, [rsp + 8]",
+        "mov [rcx + 0x20], rax",
+        "mov [rcx + 0x28], rbp",
+        "mov [rcx + 0x30], rsi",
+        "mov [rcx + 0x38], rdi",
+        "mov [rcx + 0x60], r12",
+        "mov [rcx + 0x68], r13",
+        "mov [rcx + 0x70], r14",
+        "mov [rcx + 0x78], r15",
+        "mov rax, [rsp]",
+        "mov [rcx + 0x80], rax",
+        "mov dword ptr [rcx + 0x88], 0x202",
+        "ret",
+    )
+}
+
 /// Loads all registers and continues there. Uses 24 bytes below the new stack pointer,
 /// which are free by the Windows calling convention.
 #[unsafe(naked)]

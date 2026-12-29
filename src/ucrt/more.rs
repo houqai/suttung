@@ -15,6 +15,7 @@ api! {
     _wtoi _wtol _wtoi64 _wtof wcstol wcstoul wcstoll wcstoull _wcstoi64 _wcstoui64 wcstod wcstof
     iswalnum iswalpha iswdigit iswlower iswspace iswupper iswxdigit iswprint iswpunct iswcntrl iswgraph
     __pctype_func ___lc_locale_name_func ___lc_collate_cp_func _lock_locales _unlock_locales
+    _i64tow_s _ui64tow_s _wcstod_l lgamma lgammaf lgammal _ldclass _mkgmtime64
     _dsign _fdsign _dtest _fdtest _finite _isnan _fpclass _fpclassf lrint lrintf llrint llrintf rint rintf nearbyint
     nearbyintf modff expm1 log1p expm1f log1pf copysign copysignf _copysign _hypotf div ldiv lldiv llround llroundf
     _control87 _controlfp _controlfp_s _clearfp _statusfp
@@ -264,6 +265,17 @@ unsafe extern "win64" fn _itow_s(value: i32, out: *mut u16, room: usize, base: c
     append(out, room, 0, text.map(u16::from).as_ptr(), ALL)
 }
 
+unsafe extern "win64" fn _i64tow_s(value: i64, out: *mut u16, room: usize, base: c_int) -> c_int {
+    let mut text = [0u8; 80];
+    _i64toa_s(value, text.as_mut_ptr(), text.len(), base);
+    append(out, room, 0, text.map(u16::from).as_ptr(), ALL)
+}
+unsafe extern "win64" fn _ui64tow_s(value: u64, out: *mut u16, room: usize, base: c_int) -> c_int {
+    let mut text = [0u8; 80];
+    _ui64toa_s(value, text.as_mut_ptr(), text.len(), base);
+    append(out, room, 0, text.map(u16::from).as_ptr(), ALL)
+}
+
 /// Calls a function for narrow text with the start of a wide one, up to the first unit that is
 /// not ASCII. Then the end that it reports is the same in both.
 unsafe fn from_wide<T>(s: *const u16, end: *mut *const u16, f: impl FnOnce(Str, *mut *mut c_char) -> T) -> T {
@@ -300,6 +312,9 @@ unsafe extern "win64" fn _wcstoui64(s: *const u16, end: *mut *const u16, base: c
 }
 unsafe extern "win64" fn wcstod(s: *const u16, end: *mut *const u16) -> f64 {
     from_wide(s, end, |s, end| strtod(s, end))
+}
+unsafe extern "win64" fn _wcstod_l(s: *const u16, end: *mut *const u16, _locale: usize) -> f64 {
+    wcstod(s, end)
 }
 unsafe extern "win64" fn wcstof(s: *const u16, end: *mut *const u16) -> f32 {
     from_wide(s, end, |s, end| strtof(s, end))
@@ -382,6 +397,35 @@ unsafe extern "win64" fn _dtest(x: *const f64) -> i16 {
 }
 unsafe extern "win64" fn _fdtest(x: *const f32) -> i16 {
     class_number((*x).classify())
+}
+extern "C" {
+    #[link_name = "lgamma"]
+    fn c_lgamma(x: f64) -> f64;
+    #[link_name = "lgammaf"]
+    fn c_lgammaf(x: f32) -> f32;
+    fn timegm(t: *mut Tm) -> i64;
+}
+unsafe extern "win64" fn lgamma(x: f64) -> f64 {
+    c_lgamma(x)
+}
+unsafe extern "win64" fn lgammaf(x: f32) -> f32 {
+    c_lgammaf(x)
+}
+// A `long double` of Visual C++ is a `double`.
+unsafe extern "win64" fn lgammal(x: f64) -> f64 {
+    c_lgamma(x)
+}
+unsafe extern "win64" fn _ldclass(x: f64) -> i16 {
+    _dclass(x)
+}
+/// The inverse of `gmtime`.
+unsafe extern "win64" fn _mkgmtime64(t: *mut [c_int; 9]) -> i64 {
+    let mut tm = Tm { fields: *t, gmtoff: 0, zone: std::ptr::null() };
+    let result = timegm(&mut tm);
+    if result != -1 {
+        *t = tm.fields;
+    }
+    result
 }
 unsafe extern "win64" fn _dclass(x: f64) -> i16 {
     class_number(x.classify())

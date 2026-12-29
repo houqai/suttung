@@ -3,6 +3,7 @@
 //! To add a function, write it as `unsafe extern "win64" fn` and list it in `api!`.
 #![allow(non_snake_case)]
 pub mod files;
+mod heap;
 mod locale;
 mod native;
 mod native_files;
@@ -14,7 +15,7 @@ mod work;
 
 use crate::loader::{self, Symbol};
 use crate::modules::{api, Handle, Module};
-use crate::{steam, sync, sys, thread};
+use crate::{redist, steam, sync, sys, thread};
 use files::Overlapped;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -144,6 +145,9 @@ pub fn unix_path(path: &str) -> Option<CString> {
         if let Some(path) = real {
             return CString::new(path.to_str()?).ok();
         }
+        if let Some(path) = redist::find(name, loader::program().path()) {
+            return CString::new(path.to_str()?).ok();
+        }
         let module = Module::by_name(name).filter(|m| m.file_name() == name)?;
         return CString::new(module.file()?.to_str()?).ok();
     }
@@ -166,6 +170,9 @@ pub fn unix_path(path: &str) -> Option<CString> {
 pub fn windows_path(path: &std::path::Path) -> String {
     if let Some(name) = steam::windows_files().and_then(|folder| path.strip_prefix(folder).ok()) {
         return format!("C:\\Program Files (x86)\\Steam\\{}", name.to_string_lossy().replace('/', "\\"));
+    }
+    if let Some(name) = redist::folder().and_then(|folder| path.strip_prefix(folder).ok()) {
+        return format!("C:\\Windows\\System32\\{}", name.to_string_lossy().replace('/', "\\"));
     }
     format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
 }
@@ -356,7 +363,7 @@ unsafe extern "win64" fn WriteConsoleW(h: Handle, buf: *const u16, n: u32, done:
     report(write_all(h, text.as_ptr(), text.len()), n, done)
 }
 
-unsafe extern "win64" fn CloseHandle(h: Handle) -> Bool {
+pub unsafe extern "win64" fn CloseHandle(h: Handle) -> Bool {
     if sync::close(h) {
         return 1;
     }
@@ -388,15 +395,25 @@ unsafe extern "win64" fn DeleteFileW(path: *const u16) -> Bool {
 unsafe extern "win64" fn GetProcessHeap() -> Handle {
     1
 }
-unsafe extern "win64" fn HeapAlloc(_heap: Handle, flags: u32, n: usize) -> *mut c_void {
+unsafe extern "win64" fn HeapAlloc(heap: Handle, flags: u32, n: usize) -> *mut c_void {
     const HEAP_ZERO_MEMORY: u32 = 8;
+    if heap::is_executable(heap) {
+        let new = heap::allocate(heap, n) as *mut c_void;
+        if flags & HEAP_ZERO_MEMORY != 0 && !new.is_null() {
+            new.write_bytes(0, n);
+        }
+        return new;
+    }
     if flags & HEAP_ZERO_MEMORY != 0 {
         sys::calloc(1, n.max(1))
     } else {
         sys::malloc(n.max(1))
     }
 }
-unsafe extern "win64" fn HeapFree(_heap: Handle, _flags: u32, p: *mut c_void) -> Bool {
+unsafe extern "win64" fn HeapFree(heap: Handle, _flags: u32, p: *mut c_void) -> Bool {
+    if heap::is_executable(heap) && !p.is_null() {
+        return if heap::free(heap, p as usize) { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) };
+    }
     sys::free(p);
     1
 }
