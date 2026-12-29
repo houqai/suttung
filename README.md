@@ -53,6 +53,7 @@ neither do games that need protection against cheating.
 - Threads, events, mutexes, semaphores, critical sections, SRW locks, condition variables.
 - Local named byte pipes with one server instance per name, synchronous reads and writes,
   and synchronous or overlapped connections. Message mode and remote pipes are unsupported.
+- DirectWrite with the fonts of macOS: families, metrics of glyphs, and layouts of text that report their size.
 - Memory pressure notifications, shared executable sections and unwind callbacks for generated code.
   Runtimes can register Windows Error Reporting modules locally. Suttung does not submit reports.
 - `ShellExecuteExW` opens Windows x64 executables through Suttung with arguments and a working directory.
@@ -102,6 +103,8 @@ neither do games that need protection against cheating.
   drawing, tessellation into lines or points, and stream output after tessellation.
   Textures in a heap do not share its memory. The debug layer does not exist.
 - OpenGL, and all other versions of Direct3D.
+- In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
+- Performance counters. Lists of processes only have the program itself.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
 - Services, fibers, starting other programs, and the keys that Windows itself has in the registry.
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
@@ -162,6 +165,7 @@ are drawn in every frame may be missing from a few frames.
 | `src/gdi32.rs` | Drawing |
 | `src/winmm.rs`, `src/wasapi.rs` | Sound |
 | `src/graphics.rs` | The connection to Gunnlod |
+| `src/dwrite.rs`, `src/dwrite/` | DirectWrite on Core Text |
 | `src/ole32.rs`, `src/shell.rs`, `src/small.rs` | COM basics, and small parts of other system DLLs |
 | `src/media.rs` | Movies: Media Foundation on top of AVFoundation |
 | `src/about.rs`, `src/bundle.rs` | The name and the icon of the program, and an application of macOS that shows them |

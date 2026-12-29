@@ -1,4 +1,4 @@
-//! System DLLs of which only a few functions exist here: d3d9, dwmapi, uiautomationcore,
+//! System DLLs of which only a few functions exist here: d3d9, dwmapi, uxtheme, uiautomationcore,
 //! shlwapi, dsound, dinput8, xinput, hid, secur32, wininet, avrt, propsys and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
@@ -15,6 +15,7 @@ api! {
     D3DPERF_BeginEvent D3DPERF_EndEvent D3DPERF_SetMarker D3DPERF_GetStatus
     DwmFlush DwmGetCompositionTimingInfo DwmIsCompositionEnabled DwmSetWindowAttribute DwmGetWindowAttribute
     DwmExtendFrameIntoClientArea DwmEnableMMCSS
+    IsThemeActive IsAppThemed GetCurrentThemeName SetWindowTheme OpenThemeData CloseThemeData
     UiaClientsAreListening UiaHostProviderFromHwnd UiaRaiseAutomationEvent UiaRaiseAutomationPropertyChangedEvent
     UiaReturnRawElementProvider UiaDisconnectProvider
     PathFileExistsW PathRemoveFileSpecW PathAppendW PathFindFileNameW PathIsRelativeW
@@ -89,6 +90,31 @@ unsafe extern "win64" fn DwmExtendFrameIntoClientArea(_hwnd: usize, _margins: us
     S_OK
 }
 unsafe extern "win64" fn DwmEnableMMCSS(_enable: Bool) -> u32 {
+    S_OK
+}
+
+// --- uxtheme: windows look like those of Windows without a theme ---
+
+unsafe extern "win64" fn IsThemeActive() -> Bool {
+    0
+}
+unsafe extern "win64" fn IsAppThemed() -> Bool {
+    0
+}
+unsafe extern "win64" fn GetCurrentThemeName(
+    _file: usize, _file_len: i32, _color: usize, _color_len: i32, _size: usize, _size_len: i32,
+) -> u32 {
+    const E_FAIL: u32 = 0x8000_4005;
+    E_FAIL
+}
+unsafe extern "win64" fn SetWindowTheme(_hwnd: usize, _name: usize, _classes: usize) -> u32 {
+    S_OK
+}
+/// Programs draw with their own means if there is no data.
+unsafe extern "win64" fn OpenThemeData(_hwnd: usize, _classes: usize) -> usize {
+    0
+}
+unsafe extern "win64" fn CloseThemeData(_theme: usize) -> u32 {
     S_OK
 }
 

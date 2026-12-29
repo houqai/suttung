@@ -177,6 +177,12 @@ fn dlls() {
 }
 
 #[test]
+fn directwrite() {
+    let exe = build("dwrite.cpp", &["-static", "-std=c++17", "-ldwrite"]);
+    assert_eq!(run_ok(&exe, 42), "done\n");
+}
+
+#[test]
 fn named_pipes() {
     let exe = build("pipes", &["-static", "-lshell32"]);
     assert_eq!(run_ok(&exe, 42), "");

@@ -13,7 +13,7 @@ api! {
     wcsncpy wcsncat wcsrchr wcspbrk wcstok wmemcpy wmemset _wcsdup _wcslwr _wcsupr _memicmp _mbscmp __strncnt
     strerror_s wcstombs_s mbstowcs_s wcstombs mbstowcs btowc wctob _itoa_s _itow_s _i64toa_s _ui64toa_s _ltoa_s
     _wtoi _wtol _wtoi64 _wtof wcstol wcstoul wcstoll wcstoull _wcstoi64 _wcstoui64 wcstod wcstof
-    iswalnum iswalpha iswdigit iswlower iswspace iswupper iswxdigit iswprint iswpunct iswcntrl iswgraph
+    iswascii iswalnum iswalpha iswdigit iswlower iswspace iswupper iswxdigit iswprint iswpunct iswcntrl iswgraph
     __pctype_func ___lc_locale_name_func ___lc_collate_cp_func _lock_locales _unlock_locales
     _i64tow_s _ui64tow_s _wcstod_l lgamma lgammaf lgammal _ldclass _mkgmtime64
     _dsign _fdsign _dtest _fdtest _finite _isnan _fpclass _fpclassf lrint lrintf llrint llrintf rint rintf nearbyint
@@ -340,6 +340,9 @@ macro_rules! wide_classes {
             iswctype(ch, wctype($class.as_ptr()))
         })*
     };
+}
+unsafe extern "win64" fn iswascii(ch: u16) -> c_int {
+    (ch < 128) as c_int
 }
 wide_classes! {
     iswalnum c"alnum" iswalpha c"alpha" iswdigit c"digit" iswlower c"lower" iswspace c"space" iswupper c"upper"

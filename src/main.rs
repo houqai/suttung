@@ -4,6 +4,7 @@ compile_error!("suttung must be built for x86_64-apple-darwin");
 mod about;
 mod bundle;
 mod cocoa;
+mod dwrite;
 mod exceptions;
 mod facade;
 mod gdi32;

@@ -121,6 +121,10 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| pointer::lookup(name))
         .or_else(|| more::lookup(name))
 }
+/// The functions of shcore.dll.
+pub fn lookup_shcore(name: &str) -> Option<usize> {
+    system::lookup_shcore(name)
+}
 api! { lookup_windows:
     RegisterClassA RegisterClassW RegisterClassExA RegisterClassExW UnregisterClassA UnregisterClassW
     GetClassInfoA GetClassInfoW GetClassInfoExA GetClassInfoExW GetClassNameA GetClassNameW RealGetWindowClassW

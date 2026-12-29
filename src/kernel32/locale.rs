@@ -19,8 +19,8 @@ api! {
     GetUserDefaultUILanguage GetSystemDefaultUILanguage GetUserDefaultLocaleName GetSystemDefaultLocaleName
     GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName EnumSystemLocalesW
     LCIDToLocaleName LocaleNameToLCID ResolveLocaleName GetLocaleInfoEx
-    GetStringTypeW GetStringTypeExW LCMapStringW LCMapStringEx CompareStringOrdinal CompareStringEx
-    lstrcmpA lstrcmpiA lstrcmpiW lstrcpyW lstrcpynW lstrcatW
+    GetStringTypeW GetStringTypeExW LCMapStringW LCMapStringEx CompareStringOrdinal CompareStringEx FindStringOrdinal
+    FindNLSStringEx lstrcmpA lstrcmpiA lstrcmpiW lstrcpyW lstrcpynW lstrcatW
 }
 
 // --- Times ---
@@ -431,8 +431,24 @@ unsafe extern "win64" fn LocaleNameToLCID(_name: *const u16, _flags: u32) -> u32
 unsafe extern "win64" fn ResolveLocaleName(_name: *const u16, out: *mut u16, room: i32) -> i32 {
     write_text("en-US", out, room)
 }
-unsafe extern "win64" fn GetLocaleInfoEx(_locale: usize, what: u32, out: *mut u16, room: i32) -> i32 {
-    super::system::GetLocaleInfoW(ENGLISH, what, out, room)
+unsafe extern "win64" fn GetLocaleInfoEx(locale: *const u16, what: u32, out: *mut u16, room: i32) -> i32 {
+    let name = if locale.is_null() { "en-US".to_owned() } else { str_w(locale) };
+    let neutral = name.eq_ignore_ascii_case("en");
+    // Resource managers follow the parent chain from en-US to en and then to the invariant locale.
+    match what & !0x8000_0000 {
+        0x5c if neutral => write_text("en", out, room),
+        0x5c if name.is_empty() => write_text("", out, room),
+        0x6d => write_text(if neutral || name.is_empty() { "" } else { "en" }, out, room),
+        0x71 => write_text(if neutral { "1" } else { "0" }, out, room),
+        0x2000_0071 | 0x2000_0001 => {
+            if room == 0 { return 2 }
+            if room < 2 || out.is_null() { return fail(ERROR_INSUFFICIENT_BUFFER, 0) }
+            let language = if neutral { 9 } else if name.is_empty() { 0x7f } else { ENGLISH };
+            out.cast::<u32>().write_unaligned(if what & 0xffff == 1 { language } else { neutral as u32 });
+            2
+        }
+        _ => super::system::GetLocaleInfoW(ENGLISH, what, out, room),
+    }
 }
 
 // --- Characters ---
@@ -495,6 +511,69 @@ unsafe extern "win64" fn LCMapStringEx(
 }
 unsafe extern "win64" fn CompareStringOrdinal(a: *const u16, a_len: i32, b: *const u16, b_len: i32, ignore_case: Bool) -> i32 {
     super::system::CompareStringW(ENGLISH, (ignore_case != 0) as u32, a, a_len, b, b_len)
+}
+unsafe extern "win64" fn FindStringOrdinal(
+    flags: u32, text: *const u16, len: i32, value: *const u16, n: i32, ignore_case: Bool,
+) -> i32 {
+    if text.is_null() || value.is_null() || len < -1 || n < -1 { return fail(ERROR_INVALID_PARAMETER, -1) }
+    let units = |p, size| {
+        let s = input(p, size).unwrap_or_default();
+        if size == -1 { &s[..s.len() - 1] } else { s }
+    };
+    let (text, value) = (units(text, len), units(value, n));
+    if value.is_empty() || value.len() > text.len() { return fail(0, -1) }
+    // Case mapping must preserve indices in UTF-16, even for unpaired surrogates.
+    let fold = |unit: &u16| {
+        if ignore_case != 0 {
+            if let Some(c) = char::from_u32(*unit as u32) {
+                let mut upper = c.to_uppercase();
+                if let (Some(one), None) = (upper.next(), upper.next()) {
+                    return one as u32;
+                }
+            }
+        }
+        *unit as u32
+    };
+    let matches = |s: &[u16]| s.iter().map(fold).eq(value.iter().map(fold));
+    let mut parts = text.windows(value.len());
+    let index = match flags {
+        0x10_0000 => matches(parts.next().unwrap()).then_some(0),
+        0x20_0000 => matches(parts.next_back().unwrap()).then_some(text.len() - value.len()),
+        0x40_0000 => parts.position(matches),
+        0x80_0000 => parts.rposition(matches),
+        _ => return fail(1004, -1),
+    };
+    fail(0, index.map_or(-1, |i| i as i32))
+}
+unsafe extern "win64" fn FindNLSStringEx(
+    _locale: usize, flags: u32, text: *const u16, len: i32, value: *const u16, n: i32,
+    found: *mut i32, _version: usize, _reserved: usize, _sort: usize,
+) -> i32 {
+    type Raw = *const std::ffi::c_void;
+    #[repr(C)]
+    struct Range { start: isize, len: isize }
+    extern "C" {
+        fn CFStringCreateWithCharacters(allocator: Raw, text: *const u16, len: isize) -> Raw;
+        fn CFStringFindWithOptions(s: Raw, part: Raw, range: Range, options: usize, result: *mut Range) -> bool;
+    }
+    let (Some(a), Some(b)) = (input(text, len), input(value, n)) else { return fail(ERROR_INVALID_PARAMETER, -1) };
+    let mut options = match flags & 0xf0_0000 {
+        0x10_0000 => 8, 0x20_0000 => 8 | 4, 0x40_0000 => 0, 0x80_0000 => 4,
+        _ => return fail(1004, -1),
+    };
+    if flags & 1 != 0 { options |= 1 }
+    if flags & 2 != 0 { options |= 128 }
+    if flags & 0x2_0000 != 0 { options |= 256 }
+    let count = a.len() as isize - (len == -1) as isize;
+    let s = CFStringCreateWithCharacters(std::ptr::null(), text, count);
+    let part = CFStringCreateWithCharacters(std::ptr::null(), value, b.len() as isize - (n == -1) as isize);
+    let mut result = Range { start: 0, len: 0 };
+    let ok = CFStringFindWithOptions(s, part, Range { start: 0, len: count }, options, &mut result);
+    crate::cocoa::CFRelease(part);
+    crate::cocoa::CFRelease(s);
+    if !ok { return fail(0, -1) }
+    if !found.is_null() { *found = result.len as i32 }
+    fail(0, result.start as i32)
 }
 unsafe extern "win64" fn CompareStringEx(
     _locale: usize, flags: u32, a: *const u16, a_len: i32, b: *const u16, b_len: i32, _version: usize, _reserved: usize,

@@ -223,6 +223,27 @@ static void machine(void) {
     CHECK(!wcsncmp(allocated, L"Access", 6) && !LocalFree(allocated));
     CHECK(CompareStringA(LOCALE_USER_DEFAULT, NORM_IGNORECASE, "ABC", -1, "abcd", 3) == CSTR_EQUAL);
     CHECK(CompareStringA(LOCALE_USER_DEFAULT, 0, "a", -1, "b", -1) == CSTR_LESS_THAN);
+    CHECK(FindStringOrdinal(FIND_FROMEND, L"abAB", -1, L"ab", 2, TRUE) == 2);
+    int match_length;
+    CHECK(FindNLSStringEx(L"en-US", FIND_FROMEND | NORM_IGNORECASE, L"abcABC", -1, L"ab", -1,
+                          &match_length, NULL, NULL, 0) == 3 && match_length == 2);
+    CHECK(FindStringOrdinal(FIND_FROMSTART, L"a\0BC", 4, L"BC", -1, FALSE) == 2);
+    CHECK(FindStringOrdinal(FIND_ENDSWITH, L"abc", -1, L"b", 1, FALSE) == -1 && !GetLastError());
+    int (*ascii)(wint_t) = (void *)GetProcAddress(LoadLibraryW(L"ucrtbase.dll"), "iswascii");
+    CHECK(ascii && ascii(0) && ascii(127) && !ascii(128) && !ascii(0xffff));
+    WCHAR about[32];
+    CHECK(GetLocaleInfoEx(L"en-US", LOCALE_SNATIVEDIGITS, about, 32) == 11 && !wcscmp(about, L"0123456789"));
+    CHECK(GetLocaleInfoEx(L"en-US", LOCALE_SDAYNAME7, about, 32) == 7 && !wcscmp(about, L"Sunday"));
+    CHECK(GetLocaleInfoEx(L"en-US", LOCALE_SABBREVMONTHNAME12, about, 32) == 4 && !wcscmp(about, L"Dec"));
+    CHECK(GetLocaleInfoEx(L"en-US", LOCALE_SPOSITIVESIGN, about, 32) == 1 && !*about);
+    DWORD digits = 0;
+    CHECK(GetLocaleInfoEx(L"en-US", LOCALE_IDIGITS | LOCALE_RETURN_NUMBER, (LPWSTR)&digits, 2) == 2 && digits == 2);
+    CHECK(!GetLocaleInfoEx(L"en-US", LOCALE_SCURRENCY | LOCALE_RETURN_NUMBER, (LPWSTR)&digits, 2));
+    CHECK(GetLastError() == ERROR_INVALID_FLAGS);
+    DWORD neutral = 99;
+    CHECK(GetLocaleInfoEx(L"en-US", LOCALE_INEUTRAL | LOCALE_RETURN_NUMBER, (LPWSTR)&neutral, 2) == 2 && !neutral);
+    CHECK(GetLocaleInfoEx(L"en", LOCALE_INEUTRAL | LOCALE_RETURN_NUMBER, (LPWSTR)&neutral, 2) == 2 && neutral == 1);
+    CHECK(GetLocaleInfoEx(L"en-US", LOCALE_ILANGUAGE | LOCALE_RETURN_NUMBER, (LPWSTR)&neutral, 2) == 2 && neutral == 0x409);
 }
 
 static int signals;
@@ -393,6 +414,16 @@ static void images(void) {
     CHECK(close && close == (void *)GetProcAddress(ntdll, "NtClose"));
     CHECK(((NTSTATUS(WINAPI *)(HANDLE))close)(CreateEventW(NULL, FALSE, FALSE, NULL)) == 0);
 
+    // The list of processes, which has this one with its name and its threads.
+    LONG (WINAPI *ask)(ULONG, void *, ULONG, ULONG *) = (void *)GetProcAddress(ntdll, "NtQuerySystemInformation");
+    static BYTE processes[65536];
+    ULONG wanted = 0;
+    CHECK(ask(5, processes, 8, &wanted) == (LONG)0xc0000004 && wanted > 0x150 && wanted < sizeof processes);
+    CHECK(!ask(5, processes, sizeof processes, NULL) && *(DWORD *)(processes + 4) >= 1);
+    CHECK(*(DWORD *)(processes + 0x50) == GetCurrentProcessId());
+    WCHAR own[MAX_PATH];
+    GetModuleFileNameW(NULL, own, MAX_PATH);
+    CHECK(!wcscmp(*(WCHAR **)(processes + 0x40), wcsrchr(own, L'\\') + 1));
     // A system call without ntdll, by the number that is in the code there.
     CHECK(((BYTE *)close)[0] == 0x4c && ((BYTE *)close)[3] == 0xb8);
     MEMORY_BASIC_INFORMATION info;

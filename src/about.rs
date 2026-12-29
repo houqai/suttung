@@ -23,7 +23,7 @@ impl<'a> Program<'a> {
         icon_file(self.resource(RT_GROUP_ICON, None)?, |id| self.resource(RT_ICON, Some(id)))
     }
     /// The bytes of a resource. Without an id it is the first one of its kind.
-    fn resource(&self, kind: u32, id: Option<u32>) -> Option<&'a [u8]> {
+    pub fn resource(&self, kind: u32, id: Option<u32>) -> Option<&'a [u8]> {
         let all = self.from(self.pe.dirs[pe::DIR_RESOURCE].0)?;
         let entry = resource_in(all, &ResourceId::Number(kind), id.map(ResourceId::Number).as_ref())?;
         let number = |at: usize| Some(u32::from_le_bytes(all.get(at..at + 4)?.try_into().unwrap()) as usize);

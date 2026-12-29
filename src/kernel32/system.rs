@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_NEGATIVE_SEEK: u32 = 131;
 const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
+const ERROR_INVALID_FLAGS: u32 = 1004;
 const ERROR_OLD_WIN_VERSION: u32 = 1150;
 const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;
 
@@ -564,20 +565,73 @@ unsafe extern "win64" fn TerminateProcess(process: Handle, code: u32) -> Bool {
 
 fn locale_info(what: u32) -> Option<&'static str> {
     const NO_USER_OVERRIDE: u32 = 0x8000_0000;
-    Some(match what & !NO_USER_OVERRIDE {
-        0x01 => "0409",
-        0x02 | 0x72 => "English (United States)",
+    const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November",
+        "December",
+    ];
+    let what = what & !NO_USER_OVERRIDE;
+    Some(match what {
+        0x01 | 0x09 => "0409",
+        0x02 | 0x72 | 0x73 => "English (United States)",
+        0x03 => "ENU",
         0x04 | 0x1001 => "English",
-        0x06 | 0x1002 => "United States",
+        0x05 | 0x0a => "1",
+        0x06 | 0x08 | 0x1002 => "United States",
+        0x07 | 0x5e => "USA",
         0x0b | 0x1004 => "65001",
         0x0c => ",",
-        0x0e => ".",
-        0x0f => ",",
+        // Numbers and money
+        0x0d => "1", // no metric system
+        0x0e | 0x16 => ".",
+        0x0f | 0x17 => ",",
+        0x10 | 0x18 => "3;0",
+        0x11 | 0x19 | 0x1a => "2",
+        0x12 => "1",
+        0x13 => "0123456789",
+        0x14 => "$",
+        0x15 => "USD",
+        0x1b | 0x1c => "0",
+        0x50 => "",
+        0x51 => "-",
+        0x52 => "3",
+        0x53 => "0",
+        0x69 => "NaN",
+        0x6a => "∞",
+        0x6b => "-∞",
+        0x74 | 0x75 => "1",
+        0x76 => "%",
+        0x77 => "‰",
+        0x1007 | 0x1008 => "US Dollar",
+        0x1010 | 0x1014 => "1",
+        // Dates and times
         0x1d => "/",
         0x1e => ":",
+        0x1f => "M/d/yyyy",
+        0x20 => "dddd, MMMM d, yyyy",
+        0x21 | 0x23 | 0x25 => "0",
+        0x24 => "1",
+        0x28 => "AM",
+        0x29 => "PM",
+        0x2a..=0x30 => DAYS[what as usize - 0x2a],
+        0x31..=0x37 => &DAYS[what as usize - 0x31][..3],
+        0x38..=0x43 => MONTHS[what as usize - 0x38],
+        0x44..=0x4f => &MONTHS[what as usize - 0x44][..3],
+        0x78 => "MMMM d",
+        0x79 => "h:mm tt",
+        0x1003 => "h:mm:ss tt",
+        0x1006 => "MMMM yyyy",
+        0x1009 => "1",
+        0x100c => "6", // weeks start on Sunday
+        0x100d => "0",
+        // Names in standards
         0x59 => "en",
         0x5a => "US",
+        0x5b => "244",
         0x5c => "en-US",
+        0x5d | 0x67 => "eng",
+        0x70 => "0", // from left to right
+        0x100a => "1",
         _ => return fail(ERROR_INVALID_PARAMETER, None),
     })
 }
@@ -585,6 +639,14 @@ unsafe extern "win64" fn GetLocaleInfoA(_locale: u32, what: u32, out: *mut u8, r
     locale_info(what).map_or(0, |s| output(&[s.as_bytes(), &[0]].concat(), out, room))
 }
 pub unsafe extern "win64" fn GetLocaleInfoW(_locale: u32, what: u32, out: *mut u16, room: i32) -> i32 {
+    const RETURN_NUMBER: u32 = 0x2000_0000;
+    if what & RETURN_NUMBER != 0 {
+        let Some(text) = locale_info(what & !RETURN_NUMBER) else { return 0 };
+        // Only the number of a language is written with base 16.
+        let base = if matches!(what & 0xffff, 0x01 | 0x09) { 16 } else { 10 };
+        let Ok(number) = u32::from_str_radix(text, base) else { return fail(ERROR_INVALID_FLAGS, 0) };
+        return output(&[number as u16, (number >> 16) as u16], out, room);
+    }
     locale_info(what).map_or(0, |s| output(&[wide(s), vec![0]].concat(), out, room))
 }
 /// 1 is less, 2 is equal, 3 is greater. Compares code points, as `lstrcmpW` does.

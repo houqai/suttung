@@ -140,8 +140,44 @@ unsafe fn answer(data: &[u8], out: *mut u8, room: u32, needed: *mut u32) -> u32 
     std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
     STATUS_SUCCESS
 }
+/// SYSTEM_PROCESS_INFORMATION for this process, as it will be at `at`, with its threads and its name.
+/// Like in the other lists, no other process is visible.
+fn process_list(at: u64) -> Vec<u8> {
+    const PROCESS_SIZE: usize = 0x100;
+    const THREAD_SIZE: usize = 0x50;
+    const NORMAL_PRIORITY: u32 = 8;
+    const WAITING: u32 = 5;
+    let threads = thread::all_ids();
+    let path = loader::program().path();
+    let name = wide(&path.file_name().unwrap_or_default().to_string_lossy());
+    let id = std::process::id();
+    let name_at = PROCESS_SIZE + threads.len() * THREAD_SIZE;
+    // The number of processes is found by following offsets, and the first one is 0 at the end.
+    let mut data = vec![0; name_at];
+    let mut put = |at: usize, value: u32| data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    put(0x04, threads.len() as u32);
+    let name_len = name.len() as u32 * 2;
+    put(0x38, name_len | (name_len + 2) << 16);
+    let text = at + name_at as u64;
+    put(0x40, text as u32);
+    put(0x44, (text >> 32) as u32);
+    put(0x48, NORMAL_PRIORITY);
+    put(0x50, id);
+    put(0x64, 1); // the session of the user, as programs of the system have 0
+    for (i, thread) in threads.iter().enumerate() {
+        let start = PROCESS_SIZE + i * THREAD_SIZE;
+        put(start + 0x28, id);
+        put(start + 0x30, *thread);
+        put(start + 0x38, NORMAL_PRIORITY);
+        put(start + 0x3c, NORMAL_PRIORITY);
+        put(start + 0x44, WAITING);
+    }
+    data.extend(name.iter().chain(&[0]).flat_map(|unit| unit.to_le_bytes()));
+    data
+}
 unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, room: u32, needed: *mut u32) -> u32 {
     const BASIC: u32 = 0;
+    const PROCESSES: u32 = 5;
     const KERNEL_DEBUGGER: u32 = 35;
     match class {
         BASIC => {
@@ -154,6 +190,7 @@ unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, room
             data.extend(u64::from(super::process::processors()).to_le_bytes());
             answer(&data, out, room, needed)
         }
+        PROCESSES => answer(&process_list(out as u64), out, room, needed),
         KERNEL_DEBUGGER => answer(&[0, 1], out, room, needed), // not enabled, and not present
         _ => {
             gunnlod::once(format!("NtQuerySystemInformation: class {class} is missing"));

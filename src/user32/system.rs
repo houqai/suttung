@@ -26,8 +26,14 @@ api! {
     IsCharAlphaW IsCharAlphaNumericW IsCharUpperW IsCharLowerW CharUpperBuffA CharLowerBuffA CharToOemA OemToCharA
 }
 
+// Functions of shcore.dll.
+api! { lookup_shcore:
+    GetProcessDpiAwareness SetProcessDpiAwareness GetDpiForMonitor GetScaleFactorForMonitor
+}
+
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const DPI: u32 = 96;
+const E_INVALIDARG: u32 = 0x8007_0057;
 
 // --- Metrics ---
 
@@ -60,22 +66,91 @@ unsafe extern "win64" fn GetSystemMetrics(what: i32) -> i32 {
 unsafe extern "win64" fn GetSystemMetricsForDpi(what: i32, _dpi: u32) -> i32 {
     GetSystemMetrics(what)
 }
-unsafe extern "win64" fn SystemParametersInfoW(what: u32, _value: u32, out: *mut u8, _flags: u32) -> Bool {
+/// LOGFONT with the usual font of windows. The size of a character is 1 or 2 bytes.
+fn usual_font(char_size: usize) -> Vec<u8> {
+    const HEIGHT: i32 = -12;
+    const NORMAL: i32 = 400;
+    let mut font: Vec<u8> = [HEIGHT, 0, 0, 0, NORMAL].iter().flat_map(|n| n.to_le_bytes()).collect();
+    font.extend([0, 0, 0, 1, 0, 0, 5, 0]); // the default character set, and smooth
+    let start = font.len();
+    font.resize(start + 32 * char_size, 0);
+    for (i, letter) in b"Segoe UI".iter().enumerate() {
+        font[start + i * char_size] = *letter;
+    }
+    font
+}
+/// NONCLIENTMETRICS: the sizes of the parts of a window, with fonts between them.
+fn window_metrics(char_size: usize) -> Vec<u8> {
+    let font = usual_font(char_size);
+    let caption = cocoa::caption_height();
+    let mut all = Vec::new();
+    let mut add = |numbers: &[i32], fonts: usize| {
+        all.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
+        (0..fonts).for_each(|_| all.extend(&font));
+    };
+    add(&[0, 1, 17, 17, 36, caption], 1);
+    add(&[22, 22], 1); // small title bars
+    add(&[19, 19], 3); // menus, then the fonts of menus, status bars and messages
+    add(&[0], 0); // more border, which old programs do not know
+    all
+}
+/// Fills a structure that starts with its size, as far as the program knows it.
+unsafe fn give_sized(mut data: Vec<u8>, least: usize, value: u32, out: *mut u8) -> Bool {
+    let size = if out.is_null() { 0 } else { (out as *const u32).read_unaligned() as usize };
+    if size < least || size > data.len() || (value != 0 && value as usize != size) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    data[..4].copy_from_slice(&(size as u32).to_le_bytes());
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, size);
+    1
+}
+unsafe fn system_parameters(what: u32, value: u32, out: *mut u8, char_size: usize) -> Bool {
     let give = |value: u32| (out as *mut u32).write(value);
     match what {
+        0x29 => {
+            let metrics = window_metrics(char_size);
+            let least = metrics.len() - 4;
+            return give_sized(metrics, least, value, out);
+        }
+        // ICONMETRICS: distances, whether titles have several lines, and their font.
+        0x2d => {
+            let mut metrics: Vec<u8> = [0, 75, 75, 1].iter().flat_map(|n: &i32| n.to_le_bytes()).collect();
+            metrics.extend(usual_font(char_size));
+            let least = metrics.len();
+            return give_sized(metrics, least, value, out);
+        }
+        0x1f => {
+            let font = usual_font(char_size);
+            if (value as usize) < font.len() {
+                return fail(ERROR_INVALID_PARAMETER, 0);
+            }
+            std::ptr::copy_nonoverlapping(font.as_ptr(), out, font.len());
+        }
+        0x42 => return give_sized(vec![0; 16], 16, value, out), // HIGHCONTRAST: off
+        0x48 => return give_sized(vec![0; 8], 8, value, out),   // ANIMATIONINFO: none
         0x30 => (out as *mut Rect).write(cocoa::work_area()),
         0x03 => (out as *mut [u32; 3]).write([0, 0, 0]), // mouse speed: no acceleration
         0x68 | 0x6c => give(3),                          // lines and characters per step of the wheel
         0x70 => give(10),
-        0x10 | 0x26 | 0x38 | 0x4a | 0x5d | 0x100a | 0x1042 | 0x2000 => give(0),
+        0x05 | 0x16 | 0x2006 | 0x200e | 0x2010 => give(1), // borders, the delay of keys, and the caret
+        0x0a => give(31),                                  // the speed of keys
+        0x62 | 0x64 => give(4),                            // how far the mouse moves while it hovers
+        0x66 | 0x6a => give(400),                          // milliseconds until that counts, and for menus
+        0x10 | 0x1b | 0x26 | 0x38 | 0x44 | 0x4a | 0x5d | 0x5f | 0x2000 | 0x2004 => give(0),
+        // Effects like animations and shadows. We draw none of them.
+        0x1000 | 0x1002 | 0x1004 | 0x1006 | 0x1008 | 0x100a | 0x100c | 0x100e | 0x1012 | 0x1014 | 0x1016 | 0x1018
+        | 0x101a | 0x1022 | 0x1024 | 0x103e | 0x1042 => give(0),
         // Changes of settings are accepted and ignored.
         0x02 | 0x04 | 0x11 | 0x0f | 0x33 | 0x35 | 0x37 | 0x3b | 0x71 | 0x2001 => {}
         _ => return fail(ERROR_INVALID_PARAMETER, 0),
     }
     1
 }
-unsafe extern "win64" fn SystemParametersInfoA(what: u32, value: u32, out: *mut u8, flags: u32) -> Bool {
-    SystemParametersInfoW(what, value, out, flags)
+unsafe extern "win64" fn SystemParametersInfoW(what: u32, value: u32, out: *mut u8, _flags: u32) -> Bool {
+    system_parameters(what, value, out, 2)
+}
+unsafe extern "win64" fn SystemParametersInfoA(what: u32, value: u32, out: *mut u8, _flags: u32) -> Bool {
+    system_parameters(what, value, out, 1)
 }
 unsafe extern "win64" fn GetSysColor(index: i32) -> u32 {
     swap_color(system_color(index))
@@ -253,6 +328,31 @@ unsafe extern "win64" fn GetDpiForWindow(_hwnd: Hwnd) -> u32 {
 }
 unsafe extern "win64" fn GetDpiForSystem() -> u32 {
     DPI
+}
+/// The same answer as `GetThreadDpiAwarenessContext`: PROCESS_SYSTEM_DPI_AWARE.
+unsafe extern "win64" fn GetProcessDpiAwareness(_process: Handle, out: *mut u32) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    *out = 1;
+    0
+}
+unsafe extern "win64" fn SetProcessDpiAwareness(awareness: u32) -> u32 {
+    if awareness > 2 { E_INVALIDARG } else { 0 }
+}
+unsafe extern "win64" fn GetDpiForMonitor(monitor: Handle, kind: u32, x: *mut u32, y: *mut u32) -> u32 {
+    if monitor != MONITOR || kind > 2 || x.is_null() || y.is_null() {
+        return E_INVALIDARG;
+    }
+    (*x, *y) = (DPI, DPI);
+    0
+}
+unsafe extern "win64" fn GetScaleFactorForMonitor(monitor: Handle, percent: *mut u32) -> u32 {
+    if monitor != MONITOR || percent.is_null() {
+        return E_INVALIDARG;
+    }
+    *percent = 100;
+    0
 }
 unsafe extern "win64" fn EnableNonClientDpiScaling(_hwnd: Hwnd) -> Bool {
     1
