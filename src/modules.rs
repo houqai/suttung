@@ -1,6 +1,6 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
 use crate::facade::Facade;
-use crate::{exceptions, gdi32, graphics, kernel32, locks, media, net, ole32, registry, shell, small, steam, sync, thread, ucrt, user32, winmm};
+use crate::{exceptions, gdi32, graphics, kernel32, locks, media, mscoree, net, ole32, registry, shell, small, steam, sync, thread, ucrt, user32, winmm};
 use crate::{hashes, notices, peb, rare, trace};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -57,7 +57,7 @@ const fn dll(names: &'static [&'static str], lookup: fn(&str) -> Option<usize>) 
 const KERNEL32: usize = 0;
 const UCRT: usize = 1;
 /// These DLLs come along with some programs, whose own ones are more complete.
-const OFTEN_BROUGHT_ALONG: [&str; 2] = ["dbghelp", "dinput8"];
+const OFTEN_BROUGHT_ALONG: [&str; 3] = ["d3dcompiler_47", "dbghelp", "dinput8"];
 /// For both kernel32 and ntdll: nobody minds functions that belong to the other one.
 fn lookup_system(name: &str) -> Option<usize> {
     kernel32::lookup(name)
@@ -71,7 +71,7 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| rare::lookup_kernel(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 52] = [
+static BUILTINS: [Builtin; 54] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
@@ -90,8 +90,10 @@ static BUILTINS: [Builtin; 52] = [
     dll(&["d3d11"], graphics::lookup_d3d11),
     Builtin { names: &["d3d12"], lookup: graphics::lookup_d3d12, ordinals: graphics::D3D12_ORDINALS },
     dll(&["dxgi"], graphics::lookup_dxgi),
+    dll(&["d3dcompiler_47"], graphics::lookup_compiler),
     Builtin { names: &["ws2_32", "wsock32"], lookup: net::lookup, ordinals: net::ORDINALS },
     dll(&["mswsock"], net::lookup),
+    dll(&["mscoree"], mscoree::lookup),
     dll(&["winhttp"], net::http::lookup),
     dll(&["iphlpapi"], net::lookup_adapters),
     dll(&["crypt32"], |name| crate::crypt32::lookup(name).or_else(|| rare::lookup_certificates(name))),

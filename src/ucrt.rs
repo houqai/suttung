@@ -6,6 +6,7 @@
 //! Known gaps: math functions do not set errno, signals are not delivered, Ctrl+Z does
 //! not end a text file, and narrow text is always UTF-8.
 #![allow(non_snake_case)]
+mod extra;
 mod files;
 mod format;
 mod jump;
@@ -39,6 +40,7 @@ pub fn lookup(name: &str) -> Option<usize> {
     let name = name.strip_prefix("_o_").unwrap_or(name);
     lookup_here(name)
         .or_else(|| more::lookup(name))
+        .or_else(|| extra::lookup(name))
         .or_else(|| files::lookup(name))
         .or_else(|| jump::lookup(name))
         .or_else(|| locale::lookup(name))
@@ -573,6 +575,17 @@ unsafe extern "win64" fn _aligned_free(p: Ptr) {
 
 // --- Files ---
 
+/// Where the old runtime has its three streams. Only the addresses matter.
+const OLD_STREAM_SIZE: usize = 48;
+static OLD_STREAMS: [u8; OLD_STREAM_SIZE * 3] = [1; OLD_STREAM_SIZE * 3];
+/// The stream of macOS for one of a program.
+fn stream(f: Ptr) -> Ptr {
+    match (f as usize).wrapping_sub(OLD_STREAMS.as_ptr() as usize) {
+        at if at < OLD_STREAMS.len() => unsafe { __acrt_iob_func((at / OLD_STREAM_SIZE) as u32) },
+        _ => f,
+    }
+}
+
 unsafe extern "win64" fn __acrt_iob_func(index: u32) -> Ptr {
     match index {
         0 => c::__stdinp,
@@ -685,6 +698,7 @@ unsafe extern "win64" fn fwrite(p: *const u8, size: usize, n: usize, f: Ptr) -> 
     if size == 0 || n == 0 {
         return 0;
     }
+    let f = stream(f);
     if mode_of(f) != Mode::Text {
         return c::fwrite(p as *const c_void, size, n, f);
     }
@@ -788,7 +802,7 @@ unsafe extern "win64" fn fputws(s: *const u16, f: Ptr) -> c_int {
     if write_bytes(f, &wide_to_bytes(&units, mode_of(f))) { 0 } else { -1 }
 }
 unsafe extern "win64" fn fputs(s: Str, f: Ptr) -> c_int {
-    if write_bytes(f, CStr::from_ptr(s).to_bytes()) { 0 } else { -1 }
+    if write_bytes(stream(f), CStr::from_ptr(s).to_bytes()) { 0 } else { -1 }
 }
 unsafe extern "win64" fn puts(s: Str) -> c_int {
     if write_bytes(c::__stdoutp, &[CStr::from_ptr(s).to_bytes(), b"\n"].concat()) { 0 } else { -1 }
@@ -803,7 +817,7 @@ unsafe extern "win64" fn getchar() -> c_int {
     fgetc(c::__stdinp)
 }
 unsafe extern "win64" fn fputc(ch: c_int, f: Ptr) -> c_int {
-    if write_bytes(f, &[ch as u8]) { ch as u8 as c_int } else { -1 }
+    if write_bytes(stream(f), &[ch as u8]) { ch as u8 as c_int } else { -1 }
 }
 unsafe extern "win64" fn putc(ch: c_int, f: Ptr) -> c_int {
     fputc(ch, f)
@@ -964,13 +978,13 @@ unsafe fn write_units(f: Ptr, units: &[u16], wide: bool) -> c_int {
 }
 unsafe extern "win64" fn __stdio_common_vfprintf(options: u64, f: Ptr, fmt: *const u8, _locale: usize, args: *const u64) -> c_int {
     match formatted(options, units_a(fmt), false, args) {
-        Some(out) => write_units(f, &out, false),
+        Some(out) => write_units(stream(f), &out, false),
         None => -1,
     }
 }
 unsafe extern "win64" fn __stdio_common_vfwprintf(options: u64, f: Ptr, fmt: *const u16, _locale: usize, args: *const u64) -> c_int {
     match formatted(options, units_w(fmt), true, args) {
-        Some(out) => write_units(f, &out, true),
+        Some(out) => write_units(stream(f), &out, true),
         None => -1,
     }
 }

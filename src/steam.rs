@@ -30,6 +30,41 @@ use std::sync::{Mutex, OnceLock};
 pub fn is_there() -> bool {
     std::env::var_os("SteamAppId").is_some()
 }
+/// Some games have a folder for each kind of processor, and Steam may choose the wrong one.
+/// Takes the program for x64 if there is one with the same name beside it.
+pub fn prefer_x64(program: &mut String) {
+    const X86: u16 = 0x14c;
+    const X64: u16 = 0x8664;
+    let old = PathBuf::from(&*program);
+    let (Some(name), Some(folder)) = (old.file_name(), old.parent()) else { return };
+    let is_x86 = folder.file_name().is_some_and(|f| f.eq_ignore_ascii_case("x86")) && machine(&old) == Some(X86);
+    let folder_x64 = folder.with_file_name("x64");
+    let new = folder_x64.join(name);
+    if !is_x86 || machine(&new) != Some(X64) {
+        return;
+    }
+    let Some(text) = new.to_str() else { return };
+    eprintln!("suttung: starts {text}, since {program} is a program of 32 bits");
+    // The game may look for its files from there.
+    if let (Ok(now), Ok(folder)) = (std::env::current_dir(), folder.canonicalize()) {
+        if now == folder && std::env::set_current_dir(&folder_x64).is_err() {
+            return;
+        }
+    }
+    *program = text.to_string();
+}
+/// The kind of processor that a program is for.
+fn machine(program: &Path) -> Option<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(program).ok()?;
+    let mut start = [0; 64];
+    file.read_exact(&mut start).ok()?;
+    let at = u32::from_le_bytes(start[60..].try_into().unwrap());
+    file.seek(SeekFrom::Start(at.into())).ok()?;
+    let mut head = [0; 6];
+    file.read_exact(&mut head).ok()?;
+    (head[..4] == *b"PE\0\0").then(|| u16::from_le_bytes([head[4], head[5]]))
+}
 /// The folder with the library of Steam.
 fn folder() -> Option<PathBuf> {
     // Tests have a home folder of their own.
@@ -673,6 +708,27 @@ mod tests {
             slots[1] = 3;
             assert_eq!(f32::from_bits(call(2, slots.as_ptr(), floats.as_ptr()) as u32), 1.5);
         }
+    }
+    #[test]
+    fn programs_for_x64() {
+        let folder = std::env::temp_dir().join(format!("suttung-x64-{}", std::process::id()));
+        let make = |kind: &str, machine: u16| {
+            let mut bytes = vec![0u8; 70];
+            bytes[60] = 64;
+            bytes[64..66].copy_from_slice(b"PE");
+            bytes[68..].copy_from_slice(&machine.to_le_bytes());
+            std::fs::create_dir_all(folder.join(kind)).unwrap();
+            std::fs::write(folder.join(kind).join("a.exe"), bytes).unwrap();
+        };
+        let old = folder.join("x86/a.exe").to_str().unwrap().to_string();
+        let mut program = old.clone();
+        make("x86", 0x14c);
+        prefer_x64(&mut program);
+        assert_eq!(program, old);
+        make("x64", 0x8664);
+        prefer_x64(&mut program);
+        assert_eq!(program, folder.join("x64/a.exe").to_str().unwrap());
+        std::fs::remove_dir_all(folder).unwrap();
     }
     #[test]
     fn paths() {

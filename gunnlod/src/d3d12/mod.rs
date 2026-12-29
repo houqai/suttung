@@ -49,7 +49,7 @@ unsafe fn give<T: Class>(object: Ref<T>, id: *const Guid, out: *mut usize) -> Hr
 }
 
 /// Some bytes that the program gets.
-struct Blob(Vec<u8>);
+pub struct Blob(pub Vec<u8>);
 impl Class for Blob {
     fn interfaces(&self) -> &'static [Interface] {
         interfaces!(Blob, "ID3DBlob"; [ID3D_BLOB] { GetBufferPointer GetBufferSize })

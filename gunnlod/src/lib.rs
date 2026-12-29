@@ -21,6 +21,7 @@ mod hud;
 mod memory;
 mod msl;
 mod op;
+mod reflect;
 mod resource;
 mod state;
 mod work;
@@ -30,6 +31,9 @@ pub use d3d12::{
 };
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
 pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2, LUID};
+pub use reflect::{
+    D3DCreateBlob, D3DGetInputAndOutputSignatureBlob, D3DGetInputSignatureBlob, D3DGetOutputSignatureBlob, D3DReflect,
+};
 pub use hud::{frame_time, toggle_hud};
 
 /// What Gunnlod needs from the rest of the system. Windows are handles as numbers.

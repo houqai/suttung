@@ -41,5 +41,43 @@ int main(void) {
     HANDLE context = CreateActCtxW(&what);
     CHECK(context != INVALID_HANDLE_VALUE && ActivateActCtx(context, &cookie) && DeactivateActCtx(0, cookie));
     ReleaseActCtx(context);
+
+    // Of the old runtime, and others that are not declared everywhere
+    HMODULE crt = GetModuleHandleA("msvcrt.dll");
+    if (!crt) crt = LoadLibraryA("msvcrt.dll");
+    void (*lock)(int) = (void *)GetProcAddress(crt, "_lock"), (*unlock)(int) = (void *)GetProcAddress(crt, "_unlock");
+    char *(*streams)(void) = (void *)GetProcAddress(crt, "__iob_func");
+    int (*put)(const char *, void *) = (void *)GetProcAddress(crt, "fputs");
+    lock(8), lock(8), unlock(8), unlock(8);
+    CHECK(put("", streams() + 48) >= 0);
+    void *(*resize)(void *, size_t, size_t) = (void *)GetProcAddress(crt, "_aligned_realloc");
+    void (*release)(void *) = (void *)GetProcAddress(crt, "_aligned_free");
+    char *p = resize(NULL, 100, 64);
+    memset(p, 7, 100);
+    p = resize(p, 5000, 256);
+    CHECK(p && (size_t)p % 256 == 0 && p[0] == 7 && p[99] == 7);
+    release(p);
+    char *(*token)(char *, const char *, char **) = (void *)GetProcAddress(crt, "strtok_s"), *rest, list[] = "a,b";
+    CHECK(!strcmp(token(list, ",", &rest), "a") && !strcmp(token(NULL, ",", &rest), "b") && !token(NULL, ",", &rest));
+    DWORD sectors, sector, available, units;
+    CHECK(GetDiskFreeSpaceA(NULL, &sectors, &sector, &available, &units) && sector == 512 && units && available <= units);
+    WIN32_FIND_DATAA data;
+    GetModuleFileNameA(NULL, path, sizeof path);
+    *strrchr(path, '\\') = 0;
+    SetCurrentDirectoryA(path);
+    HANDLE search = FindFirstFileExA("rare*.exe", FindExInfoStandard, &data, FindExSearchNameMatch, NULL, 0);
+    CHECK(search != INVALID_HANDLE_VALUE && !memcmp(data.cFileName, "rare", 4) && FindClose(search));
+    // Data of macOS about another file is not listed, only a file of the program with such a name.
+    CreateDirectoryA("dots", NULL);
+    const char *names[] = {"dots\\a", "dots\\._a", "dots\\._b"};
+    for (int i = 0; i < 3; i++) CloseHandle(CreateFileA(names[i], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+    int count = 0;
+    search = FindFirstFileA("dots\\*a", &data);
+    do count++; while (FindNextFileA(search, &data));
+    FindClose(search);
+    CHECK(count == 1);
+    search = FindFirstFileA("dots\\._*", &data);
+    CHECK(search != INVALID_HANDLE_VALUE && !strcmp(data.cFileName, "._b") && !FindNextFileA(search, &data));
+    FindClose(search);
     return failures ? 1 : 42;
 }

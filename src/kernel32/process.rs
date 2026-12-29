@@ -35,7 +35,7 @@ api! {
     K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleInformation K32GetProcessMemoryInfo
     EnumProcessModules GetModuleFileNameExA GetModuleFileNameExW GetModuleBaseNameA GetModuleBaseNameW
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
-    RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile
+    RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile LockFileEx UnlockFileEx
     GetSystemTimes SetThreadStackGuarantee GetEnabledXStateFeatures InitializeContext CancelSynchronousIo
     CreatePipe InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
     SetThreadContext FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
@@ -559,6 +559,12 @@ unsafe extern "win64" fn LockFile(file: Handle, _low: u32, _high: u32, _len_low:
 }
 unsafe extern "win64" fn UnlockFile(file: Handle, low: u32, high: u32, len_low: u32, len_high: u32) -> Bool {
     LockFile(file, low, high, len_low, len_high)
+}
+unsafe extern "win64" fn LockFileEx(file: Handle, _flags: u32, _reserved: u32, low: u32, high: u32, _overlapped: usize) -> Bool {
+    LockFile(file, 0, 0, low, high)
+}
+unsafe extern "win64" fn UnlockFileEx(file: Handle, _reserved: u32, low: u32, high: u32, _overlapped: usize) -> Bool {
+    LockFile(file, 0, 0, low, high)
 }
 /// Nothing waits in the way that this could end.
 unsafe extern "win64" fn CancelSynchronousIo(_thread: Handle) -> Bool {

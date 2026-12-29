@@ -18,6 +18,7 @@ mod loader;
 mod locks;
 mod media;
 mod modules;
+mod mscoree;
 mod net;
 mod notices;
 mod ole32;
@@ -70,6 +71,9 @@ fn run() -> Result<std::convert::Infallible, String> {
                 std::process::exit(0);
             }
             args.drain(..2);
+            if let Some(program) = args.first_mut() {
+                steam::prefer_x64(program);
+            }
         }
         _ => {}
     }

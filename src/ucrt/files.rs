@@ -235,18 +235,18 @@ unsafe extern "win64" fn _open_osfhandle(handle: Handle, flags: c_int) -> c_int 
 /// `struct _stat64`
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct Stat {
-    device: u32,
-    inode: u16,
-    mode: u16,
-    links: i16,
-    user: i16,
-    group: i16,
-    device_type: u32,
-    size: i64,
-    accessed: i64,
-    modified: i64,
-    changed: i64,
+pub struct Stat {
+    pub device: u32,
+    pub inode: u16,
+    pub mode: u16,
+    pub links: i16,
+    pub user: i16,
+    pub group: i16,
+    pub device_type: u32,
+    pub size: i64,
+    pub accessed: i64,
+    pub modified: i64,
+    pub changed: i64,
 }
 /// `struct _stat64i32`, with a small size
 #[repr(C)]
@@ -322,7 +322,7 @@ fn fstat(fd: c_int, out: &mut Stat) -> c_int {
     let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
     fill(out, file.metadata(), false)
 }
-fn stat(path: &str, out: &mut Stat) -> c_int {
+pub fn stat(path: &str, out: &mut Stat) -> c_int {
     let lower = path.to_ascii_lowercase();
     let executable = [".exe", ".bat", ".cmd", ".com"].iter().any(|end| lower.ends_with(end));
     fill(out, std::fs::metadata(std_path(path)), executable)

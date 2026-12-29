@@ -32,6 +32,8 @@ the library that exist for Windows but not for macOS get the tool, as well as th
 name. New games get it the next time. Always start Steam this way, not from the Dock, as long as
 such games are installed: otherwise Steam may take them for broken and delete their files.
 
+Programs of 32 bits do not work. If Steam picks one in a folder `x86`, the one in the folder `x64` beside it starts.
+
 Steam believes to be in Linux then. So games for macOS cannot be installed or started until
 `steam --remove` takes everything back. That deletes the tool and `steam_dev.cfg`, a file that
 turns this part of Steam on. A copy of the settings from before is in
@@ -90,6 +92,9 @@ neither do games that need protection against cheating.
   suspended threads, and heaps with code.
 - Movies through media sessions, sample grabbers and source readers of Media Foundation, decoded
   by macOS.
+- Descriptions of compiled shaders (`D3DReflect` and the functions for signatures). There is no compiler for HLSL,
+  so programs that need one must bring `d3dcompiler_47.dll` along.
+- DLLs of C++/CLI, as long as only their machine code is used. There is no .NET.
 - Direct3D 11 with feature level 11.0: vertex, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, multisampling, queries, swap chains.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and

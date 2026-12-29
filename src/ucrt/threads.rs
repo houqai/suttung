@@ -2,11 +2,40 @@
 use crate::modules::{api, Handle};
 use crate::ucrt::set_errno;
 use crate::{sync, thread};
+use std::sync::{Condvar, Mutex};
 
 const EAGAIN: i32 = 11;
 const EINVAL: i32 = 22;
 
-api! { _beginthreadex _endthreadex _beginthread _endthread }
+api! { _beginthreadex _endthreadex _beginthread _endthread _lock _unlock }
+
+/// The locks of the old runtime, which programs of GCC take around some of its functions. Each has a
+/// number, and a thread can take one several times.
+#[derive(Clone, Copy)]
+struct Lock {
+    owner: u32,
+    times: u32,
+}
+static LOCKS: Mutex<[Lock; 64]> = Mutex::new([Lock { owner: 0, times: 0 }; 64]);
+static UNLOCKED: Condvar = Condvar::new();
+
+unsafe extern "win64" fn _lock(number: i32) {
+    let (i, own) = (number as usize % 64, thread::current_id());
+    let mut locks = LOCKS.lock().unwrap();
+    if locks[i].times > 0 && locks[i].owner != own {
+        let _blocking = thread::Blocking::enter();
+        locks = UNLOCKED.wait_while(locks, |locks| locks[i].times > 0).unwrap();
+    }
+    locks[i] = Lock { owner: own, times: locks[i].times + 1 };
+}
+unsafe extern "win64" fn _unlock(number: i32) {
+    let i = number as usize % 64;
+    let mut locks = LOCKS.lock().unwrap();
+    locks[i].times = locks[i].times.saturating_sub(1);
+    if locks[i].times == 0 {
+        UNLOCKED.notify_all();
+    }
+}
 
 unsafe extern "win64" fn _beginthreadex(
     _security: usize, stack_size: u32, start: Option<unsafe extern "win64" fn(usize) -> u32>, argument: usize,

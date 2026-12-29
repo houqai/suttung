@@ -1,4 +1,4 @@
-//! d3d11.dll, d3d12.dll and dxgi.dll. The work is done by Gunnlod, which gets its windows from here.
+//! d3d11.dll, d3d12.dll, dxgi.dll, and what d3dcompiler_47.dll has for compiled shaders. The work is done by Gunnlod, which gets its windows from here.
 #![allow(non_snake_case)]
 use crate::modules::api;
 use crate::thread::{self, Blocking};
@@ -13,6 +13,11 @@ api! {
 }
 pub const D3D12_ORDINALS: &[(u16, &str)] = &[(101, "D3D12CreateDevice"), (102, "D3D12GetDebugInterface")];
 api! { lookup_dxgi: CreateDXGIFactory CreateDXGIFactory1 CreateDXGIFactory2 }
+
+use gunnlod::{D3DCreateBlob, D3DGetInputAndOutputSignatureBlob, D3DGetInputSignatureBlob, D3DGetOutputSignatureBlob, D3DReflect};
+api! {
+    lookup_compiler: D3DCreateBlob D3DGetInputAndOutputSignatureBlob D3DGetInputSignatureBlob D3DGetOutputSignatureBlob D3DReflect
+}
 
 pub fn init() {
     gunnlod::com::init(thread::returns::ENTRY_OFFSET);

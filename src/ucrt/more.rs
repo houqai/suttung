@@ -572,6 +572,7 @@ unsafe extern "win64" fn _wassert(message: *const u16, file: *const u16, line: u
     abort()
 }
 unsafe extern "win64" fn terminate() {
+    super::extra::before_terminating();
     abort()
 }
 unsafe extern "win64" fn _invoke_watson(_expression: usize, _function: usize, _file: usize, _line: u32, _reserved: usize) {

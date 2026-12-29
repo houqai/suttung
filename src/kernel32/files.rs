@@ -5,6 +5,7 @@ use super::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, E
 use crate::modules::{api, Handle};
 use crate::sync::{self, Kind};
 use crate::{loader, sys};
+use std::collections::HashSet;
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::Metadata;
@@ -18,13 +19,13 @@ const ERROR_ALREADY_EXISTS: u32 = 183;
 const MAX_PATH: usize = 260;
 
 api! {
-    FindFirstFileA FindFirstFileW FindFirstFileExW FindNextFileA FindNextFileW FindClose
+    FindFirstFileA FindFirstFileW FindFirstFileExA FindFirstFileExW FindNextFileA FindNextFileW FindClose
     GetFileAttributesExA GetFileAttributesExW SetFileAttributesA SetFileAttributesW SetFileTime
     GetFullPathNameA GetFullPathNameW GetLongPathNameW GetShortPathNameW GetTempPathA GetTempPathW GetTempPath2W
     GetSystemDirectoryA GetSystemDirectoryW GetWindowsDirectoryA GetWindowsDirectoryW GetSystemWindowsDirectoryW
     SetCurrentDirectoryA SetCurrentDirectoryW RemoveDirectoryA RemoveDirectoryW
     MoveFileA MoveFileW MoveFileExA MoveFileExW CopyFileA CopyFileW ReplaceFileW
-    GetDiskFreeSpaceExA GetDiskFreeSpaceExW GetDriveTypeA GetDriveTypeW GetLogicalDrives
+    GetDiskFreeSpaceA GetDiskFreeSpaceW GetDiskFreeSpaceExA GetDiskFreeSpaceExW GetDriveTypeA GetDriveTypeW GetLogicalDrives
     GetFinalPathNameByHandleW ReOpenFile GetFileInformationByHandle GetFileInformationByHandleEx SetFileInformationByHandle
     CreateHardLinkW CreateSymbolicLinkW CreateDirectoryExW
     CreateFileMappingA CreateFileMappingW OpenFileMappingA OpenFileMappingW MapViewOfFile MapViewOfFileEx UnmapViewOfFile FlushViewOfFile
@@ -220,6 +221,9 @@ pub fn search(path: &str) -> Option<Search> {
             all.extend(fits(name).then(|| found(name, &dir.join(name))).flatten());
         }
         let mut names: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        // On disks of Windows, macOS keeps its own data about "name" in "._name". Nobody expects such files.
+        let all_names: HashSet<String> = names.iter().cloned().collect();
+        names.retain(|n| n.strip_prefix("._").is_none_or(|n| !all_names.contains(n)));
         names.sort_by_cached_key(|n| n.to_lowercase());
         all.extend(names.iter().filter(|n| fits(n)).filter_map(|n| found(n, &dir.join(n))));
     } else {
@@ -260,6 +264,11 @@ unsafe extern "win64" fn FindFirstFileA(path: *const i8, out: *mut u8) -> Handle
 }
 unsafe extern "win64" fn FindFirstFileW(path: *const u16, out: *mut u8) -> Handle {
     find_first(&str_w(path), out, write_found_w)
+}
+unsafe extern "win64" fn FindFirstFileExA(
+    path: *const i8, _level: u32, out: *mut u8, _operation: u32, _filter: usize, _flags: u32,
+) -> Handle {
+    find_first(&str_a(path), out, write_found_a)
 }
 unsafe extern "win64" fn FindFirstFileExW(
     path: *const u16, _level: u32, out: *mut u8, _operation: u32, _filter: usize, _flags: u32,
@@ -454,6 +463,29 @@ unsafe extern "win64" fn GetDiskFreeSpaceExA(path: *const i8, available: *mut u6
 unsafe extern "win64" fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, all: *mut u64, free: *mut u64) -> Bool {
     let path = if path.is_null() { ".".into() } else { str_w(path) };
     free_space(&path, available, all, free)
+}
+/// The same in units of 32 KB, which are 64 sectors. Their number has to fit.
+unsafe fn free_units(path: &str, sectors: *mut u32, sector: *mut u32, free: *mut u32, all: *mut u32) -> Bool {
+    const UNIT: u64 = 0x8000;
+    let (mut available, mut total) = (0, 0);
+    if free_space(path, &mut available, &mut total, std::ptr::null_mut()) == 0 {
+        return 0;
+    }
+    let units = |bytes: u64| (bytes / UNIT).min(u32::MAX.into()) as u32;
+    for (out, value) in [(sectors, 64), (sector, 512), (free, units(available)), (all, units(total))] {
+        if !out.is_null() {
+            *out = value;
+        }
+    }
+    1
+}
+unsafe extern "win64" fn GetDiskFreeSpaceA(path: *const i8, sectors: *mut u32, sector: *mut u32, free: *mut u32, all: *mut u32) -> Bool {
+    let path = if path.is_null() { ".".into() } else { str_a(path) };
+    free_units(&path, sectors, sector, free, all)
+}
+unsafe extern "win64" fn GetDiskFreeSpaceW(path: *const u16, sectors: *mut u32, sector: *mut u32, free: *mut u32, all: *mut u32) -> Bool {
+    let path = if path.is_null() { ".".into() } else { str_w(path) };
+    free_units(&path, sectors, sector, free, all)
 }
 const DRIVE_NO_ROOT_DIR: u32 = 1;
 const DRIVE_FIXED: u32 = 3;
