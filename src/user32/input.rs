@@ -144,6 +144,8 @@ pub(super) struct Shared {
     raw_keyboard: Option<RawTarget>,
     raw_data: VecDeque<(usize, RawInput)>,
     raw_created: usize,
+    /// What the program has chosen with EnableMouseInPointer.
+    pub mouse_in_pointer: Option<bool>,
 }
 impl Default for Shared {
     fn default() -> Shared {
@@ -159,6 +161,7 @@ impl Default for Shared {
             raw_keyboard: None,
             raw_data: VecDeque::new(),
             raw_created: 0,
+            mouse_in_pointer: None,
         }
     }
 }
@@ -320,7 +323,7 @@ pub(super) fn take(state: &mut State, filter: Filter, remove: bool) -> Taken {
             return Taken::Nothing;
         }
         let input = queue.input.remove(i).unwrap();
-        let Some(m) = message_for(state, &input) else {
+        let Some(usual) = message_for(state, &input) else {
             if let What::Leave = input.what {
                 let tracked = std::mem::take(&mut own_queue(state).tracked);
                 if tracked != 0 {
@@ -335,6 +338,7 @@ pub(super) fn take(state: &mut State, filter: Filter, remove: bool) -> Taken {
             }
             continue; // nobody wants it
         };
+        let m = pointer::message_for(state, usual);
         if !filter.accepts(state, m.hwnd, m.message) || !remove {
             let accepted = filter.accepts(state, m.hwnd, m.message);
             own_queue(state).input.insert(i, input);
@@ -344,7 +348,10 @@ pub(super) fn take(state: &mut State, filter: Filter, remove: bool) -> Taken {
             i += 1;
             continue;
         }
-        removed(state, input, m);
+        removed(state, input, usual);
+        if pointer::is_pointer(m.message) {
+            pointer::removed(state, usual);
+        }
         return Taken::Message(m);
     }
 }
@@ -1004,7 +1011,7 @@ struct RawInput {
     w: usize,
     data: [u8; 24],
 }
-const RAW_MOUSE: Handle = 0x1_0001;
+pub(super) const RAW_MOUSE: Handle = 0x1_0001;
 const RAW_KEYBOARD: Handle = 0x1_0003;
 const RAW_HEADER: usize = 24;
 impl RawInput {
@@ -1083,9 +1090,43 @@ unsafe extern "win64" fn GetRawInputData(handle: usize, what: u32, out: *mut u8,
     std::ptr::copy_nonoverlapping(data as *const RawInput as *const u8, out, len as usize);
     len
 }
-unsafe extern "win64" fn GetRawInputBuffer(_out: *mut u8, size: *mut u32, _header: u32) -> u32 {
-    *size = 0;
-    0
+/// Takes the input of all WM_INPUT messages that wait in the queue, as far as there is room.
+unsafe extern "win64" fn GetRawInputBuffer(out: *mut u8, size: *mut u32, _header: u32) -> u32 {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    if size.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, u32::MAX);
+    }
+    super::messages::handle_events();
+    let mut state = state();
+    let state = &mut *state;
+    let queue = own_queue(state);
+    let handles = queue.input.iter().filter_map(|i| if let What::Raw { data } = i.what { Some(data) } else { None });
+    let handles: Vec<usize> = handles.collect();
+    let kept = &state.input.raw_data;
+    let find = |handle: &usize| kept.iter().find(|(h, _)| h == handle).map(|(h, data)| (*h, *data));
+    let waiting: Vec<(usize, RawInput)> = handles.iter().filter_map(find).collect();
+    let first = waiting.first().map_or(0, |(_, data)| data.size);
+    if out.is_null() {
+        *size = first;
+        return 0;
+    }
+    let mut used = 0;
+    let mut taken = Vec::new();
+    for (handle, data) in &waiting {
+        let len = data.size as usize; // always a multiple of 8, as it must be
+        if used + len > *size as usize {
+            break;
+        }
+        std::ptr::copy_nonoverlapping(data as *const RawInput as *const u8, out.add(used), len);
+        used += len;
+        taken.push(*handle);
+    }
+    if taken.is_empty() && !waiting.is_empty() {
+        *size = first;
+        return fail(ERROR_INSUFFICIENT_BUFFER, u32::MAX);
+    }
+    own_queue(state).input.retain(|i| !matches!(i.what, What::Raw { data } if taken.contains(&data)));
+    taken.len() as u32
 }
 unsafe extern "win64" fn GetRawInputDeviceList(out: *mut (Handle, u32), n: *mut u32, _size: u32) -> u32 {
     const DEVICES: [(Handle, u32); 2] = [(RAW_MOUSE, 0), (RAW_KEYBOARD, 1)];
@@ -1100,11 +1141,51 @@ unsafe extern "win64" fn GetRawInputDeviceList(out: *mut (Handle, u32), n: *mut 
     std::ptr::copy_nonoverlapping(DEVICES.as_ptr(), out, 2);
     2
 }
-unsafe extern "win64" fn GetRawInputDeviceInfoA(_device: Handle, _what: u32, _out: usize, _size: *mut u32) -> u32 {
-    fail(ERROR_INVALID_PARAMETER, u32::MAX)
+/// The mouse has five buttons and two wheels, the keyboard is an ordinary one. Sizes of names count
+/// characters.
+unsafe fn device_info(device: Handle, what: u32, is_wide: bool, out: *mut u8, size: *mut u32) -> u32 {
+    const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
+    const RIDI_DEVICENAME: u32 = 0x2000_0007;
+    const RIDI_DEVICEINFO: u32 = 0x2000_000b;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    const ERROR_INVALID_HANDLE: u32 = 6;
+    let (name, numbers) = match device {
+        RAW_MOUSE => (
+            r"\\?\HID#VID_0000&PID_0001#1&0&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}",
+            [32, 0, 0, 5, 0, 1, 0, 0],
+        ),
+        RAW_KEYBOARD => (
+            r"\\?\HID#VID_0000&PID_0002#1&0&0&0000#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}",
+            [32, 1, 4, 0, 1, 12, 3, 104],
+        ),
+        _ => return fail(ERROR_INVALID_HANDLE, u32::MAX),
+    };
+    let (bytes, unit): (Vec<u8>, usize) = match what {
+        RIDI_DEVICENAME if is_wide => (name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(), 2),
+        RIDI_DEVICENAME => (name.bytes().chain([0]).collect(), 1),
+        RIDI_DEVICEINFO => (numbers.into_iter().flat_map(u32::to_le_bytes).collect(), 1),
+        RIDI_PREPARSEDDATA => (Vec::new(), 1), // these devices have none
+        _ => return fail(ERROR_INVALID_PARAMETER, u32::MAX),
+    };
+    if size.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, u32::MAX);
+    }
+    let needed = (bytes.len() / unit) as u32;
+    let room = std::mem::replace(&mut *size, needed);
+    if out.is_null() {
+        return 0;
+    }
+    if room < needed {
+        return fail(ERROR_INSUFFICIENT_BUFFER, u32::MAX);
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    needed
 }
-unsafe extern "win64" fn GetRawInputDeviceInfoW(_device: Handle, _what: u32, _out: usize, _size: *mut u32) -> u32 {
-    fail(ERROR_INVALID_PARAMETER, u32::MAX)
+unsafe extern "win64" fn GetRawInputDeviceInfoA(device: Handle, what: u32, out: *mut u8, size: *mut u32) -> u32 {
+    device_info(device, what, false, out, size)
+}
+unsafe extern "win64" fn GetRawInputDeviceInfoW(device: Handle, what: u32, out: *mut u8, size: *mut u32) -> u32 {
+    device_info(device, what, true, out, size)
 }
 unsafe extern "win64" fn GetRegisteredRawInputDevices(_out: usize, n: *mut u32, _size: u32) -> u32 {
     *n = 0;

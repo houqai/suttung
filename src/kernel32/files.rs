@@ -191,20 +191,22 @@ fn matches(pattern: &[char], name: &[char]) -> bool {
         _ => false,
     }
 }
-struct Found {
-    name: String,
-    properties: [u32; 9],
+pub struct Found {
+    pub name: String,
+    pub properties: [u32; 9],
+    pub id: u64,
 }
 /// What is left to report, last one first.
-type Search = Vec<Found>;
+pub type Search = Vec<Found>;
 
-fn search(path: &str) -> Option<Search> {
+pub fn search(path: &str) -> Option<Search> {
     let path = path.replace('\\', "/");
     let (dir, pattern) = path.rsplit_once('/').map_or((".", &path[..]), |(d, p)| (if d.is_empty() { "/" } else { d }, p));
     let dir = std_path(&if dir.ends_with(':') { format!("{dir}/") } else { dir.to_owned() })?;
     let found = |name: &str, path: &Path| {
         let data = std::fs::metadata(path).ok()?;
-        Some(Found { name: name.to_owned(), properties: properties(&data) })
+        let id = std::os::unix::fs::MetadataExt::ino(&data);
+        Some(Found { name: name.to_owned(), properties: properties(&data), id })
     };
     let mut all = Vec::new();
     if pattern.contains(['*', '?']) {
@@ -495,6 +497,9 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(h: Handle, class: u32,
     const ALIGNMENT: u32 = 17;
     const ID: u32 = 18;
     const SECTOR: u32 = 4096;
+    if let Some(ok) = super::native_files::list_by_handle(h, class, out, room) {
+        return ok;
+    }
     let Some(data) = super::system::metadata(h) else { return 0 };
     let p = properties(&data);
     let words = |list: &[u32]| list.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();

@@ -324,7 +324,7 @@ unsafe extern "win64" fn NtClose(handle: Handle) -> u32 {
     const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
     if super::CloseHandle(handle) != 0 { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE }
 }
-unsafe extern "win64" fn RtlNtStatusToDosError(status: u32) -> u32 {
+pub unsafe extern "win64" fn RtlNtStatusToDosError(status: u32) -> u32 {
     const ERROR_MR_MID_NOT_FOUND: u32 = 317;
     match status {
         STATUS_SUCCESS => 0,
@@ -335,6 +335,13 @@ unsafe extern "win64" fn RtlNtStatusToDosError(status: u32) -> u32 {
         0xc000_0022 => super::ERROR_ACCESS_DENIED,
         STATUS_OBJECT_NAME_NOT_FOUND => ERROR_FILE_NOT_FOUND,
         STATUS_PROCEDURE_NOT_FOUND => 127,
+        0xc000_000f => ERROR_FILE_NOT_FOUND,
+        0xc000_003a => 3,  // path not found
+        0x8000_0005 => 234, // more data
+        0x8000_0006 => 18, // no more files
+        0xc000_0035 => 183, // already exists
+        0xc000_0101 => 145, // the folder is not empty
+        0xc000_0103 => 267, // not a folder
         _ => ERROR_MR_MID_NOT_FOUND,
     }
 }

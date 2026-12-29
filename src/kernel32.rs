@@ -368,6 +368,7 @@ pub unsafe extern "win64" fn CloseHandle(h: Handle) -> Bool {
         return 1;
     }
     pool::file_closed(h);
+    native_files::folder_closed(h);
     match to_fd(h) {
         // The loader shares these with the program, so they stay open.
         Some(0..=2) => 1,

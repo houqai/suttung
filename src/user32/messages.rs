@@ -87,6 +87,7 @@ pub(super) struct Queue {
     /// The keys as of the last message that was taken. Bit 7: held down, bit 0: toggled.
     pub keys: [u8; 256],
     pub last_click: Option<input::Click>,
+    pub pointer: pointer::Last,
     /// The key of the last message that was taken, and the text for TranslateMessage.
     pub typed: Option<(u8, Vec<u16>)>,
     last_time: u32,
@@ -109,6 +110,7 @@ impl Queue {
             tracked: 0,
             keys: [0; 256],
             last_click: None,
+            pointer: Default::default(),
             typed: None,
             last_time: 0,
             last_position: (0, 0),
@@ -343,7 +345,7 @@ impl Filter {
 }
 
 /// Does what macOS and other threads want from this one.
-fn handle_events() {
+pub(super) fn handle_events() {
     answer_sent();
     loop {
         let Some((hwnd, event)) = own_queue(&mut state()).native.pop_front() else { return };
@@ -395,7 +397,8 @@ fn take(filter: Filter, remove: bool) -> Option<Msg> {
                 if remove {
                     (queue.last_time, queue.last_position) = (m.time, m.at);
                 }
-                let cursor_window = (remove && queue.capture == 0 && input::is_mouse(m.message)).then_some(m.hwnd);
+                let moves_cursor = input::is_mouse(m.message) || pointer::is_pointer(m.message);
+                let cursor_window = (remove && queue.capture == 0 && moves_cursor).then_some(m.hwnd);
                 drop(state);
                 if let Some(hwnd) = cursor_window {
                     input::update_cursor(hwnd, m.message);

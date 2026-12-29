@@ -1,6 +1,7 @@
 //! For looking into problems: with `SUTTUNG_TRACE`, each call of a function of ours is printed
 //! with its thread, its first four arguments, and the place in the program it comes from.
 //! The value is a list of names to leave out, separated by commas, such as `Sleep,TlsGetValue`.
+//! With names like `+GetCursorPos`, only those are printed.
 use crate::kernel32::{str_a, str_w};
 use crate::loader::Symbol;
 use crate::{image, loader, sys, thread};
@@ -44,6 +45,11 @@ pub fn event(text: impl FnOnce() -> String) {
 /// Returns the function itself, or code that prints the call first.
 pub fn wrap(name: &str, function: usize) -> usize {
     let Some(left_out) = left_out() else { return function };
+    // Names after `+` are the only ones to print.
+    let mut only = left_out.iter().filter_map(|n| n.strip_prefix('+')).peekable();
+    if only.peek().is_some() && !only.any(|n| n == name) {
+        return function;
+    }
     // These get arguments in unusual registers, or are data.
     if left_out.iter().any(|n| n == name) || name.contains("chkstk") || name.starts_with(['?', '_']) {
         return function;

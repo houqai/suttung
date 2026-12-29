@@ -3,6 +3,7 @@
 #include <initguid.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <mfreadwrite.h>
 #include <mferror.h>
 #include <algorithm>
 #include <cstdio>
@@ -238,6 +239,91 @@ static void play(IMFMediaSource *source) {
     session->Release();
 }
 
+/// Gets the samples of a source reader.
+struct Receiver final : IMFSourceReaderCallback {
+    HANDLE arrived = CreateEventW(nullptr, FALSE, FALSE, nullptr), flushed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    LONGLONG time = -1;
+    DWORD bytes = 0, flags = 0;
+    UNKNOWN(IID_IMFSourceReaderCallback, IMFSourceReaderCallback)
+    HRESULT STDMETHODCALLTYPE OnReadSample(HRESULT status, DWORD, DWORD f, LONGLONG t, IMFSample *sample) override {
+        CHECK(status == S_OK);
+        time = t, flags = f, bytes = 0;
+        if (sample) sample->GetTotalLength(&bytes);
+        SetEvent(arrived);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnFlush(DWORD) override { return SetEvent(flushed), S_OK; }
+    HRESULT STDMETHODCALLTYPE OnEvent(DWORD, IMFMediaEvent *) override { return S_OK; }
+};
+
+static void choose(IMFSourceReader *reader, DWORD stream, GUID major, GUID subtype) {
+    IMFMediaType *type;
+    MFCreateMediaType(&type);
+    type->SetGUID(MF_MT_MAJOR_TYPE, major), type->SetGUID(MF_MT_SUBTYPE, subtype);
+    CHECK(reader->SetCurrentMediaType(stream, nullptr, type) == S_OK);
+    type->Release();
+}
+
+static void read_samples(const wchar_t *path) {
+    const DWORD VIDEO = MF_SOURCE_READER_FIRST_VIDEO_STREAM, AUDIO = MF_SOURCE_READER_FIRST_AUDIO_STREAM;
+    IMFSourceReader *reader;
+    IMFMediaType *type;
+    PROPVARIANT value = {};
+    CHECK(MFCreateSourceReaderFromURL(path, nullptr, &reader) == S_OK);
+    CHECK(reader->GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &value) == S_OK && near_to((int)value.uhVal.QuadPart, 10000000, 500000));
+    GUID subtype;
+    CHECK(reader->GetNativeMediaType(VIDEO, 0, &type) == S_OK && type->GetGUID(MF_MT_SUBTYPE, &subtype) == S_OK && subtype == MFVideoFormat_H264);
+    type->Release();
+    CHECK(reader->GetNativeMediaType(VIDEO, 1, &type) == MF_E_NO_MORE_TYPES && reader->GetNativeMediaType(7, 0, &type) == MF_E_INVALIDSTREAMNUMBER);
+    choose(reader, VIDEO, MFMediaType_Video, MFVideoFormat_RGB32), choose(reader, AUDIO, MFMediaType_Audio, MFAudioFormat_Float);
+    UINT32 stride = 0, block = 0;
+    CHECK(reader->GetCurrentMediaType(VIDEO, &type) == S_OK && type->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride) == S_OK && stride == 256);
+    type->Release();
+    CHECK(reader->GetCurrentMediaType(AUDIO, &type) == S_OK && type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &block) == S_OK && block % 4 == 0);
+    type->Release();
+
+    int pictures = 0;
+    DWORD stream, flags = 0;
+    LONGLONG time, last = -1;
+    IMFSample *sample;
+    while (reader->ReadSample(VIDEO, 0, &stream, &flags, &time, &sample) == S_OK && sample) {
+        IMFMediaBuffer *buffer;
+        BYTE *data;
+        DWORD len;
+        CHECK(time > last && sample->ConvertToContiguousBuffer(&buffer) == S_OK && buffer->Lock(&data, nullptr, &len) == S_OK);
+        CHECK(len == 64 * 48 * 4 && data[2] > 200 && data[0] < 60); // red
+        buffer->Unlock(), buffer->Release(), sample->Release();
+        last = time, pictures++;
+    }
+    CHECK(pictures == 10 && flags & MF_SOURCE_READERF_ENDOFSTREAM);
+    value.vt = VT_I8, value.hVal.QuadPart = 5000000;
+    CHECK(reader->SetCurrentPosition(GUID_NULL, value) == S_OK);
+    CHECK(reader->ReadSample(VIDEO, 0, nullptr, &flags, &time, &sample) == S_OK && sample && time == 5000000);
+    sample->Release();
+    CHECK(reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE) == S_OK);
+    CHECK(reader->ReadSample(VIDEO, 0, nullptr, &flags, &time, &sample) == MF_E_INVALIDREQUEST);
+    reader->Release();
+
+    // With a callback, from a stream on a file
+    static Receiver receiver;
+    IMFAttributes *options;
+    IMFByteStream *file;
+    CHECK(MFCreateAttributes(&options, 1) == S_OK && options->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, &receiver) == S_OK);
+    CHECK(MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST, MF_FILEFLAGS_NONE, path, &file) == S_OK);
+    CHECK(MFCreateSourceReaderFromByteStream(file, options, &reader) == S_OK);
+    file->Release(), options->Release();
+    choose(reader, VIDEO, MFMediaType_Video, MFVideoFormat_NV12);
+    CHECK(reader->ReadSample(VIDEO, 0, nullptr, &flags, nullptr, nullptr) == E_INVALIDARG);
+    for (int i = 0; i < 3; i++) {
+        CHECK(reader->ReadSample(VIDEO, 0, nullptr, nullptr, nullptr, nullptr) == S_OK);
+        CHECK(WaitForSingleObject(receiver.arrived, 10000) == WAIT_OBJECT_0 && receiver.time == i * 1000000 && receiver.bytes == 64 * 48 * 3 / 2);
+    }
+    CHECK(reader->Flush(VIDEO) == S_OK && WaitForSingleObject(receiver.flushed, 10000) == WAIT_OBJECT_0);
+    reader->Release();
+    UINT32 a, b;
+    CHECK(MFAverageTimePerFrameToFrameRate(333667, &a, &b) == S_OK && a == 30000 && b == 1001);
+}
+
 int wmain(int argc, wchar_t **argv) {
     CHECK(argc == 2);
     CHECK(MFStartup(MF_VERSION, MFSTARTUP_FULL) == S_OK);
@@ -254,6 +340,8 @@ int wmain(int argc, wchar_t **argv) {
     CHECK(type == MF_OBJECT_MEDIASOURCE && found->QueryInterface(IID_IMFMediaSource, (void **)&source) == S_OK);
     play(source);
     source->Release(), found->Release();
+
+    read_samples(argv[1]);
 
     // The same from memory.
     Stream stream;

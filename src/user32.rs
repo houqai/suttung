@@ -16,6 +16,7 @@ pub mod input;
 pub mod messages;
 mod more;
 mod paint;
+mod pointer;
 pub mod procedure;
 pub mod system;
 
@@ -117,6 +118,7 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| input::lookup(name))
         .or_else(|| system::lookup(name))
         .or_else(|| clipboard::lookup(name))
+        .or_else(|| pointer::lookup(name))
         .or_else(|| more::lookup(name))
 }
 api! { lookup_windows:

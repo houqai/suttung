@@ -2,10 +2,12 @@
 use super::native::{NativeText, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS, STATUS_SUCCESS};
 use super::{files, system, windows_path, GetLastError, Handle, ReadFile, WriteFile, INVALID_HANDLE};
 use crate::modules::api;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 api! {
     NtCreateFile NtOpenFile NtReadFile NtWriteFile NtFlushBuffersFile NtQueryInformationFile NtSetInformationFile
-    NtQueryAttributesFile NtQueryFullAttributesFile NtDeleteFile
+    NtQueryAttributesFile NtQueryFullAttributesFile NtDeleteFile NtQueryDirectoryFile NtQueryDirectoryFileEx
 }
 
 /// OBJECT_ATTRIBUTES
@@ -210,6 +212,130 @@ unsafe extern "win64" fn NtSetInformationFile(
     };
     let status = status(files::SetFileInformationByHandle(file, same, data, len));
     finish(io, status, 0)
+}
+
+// --- Listing a folder ---
+
+/// The searches of open folders. The pattern of the first call counts for all later ones.
+static LISTINGS: Mutex<BTreeMap<Handle, (String, files::Search)>> = Mutex::new(BTreeMap::new());
+
+pub fn folder_closed(folder: Handle) {
+    LISTINGS.lock().unwrap().remove(&folder);
+}
+
+const RESTART: u32 = 1;
+const SINGLE_ENTRY: u32 = 2;
+const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+const STATUS_NO_MORE_FILES: u32 = 0x8000_0006;
+
+/// Writes as many entries as fit. Returns the status and the number of bytes.
+unsafe fn list(folder: Handle, out: *mut u8, room: u32, class: u32, pattern: Option<String>, flags: u32) -> (u32, usize) {
+    const STATUS_NO_SUCH_FILE: u32 = 0xc000_000f;
+    const STATUS_NOT_A_DIRECTORY: u32 = 0xc000_0103;
+    // Where the name and the number of the file are.
+    let (name_at, id_at) = match class {
+        1 => (64, None),      // FileDirectoryInformation
+        2 => (68, None),      // FileFullDirectoryInformation
+        3 => (94, None),      // FileBothDirectoryInformation
+        12 => (12, None),     // FileNamesInformation
+        37 => (104, Some(96)), // FileIdBothDirectoryInformation
+        38 => (80, Some(72)), // FileIdFullDirectoryInformation
+        _ => {
+            gunnlod::once(format!("NtQueryDirectoryFile: class {class} is missing"));
+            return (STATUS_INVALID_INFO_CLASS, 0);
+        }
+    };
+    let room = room as usize;
+    if room < name_at {
+        return (STATUS_INFO_LENGTH_MISMATCH, 0);
+    }
+    let mut listings = LISTINGS.lock().unwrap();
+    if flags & RESTART != 0 || !listings.contains_key(&folder) {
+        let Some(path) = files::path_of(folder) else { return (last_status(), 0) };
+        if !path.is_dir() {
+            return (STATUS_NOT_A_DIRECTORY, 0);
+        }
+        // These three stand for the wildcards of DOS.
+        let given = pattern.filter(|p| !p.is_empty()).map(|p| p.replace('<', "*").replace('>', "?").replace('"', "."));
+        let pattern = given.or_else(|| listings.get(&folder).map(|l| l.0.clone())).unwrap_or("*".to_owned());
+        let found = files::search(&format!("{}\\{pattern}", windows_path(&path))).unwrap_or_default();
+        let is_empty = found.is_empty();
+        listings.insert(folder, (pattern, found));
+        if is_empty {
+            return (STATUS_NO_SUCH_FILE, 0);
+        }
+    }
+    let left = &mut listings.get_mut(&folder).unwrap().1;
+    if left.is_empty() {
+        return (STATUS_NO_MORE_FILES, 0);
+    }
+    let (mut at, mut end) = (0usize, 0);
+    let mut last = None;
+    while let Some(found) = left.last() {
+        let name: Vec<u8> = found.name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        if at + name_at + name.len() > room {
+            break;
+        }
+        let entry = out.add(at);
+        std::ptr::write_bytes(entry, 0, name_at);
+        let length_at = if class == 12 { 8 } else { 60 };
+        (entry.add(length_at) as *mut u32).write_unaligned(name.len() as u32);
+        if class != 12 {
+            let p = &found.properties;
+            // Creation, access, writing and any other change, the size twice, and the attributes.
+            let words = [p[1], p[2], p[3], p[4], p[5], p[6], p[5], p[6], p[8], p[7], p[8], p[7], p[0]];
+            (entry.add(8) as *mut [u32; 13]).write_unaligned(words);
+        }
+        if let Some(id_at) = id_at {
+            (entry.add(id_at) as *mut u64).write_unaligned(found.id);
+        }
+        std::ptr::copy_nonoverlapping(name.as_ptr(), entry.add(name_at), name.len());
+        // The entry before learns where this one is.
+        if let Some(last) = last.replace(at) {
+            (out.add(last) as *mut u32).write_unaligned((at - last) as u32);
+        }
+        end = at + name_at + name.len();
+        at = end.next_multiple_of(8);
+        left.pop();
+        if flags & SINGLE_ENTRY != 0 {
+            break;
+        }
+    }
+    if end == 0 { (STATUS_BUFFER_OVERFLOW, 0) } else { (STATUS_SUCCESS, end) }
+}
+unsafe extern "win64" fn NtQueryDirectoryFileEx(
+    folder: Handle, event: Handle, _apc: usize, _argument: usize, io: *mut IoStatus, out: *mut u8, room: u32,
+    class: u32, flags: u32, pattern: *const NativeText<u16>,
+) -> u32 {
+    let pattern = pattern.as_ref().filter(|p| !p.text.is_null()).map(|p| {
+        String::from_utf16_lossy(std::slice::from_raw_parts(p.text, usize::from(p.len) / 2))
+    });
+    let (status, len) = list(folder, out, room, class, pattern, flags);
+    if event != 0 {
+        crate::sync::set_event(event, true);
+    }
+    finish(io, status, len)
+}
+unsafe extern "win64" fn NtQueryDirectoryFile(
+    folder: Handle, event: Handle, apc: usize, argument: usize, io: *mut IoStatus, out: *mut u8, room: u32,
+    class: u32, single: u8, pattern: *const NativeText<u16>, restart: u8,
+) -> u32 {
+    let flags = if single != 0 { SINGLE_ENTRY } else { 0 } | if restart != 0 { RESTART } else { 0 };
+    NtQueryDirectoryFileEx(folder, event, apc, argument, io, out, room, class, flags, pattern)
+}
+/// The classes of GetFileInformationByHandleEx that list a folder. None for all others.
+pub unsafe fn list_by_handle(folder: Handle, class: u32, out: *mut u8, room: u32) -> Option<super::Bool> {
+    let (class, flags) = match class {
+        10 => (37, 0),
+        11 => (37, RESTART),
+        14 => (2, 0),
+        15 => (2, RESTART),
+        _ => return None,
+    };
+    Some(match list(folder, out, room, class, None, flags).0 {
+        STATUS_SUCCESS => 1,
+        status => super::fail(super::native::RtlNtStatusToDosError(status), 0),
+    })
 }
 
 /// Creation, access, writing and any other change, both sizes if wanted, and the attributes.

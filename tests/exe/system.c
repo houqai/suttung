@@ -160,6 +160,44 @@ static void files(void) {
     CHECK(!CreateDirectoryW(L"absent\\absent", NULL) && GetLastError() == ERROR_PATH_NOT_FOUND);
 }
 
+/// Lists a folder by its handle, as .NET does.
+static void listing(void) {
+    typedef LONG(NTAPI * Query)(HANDLE, HANDLE, void *, void *, void *, void *, ULONG, ULONG, BOOLEAN, void *, BOOLEAN);
+    Query query = (Query)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryDirectoryFile");
+    WCHAR folder[MAX_PATH], path[MAX_PATH + 20];
+    GetTempPathW(MAX_PATH, folder);
+    swprintf(folder + wcslen(folder), 40, L"suttung-listing-%lu", GetTickCount());
+    CHECK(CreateDirectoryW(folder, NULL));
+    for (int i = 0; i < 3; i++) {
+        swprintf(path, MAX_PATH + 20, L"%ls\\file%d.txt", folder, i);
+        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL);
+        DWORD written;
+        CHECK(WriteFile(f, "12345", i + 1, &written, NULL) && CloseHandle(f));
+    }
+    for (int round = 0; round < 2; round++) { // the second time with a new handle, which starts again
+        HANDLE h = CreateFileW(folder, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        ULONG_PTR io[2];
+        DECLSPEC_ALIGN(8) BYTE buffer[200]; // too small for all of them
+        int files = 0, folders = 0, calls = 0;
+        LONG status;
+        while (!(status = query(h, NULL, NULL, NULL, io, buffer, sizeof buffer, 2, FALSE, NULL, FALSE))) {
+            calls++;
+            FILE_FULL_DIR_INFO *entry = (void *)buffer;
+            for (;; entry = (void *)((BYTE *)entry + entry->NextEntryOffset)) {
+                if (entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) folders++;
+                else CHECK(entry->FileNameLength == 18 && entry->EndOfFile.QuadPart == entry->FileName[4] - L'0' + 1), files++;
+                if (!entry->NextEntryOffset) break;
+            }
+        }
+        CHECK(status == (LONG)0x80000006 && files == 3 && folders == 2 && calls > 1);
+        CHECK(!GetFileInformationByHandleEx(h, FileFullDirectoryInfo, buffer, sizeof buffer) && GetLastError() == ERROR_NO_MORE_FILES);
+        CHECK(GetFileInformationByHandleEx(h, FileFullDirectoryRestartInfo, buffer, sizeof buffer));
+        CHECK(CloseHandle(h));
+    }
+    for (int i = 0; i < 3; i++) swprintf(path, MAX_PATH + 20, L"%ls\\file%d.txt", folder, i), CHECK(DeleteFileW(path));
+    CHECK(RemoveDirectoryW(folder));
+}
 static void machine(void) {
     char text[64];
     CHECK(SetEnvironmentVariableA("Suttung_A", "value") && GetEnvironmentVariableA("SUTTUNG_a", text, 64) == 5 && !strcmp(text, "value"));
@@ -386,6 +424,7 @@ int main(void) {
     sound();
     newer_sound();
     files();
+    listing();
     machine();
     runtime();
     other();

@@ -1,4 +1,4 @@
-//! Playing movies (Media Foundation: mfplat.dll and mf.dll), on top of AVFoundation.
+//! Playing movies (Media Foundation: mfplat.dll, mf.dll and mfreadwrite.dll), on top of AVFoundation.
 //!
 //! A program resolves a file to a media source, connects its streams with sinks in a topology,
 //! and gives that to a media session. Here only the session does real work. It decodes the
@@ -8,7 +8,9 @@
 mod attributes;
 mod events;
 mod reader;
+mod samples;
 mod session;
+mod source_reader;
 mod topology;
 
 use crate::kernel32::{str_w, unix_path, Bool};
@@ -31,7 +33,9 @@ api! {
     MFCreateSourceResolver MFCreateMediaSession MFCreateTopology MFCreateTopologyNode MFGetService
     MFCreateSampleGrabberSinkActivate MFCreateAudioRendererActivate MFEnumDeviceSources MFCreateDeviceSource
     MFCreateSample MFCreateAlignedMemoryBuffer MFCreateDXGIDeviceManager MFCreateSinkWriterFromURL
-    MFCreateSourceReaderFromByteStream MFCreateSourceReaderFromMediaSource MFCreateMFByteStreamOnStream
+    MFCreateSourceReaderFromByteStream MFCreateSourceReaderFromMediaSource MFCreateSourceReaderFromURL
+    MFCreateMFByteStreamOnStream MFCreateMemoryBuffer MFCreateFile MFTEnumEx MFAverageTimePerFrameToFrameRate
+    MFGetStrideForBitmapInfoHeader
 }
 
 const E_NOT_SUFFICIENT_BUFFER: Hresult = 0x8007_007a;
@@ -218,13 +222,55 @@ macro_rules! not_yet {
     };
 }
 not_yet! {
-    MFCreateSample();
-    MFCreateAlignedMemoryBuffer(_size, _alignment);
     MFCreateDXGIDeviceManager(_token);
     MFCreateSinkWriterFromURL(_url, _stream, _attributes);
-    MFCreateSourceReaderFromByteStream(_stream, _attributes);
-    MFCreateSourceReaderFromMediaSource(_source, _attributes);
     MFCreateMFByteStreamOnStream(_stream);
+}
+
+/// No separate decoders. The readers and sessions here always find what they need.
+unsafe extern "win64" fn MFTEnumEx(
+    _category: *const Guid, _flags: u32, _input: usize, _output: usize, out: *mut usize, count: *mut u32,
+) -> Hresult {
+    (*out, *count) = (0, 0);
+    S_OK
+}
+unsafe extern "win64" fn MFAverageTimePerFrameToFrameRate(time: u64, over: *mut u32, under: *mut u32) -> Hresult {
+    const SECOND: u64 = 10_000_000;
+    // Times are rounded, which hides the usual rates.
+    const USUAL: [(u32, u32); 8] =
+        [(60000, 1001), (30000, 1001), (24000, 1001), (60, 1), (30, 1), (50, 1), (25, 1), (24, 1)];
+    let is_near = |(a, b): &(u32, u32)| (SECOND * u64::from(*b) / u64::from(*a)).abs_diff(time) <= 1;
+    let gcd = |mut a: u64, mut b: u64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    (*over, *under) = match USUAL.iter().find(|r| is_near(r)) {
+        Some(rate) => *rate,
+        None if time == 0 => (0, 0),
+        None => {
+            let by = gcd(SECOND, time);
+            ((SECOND / by) as u32, u32::try_from(time / by).unwrap_or(u32::MAX))
+        }
+    };
+    S_OK
+}
+/// Pictures with red, green and blue go from bottom to top, which makes the distance negative.
+unsafe extern "win64" fn MFGetStrideForBitmapInfoHeader(format: u32, width: u32, out: *mut i32) -> Hresult {
+    let aligned = |bytes: u32| -(bytes.next_multiple_of(4) as i32);
+    *out = match format {
+        20 => aligned(width * 3),
+        21 | 22 => aligned(width * 4),
+        23 | 24 => aligned(width * 2),
+        other => match &other.to_le_bytes() {
+            b"NV12" | b"YV12" | b"I420" | b"IYUV" => width as i32,
+            b"YUY2" | b"UYVY" | b"P010" => width as i32 * 2,
+            b"AYUV" => width as i32 * 4,
+            _ => return MF_E_INVALIDMEDIATYPE,
+        },
+    };
+    S_OK
 }
 
 // --- Media types ---
@@ -455,6 +501,8 @@ unsafe extern "win64" fn ClonePresentation(this: This<PresentationDescriptor>, o
 
 // --- Sources ---
 
+const MF_PD_DURATION: Guid = guid(0x6c990d33, 0xbb8e, 0x477a, 0x8598_0d5d96fcd88a);
+
 struct Source {
     events: Events,
     movie: Arc<Movie>,
@@ -483,7 +531,6 @@ unsafe extern "win64" fn GetCharacteristics(this: This<Source>, out: *mut u32) -
     S_OK
 }
 unsafe extern "win64" fn CreatePresentationDescriptor(this: This<Source>, out: *mut usize) -> Hresult {
-    const MF_PD_DURATION: Guid = guid(0x6c990d33, 0xbb8e, 0x477a, 0x8598_0d5d96fcd88a);
     if this.events.is_shut() {
         return MF_E_SHUTDOWN;
     }
@@ -655,5 +702,9 @@ unsafe extern "win64" fn CancelObjectCreation(_this: This<Resolver>, _cancel: us
     S_OK
 }
 
+use samples::{MFCreateAlignedMemoryBuffer, MFCreateFile, MFCreateMemoryBuffer, MFCreateSample};
 use session::MFCreateMediaSession;
+use source_reader::{
+    MFCreateSourceReaderFromByteStream, MFCreateSourceReaderFromMediaSource, MFCreateSourceReaderFromURL,
+};
 use topology::{MFCreateAudioRendererActivate, MFCreateSampleGrabberSinkActivate, MFCreateTopology, MFCreateTopologyNode};

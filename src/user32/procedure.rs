@@ -273,6 +273,10 @@ unsafe fn default(hwnd: Hwnd, message: u32, w: usize, l: isize, unicode: bool) -
             }
             0
         }
+        _ if pointer::is_pointer(message) => {
+            pointer::default(hwnd);
+            0
+        }
         WM_MOUSEACTIVATE => 1, // MA_ACTIVATE
         WM_NCHITTEST => {
             const HTCLIENT: isize = 1;

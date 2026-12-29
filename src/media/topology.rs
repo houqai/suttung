@@ -265,7 +265,7 @@ impl Node {
     }
 }
 /// What a media type asks for. The rest is as in the file.
-fn output(kind: &MediaType, format: &Format) -> Option<Output> {
+pub(super) fn output(kind: &MediaType, format: &Format) -> Option<Output> {
     const PCM: Guid = format_guid(1);
     const FLOAT: Guid = format_guid(3);
     const ARGB32: Guid = format_guid(21);

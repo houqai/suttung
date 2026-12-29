@@ -61,7 +61,8 @@ neither do games that need protection against cheating.
 - A registry that all programs share, in `~/Library/Application Support/Suttung/registry`.
 - What Mono needs, and so games made with Unity: thread-local values in the TEB, the registers of
   suspended threads, and heaps with code.
-- Movies through media sessions and sample grabbers of Media Foundation, decoded by macOS.
+- Movies through media sessions, sample grabbers and source readers of Media Foundation, decoded
+  by macOS.
 - Direct3D 11 with feature level 11.0: vertex, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, multisampling, queries, swap chains.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and
@@ -76,8 +77,8 @@ neither do games that need protection against cheating.
 
 - Our own Visual C++ runtime, for programs that find none in the ways above.
 - The network: programs are told that there is none.
-- In Media Foundation: sinks that belong to the program, its own sound output, the source reader,
-  recording, and cameras.
+- In Media Foundation: sinks that belong to the program, its own sound output, decoding
+  to textures, recording, and cameras.
 - In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output, deferred contexts, atomic
   functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
   have no effect. What needs one of these is not drawn, and Gunnlod says so once.
@@ -129,6 +130,7 @@ picture of each second there. `GUNNLOD_TIMES=1` reports late frames and what the
 For programs that do not start: `SUTTUNG_MISSING=1` prints functions that a program needs and that
 do not exist here. `SUTTUNG_TRACE=Sleep,TlsGetValue` prints all calls of our functions except the
 listed ones, with the thread, four arguments and the caller, and also system calls and exceptions.
+`SUTTUNG_TRACE=+GetCursorPos` prints only the listed ones.
 `SUTTUNG_WATCH=1` prints where a program reads the process environment block, the lists of modules
 or the headers and exports of system DLLs by itself. This is very slow.
 

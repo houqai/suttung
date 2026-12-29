@@ -341,6 +341,22 @@ int main(void) {
     CHECK(GetRawInputData((HRAWINPUT)m.lParam, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER)) == sizeof raw);
     CHECK(raw.header.dwType == RIM_TYPEMOUSE && raw.data.mouse.lLastX == 3 && raw.data.mouse.lLastY == -4);
     pump();
+    SendInput(1, &move, sizeof move), SendInput(1, &move, sizeof move), SendInput(1, &move, sizeof move);
+    RAWINPUT many[2];
+    CHECK(GetRawInputBuffer(NULL, &size, sizeof(RAWINPUTHEADER)) == 0 && size == sizeof raw);
+    size = sizeof many;
+    CHECK(GetRawInputBuffer(many, &size, sizeof(RAWINPUTHEADER)) == 2 && many[1].data.mouse.lLastY == -4);
+    CHECK(PeekMessageW(&m, NULL, WM_INPUT, WM_INPUT, PM_REMOVE) && !PeekMessageW(&m, NULL, WM_INPUT, WM_INPUT, PM_REMOVE));
+    size = sizeof many;
+    CHECK(GetRawInputBuffer(many, &size, sizeof(RAWINPUTHEADER)) == 0);
+    pump();
+    WCHAR name[100];
+    RID_DEVICE_INFO info = {sizeof info};
+    size = 100;
+    CHECK(GetRawInputDeviceInfoW(raw.header.hDevice, RIDI_DEVICENAME, name, &size) == wcslen(name) + 1);
+    size = sizeof info;
+    CHECK(GetRawInputDeviceInfoW(raw.header.hDevice, RIDI_DEVICEINFO, &info, &size) == sizeof info);
+    CHECK(info.dwType == RIM_TYPEMOUSE && info.mouse.dwNumberOfButtons == 5);
 
     // Timers, filters and posted messages
     SetTimer(w, 3, 10, on_timer);
@@ -372,6 +388,31 @@ int main(void) {
     CHECK(SetWindowTextW(a, L"\x044f") && GetWindowTextA(a, (char *)text, 20) == 2 && !strcmp((char *)text, "\xD1\x8F"));
 
     drawing();
+
+    // The mouse as a pointer, which DefWindowProc turns back into a mouse
+    CHECK(!IsMouseInPointerEnabled() && EnableMouseInPointer(TRUE) && IsMouseInPointerEnabled());
+    CHECK(!EnableMouseInPointer(FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
+    p.x = 60, p.y = 70;
+    ClientToScreen(w, &p);
+    SetCursorPos(p.x, p.y);
+    pump();
+    forget();
+    mouse(MOUSEEVENTF_LEFTDOWN, 0), mouse(MOUSEEVENTF_RIGHTDOWN, 0);
+    pump();
+    CHECK(ORDER(WM_POINTERDOWN, WM_POINTERUPDATE) && find(WM_LBUTTONDOWN) >= 0 && find(WM_RBUTTONDOWN) >= 0);
+    CHECK(lparams[find(WM_POINTERDOWN)] == MAKELPARAM(p.x, p.y));
+    CHECK(IS_POINTER_INCONTACT_WPARAM(wparams[find(WM_POINTERDOWN)]) && IS_POINTER_FIRSTBUTTON_WPARAM(wparams[find(WM_POINTERDOWN)]));
+    POINTER_INFO pointer;
+    POINTER_INPUT_TYPE type;
+    UINT32 id = GET_POINTERID_WPARAM(wparams[find(WM_POINTERDOWN)]);
+    CHECK(GetPointerType(id, &type) && type == PT_MOUSE && !GetPointerType(id + 1, &type));
+    CHECK(GetPointerInfo(id, &pointer) && pointer.ButtonChangeType == POINTER_CHANGE_SECONDBUTTON_DOWN);
+    CHECK(pointer.ptPixelLocation.x == p.x && pointer.pointerFlags & POINTER_FLAG_SECONDBUTTON);
+    forget();
+    mouse(MOUSEEVENTF_LEFTUP, 0), mouse(MOUSEEVENTF_RIGHTUP, 0), mouse(MOUSEEVENTF_WHEEL, 120);
+    pump();
+    CHECK(ORDER(WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERWHEEL) && find(WM_RBUTTONUP) >= 0);
+    CHECK(GET_WHEEL_DELTA_WPARAM(wparams[find(WM_POINTERWHEEL)]) == 120 && find(WM_MOUSEWHEEL) >= 0);
 
     // Closing: Alt+F4, which also destroys the child and the owned window.
     forget();
