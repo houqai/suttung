@@ -4,7 +4,8 @@ use super::*;
 use crate::format::{self, format};
 use crate::metal::{self, Id, Obj, Pool};
 use crate::once;
-use crate::resource::{bind, new_texture, Desc, Dimension};
+use super::tiles::TILE;
+use crate::resource::{bind, new_texture, new_texture_of, Desc, Dimension};
 use std::collections::{BTreeMap, HashMap};
 use super::rays::forget_structures;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -105,6 +106,19 @@ impl Block {
     /// One that shaders can reach with addresses.
     pub fn reachable(size: usize) -> Option<Arc<Block>> {
         let block = Block::new(size)?;
+        block.reached.get_or_init(|| Reached::new(block.buffer.0));
+        Some(block)
+    }
+}
+
+impl Block {
+    /// One without memory, until tiles of a heap are mapped to it.
+    fn sparse(size: usize) -> Option<Arc<Block>> {
+        const PRIVATE: usize = 0x20;
+        let device = metal::device()?;
+        let buffer = Obj::owned(msg!(device, "newBufferWithLength:options:placementSparsePageSize:",
+            size.next_multiple_of(TILE) => usize, PRIVATE => usize, metal::PAGE_64_KB => usize; Id))?;
+        let block = Arc::new(Block { reached: OnceLock::new(), buffer, contents: 0 });
         block.reached.get_or_init(|| Reached::new(block.buffer.0));
         Some(block)
     }
@@ -322,6 +336,12 @@ pub struct Heap {
     device: Back<Device>,
     desc: HeapDesc,
     body: OnceLock<Option<Arc<Body>>>,
+    tiles: OnceLock<Option<Arc<Tiles>>>,
+}
+/// The memory for tiles in a heap, an MTLHeap. It is not the same as that for buffers.
+pub struct Tiles {
+    _reached: Reached,
+    pub heap: Obj,
 }
 impl Child for Heap {
     fn device(&self) -> &Back<Device> {
@@ -351,7 +371,7 @@ pub unsafe extern "win64" fn CreateHeap(this: This<Device>, desc: *const HeapDes
     if desc.alignment == 0 {
         desc.alignment = 0x1_0000;
     }
-    give(Ref::new(Heap { device: Back::new(&this.object()), desc, body: OnceLock::new() }), id, out)
+    give(Ref::new(Heap { device: Back::new(&this.object()), desc, body: OnceLock::new(), tiles: OnceLock::new() }), id, out)
 }
 impl Heap {
     /// All of its memory, which exists only if there are buffers in it.
@@ -359,6 +379,20 @@ impl Heap {
         let size = self.desc.size as usize;
         let make = || Some(Body::new(Storage::Buffer { block: Block::reachable(size)?, offset: 0, size }, None, true));
         self.body.get_or_init(make).as_ref()
+    }
+    pub fn tiles(&self) -> Option<&Arc<Tiles>> {
+        const PLACEMENT: usize = 1;
+        const PRIVATE: usize = 2;
+        let make = || {
+            let d = metal::new(c"MTLHeapDescriptor");
+            msg!(d.0, "setType:", PLACEMENT => usize; ());
+            msg!(d.0, "setStorageMode:", PRIVATE => usize; ());
+            msg!(d.0, "setSize:", (self.desc.size as usize).next_multiple_of(TILE) => usize; ());
+            msg!(d.0, "setMaxCompatiblePlacementSparsePageSize:", metal::PAGE_64_KB => usize; ());
+            let heap = Obj::owned(msg!(metal::device()?, "newHeapWithDescriptor:", d.0 => Id; Id))?;
+            Some(Arc::new(Tiles { _reached: Reached::new(heap.0), heap }))
+        };
+        self.tiles.get_or_init(make).as_ref()
     }
 }
 
@@ -462,7 +496,28 @@ pub fn new_resource(
     let body = Body::new(storage, whole, is_alone);
     Ok(Ref::new(Resource { device: Back::new(device), desc, properties, heap_flags, body }))
 }
-unsafe fn give_resource(resource: Result<Ref<Resource>, Hresult>, id: *const Guid, out: *mut usize) -> Hresult {
+/// Makes a resource without memory, which gets it later in tiles.
+pub fn new_reserved(device: &Ref<Device>, desc: &ResourceDesc) -> Result<Ref<Resource>, Hresult> {
+    const DEFAULT_HEAP: [u32; 5] = [1, 0, 0, 1, 1];
+    let mut desc = *desc;
+    desc.alignment = TILE as u64;
+    let storage = if desc.dimension == BUFFER {
+        let size = usize::try_from(desc.width).ok().filter(|n| *n != 0).ok_or(E_INVALIDARG)?;
+        Storage::Buffer { block: Block::sparse(size).ok_or(E_OUTOFMEMORY)?, offset: 0, size }
+    } else {
+        let texture = desc.read().ok_or(E_INVALIDARG)?;
+        if texture.dimension != Dimension::D2 || texture.samples != 1 || planes(texture.format) != 1 {
+            once("only simple textures with two dimensions can have tiles".into());
+            return Err(E_INVALIDARG);
+        }
+        desc.mips = texture.mips as u16;
+        let planes = metal::device().and_then(|d| new_texture_of(d, &texture, true)).ok_or(E_OUTOFMEMORY)?;
+        Storage::Texture { _reached: planes.iter().map(|p| Reached::new(p.0)).collect(), planes, desc: texture }
+    };
+    let body = Body::new(storage, None, true);
+    Ok(Ref::new(Resource { device: Back::new(device), desc, properties: DEFAULT_HEAP, heap_flags: 0, body }))
+}
+pub unsafe fn give_resource(resource: Result<Ref<Resource>, Hresult>, id: *const Guid, out: *mut usize) -> Hresult {
     match resource {
         Ok(resource) => give(resource, id, out),
         Err(e) => {

@@ -3,6 +3,7 @@ use super::fence::Fence;
 use super::list::List;
 use super::memory::{new_resource, reach_from, Resource, ResourceDesc, ALLOW_RENDER_TARGET, ALLOW_UNORDERED_ACCESS};
 use super::player::{Player, SHOWN};
+use super::tiles::{CopyTileMappings, Mappings, UpdateTileMappings};
 use super::*;
 use crate::context::{frame_file, next_drawable, write_frame, PATIENCE};
 use crate::metal::{self, Id, Obj, Pool};
@@ -31,6 +32,7 @@ pub struct Queue {
     /// An MTLSharedEvent that counts frames, and the last frames that the program does not wait for.
     frames: Obj,
     waiting: Mutex<VecDeque<u64>>,
+    pub mappings: Mutex<Mappings>,
 }
 impl Child for Queue {
     fn device(&self) -> &Back<Device> {
@@ -42,7 +44,7 @@ impl Class for Queue {
         interfaces!(Queue, "ID3D12CommandQueue";
             [ID3D12_COMMAND_QUEUE, ID3D12_PAGEABLE, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
                 (get_private::<Queue>) (set_private::<Queue>) (set_private_interface::<Queue>) (SetName::<Queue>)
-                (GetDevice::<Queue>) "UpdateTileMappings" "CopyTileMappings" ExecuteCommandLists SetMarker SetMarker EndEvent
+                (GetDevice::<Queue>) UpdateTileMappings CopyTileMappings ExecuteCommandLists SetMarker SetMarker EndEvent
                 Signal Wait GetTimestampFrequency GetClockCalibration GetQueueDesc
             })
     }
@@ -68,6 +70,7 @@ pub unsafe extern "win64" fn CreateCommandQueue(
             player: Mutex::new(Player::new(queue)?),
             frames: Obj::owned(msg!(device, "newSharedEvent"; Id))?,
             waiting: Mutex::default(),
+            mappings: Mutex::default(),
         })
     };
     match make() {
@@ -78,6 +81,7 @@ pub unsafe extern "win64" fn CreateCommandQueue(
 unsafe extern "win64" fn ExecuteCommandLists(this: This<Queue>, count: u32, lists: *const This<List>) {
     let _pool = Pool::new();
     let mut player = this.player.lock().unwrap();
+    this.mappings.lock().unwrap().send(&mut player);
     for list in list(lists, count).iter().flatten() {
         if list.is_open() {
             once("a command list was executed that is not closed".into());
@@ -91,6 +95,7 @@ unsafe extern "win64" fn Signal(this: This<Queue>, fence: This<Fence>, value: u6
     let Some(fence) = fence.get() else { return E_INVALIDARG };
     let _pool = Pool::new();
     let mut player = this.player.lock().unwrap();
+    this.mappings.lock().unwrap().send(&mut player);
     player.end_encoder();
     let commands = player.commands();
     msg!(commands, "encodeSignalEvent:value:", fence.event.0 => Id, value => u64; ());
@@ -105,6 +110,7 @@ unsafe extern "win64" fn Wait(this: This<Queue>, fence: This<Fence>, value: u64)
     let _pool = Pool::new();
     // The next commands go into the same command buffer, after this.
     let mut player = this.player.lock().unwrap();
+    this.mappings.lock().unwrap().send(&mut player);
     player.end_encoder();
     let commands = player.commands();
     msg!(commands, "encodeWaitForEvent:value:", fence.event.0 => Id, value => u64; ());

@@ -5,6 +5,7 @@ use super::pipeline::Pipeline;
 use super::rays::*;
 use super::state_object::StateObject;
 use super::root::RootSignature;
+use super::tiles::CopyTiles;
 use super::*;
 use crate::context::Region;
 use crate::once;
@@ -109,7 +110,7 @@ impl Class for List {
              ID3D12_GRAPHICS_COMMAND_LIST6, ID3D12_GRAPHICS_COMMAND_LIST7, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
                 (get_private::<List>) (set_private::<List>) (set_private_interface::<List>) (SetName::<List>)
                 (GetDevice::<List>) GetType Close Reset ClearState DrawInstanced DrawIndexedInstanced Dispatch
-                CopyBufferRegion CopyTextureRegion CopyResource "CopyTiles" ResolveSubresource IASetPrimitiveTopology
+                CopyBufferRegion CopyTextureRegion CopyResource CopyTiles ResolveSubresource IASetPrimitiveTopology
                 RSSetViewports RSSetScissorRects OMSetBlendFactor OMSetStencilRef SetPipelineState ResourceBarrier
                 ExecuteBundle SetDescriptorHeaps (SetRootSignature::<C>) (SetRootSignature::<G>)
                 (SetRootDescriptorTable::<C>) (SetRootDescriptorTable::<G>)

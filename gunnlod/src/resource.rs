@@ -262,6 +262,10 @@ pub fn row_bytes(f: &Format, width: u32) -> usize {
 
 /// Makes a texture for each plane.
 pub fn new_texture(device: Id, desc: &Desc) -> Option<Vec<Obj>> {
+    new_texture_of(device, desc, false)
+}
+/// A sparse texture has no memory until tiles of a heap are mapped to it.
+pub fn new_texture_of(device: Id, desc: &Desc, is_sparse: bool) -> Option<Vec<Obj>> {
     let _pool = Pool::new();
     let mut planes = Vec::new();
     for plane in 0..desc.planes() {
@@ -308,6 +312,9 @@ pub fn new_texture(device: Id, desc: &Desc) -> Option<Vec<Obj>> {
         msg!(d.0, "setArrayLength:", desc.array as usize => usize; ());
         msg!(d.0, "setStorageMode:", PRIVATE => usize; ());
         msg!(d.0, "setUsage:", usage => usize; ());
+        if is_sparse {
+            msg!(d.0, "setPlacementSparsePageSize:", crate::metal::PAGE_64_KB => usize; ());
+        }
         planes.push(Obj::owned(msg!(device, "newTextureWithDescriptor:", d.0 => Id; Id))?);
     }
     Some(planes)

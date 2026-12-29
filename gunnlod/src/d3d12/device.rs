@@ -1,6 +1,6 @@
 //! The device, which makes all other objects.
 use super::*;
-use super::{descriptors::*, fence::*, list::*, memory::*, newer::*, pipeline::*, queue::*, rays::*, root::*, state_object::*};
+use super::{descriptors::*, fence::*, list::*, memory::*, newer::*, pipeline::*, queue::*, rays::*, root::*, state_object::*, tiles::*};
 use crate::dxgi::{Adapter, LUID};
 use crate::metal::{self, Obj};
 use crate::state::{Code, SamplerDesc};
@@ -42,14 +42,14 @@ impl Class for Device {
             CreateCommandList CheckFeatureSupport CreateDescriptorHeap GetDescriptorHandleIncrementSize CreateRootSignature
             CreateConstantBufferView CreateShaderResourceView CreateUnorderedAccessView CreateRenderTargetView
             CreateDepthStencilView CreateSampler CopyDescriptors CopyDescriptorsSimple GetResourceAllocationInfo
-            GetCustomHeapProperties CreateCommittedResource CreateHeap CreatePlacedResource "CreateReservedResource"
+            GetCustomHeapProperties CreateCommittedResource CreateHeap CreatePlacedResource CreateReservedResource
             "CreateSharedHandle" "OpenSharedHandle" "OpenSharedHandleByName" MakeResident Evict CreateFence
             GetDeviceRemovedReason GetCopyableFootprints CreateQueryHeap SetStablePowerState CreateCommandSignature
-            "GetResourceTiling" GetAdapterLuid
+            GetResourceTiling GetAdapterLuid
             CreatePipelineLibrary SetEventOnMultipleFenceCompletion SetResidencyPriority
             CreatePipelineState
             "OpenExistingHeapFromAddress" "OpenExistingHeapFromFileMapping" EnqueueMakeResident
-            CreateCommandList1 "CreateProtectedResourceSession" CreateCommittedResource1 CreateHeap1 "CreateReservedResource1"
+            CreateCommandList1 "CreateProtectedResourceSession" CreateCommittedResource1 CreateHeap1 CreateReservedResource1
             GetResourceAllocationInfo1
             "CreateLifetimeTracker" "RemoveDevice" EnumerateMetaCommands "EnumerateMetaCommandParameters" "CreateMetaCommand"
             CreateStateObject GetRaytracingAccelerationStructurePrebuildInfo CheckDriverMatchingIdentifier
@@ -58,7 +58,7 @@ impl Class for Device {
             GetResourceAllocationInfo2 CreateCommittedResource2 CreatePlacedResource1
             "CreateSamplerFeedbackUnorderedAccessView" GetCopyableFootprints1
             CreateShaderCacheSession "ShaderCacheControl" CreateCommandQueue1
-            CreateCommittedResource3 CreatePlacedResource2 "CreateReservedResource2"
+            CreateCommittedResource3 CreatePlacedResource2 CreateReservedResource2
         })
     }
 }
@@ -151,6 +151,7 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
     // Structures of numbers, in the order of the header.
     let answer: &[u32] = match (feature, &mut *data) {
         // Resources can be bound freely, and heaps can have all kinds of them.
+        (0, _) if has_tiles() => &[0, 0, 0, 2, 3, 0, 1, 0, 0, 40, 0, 0, 0, 1, 2],
         (0, _) => &[0, 0, 0, 0, 3, 0, 1, 0, 0, 40, 0, 0, 0, 1, 2],
         (1, _) => &[0, 0, 0, 0],
         (FEATURE_LEVELS, [count, _, low, high, most, ..]) => {

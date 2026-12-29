@@ -184,7 +184,7 @@ static Pipeline compute(ID3D12RootSignature *root, const Shader &s) {
 static void features() {
     D3D12_FEATURE_DATA_D3D12_OPTIONS options = {};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)) == S_OK);
-    CHECK(options.ResourceBindingTier == 3 && options.ResourceHeapTier == 2 && options.TiledResourcesTier == 0);
+    CHECK(options.ResourceBindingTier == 3 && options.ResourceHeapTier == 2 && (!options.TiledResourcesTier || options.TiledResourcesTier == D3D12_TILED_RESOURCES_TIER_2));
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, 4) == E_INVALIDARG);
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_11_0};
     D3D12_FEATURE_DATA_FEATURE_LEVELS level = {2, levels};
@@ -1480,6 +1480,91 @@ static void queues() {
     CHECK(words(to, 4)[0] == 77);
 }
 
+/// Resources that get their memory in tiles, from places in a heap.
+static void tiles() {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options;
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)) == S_OK);
+    if (!options.TiledResourcesTier) return;
+    const UINT TILE = 65536;
+    D3D12_HEAP_DESC hd = {16 * TILE, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_NONE};
+    Ptr<ID3D12Heap> pool;
+    CHECK(device->CreateHeap(&hd, OUT(pool)) == S_OK);
+    std::vector<uint32_t> numbers(4 * TILE / 4);
+    for (size_t i = 0; i < numbers.size(); i++) numbers[i] = i + 1;
+    Resource from = upload(numbers.data(), 4 * TILE);
+
+    // --- A buffer whose tiles 1 and 3 have no memory ---
+    Resource buffer;
+    auto bd = buffer_desc(4 * TILE);
+    CHECK(device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(buffer)) == S_OK && buffer->GetGPUVirtualAddress());
+    D3D12_TILED_RESOURCE_COORDINATE starts[2] = {{0}, {2}};
+    UINT place = 5, count = 2;
+    queue->UpdateTileMappings(buffer, 2, starts, nullptr, pool, 1, nullptr, &place, &count, D3D12_TILE_MAPPING_FLAG_NONE);
+    run([&](auto *list) { list->CopyBufferRegion(buffer, 0, from, 0, 4 * TILE); });
+    auto first = [&](UINT tile) { return read(buffer)[tile * TILE / 4]; };
+    CHECK(first(0) == 1 && first(1) == 0 && first(2) == 2 * TILE / 4 + 1 && first(3) == 0);
+    // Two tiles in the same place, one that is left alone, and one that loses its memory.
+    D3D12_TILED_RESOURCE_COORDINATE start = {1};
+    D3D12_TILE_REGION_SIZE size = {3};
+    D3D12_TILE_RANGE_FLAGS kinds[3] = {D3D12_TILE_RANGE_FLAG_REUSE_SINGLE_TILE, D3D12_TILE_RANGE_FLAG_SKIP, D3D12_TILE_RANGE_FLAG_NONE};
+    UINT places[3] = {5, 0, 6}, counts[3] = {1, 1, 1};
+    queue->UpdateTileMappings(buffer, 1, &start, &size, pool, 3, kinds, places, counts, D3D12_TILE_MAPPING_FLAG_NONE);
+    CHECK(first(0) == 1 && first(1) == 1 && first(2) == first(3) && first(2) == 2 * TILE / 4 + 1);
+    D3D12_TILE_RANGE_FLAGS nothing = D3D12_TILE_RANGE_FLAG_NULL;
+    count = 1;
+    queue->UpdateTileMappings(buffer, 1, &start, nullptr, nullptr, 1, &nothing, nullptr, &count, D3D12_TILE_MAPPING_FLAG_NONE);
+    CHECK(first(0) == 1 && first(1) == 0 && first(3) == 2 * TILE / 4 + 1);
+    // Places of one resource for another.
+    Resource second;
+    CHECK(device->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(second)) == S_OK);
+    size.NumTiles = 1;
+    queue->CopyTileMappings(second, &start, buffer, &starts[1], &size, D3D12_TILE_MAPPING_FLAG_NONE);
+    auto copied = read(second);
+    CHECK(copied[0] == 0 && copied[TILE / 4] == 2 * TILE / 4 + 1);
+
+    // --- A texture, whose small levels share tiles ---
+    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 256, 1, 9, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_RESOURCE_FLAG_NONE};
+    Resource picture;
+    CHECK(device->CreateReservedResource(&td, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(picture)) == S_OK);
+    UINT all, levels = 9;
+    D3D12_PACKED_MIP_INFO packed;
+    D3D12_TILE_SHAPE shape;
+    D3D12_SUBRESOURCE_TILING tilings[9];
+    device->GetResourceTiling(picture, &all, &packed, &shape, &levels, 0, tilings);
+    CHECK(levels == 9 && shape.WidthInTexels == 128 && shape.HeightInTexels == 128 && shape.DepthInTexels == 1);
+    CHECK(tilings[0].WidthInTiles == 2 && tilings[0].HeightInTiles == 2 && tilings[1].StartTileIndexInOverallResource == 4);
+    CHECK(packed.NumStandardMips >= 2 && packed.NumStandardMips + packed.NumPackedMips == 9 && packed.NumTilesForPackedMips);
+    CHECK(all == packed.StartTileIndexInOverallResource + packed.NumTilesForPackedMips && all <= 16);
+    CHECK(tilings[8].StartTileIndexInOverallResource == D3D12_PACKED_TILE);
+    place = 0;
+    queue->UpdateTileMappings(picture, 1, nullptr, nullptr, pool, 1, nullptr, &place, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+    start = {0, 0, 0, 0}, size = {4, TRUE, 2, 2, 1};
+    Resource tail = texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    run([&](auto *list) {
+        list->CopyTiles(picture, &start, &size, from, 0, D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+        // Level 6 has 4 rows with 4 texels.
+        D3D12_TEXTURE_COPY_LOCATION a = {picture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, b = {from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        a.SubresourceIndex = 6, b.PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256}};
+        list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
+        D3D12_TEXTURE_COPY_LOCATION to = {tail, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        to.SubresourceIndex = 0;
+        list->CopyTextureRegion(&to, 0, 0, 0, &a, nullptr);
+    });
+    CHECK(read_texture(tail)[5] == 66);
+    // The second tile loses its memory, and then the tiles come back in a buffer.
+    start.X = 1;
+    queue->UpdateTileMappings(picture, 1, &start, nullptr, nullptr, 1, &nothing, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+    start.X = 0;
+    Resource back = storage(4 * TILE);
+    run([&](auto *list) {
+        list->CopyTiles(picture, &start, &size, back, 0, D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+    });
+    auto got = read(back);
+    const UINT words = TILE / 4;
+    CHECK(got[0] == 1 && got[words - 1] == words && got[words] == 0 && got[2 * words] == 2 * words + 1 && got[4 * words - 1] == 4 * words);
+}
+
 static void swap_chain() {
     WNDCLASSA wc = {0, DefWindowProcA, 0, 0, GetModuleHandle(NULL), 0, 0, 0, 0, "swap"};
     RegisterClassA(&wc);
@@ -1554,6 +1639,7 @@ int main(int argc, char **argv) {
     if (options5.RaytracingTier == D3D12_RAYTRACING_TIER_1_1) ray_queries(""), ray_queries("_66"), ray_pipelines(""), ray_pipelines("_66");
     else puts("no ray tracing");
     queues();
+    tiles();
     swap_chain();
     visible->Release();
     queue->Release();

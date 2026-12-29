@@ -39,6 +39,9 @@ macro_rules! msg {
     }};
 }
 
+/// MTLSparsePageSize64
+pub const PAGE_64_KB: usize = 102;
+
 /// Temporary objects of macOS live until this is dropped. Threads of the program have no
 /// pool of their own, so every function that makes such objects needs one.
 pub struct Pool(*mut c_void);
