@@ -582,7 +582,7 @@ pub unsafe extern "win64" fn CreateDepthStencilState(this: This<Device>, desc: *
 
 /// D3D11_RASTERIZER_DESC1, which has one more field than the older one.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RasterDesc {
     pub fill: u32,
     pub cull: u32,

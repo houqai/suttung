@@ -2,7 +2,8 @@
 use crate::metal::{Id, Obj, Pool};
 use crate::HOST;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Every command buffer of the context has a serial number, starting from 1.
 pub struct Gpu {
@@ -10,8 +11,11 @@ pub struct Gpu {
     pub queue: Obj,
     /// An MTLSharedEvent that has the number of the last finished command buffer.
     pub event: Obj,
+    /// The number that the event had when somebody looked last.
+    seen: AtomicU64,
     /// The number of the command buffer that is being filled.
     pub open: AtomicU64,
+    sender: OnceLock<Mutex<Sender<Obj>>>,
     spare: Mutex<Vec<(u64, Buffer)>>,
     ring: Mutex<Option<(Arc<Chunk>, usize)>>,
 }
@@ -73,22 +77,50 @@ impl Gpu {
             device,
             queue: Obj::owned(msg!(device, "newCommandQueue"; Id))?,
             event: Obj::owned(msg!(device, "newSharedEvent"; Id))?,
+            seen: AtomicU64::new(0),
             open: AtomicU64::new(1),
+            sender: OnceLock::new(),
             spare: Mutex::new(Vec::new()),
             ring: Mutex::new(None),
         }))
     }
+    /// Sends off a command buffer. macOS needs a millisecond and more for that if the program uses
+    /// a lot of memory, so it happens on a thread of its own, in the order of the calls.
+    pub fn send(&self, commands: Option<Obj>) {
+        let sender = self.sender.get_or_init(|| {
+            let (sender, receiver) = channel::<Obj>();
+            std::thread::spawn(move || {
+                crate::work::be_fast();
+                for commands in receiver {
+                    let _pool = Pool::new();
+                    msg!(commands.0, "commit"; ());
+                }
+            });
+            Mutex::new(sender)
+        });
+        if let Some(commands) = commands {
+            let _ = sender.lock().unwrap().send(commands);
+        }
+    }
     pub fn finished(&self) -> u64 {
-        msg!(self.event.0, "signaledValue"; u64)
+        let now = msg!(self.event.0, "signaledValue"; u64);
+        self.seen.fetch_max(now, SeqCst);
+        now
+    }
+    /// Asks Metal only if the answer is not known yet.
+    pub fn is_finished(&self, serial: u64) -> bool {
+        serial <= self.seen.load(SeqCst) || (serial < self.open.load(SeqCst) && serial <= self.finished())
     }
     /// Waits for a command buffer, which must have been sent off.
     pub fn wait(&self, serial: u64) {
-        if self.finished() >= serial {
+        if self.is_finished(serial) {
             return;
         }
+        let start = std::time::Instant::now();
         crate::timed("waiting for the graphics card", || (HOST.get().unwrap().blocking)(&mut || {
             while !msg!(self.event.0, "waitUntilSignaledValue:timeoutMS:", serial => u64, 1000 => u64; bool) {}
         }));
+        crate::hud::count_wait(start.elapsed());
     }
 
     fn buffer(&self, size: usize) -> Option<Buffer> {

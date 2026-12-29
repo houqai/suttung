@@ -5,7 +5,8 @@ Runs Windows x64 programs on macOS. Written from scratch in Rust, without depend
 Early stage: programs built with mingw-w64 work, on the console and with simple windows of
 their own. SDL2 works, and draws through Direct3D 11 on Metal. That part is called Gunnlod, and
 has Direct3D 12 as well. The first real game runs too: Severed Steel, made with Unreal Engine 4,
-gets into its first level with `-dx11` and with `-dx12`, and its movies play.
+gets into its first level with `-dx11` and with `-dx12`, and its movies play. The Planet Crafter,
+made with Unity 6, runs from its menu into the world and back, and saves.
 
 ## Usage
 
@@ -124,8 +125,9 @@ as frames. `GUNNLOD_HUD=1` shows them from the start.
 `GUNNLOD_RAYS=0` hides ray tracing from programs.
 
 `GUNNLOD_DUMP=1` prints every shader after its translation. `GUNNLOD_FRAMES=folder` saves one
-picture of each second there. `GUNNLOD_TIMES=1` reports late frames and what they waited for, and
-`SUTTUNG_SOUND=1` gaps in the sound. `MTL_DEBUG_LAYER=1` turns on the checks of Metal itself.
+picture of each second there. `GUNNLOD_TIMES=1` reports what frames cost, once a second,
+and late frames with what they waited for. It also names the passes for Instruments.
+`SUTTUNG_SOUND=1` reports gaps in the sound. `MTL_DEBUG_LAYER=1` turns on the checks of Metal itself.
 
 For programs that do not start: `SUTTUNG_MISSING=1` prints functions that a program needs and that
 do not exist here. `SUTTUNG_TRACE=Sleep,TlsGetValue` prints all calls of our functions except the

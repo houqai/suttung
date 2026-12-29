@@ -215,8 +215,22 @@ impl Resource {
     pub fn is_always_drawn(&self) -> bool {
         self.drawn.lock().unwrap().1 >= 10
     }
+    /// The Metal buffer that has the contents of a buffer, and where they start in it.
+    pub fn place_in_metal(&self) -> Option<(Id, usize)> {
+        match &self.storage {
+            Storage::Buffer(m) => {
+                let memory = m.lock().unwrap();
+                Some((memory.buffer(), memory.offset))
+            }
+            Storage::Linear(m) => Some((m.buffer(), m.offset)),
+            Storage::Texture(_) => None,
+        }
+    }
     pub fn note_use(&self, serial: u64, writes: bool) {
-        self.last_use.store(serial, SeqCst);
+        // Most are used many times in a row, and looking is cheaper than storing.
+        if self.last_use.load(SeqCst) != serial {
+            self.last_use.store(serial, SeqCst);
+        }
         if writes {
             self.last_write.store(serial, SeqCst);
         }

@@ -146,9 +146,20 @@ impl Objects {
     }
     /// Call after an object may have become ready.
     pub fn wake(&self, object: &Arc<Object>) {
+        // How many threads can take it.
+        let mut left = match &*object.kind() {
+            Kind::Event { manual: false, .. } | Kind::Mutex { .. } => 1,
+            Kind::Semaphore { count, .. } => *count as usize,
+            _ => usize::MAX,
+        };
         for waiter in &self.waiters {
+            if left == 0 {
+                break;
+            }
             if waiter.objects.iter().any(|o| Arc::ptr_eq(o, object)) {
                 waiter.wake.notify_one();
+                // A thread that waits for others too may not take this one.
+                left -= (waiter.objects.len() == 1) as usize;
             }
         }
     }

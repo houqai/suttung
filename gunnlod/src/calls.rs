@@ -88,7 +88,7 @@ unsafe fn give_all<T: Class>(slots: &[Option<Ref<T>>], start: u32, count: u32, o
 // --- What all kinds of shaders have ---
 
 unsafe extern "win64" fn SetShader<const S: usize>(this: C, shader: This<Shader>, _instances: usize, _count: u32) {
-    let old = std::mem::replace(&mut this.change().bound.stages[S].shader, shader.get());
+    let old = std::mem::replace(&mut this.change_only(changed::PIPELINE | changed::stage(S)).bound.stages[S].shader, shader.get());
     drop(old);
 }
 unsafe extern "win64" fn GetShader<const S: usize>(this: C, out: *mut usize, _instances: usize, count: *mut u32) {
@@ -98,14 +98,14 @@ unsafe extern "win64" fn GetShader<const S: usize>(this: C, out: *mut usize, _in
     give_all(std::slice::from_ref(&this.lock().bound.stages[S].shader), 0, 1, out);
 }
 unsafe extern "win64" fn SetShaderResources<const S: usize>(this: C, start: u32, count: u32, views: *const This<View>) {
-    let old = replace(&mut this.change().bound.stages[S].views, start, count, views);
+    let old = replace(&mut this.change_only(changed::stage(S)).bound.stages[S].views, start, count, views);
     drop(old);
 }
 unsafe extern "win64" fn GetShaderResources<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
     give_all(&this.lock().bound.stages[S].views, start, count, out);
 }
 unsafe extern "win64" fn SetSamplers<const S: usize>(this: C, start: u32, count: u32, samplers: *const This<Sampler>) {
-    let old = replace(&mut this.change().bound.stages[S].samplers, start, count, samplers);
+    let old = replace(&mut this.change_only(changed::stage(S)).bound.stages[S].samplers, start, count, samplers);
     drop(old);
 }
 unsafe extern "win64" fn GetSamplers<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
@@ -119,12 +119,28 @@ unsafe extern "win64" fn SetConstantBuffers1<const S: usize>(
 ) {
     const ALL: u32 = 4096;
     let number = |p: *const u32, i: usize, default: u32| if p.is_null() { default } else { *p.add(i) };
-    let mut new: Vec<Option<Constants>> = list(buffers, count).into_iter().enumerate()
-        .map(|(i, buffer)| buffer.map(|buffer| Constants { buffer, first: number(first, i, 0), count: number(len, i, ALL) }))
-        .collect();
-    let mut state = this.change();
-    for (slot, new) in state.bound.stages[S].constants.iter_mut().skip(start as usize).zip(&mut new) {
-        std::mem::swap(slot, new);
+    // The old ones, which must be let go without the lock.
+    let mut old = [const { None::<Constants> }; 14];
+    let mut state = this.lock();
+    let slots = state.bound.stages[S].constants.iter_mut().skip(start as usize).take(count as usize);
+    let mut is_new = false;
+    for (i, (slot, old)) in slots.zip(&mut old).enumerate() {
+        let buffer = if buffers.is_null() { None } else { Some(*buffers.add(i)) };
+        let (first, count) = (number(first, i, 0), number(len, i, ALL));
+        match (slot.as_mut(), buffer) {
+            // Programs often only move on in the same buffer.
+            (Some(c), Some(buffer)) if buffer.is(&c.buffer) => {
+                is_new |= (c.first, c.count) != (first, count);
+                (c.first, c.count) = (first, count);
+            }
+            _ => {
+                is_new = true;
+                *old = std::mem::replace(slot, buffer.and_then(This::get).map(|buffer| Constants { buffer, first, count }));
+            }
+        }
+    }
+    if is_new {
+        state.changed |= changed::stage(S);
     }
     drop(state);
 }
@@ -152,7 +168,7 @@ unsafe extern "win64" fn GetConstantBuffers1<const S: usize>(
 // --- Vertices ---
 
 unsafe extern "win64" fn IASetInputLayout(this: C, layout: This<InputLayout>) {
-    let old = std::mem::replace(&mut this.change().bound.layout, layout.get());
+    let old = std::mem::replace(&mut this.change_only(changed::PIPELINE | changed::VERTICES).bound.layout, layout.get());
     drop(old);
 }
 unsafe extern "win64" fn IAGetInputLayout(this: C, out: *mut usize) {
@@ -161,13 +177,20 @@ unsafe extern "win64" fn IAGetInputLayout(this: C, out: *mut usize) {
 unsafe extern "win64" fn IASetVertexBuffers(
     this: C, start: u32, count: u32, buffers: *const This<Resource>, strides: *const u32, offsets: *const u32,
 ) {
-    let mut new: Vec<Option<VertexBuffer>> = list(buffers, count).into_iter().enumerate()
-        .map(|(i, b)| b.map(|buffer| VertexBuffer { buffer, stride: *strides.add(i), offset: *offsets.add(i) }))
-        .collect();
-    let mut state = this.change();
-    for (slot, new) in state.bound.vertices.iter_mut().skip(start as usize).zip(&mut new) {
-        std::mem::swap(slot, new);
+    let mut old = [const { None::<VertexBuffer> }; VERTEX_BUFFERS];
+    let mut state = this.lock();
+    let mut what = 0;
+    let slots = state.bound.vertices.iter_mut().skip(start as usize).take(count as usize);
+    for (i, (slot, old)) in slots.zip(&mut old).enumerate() {
+        let new = if buffers.is_null() { None } else { (*buffers.add(i)).get() };
+        let new = new.map(|buffer| VertexBuffer { buffer, stride: *strides.add(i), offset: *offsets.add(i) });
+        if slot.as_ref().map(|v| v.stride) != new.as_ref().map(|v| v.stride) {
+            what |= changed::PIPELINE;
+        }
+        what |= changed::VERTICES;
+        *old = std::mem::replace(slot, new);
     }
+    state.changed |= what;
     drop(state);
 }
 unsafe extern "win64" fn IAGetVertexBuffers(this: C, start: u32, count: u32, out: *mut usize, strides: *mut u32, offsets: *mut u32) {
@@ -186,7 +209,7 @@ unsafe extern "win64" fn IAGetVertexBuffers(this: C, start: u32, count: u32, out
     }
 }
 unsafe extern "win64" fn IASetIndexBuffer(this: C, buffer: This<Resource>, format: u32, offset: u32) {
-    let old = std::mem::replace(&mut this.change().bound.indices, buffer.get().map(|b| (b, format, offset)));
+    let old = std::mem::replace(&mut this.change_only(0).bound.indices, buffer.get().map(|b| (b, format, offset)));
     drop(old);
 }
 unsafe extern "win64" fn IAGetIndexBuffer(this: C, out: *mut usize, format: *mut u32, offset: *mut u32) {
@@ -203,7 +226,7 @@ unsafe extern "win64" fn IAGetIndexBuffer(this: C, out: *mut usize, format: *mut
     }
 }
 unsafe extern "win64" fn IASetPrimitiveTopology(this: C, topology: u32) {
-    this.change().bound.topology = topology;
+    this.change_only(changed::PIPELINE).bound.topology = topology;
 }
 unsafe extern "win64" fn IAGetPrimitiveTopology(this: C, out: *mut u32) {
     *out = this.lock().bound.topology;
@@ -351,7 +374,7 @@ unsafe extern "win64" fn CSGetUnorderedAccessViews(this: C, start: u32, count: u
     give_all(&this.lock().bound.uavs[1], start, count, out);
 }
 unsafe extern "win64" fn OMSetBlendState(this: C, blend: This<Blend>, factor: *const [f32; 4], mask: u32) {
-    let mut state = this.change();
+    let mut state = this.change_only(changed::PIPELINE | changed::FIXED | changed::stage(PIXEL));
     state.bound.blend_factor = if factor.is_null() { [1.0; 4] } else { *factor };
     state.bound.sample_mask = mask;
     let old = std::mem::replace(&mut state.bound.blend, blend.get());
@@ -369,7 +392,7 @@ unsafe extern "win64" fn OMGetBlendState(this: C, out: *mut usize, factor: *mut 
     }
 }
 unsafe extern "win64" fn OMSetDepthStencilState(this: C, depth: This<Depth>, reference: u32) {
-    let mut state = this.change();
+    let mut state = this.change_only(changed::FIXED);
     state.bound.stencil_reference = reference & 255;
     let old = std::mem::replace(&mut state.bound.depth, depth.get());
     drop(state);
@@ -386,7 +409,7 @@ unsafe extern "win64" fn OMGetDepthStencilState(this: C, out: *mut usize, refere
 // --- Rasterizer ---
 
 unsafe extern "win64" fn RSSetState(this: C, raster: This<Raster>) {
-    let old = std::mem::replace(&mut this.change().bound.raster, raster.get());
+    let old = std::mem::replace(&mut this.change_only(changed::FIXED).bound.raster, raster.get());
     drop(old);
 }
 unsafe extern "win64" fn RSGetState(this: C, out: *mut usize) {
@@ -407,13 +430,13 @@ unsafe fn copy_out<T: Copy>(from: &[T], count: *mut u32, out: *mut T, empty: T) 
     *count = (*count).min(from.len() as u32);
 }
 unsafe extern "win64" fn RSSetViewports(this: C, count: u32, viewports: *const [f32; 6]) {
-    this.change().bound.viewports = copy_in(viewports, count);
+    this.change_only(changed::FIXED).bound.viewports = copy_in(viewports, count);
 }
 unsafe extern "win64" fn RSGetViewports(this: C, count: *mut u32, out: *mut [f32; 6]) {
     copy_out(&this.lock().bound.viewports, count, out, [0.0; 6]);
 }
 unsafe extern "win64" fn RSSetScissorRects(this: C, count: u32, rects: *const [i32; 4]) {
-    this.change().bound.scissors = copy_in(rects, count);
+    this.change_only(changed::FIXED).bound.scissors = copy_in(rects, count);
 }
 unsafe extern "win64" fn RSGetScissorRects(this: C, count: *mut u32, out: *mut [i32; 4]) {
     copy_out(&this.lock().bound.scissors, count, out, [0; 4]);

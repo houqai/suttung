@@ -2,7 +2,7 @@
 //! condition variables, one-time initialization and WaitOnAddress.
 //!
 //! All of them sleep in a table of queues, chosen by address. Whoever changes a value
-//! then calls `unpark`, which takes the lock of the queue. So a change cannot slip in
+//! then calls `unpark_one` or `unpark_all`, which takes the lock of the queue. So a change cannot slip in
 //! between the last check of a waiter and its sleep.
 #![allow(non_snake_case)]
 use crate::kernel32::{fail, Bool};
@@ -11,8 +11,9 @@ use crate::{sync, thread};
 use std::arch::asm;
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Mutex;
+use std::thread::Thread;
+use std::time::Instant;
 
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_TIMEOUT: u32 = 1460;
@@ -29,32 +30,59 @@ api! {
     RtlRunOnceExecuteOnce WaitOnAddress WakeByAddressSingle WakeByAddressAll
 }
 
-/// Threads that wait for SRW locks, as (address, ticket) in order of arrival.
-type Line = Vec<(usize, u64)>;
-static QUEUES: [(Mutex<Line>, Condvar); 64] = [const { (Mutex::new(Vec::new()), Condvar::new()) }; 64];
+/// A thread that waits for something at an address.
+struct Sleeper {
+    address: usize,
+    ticket: u64,
+    thread: Thread,
+}
+/// Sleeping threads in order of arrival.
+type Line = Vec<Sleeper>;
+static QUEUES: [Mutex<Line>; 64] = [const { Mutex::new(Vec::new()) }; 64];
+static TICKET: AtomicU64 = AtomicU64::new(0);
 
-fn queue(address: usize) -> &'static (Mutex<Line>, Condvar) {
+fn queue(address: usize) -> &'static Mutex<Line> {
     &QUEUES[(address >> 3).wrapping_mul(0x9e37_79b9) >> 16 & 63]
 }
-/// Sleeps while `asleep` holds. Returns false on timeout.
+/// Sleeps if `asleep` holds, until somebody calls `unpark`. Returns false on timeout.
 fn park(address: usize, deadline: Option<Instant>, asleep: impl Fn() -> bool) -> bool {
+    let ticket = TICKET.fetch_add(1, SeqCst);
     let _blocking = thread::Blocking::enter();
-    let (lock, wake) = queue(address);
-    let mut guard = lock.lock().unwrap();
-    while asleep() {
-        guard = match deadline.map(|d| d.saturating_duration_since(Instant::now())) {
-            Some(Duration::ZERO) => return false,
-            Some(left) => wake.wait_timeout(guard, left).unwrap().0,
-            None => wake.wait(guard).unwrap(),
-        };
+    let mut line = queue(address).lock().unwrap();
+    if !asleep() {
+        return true;
     }
-    true
+    line.push(Sleeper { address, ticket, thread: std::thread::current() });
+    loop {
+        drop(line);
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        match left {
+            Some(left) => std::thread::park_timeout(left),
+            None => std::thread::park(),
+        }
+        line = queue(address).lock().unwrap();
+        // Whoever wakes a thread takes it out of the line.
+        let Some(i) = line.iter().position(|s| s.ticket == ticket) else { return true };
+        if deadline.is_some_and(|d| d <= Instant::now()) {
+            line.remove(i);
+            return false;
+        }
+    }
 }
-/// Wakes everyone in the queue. Those whose value has not changed go back to sleep.
-fn unpark(address: usize) {
-    let (lock, wake) = queue(address);
-    let _guard = lock.lock().unwrap();
-    wake.notify_all();
+/// Wakes the first thread that sleeps at an address.
+fn unpark_one(address: usize) {
+    let mut line = queue(address).lock().unwrap();
+    let first = line.iter().position(|s| s.address == address).map(|i| line.remove(i));
+    // It needs the lock next.
+    drop(line);
+    if let Some(sleeper) = first {
+        sleeper.thread.unpark();
+    }
+}
+/// Wakes all threads that sleep at an address.
+fn unpark_all(address: usize) {
+    let woken: Vec<Sleeper> = queue(address).lock().unwrap().extract_if(.., |s| s.address == address).collect();
+    woken.iter().for_each(|s| s.thread.unpark());
 }
 
 // --- Critical sections ---
@@ -108,7 +136,7 @@ impl CriticalSection {
         }
         self.owner.store(0, SeqCst);
         if self.state.swap(FREE, SeqCst) == CONTENDED {
-            unpark(self.address());
+            unpark_one(self.address());
         }
     }
 }
@@ -202,38 +230,47 @@ impl SrwLock {
         }
         /// The highest bit of a ticket marks a writer.
         const WRITER_TICKET: u64 = 1 << 63;
-        static TICKET: AtomicU64 = AtomicU64::new(0);
         let address = self as *const _ as usize;
         let ticket = TICKET.fetch_add(1, SeqCst) | if take == WRITER { WRITER_TICKET } else { 0 };
         let _blocking = thread::Blocking::enter();
-        let (lock, wake) = queue(address);
-        let mut line = lock.lock().unwrap();
-        if !line.iter().any(|(a, _)| *a == address) {
+        let mut line = queue(address).lock().unwrap();
+        if !line.iter().any(|s| s.address == address) {
             self.0.fetch_add(WAITING);
         }
-        line.push((address, ticket));
+        line.push(Sleeper { address, ticket, thread: std::thread::current() });
         loop {
-            let mut ahead = line.iter().filter(|(a, _)| *a == address).take_while(|(_, t)| *t != ticket);
+            let mut ahead = line.iter().filter(|s| s.address == address).take_while(|s| s.ticket != ticket);
             let (my_turn, holders) = match take {
                 WRITER => (ahead.next().is_none(), !WAITING),
-                _ => (ahead.all(|(_, t)| t & WRITER_TICKET == 0), WRITER),
+                _ => (ahead.all(|s| s.ticket & WRITER_TICKET == 0), WRITER),
             };
             // With the waiting bit set, nobody else can take the lock now, only release it.
             if my_turn && self.0.load() & holders == 0 {
                 break;
             }
-            line = wake.wait(line).unwrap();
+            drop(line);
+            std::thread::park();
+            line = queue(address).lock().unwrap();
         }
         self.0.fetch_add(take);
-        line.retain(|(_, t)| *t != ticket);
-        if !line.iter().any(|(a, _)| *a == address) {
-            self.0.fetch_add(WAITING.wrapping_neg());
+        line.retain(|s| s.ticket != ticket);
+        match line.iter().find(|s| s.address == address) {
+            None => {
+                self.0.fetch_add(WAITING.wrapping_neg());
+            }
+            // Readers that are next to each other share the lock.
+            Some(next) if take == READER && next.ticket & WRITER_TICKET == 0 => next.thread.unpark(),
+            Some(_) => {}
         }
-        wake.notify_all(); // the next in line may be a reader too
     }
     fn release(&self, take: usize) {
         if self.0.fetch_add(take.wrapping_neg()) - take == WAITING {
-            unpark(self as *const _ as usize);
+            // The first in line stays there until it has the lock.
+            let address = self as *const _ as usize;
+            let line = queue(address).lock().unwrap();
+            let next = line.iter().find(|s| s.address == address).map(|s| s.thread.clone());
+            drop(line);
+            next.iter().for_each(Thread::unpark);
         }
     }
 }
@@ -262,8 +299,7 @@ unsafe extern "win64" fn TryAcquireSRWLockShared(lock: *const SrwLock) -> u8 {
 
 // --- Condition variables ---
 
-/// Counts wake-ups. Waking one thread wakes them all, which Windows allows:
-/// programs must check their condition again anyway.
+/// Counts wake-ups, so that none gets lost between the release of the lock and the sleep.
 unsafe fn sleep_on(variable: *const Word, ms: u32, release: impl FnOnce(), acquire: impl FnOnce()) -> Bool {
     let seen = (*variable).load();
     let deadline = sync::deadline(ms);
@@ -292,10 +328,11 @@ unsafe extern "win64" fn SleepConditionVariableSRW(
 }
 unsafe extern "win64" fn WakeAllConditionVariable(variable: *const Word) {
     (*variable).fetch_add(1);
-    unpark(variable as usize);
+    unpark_all(variable as usize);
 }
 unsafe extern "win64" fn WakeConditionVariable(variable: *const Word) {
-    WakeAllConditionVariable(variable)
+    (*variable).fetch_add(1);
+    unpark_one(variable as usize);
 }
 
 // --- One-time initialization ---
@@ -362,7 +399,7 @@ unsafe extern "win64" fn InitOnceComplete(once: *const AtomicUsize, flags: u32, 
     let result = if failed { 0 } else { context | DONE };
     match (*once).compare_exchange(expected, result, SeqCst, SeqCst) {
         Ok(_) => {
-            unpark(once as usize);
+            unpark_all(once as usize);
             1
         }
         Err(RUNNING | RUNNING_ASYNC) => fail(ERROR_INVALID_PARAMETER, 0),
@@ -411,8 +448,8 @@ unsafe extern "win64" fn WaitOnAddress(address: *const u8, compare: *const u8, s
     if park(address as usize, sync::deadline(ms), same) { 1 } else { fail(ERROR_TIMEOUT, 0) }
 }
 unsafe extern "win64" fn WakeByAddressAll(address: usize) {
-    unpark(address)
+    unpark_all(address)
 }
 unsafe extern "win64" fn WakeByAddressSingle(address: usize) {
-    unpark(address)
+    unpark_one(address)
 }

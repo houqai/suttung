@@ -393,6 +393,8 @@ pub struct Control {
 struct ControlState {
     suspend_count: u32,
     priority: i32,
+    /// The thread is still in the class that it started with, and not below normal.
+    in_class: bool,
     place: Place,
     /// The pthread_t while the thread runs.
     pthread: usize,
@@ -410,7 +412,7 @@ enum Place {
 impl Control {
     fn new(suspended: bool) -> Arc<Control> {
         let suspend_count = suspended as u32;
-        let state = ControlState { suspend_count, priority: 0, place: Place::Held, pthread: 0, registers: None };
+        let state = ControlState { suspend_count, priority: 0, in_class: true, place: Place::Held, pthread: 0, registers: None };
         Arc::new(Control { armed: AtomicBool::new(false), state: Mutex::new(state), changed: Condvar::new() })
     }
     /// Called by the thread itself. Returns once nothing suspends it.
@@ -430,6 +432,9 @@ impl Control {
     fn start(&self) {
         let mut state = self.state.lock().unwrap();
         state.pthread = unsafe { sys::pthread_self() } as usize;
+        // A picture waits for nearly all threads of a game, so they belong on the fast cores.
+        const USER_INTERACTIVE: u32 = 0x21;
+        unsafe { sys::pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
         state.apply_priority();
         drop(state);
         self.leave_hold();
@@ -479,14 +484,19 @@ impl Control {
 }
 impl ControlState {
     /// Windows priorities are relative to the process, macOS ones go from 15 to 47.
-    fn apply_priority(&self) {
+    fn apply_priority(&mut self) {
         const SCHED_OTHER: i32 = 1;
+        // The class is already as high as it gets, and a number takes the thread out of it.
+        if self.in_class && self.priority >= 0 {
+            return;
+        }
         let priority = match self.priority {
             -15 => 15, // THREAD_PRIORITY_IDLE
             15 => 47,  // THREAD_PRIORITY_TIME_CRITICAL
             relative => 31 + relative * 5,
         };
         if self.pthread != 0 && self.place != Place::Ended {
+            self.in_class = false;
             let param = sys::SchedParam { priority, opaque: [0; 4] };
             unsafe { sys::pthread_setschedparam(self.pthread as *mut c_void, SCHED_OTHER, &param) };
         }

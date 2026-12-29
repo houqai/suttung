@@ -38,6 +38,7 @@ extern "C" {
         argument: *mut c_void,
     ) -> c_int;
     pub fn pthread_kill(t: *mut c_void, signal: c_int) -> c_int;
+    pub fn pthread_set_qos_class_self_np(class: u32, relative: c_int) -> c_int;
     pub fn pthread_setschedparam(t: *mut c_void, policy: c_int, param: *const SchedParam) -> c_int;
     pub fn sigaltstack(new: *const SignalStack, old: *mut SignalStack) -> c_int;
     pub fn _exit(code: c_int) -> !;

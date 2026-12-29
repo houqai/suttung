@@ -9,6 +9,14 @@ type Job = Box<dyn FnOnce() + Send>;
 static JOBS: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 static ADDED: Condvar = Condvar::new();
 
+/// Puts the current thread on the fast cores, because a picture waits for it.
+pub fn be_fast() {
+    extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    const USER_INTERACTIVE: u32 = 0x21;
+    unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
+}
 /// Runs something in the background. Urgent work comes before everything else.
 pub fn start(urgent: bool, job: impl FnOnce() + Send + 'static) {
     static THREADS: Once = Once::new();

@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 static IS_ON: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(std::env::var_os("GUNNLOD_HUD").is_some()));
 static DRAWS: AtomicU64 = AtomicU64::new(0);
 static SHADERS: AtomicU64 = AtomicU64::new(0);
+static PASSES: AtomicU64 = AtomicU64::new(0);
+static COMMANDS: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds that threads have waited for the graphics card.
+static WAITED: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 /// How many frames the slowest ones are looked for in: about a minute.
@@ -67,13 +71,20 @@ pub fn toggle_hud() -> bool {
 pub fn count_draw() {
     DRAWS.fetch_add(1, Relaxed);
 }
+pub fn count_pass() {
+    PASSES.fetch_add(1, Relaxed);
+}
+pub fn count_wait(time: Duration) {
+    WAITED.fetch_add(time.as_nanos() as u64, Relaxed);
+}
 pub fn count_shader() {
     SHADERS.fetch_add(1, Relaxed);
 }
 /// For commands that are about to be sent off, to learn how long they take.
 pub fn watch(commands: Id) {
     const MOST: usize = 256;
-    if is_on() {
+    COMMANDS.fetch_add(1, Relaxed);
+    if is_on() || crate::reports_times() {
         let mut state = state();
         if state.watched.len() < MOST {
             state.watched.extend(Obj::retain(commands));
@@ -91,7 +102,9 @@ pub fn frame(api: &'static str) {
     if let Some(time) = state.last.replace(now).map(|last| now - last).filter(|t| *t < PAUSE) {
         state.note(time.as_secs_f32() * 1000.0);
     }
-    if !is_on() {
+    if crate::reports_times() && !is_on() {
+        state.report();
+    } else if !is_on() {
         state.watched.clear();
         state.period = None;
     }
@@ -193,6 +206,32 @@ impl State {
         line("Draws", or_none(period.map(|(_, frames, before, _)| format!("{:.0}", (draws - before) as f64 / frames))));
         line("Shaders", plain(SHADERS.load(Relaxed).to_string()));
         self.lines = lines;
+    }
+
+    /// For looking into problems: prints once a second what frames cost.
+    fn report(&mut self) {
+        self.look_at_commands();
+        let now = Instant::now();
+        if self.period.as_ref().is_some_and(|p| now - p.start < Duration::from_secs(1)) {
+            return;
+        }
+        let next = Period { start: now, frames: 0, draws: DRAWS.load(Relaxed), cpu: processor_seconds() };
+        let gpu = covered(&mut self.busy, &mut self.busy_until);
+        let (passes, commands) = (PASSES.swap(0, Relaxed), COMMANDS.swap(0, Relaxed));
+        let waited = WAITED.swap(0, Relaxed);
+        let Some(last) = self.period.replace(next).filter(|p| p.frames > 0) else { return };
+        let (seconds, frames) = ((now - last.start).as_secs_f64(), f64::from(last.frames));
+        eprintln!(
+            "gunnlod: {:.1} fps; each frame: {:.1} ms, GPU {:.1} ms, waiting {:.1} ms, CPU {:.1} ms, {:.0} draws, {:.1} passes, {:.1} command buffers",
+            frames / seconds,
+            seconds * 1000.0 / frames,
+            gpu * 1000.0 / frames,
+            waited as f64 / 1e6 / frames,
+            (processor_seconds() - last.cpu) * 1000.0 / frames,
+            (DRAWS.load(Relaxed) - last.draws) as f64 / frames,
+            passes as f64 / frames,
+            commands as f64 / frames,
+        );
     }
 
     /// Everything as rectangles.

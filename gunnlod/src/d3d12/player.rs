@@ -888,6 +888,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         }
         let commands = self.commands();
         let e = Obj::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id))?;
+        crate::hud::count_pass();
         let id = e.0;
         self.started(id, true);
         self.encoder = Encoder::Render(e);
@@ -952,13 +953,11 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
             return self.prepare();
         }
         let set = &self.set;
-        set_raster(e, &graphics.raster);
         let depth = if set.targets[TARGETS].is_some() { &graphics.depth } else { &self.no_depth };
-        msg!(e, "setDepthStencilState:", depth.0 => Id; ());
-        msg!(e, "setStencilReferenceValue:", set.stencil_reference => u32; ());
-        let [red, green, blue, alpha] = set.blend_factor;
-        msg!(e, "setBlendColorRed:green:blue:alpha:", red => f32, green => f32, blue => f32, alpha => f32; ());
-        set_viewports(e, &set.viewports, Some(&set.scissors), self.pass_size);
+        self.told.raster(e, &graphics.raster);
+        self.told.depth(e, depth.0, set.stencil_reference);
+        self.told.blend_factor(e, set.blend_factor);
+        self.told.viewports(e, &set.viewports, Some(&set.scissors), self.pass_size);
         self.bind(e, if graphics.is_mesh { MESH } else { VERTEX }, GRAPHICS, &pipeline, &graphics.vertex);
         if let Some(amplification) = &graphics.amplification {
             self.bind(e, OBJECT, GRAPHICS, &pipeline, amplification);

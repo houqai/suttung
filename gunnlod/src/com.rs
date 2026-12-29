@@ -281,6 +281,10 @@ impl<T: Class> This<T> {
             (*borrowed).clone()
         })
     }
+    /// Whether it is an interface of this object.
+    pub fn is(self, object: &Ref<T>) -> bool {
+        !self.face.is_null() && unsafe { (*self.face).object } as *const Object<T> == object.0
+    }
     /// Our own reference to the object of a method call.
     pub fn object(self) -> Ref<T> {
         self.get().expect("a method was called on a null pointer")

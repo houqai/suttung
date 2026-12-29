@@ -815,6 +815,44 @@ static void objects() {
     CHECK(device->GetFeatureLevel() == D3D_FEATURE_LEVEL_11_0);
 }
 
+/// The same drawing in each frame, which is resolved in the middle and at the end. One frame leaves
+/// something out, and one more adds something.
+static void resolve_in_frames(IDXGISwapChain1 *chain) {
+    auto vs = vertex_shader(cover());
+    auto ps = pixel_shader(plain());
+    Buffer place = buffer(16, D3D11_BIND_CONSTANT_BUFFER), color = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    Texture multi = texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, nullptr, 0, 1, 1, 4);
+    auto flat = [] { return texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET); };
+    Texture out[4] = {flat(), flat(), flat(), flat()};
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(multi, nullptr, &rtv) == S_OK);
+    auto resolve = [&](int i) { context->ResolveSubresource(out[i], 0, multi, 0, DXGI_FORMAT_R8G8B8A8_UNORM); };
+    for (int frame = 0; frame < 8; frame++) {
+        context->VSSetShader(vs, nullptr, 0), context->PSSetShader(ps, nullptr, 0);
+        context->VSSetConstantBuffers(0, 1, &place.p), context->PSSetConstantBuffers(0, 1, &color.p);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        set_viewport(4, 4);
+        context->OMSetRenderTargets(1, &rtv.p, nullptr);
+        float black[4] = {0, 0, 0, 1};
+        context->ClearRenderTargetView(rtv, black);
+        resolve(0);
+        set_color(color, 1, 0, 0, 1);
+        context->Draw(3, 0);
+        if (frame != 4) resolve(1);
+        set_color(color, 0, 1, 0, 1);
+        context->Draw(3, 0);
+        if (frame == 6) resolve(1);
+        set_color(color, 0, 0, 1, 1);
+        context->Draw(3, 0);
+        resolve(2), resolve(3);
+        CHECK(read(out[0])[3] == 0xff000000);
+        CHECK(read(out[1])[3] == (frame == 6 ? 0xff00ff00 : 0xff0000ff));
+        CHECK(read(out[2])[3] == 0xffff0000 && read(out[3])[3] == 0xffff0000);
+        CHECK(chain->Present(0, 0) == S_OK);
+    }
+    context->ClearState();
+}
+
 static void swap_chain() {
     WNDCLASSA wc = {0, DefWindowProcA, 0, 0, GetModuleHandle(NULL), 0, 0, 0, 0, "swap"};
     RegisterClassA(&wc);
@@ -837,6 +875,7 @@ static void swap_chain() {
     Ptr<IDXGISwapChain1> chain;
     CHECK(factory->CreateSwapChainForHwnd(device, window, &d, nullptr, nullptr, &chain) == S_OK);
     CHECK(chain->GetDesc1(&d) == S_OK && d.Width == 320 && d.Height == 200);
+    resolve_in_frames(chain);
     for (int i = 0; i < 2; i++) {
         Texture back;
         Ptr<ID3D11RenderTargetView> rtv;

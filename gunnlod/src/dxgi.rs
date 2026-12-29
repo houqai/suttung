@@ -9,6 +9,7 @@ use crate::resource::{bind, create, create_view, Desc, Dimension, Resource, View
 use crate::HOST;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const IDXGI_OBJECT: Guid = guid(0xaec22fb8, 0x76f3, 0x4639, 0x9be0_28eb43a67a2e);
 pub const IDXGI_DEVICE_SUB_OBJECT: Guid = guid(0x3d3e0379, 0xf9de, 0x4d58, 0xbb6c_18d62992f1a6);
@@ -243,8 +244,16 @@ impl Class for Output {
 /// one also tells about stereo.
 type Mode<const N: usize> = [u32; N];
 
+/// Width, height and refresh rate. Unity asks several times for each frame, and macOS asks another
+/// process each time, so an answer is good for a moment.
 fn screen() -> (u32, u32, u32) {
-    (HOST.get().unwrap().screen)()
+    static LAST: Mutex<Option<(Instant, (u32, u32, u32))>> = Mutex::new(None);
+    const MOMENT: Duration = Duration::from_millis(250);
+    let mut last = LAST.lock().unwrap();
+    match *last {
+        Some((time, screen)) if time.elapsed() < MOMENT => screen,
+        _ => last.insert((Instant::now(), (HOST.get().unwrap().screen)())).1,
+    }
 }
 fn modes() -> Vec<(u32, u32)> {
     const COMMON: [(u32, u32); 14] = [
