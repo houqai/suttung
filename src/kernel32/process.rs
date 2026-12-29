@@ -784,7 +784,7 @@ unsafe fn resource_id(p: usize, text: impl FnOnce() -> String) -> loader::Resour
     }
 }
 fn find_resource(module: Handle, kind: loader::ResourceId, name: loader::ResourceId) -> usize {
-    loader::resource(module, &kind, &name).unwrap_or_else(|| fail(ERROR_RESOURCE_TYPE_NOT_FOUND, 0))
+    loader::resource(module, &kind, Some(&name)).unwrap_or_else(|| fail(ERROR_RESOURCE_TYPE_NOT_FOUND, 0))
 }
 unsafe extern "win64" fn FindResourceA(module: Handle, name: *const i8, kind: *const i8) -> usize {
     let [kind, name] = [kind, name].map(|p| resource_id(p as usize, || str_a(p)));

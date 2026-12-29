@@ -1,6 +1,7 @@
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 compile_error!("suttung must be built for x86_64-apple-darwin");
 
+mod about;
 mod cocoa;
 mod exceptions;
 mod facade;

@@ -35,7 +35,7 @@ pub struct Tls {
 pub struct Library {
     /// The file name in lower case.
     name: String,
-    path: PathBuf,
+    pub path: PathBuf,
     pub image: Image,
     /// The address of the entry point, or 0.
     entry: usize,
@@ -420,8 +420,8 @@ pub enum ResourceId {
     /// In upper case.
     Name(String),
 }
-/// Finds a resource in any language. Returns the address of its IMAGE_RESOURCE_DATA_ENTRY.
-pub fn resource(module: Handle, kind: &ResourceId, name: &ResourceId) -> Option<usize> {
+/// Finds a resource in any language. Without a name it is the first one of its kind. Returns the address of its IMAGE_RESOURCE_DATA_ENTRY.
+pub fn resource(module: Handle, kind: &ResourceId, name: Option<&ResourceId>) -> Option<usize> {
     let library = if module == 0 { program() } else { by_handle(module)? };
     let (start, len) = library.resources;
     let image = &library.image;
@@ -437,7 +437,7 @@ pub fn resource(module: Handle, kind: &ResourceId, name: &ResourceId) -> Option<
     };
     // Three levels of folders: kind, name and language.
     let mut folder = 0;
-    for wanted in [Some(kind), Some(name), None] {
+    for wanted in [Some(kind), name, None] {
         let count = u16_at(folder + 12)? + u16_at(folder + 14)?;
         let entry = (0..count).map(|i| folder + 16 + i * 8).find(|entry| {
             let id = u32_at(*entry).and_then(|id| match id & HIGH_BIT {
