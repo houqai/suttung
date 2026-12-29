@@ -169,6 +169,11 @@ unsafe extern "win64" fn raise(context: &mut Context, code: u32, flags: u32, cou
 pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
     trace::event(|| {
         let from = loader::describe(record.address as usize);
+        // Programs often have a handler for this that hides the place.
+        const ACCESS_VIOLATION: u32 = 0xc000_0005;
+        if record.code == ACCESS_VIOLATION {
+            print_calls(context);
+        }
         format!("exception {:#x} at {from}, {:#x} {:#x}", record.code, record.info[0], record.info[1])
     });
     let mut pointers = ExceptionPointers { record, context };
@@ -267,11 +272,20 @@ unsafe fn report(record: &Record, context: &Context) {
         let bytes = std::slice::from_raw_parts(record.address as *const u8, 15);
         eprintln!("  the instruction begins with {bytes:02x?}");
     }
+    print_calls(context);
+}
+/// Prints the registers and the functions that led there.
+unsafe fn print_calls(context: &Context) {
     const NAMES: [&str; 16] =
         ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
     for line in [0..8, 8..16] {
         let texts: Vec<String> = line.map(|i| format!("{} {:#x}", NAMES[i], context.regs[i])).collect();
         eprintln!("  {}", texts.join(", "));
+    }
+    for (name, at) in NAMES.iter().zip(context.regs) {
+        if let Some(class) = trace::class_at(at as usize) {
+            eprintln!("  {name} is an object of the class {class}");
+        }
     }
     const MOST: usize = 24;
     let mut walk = *context;

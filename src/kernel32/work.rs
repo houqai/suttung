@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 api! {
     CreateThreadpoolWork SubmitThreadpoolWork WaitForThreadpoolWorkCallbacks CloseThreadpoolWork
     TrySubmitThreadpoolCallback
+    CreateThreadpool SetThreadpoolThreadMaximum SetThreadpoolThreadMinimum CloseThreadpool
     CreateThreadpoolTimer SetThreadpoolTimer WaitForThreadpoolTimerCallbacks CloseThreadpoolTimer IsThreadpoolTimerSet
     CreateThreadpoolWait SetThreadpoolWait WaitForThreadpoolWaitCallbacks CloseThreadpoolWait
     FreeLibraryWhenCallbackReturns SetEventWhenCallbackReturns CallbackMayRunLong DisassociateCurrentThreadFromCallback
@@ -206,6 +207,19 @@ unsafe extern "win64" fn TrySubmitThreadpoolCallback(callback: Callback, argumen
     submit(Arc::from_raw(create(callback, argument) as *const Task));
     1
 }
+
+// --- Pools of the program ---
+
+/// Work for such a pool shares the usual threads. Only how many run at once differs.
+unsafe extern "win64" fn CreateThreadpool(_reserved: usize) -> usize {
+    static POOL: u64 = 0;
+    &raw const POOL as usize
+}
+unsafe extern "win64" fn SetThreadpoolThreadMaximum(_pool: usize, _count: u32) {}
+unsafe extern "win64" fn SetThreadpoolThreadMinimum(_pool: usize, _count: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn CloseThreadpool(_pool: usize) {}
 
 // --- Timers and waits ---
 

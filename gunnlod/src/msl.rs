@@ -977,7 +977,15 @@ fn to_bits(ty: Type, value: &str, n: usize) -> String {
     if ty == U { value.into() } else { format!("as_type<{}>({value})", U.name(n)) }
 }
 
-pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
+/// What a vertex shader gets in a register. The bits of `packed` are the registers with a number that
+/// has 10, 10, 10 and 2 bits for the parts.
+pub fn attribute(register: u32, ty: &str, packed: u32) -> String {
+    if packed >> register & 1 == 0 {
+        return format!("in.a{register}");
+    }
+    format!("{ty}4(uint4(in.a{register}.x) >> uint4(0u, 10u, 20u, 30u) & uint4(1023u, 1023u, 1023u, 3u))")
+}
+pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
     if matches!(role, Role::Capture | Role::Patch) {
         return Err("tessellation with shaders before model 6 is not supported".into());
     }
@@ -1205,7 +1213,7 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
                     if !fields.contains(&format!(" {name} ")) {
                         let _ = writeln!(fields, "    {} {name} [[attribute({register})]];", ty.name(4));
                     }
-                    set(&to_bits(ty, &format!("in.{name}"), 4));
+                    set(&to_bits(ty, &attribute(register, &ty.name(1), packed), 4));
                 }
                 system::POSITION => {
                     builtin(&mut parameters, "in_position", "float4", "position");

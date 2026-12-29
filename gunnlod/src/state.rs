@@ -3,13 +3,14 @@ use crate::com::*;
 use crate::device::{Device, Owner};
 use crate::dxbc::{self, Element, Stage};
 use crate::dxil;
-use crate::format::{format, Format};
+use crate::format::{format, Format, R10G10B10A2_UINT as PACKED_UINT};
 use crate::memory::Memory;
 use crate::metal::{self, Id, Obj, Pool};
 use crate::msl::Role;
 use crate::msl::{self, Binding, Translated};
 use crate::resource::{get_device, HasOwner, ID3D11_DEVICE_CHILD};
 use crate::{once, work};
+use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -87,17 +88,21 @@ impl Program {
             Program::Bitcode(shader) => shader.patch.as_ref(),
         }
     }
-    fn translate(&self, role: Role) -> Result<Translated, String> {
+    fn translate(&self, role: Role, packed: u32) -> Result<Translated, String> {
         match self {
-            Program::Tokens(shader) => msl::translate(shader, role),
-            Program::Bitcode(shader) => dxil::translate(shader, role),
+            Program::Tokens(shader) => msl::translate(shader, role, packed),
+            Program::Bitcode(shader) => dxil::translate(shader, role, packed),
         }
     }
 }
 /// The part of a shader that background threads work on.
 pub struct Code {
     stage: Stage,
-    parsed: Option<Program>,
+    parsed: Option<Arc<Program>>,
+    /// The registers of a vertex shader whose vertices have `PACKED_UINT`, as bits.
+    packed: u32,
+    /// The same shader for other vertices, by those bits.
+    others: Mutex<HashMap<u32, Arc<Code>>>,
     /// None if it cannot be used. There is one for each `Role`.
     compiled: [OnceLock<Option<Compiled>>; 4],
     pub inputs: Vec<Element>,
@@ -137,7 +142,7 @@ impl Class for Shader {
 impl Code {
     /// Where an output is when the shader writes to memory, and how many numbers it has.
     pub fn place(&self, name: &str, index: u32) -> Option<(u32, u32)> {
-        match self.parsed.as_ref()? {
+        match &**self.parsed.as_ref()? {
             Program::Tokens(_) => None,
             Program::Bitcode(shader) => shader.place(name, index),
         }
@@ -150,13 +155,29 @@ impl Code {
         Code {
             stage,
             inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs().to_vec()),
-            parsed,
+            parsed: parsed.map(Arc::new),
+            packed: 0,
+            others: Mutex::default(),
             compiled: Default::default(),
         }
     }
+    /// The shader that can read vertices with this layout. Metal does not have all formats, so the
+    /// shader may have to take some apart.
+    pub fn for_layout(self: &Arc<Code>, layout: &[Attribute]) -> Arc<Code> {
+        let is_packed = |e: &&Element| layout.iter().any(|a| a.is(e) && a.dxgi == PACKED_UINT);
+        let packed = self.inputs.iter().filter(is_packed).fold(0, |all, e| all | 1 << e.register);
+        if packed == self.packed {
+            return self.clone();
+        }
+        let make = || Arc::new(Code {
+            stage: self.stage, parsed: self.parsed.clone(), packed, others: Mutex::default(), compiled: Default::default(),
+            inputs: self.inputs.clone(),
+        });
+        self.others.lock().unwrap().entry(packed).or_insert_with(make).clone()
+    }
     /// The register and the space that a slot of the bindings stands for.
     pub fn register(&self, compiled: &Compiled, slot: u32) -> (u32, u32) {
-        match (&compiled.registers, &self.parsed) {
+        match (&compiled.registers, self.parsed.as_deref()) {
             (Some(registers), _) => registers[slot as usize],
             (None, Some(Program::Tokens(shader))) => shader.registers.of(slot),
             _ => (slot, 0),
@@ -165,12 +186,12 @@ impl Code {
     /// The function of a vertex shader together with the geometry shader after it. It needs the
     /// same resources as the vertex shader alone.
     pub fn joined(&self, geometry: &Code)-> Result<Obj, String> {
-        let (own, other) = match (&self.parsed, &geometry.parsed) {
+        let (own, other) = match (self.parsed.as_deref(), geometry.parsed.as_deref()) {
             (Some(Program::Tokens(own)), Some(Program::Tokens(other))) => (own, other),
             (Some(_), Some(_)) => return Err("geometry shaders of model 6 are not supported".into()),
             _ => return Err("a shader could not be read".into()),
         };
-        let Translated { source, .. } = msl::translate(&dxbc::join(own, other)?, Role::Usual)?;
+        let Translated { source, .. } = msl::translate(&dxbc::join(own, other)?, Role::Usual, self.packed)?;
         if std::env::var_os("GUNNLOD_DUMP").is_some() {
             eprintln!("{source}");
         }
@@ -180,7 +201,7 @@ impl Code {
     pub fn compiled(&self, role: Role) -> Option<&Compiled> {
         let compile = || crate::timed("a shader", || {
             let parsed = self.parsed.as_ref()?;
-            let result = parsed.translate(role).and_then(|Translated { source, bindings, threads, registers, stride }| {
+            let result = parsed.translate(role, self.packed).and_then(|Translated { source, bindings, threads, registers, stride }| {
                 if std::env::var_os("GUNNLOD_DUMP").is_some() {
                     eprintln!("{source}");
                 }
@@ -234,7 +255,7 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
             code.compiled(Role::Usual);
         });
     } else {
-        if let (Some(Program::Tokens(p)), true) = (&shader.code.parsed, std::env::var_os("GUNNLOD_DUMP").is_some()) {
+        if let (Some(Program::Tokens(p)), true) = (shader.code.parsed.as_deref(), std::env::var_os("GUNNLOD_DUMP").is_some()) {
             eprintln!("{stage:?} shader {}: {:?} -> {:?}", shader.id, p.inputs, p.outputs);
             for i in &p.code {
                 let operands: Vec<String> = i.operands.iter()
@@ -269,6 +290,8 @@ create_shaders!(CreateVertexShader Vertex, CreatePixelShader Pixel, CreateGeomet
 pub struct Attribute {
     name: String,
     index: u32,
+    /// DXGI_FORMAT
+    dxgi: u32,
     pub format: Format,
     pub slot: u32,
     pub offset: u32,
@@ -328,6 +351,7 @@ pub unsafe fn attributes(elements: *const InputElement, count: u32) -> Option<Ve
         attributes.push(Attribute {
             name: CStr::from_ptr(e.name).to_string_lossy().to_uppercase(),
             index: e.index,
+            dxgi: e.format,
             format,
             slot: e.slot,
             offset,

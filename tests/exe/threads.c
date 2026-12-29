@@ -158,6 +158,8 @@ int main(void) {
 
     // Creating and ending threads.
     CHECK(join(thread(exits, NULL)) == 77 && join(thread(big_stack, NULL)) == 1);
+    // This size is only what the stack has at its start.
+    CHECK(join(CreateThread(NULL, 0x10000, big_stack, NULL, 0, NULL)) == 1);
     HANDLE s = CreateThread(NULL, 0, returns_id, NULL, CREATE_SUSPENDED, &id);
     CHECK(WaitForSingleObject(s, 30) == WAIT_TIMEOUT && GetThreadId(s) == id && ResumeThread(s) == 1 && join(s) == id);
     int result = 0;

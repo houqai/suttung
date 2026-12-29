@@ -195,10 +195,11 @@ impl Module {
         };
         let dll = dll.strip_suffix(".dll").unwrap_or(dll);
         // Sets of functions that are not in kernel32.
-        const OTHER_SETS: [(&str, &str); 6] = [
+        const OTHER_SETS: [(&str, &str); 7] = [
             ("api-ms-win-core-com-", "ole32"),
             ("api-ms-win-core-winrt-", "ole32"),
             ("api-ms-win-core-registry-", "advapi32"),
+            ("api-ms-win-core-version-", "version"),
             ("api-ms-win-eventing-", "advapi32"),
             ("api-ms-win-security-", "advapi32"),
             ("api-ms-win-devices-config-", "cfgmgr32"),

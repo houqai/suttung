@@ -56,6 +56,8 @@ pub struct Host {
     pub clock: fn() -> u64,
     /// Runs something that waits.
     pub blocking: fn(&mut dyn FnMut()),
+    /// Returns the function itself, or code that prints its calls. For looking into problems.
+    pub trace: fn(name: &str, function: usize) -> usize,
 }
 static HOST: OnceLock<Host> = OnceLock::new();
 pub fn init(host: Host) {
@@ -116,7 +118,7 @@ mod tests {
     fn shaders_from_files() {
         for path in std::env::var("GUNNLOD_SHADERS").unwrap_or_default().split(':').filter(|p| !p.is_empty()) {
             let shader = crate::dxbc::parse(&std::fs::read(path).unwrap()).unwrap();
-            let translated = crate::msl::translate(&shader, crate::msl::Role::Usual).unwrap();
+            let translated = crate::msl::translate(&shader, crate::msl::Role::Usual, 0).unwrap();
             println!("--- {path}\n{}\n{:?}", translated.source, translated.bindings);
             crate::metal::compile(&translated.source, crate::msl::ENTRY).unwrap();
         }

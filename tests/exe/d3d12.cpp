@@ -3,7 +3,7 @@
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #include <windows.h>
 #include <d3d12.h>
-#include <dxgi1_4.h>
+#include <dxgi1_5.h>
 #include <cstdio>
 #include <functional>
 #include "shader.h"
@@ -564,6 +564,17 @@ static void model_6(const std::string &version) {
     v = read(numbers_);
     for (uint32_t i = 0; i < 15; i++) CHECK(v[i] == 120 + (i > 3 ? i - 3 : 0) + i + 1);
 
+    // With 64 bits.
+    auto long_of = [](uint64_t i) { return i << 32 | (0xffffffffu - i); };
+    dispatch("cs_waves", numbers_, raw);
+    auto longs = read(raw);
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < 16; sum += long_of(i++)) CHECK(i > 7 || !memcmp(&longs[i * 2], &sum, 8));
+    dispatch("cs_wavesums", numbers_, raw);
+    longs = read(raw);
+    uint64_t results[8] = {sum, long_of(0), long_of(15), uint64_t(-12), 3, 0xfffffffffull, long_of(5), 2};
+    CHECK(!memcmp(longs.data(), results, sizeof(results)));
+
     // --- Loops in loops ---
     unsigned left = 0;
     for (uint32_t seed = 1; seed <= 20; seed++) {
@@ -873,6 +884,51 @@ static void newer() {
     // The triangle covers the lower left half, and four samples on the edge are mixed.
     float inside = *(float *)&t[4 * 12], outside = *(float *)&t[4 * 3], edge = *(float *)&t[0];
     CHECK(inside == 2 && outside == 5 && edge > 2 && edge < 5);
+}
+
+/// Vertices with numbers of 10 and 2 bits, which Metal does not know.
+static void packed_vertices(const std::string &vs, const std::string &ps, const float (&wanted)[4]) {
+    struct { float place[4]; uint32_t parts; } vertices[3];
+    float places[3][4] = {{-1, 1, 0, 1}, {3, 1, 0, 1}, {-1, -3, 0, 1}};
+    for (int i = 0; i < 3; i++) memcpy(vertices[i].place, places[i], 16), vertices[i].parts = 1023 | 5 << 10 | 700 << 20 | 2u << 30;
+    Resource buffer = upload(vertices, sizeof(vertices));
+    RootSignature signature = root({numbers(3, 2)});
+    D3D12_INPUT_ELEMENT_DESC elements[] = {{"PLACE", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0},
+                                           {"PARTS", 0, DXGI_FORMAT_R10G10B10A2_UINT, 0, D3D12_APPEND_ALIGNED_ELEMENT}};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}};
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, d.SampleMask = ~0u;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.InputLayout = {elements, 2};
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, d.SampleDesc.Count = 1;
+    Pipeline pipeline;
+    CHECK(device->CreateGraphicsPipelineState(&d, OUT(pipeline)) == S_OK);
+    Resource target = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    run([&](auto *list) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+        list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+        list->SetGraphicsRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_VERTEX_BUFFER_VIEW vb = {buffer->GetGPUVirtualAddress(), sizeof(vertices), sizeof(vertices[0])};
+        list->IASetVertexBuffers(0, 1, &vb);
+        D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+        D3D12_RECT rect = {0, 0, 4, 4};
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &rect);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!memcmp(read_texture(target).data(), wanted, 16));
+}
+static void packed_vertices() {
+    Shader v{VERTEX, {{"PLACE", 0, 0, 3, 0, 0xf0f}, {"PARTS", 0, 0, 1, 1, 0xf0f}}, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
+    v.op(95, {to(INPUTS, 0)}).op(95, {to(INPUTS, 1)}).op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1)});
+    v.op(MOV, {to(OUTPUT, 0), from(INPUTS, 0)}).op(86, {to(OUTPUT, 1), from(INPUTS, 1)}).op(RET);
+    Shader p{PIXEL, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 0xf0f}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 1)}).op(101, {to(OUTPUT, 0)}).op(MOV, {to(OUTPUT, 0), from(INPUTS, 1)}).op(RET);
+    packed_vertices(v.build(), p.build(), {1023, 5, 700, 2});
 }
 
 /// Patches, which hull and domain shaders divide into triangles.
@@ -1437,6 +1493,12 @@ static void swap_chain() {
     Ptr<IDXGISwapChain3> chain;
     CHECK(factory->CreateSwapChainForHwnd(queue, window, &d, nullptr, nullptr, &old) == S_OK);
     CHECK(old->QueryInterface(OUT(chain)) == S_OK);
+    Ptr<IDXGISwapChain4> newest;
+    DXGI_HDR_METADATA_HDR10 light = {};
+    CHECK(old->QueryInterface(OUT(newest)) == S_OK);
+    CHECK(newest->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_NONE, 0, nullptr) == S_OK);
+    CHECK(newest->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, sizeof light, &light) == S_OK);
+    CHECK(newest->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, 1, &light) == E_INVALIDARG);
     Ptr<ID3D12Device> same;
     CHECK(chain->GetDevice(OUT(same)) == S_OK && same.p == device);
     auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
@@ -1479,6 +1541,8 @@ int main(int argc, char **argv) {
     if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) model_6(""), model_6("_66");
     else puts("no shader model 6 before macOS 15");
     if (model.HighestShaderModel == D3D_SHADER_MODEL_6_6) {
+        packed_vertices();
+        for (std::string version : {"", "_66"}) packed_vertices(file("vs_packed" + version), file("ps_color" + version), {1023, 5, 20700, 1});
         newer(), tessellation(""), tessellation("_66"), stream_output(""), stream_output("_66");
     }
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};

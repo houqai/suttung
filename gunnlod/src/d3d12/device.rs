@@ -222,6 +222,12 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         (45, _) => &[0, 0],
         (46, _) => &[0, 0],
         (47, _) => &[1],
+        // Without targets only one sample. Then the largest heaps: samplers twice, and views.
+        (48, _) => &[0, 1, 0, 0, 0, 0, 2048, 2048, 1_000_000, 0],
+        (49, _) => &[0, 0],
+        // No work graphs, and the first tier of indirect commands.
+        (53, _) => &[0, 10, 0, 0],
+        (54, _) => &[0],
         _ => return E_INVALIDARG,
     };
     if words != answer.len() {

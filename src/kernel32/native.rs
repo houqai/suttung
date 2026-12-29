@@ -22,7 +22,7 @@ api! {
     NtGetContextThread NtSuspendThread NtResumeThread
     NtRaiseHardError NtSetInformationProcess LdrGetProcedureAddress NtSetInformationThread NtQueryInformationThread
     RtlInitializeBitMap RtlSetBits RtlClearBits RtlFindClearBitsAndSet DbgPrintEx DbgPrompt
-    RtlInitUnicodeString RtlInitString RtlInitAnsiString RtlFreeUnicodeString RtlDosPathNameToNtPathName_U
+    RtlInitUnicodeString RtlInitString RtlInitAnsiString RtlAnsiStringToUnicodeString RtlFreeUnicodeString RtlDosPathNameToNtPathName_U
     RtlFormatCurrentUserKeyPath RtlNtStatusToDosError
     CreateToolhelp32Snapshot Process32First Process32FirstW Process32Next Process32NextW Thread32First Thread32Next
     Module32First Module32FirstW Module32Next Module32NextW
@@ -484,6 +484,27 @@ unsafe fn allocate(out: *mut NativeText<u16>, text: &str) {
 unsafe extern "win64" fn RtlFreeUnicodeString(text: *mut NativeText<u16>) {
     sys::free((*text).text as *mut c_void);
     *text = NativeText { len: 0, room: 0, text: std::ptr::null() };
+}
+unsafe extern "win64" fn RtlAnsiStringToUnicodeString(out: *mut NativeText<u16>, from: *const NativeText<u8>, allocates: u8) -> u32 {
+    const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+    const STATUS_INVALID_PARAMETER_2: u32 = 0xc000_00f0;
+    let from = &*from;
+    let bytes = if from.len == 0 { &[] } else { std::slice::from_raw_parts(from.text, from.len.into()) };
+    let text = String::from_utf8_lossy(bytes);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let Ok(room) = u16::try_from(units.len() * 2 + 2) else { return STATUS_INVALID_PARAMETER_2 };
+    if allocates != 0 {
+        (*out).text = sys::malloc(room.into()) as *const u16;
+        (*out).room = room;
+    }
+    (*out).len = room - 2;
+    if (*out).room < room {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    let to = (*out).text as *mut u16;
+    std::ptr::copy_nonoverlapping(units.as_ptr(), to, units.len());
+    *to.add(units.len()) = 0;
+    0
 }
 unsafe extern "win64" fn RtlDosPathNameToNtPathName_U(
     path: *const u16, out: *mut NativeText<u16>, name: *mut *const u16, _folder: usize,

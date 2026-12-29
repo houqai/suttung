@@ -99,7 +99,8 @@ neither do games that need protection against cheating.
 - In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output, deferred contexts, atomic
   functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
   have no effect. What needs one of these is not drawn, and Gunnlod says so once.
-- In shaders of model 6: numbers of type `double`, atomic functions with 64 bits, and geometry shaders.
+- In shaders of model 6: numbers of type `double`, geometry shaders, and atomic functions with 64 bits, except
+  for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
 - In ray tracing: storing acceleration structures in files, root signatures and other descriptions
   inside of libraries, static samplers in local root signatures, and libraries with functions that
   are not inlined.

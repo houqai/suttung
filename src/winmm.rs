@@ -349,7 +349,7 @@ unsafe extern "win64" fn waveOutOpen(
     set_volume(&device, u32::MAX);
     DEVICES.lock().unwrap().open.insert(handle, device.clone());
     let argument = Box::into_raw(Box::new((handle, device.clone()))) as usize;
-    let Some((worker, _)) = thread::spawn(0, pass_on, argument, false) else {
+    let Some((worker, _)) = thread::spawn(0, pass_on, argument, 0) else {
         drop(Box::from_raw(argument as *mut (Handle, Arc<Device>)));
         DEVICES.lock().unwrap().open.remove(&handle);
         AudioQueueDispose(queue, 1);

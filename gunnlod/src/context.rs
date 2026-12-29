@@ -1307,7 +1307,7 @@ impl State {
         if !self.pipelines.contains_key(&key) {
             let recipe = Recipe {
                 key: key.clone(),
-                vertex: vertex.code.clone(),
+                vertex: b.layout.as_ref().map_or(vertex.code.clone(), |l| vertex.code.for_layout(&l.attributes)),
                 pixel: pixel.map(|p| p.code.clone()),
                 geometry: geometry.map(|g| g.code.clone()),
                 attributes: b.layout.as_ref().map(|l| l.attributes.clone()),

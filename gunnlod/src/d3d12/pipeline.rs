@@ -374,6 +374,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         return Err(E_INVALIDARG);
     }
     let attributes = attributes(d.elements.first, d.elements.count).ok_or(E_INVALIDARG)?;
+    let vertex = vertex.for_layout(&attributes);
     let dual_source = d.blend.is_dual_source();
     let mut depth = d.depth;
     if d.depth_format == 0 {
@@ -445,6 +446,9 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), root, work: Work::Graphics(Box::new(work)) }))
 }
 unsafe fn give_pipeline(pipeline: Result<Ref<Pipeline>, Hresult>, id: *const Guid, out: *mut usize) -> Hresult {
+    if let Err(e) = &pipeline {
+        once(format!("a pipeline is refused with the error {e:#x}"));
+    }
     match pipeline {
         Ok(pipeline) => give(pipeline, id, out),
         Err(e) => {

@@ -38,5 +38,6 @@ pub fn init() {
             let _blocking = Blocking::enter();
             f();
         },
+        trace: crate::trace::wrap,
     });
 }

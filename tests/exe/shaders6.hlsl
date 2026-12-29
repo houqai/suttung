@@ -117,6 +117,13 @@ Corner vs_patch(float3 position : POSITION, uint i : SV_VertexID, uint instance 
     c.color = float3(i, instance, 1);
     return c;
 }
+// The parts of a packed number.
+Corner vs_packed(float4 place : PLACE, uint4 parts : PARTS) {
+    Corner c;
+    c.position = place;
+    c.color = float3(parts.x, parts.y, parts.z + parts.w * 10000);
+    return c;
+}
 Factors constants(InputPatch<Corner, 3> patch, OutputPatch<Point, 3> points, uint id : SV_PrimitiveID) {
     Factors f;
     for (uint i = 0; i < 3; i++) f.edges[i] = edge_factor;
@@ -369,6 +376,23 @@ void cs_small(uint3 id : SV_DispatchThreadID) {
     s.c = -s.c / int16_t(3) + int16_t(s.a.x);
     s.d = half(s.c) + WaveActiveMax(s.d);
     small_out[id.x] = s;
+}
+
+// The same functions with 64 bits. The numbers of threads are in both halves, and the sums carry.
+[numthreads(16, 1, 1)]
+void cs_waves(uint i : SV_GroupIndex) {
+    uint64_t before = WavePrefixSum((uint64_t(i) << 32) | (0xffffffffu - i));
+    if (i < 8) raw.Store<uint64_t>(i * 8, before);
+}
+[numthreads(16, 1, 1)]
+void cs_wavesums(uint i : SV_GroupIndex) {
+    uint64_t value = (uint64_t(i) << 32) | (0xffffffffu - i);
+    int64_t negative = int64_t(3) - int64_t(i);
+    uint64_t results[8] = {
+        WaveActiveSum(value), WaveActiveMin(value), WaveActiveMax(value), uint64_t(WaveActiveMin(negative)),
+        uint64_t(WaveActiveMax(negative)), WaveActiveBitOr(value), WaveReadLaneAt(value, 5), WaveActiveAllEqual(value) ? 1 : 2,
+    };
+    if (i < 8) raw.Store<uint64_t>(i * 8, results[i]);
 }
 
 [numthreads(16, 1, 1)]

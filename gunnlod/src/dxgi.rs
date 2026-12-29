@@ -33,10 +33,16 @@ const IDXGI_FACTORY5: Guid = guid(0x7632e1f5, 0xee65, 0x4dca, 0x87fd_84cd75f8838
 const IDXGI_FACTORY6: Guid = guid(0xc1b6694f, 0xff09, 0x44a9, 0xb03c_77900a0a1d17);
 const IDXGI_OUTPUT: Guid = guid(0xae02eedb, 0xc735, 0x4690, 0x8d52_5a8dc20213aa);
 const IDXGI_OUTPUT1: Guid = guid(0x00cddea8, 0x939b, 0x4b83, 0xa340_a685226666cc);
+const IDXGI_OUTPUT2: Guid = guid(0x595e39d1, 0x2724, 0x4663, 0x99b1_da969de28364);
+const IDXGI_OUTPUT3: Guid = guid(0x8a6bb301, 0x7e7e, 0x41f4, 0xa8e0_5b32f7f99b18);
+const IDXGI_OUTPUT4: Guid = guid(0xdc7dca35, 0x2196, 0x414d, 0x9f53_617884032a60);
+const IDXGI_OUTPUT5: Guid = guid(0x80a07424, 0xab52, 0x42eb, 0x833c_0c42fd282d98);
+const IDXGI_OUTPUT6: Guid = guid(0x068346e8, 0xaaec, 0x4b84, 0xadd7_137f513f77a1);
 const IDXGI_SWAP_CHAIN: Guid = guid(0x310d36a0, 0xd2e7, 0x4c0a, 0xaa04_6a9d23b8886a);
 const IDXGI_SWAP_CHAIN1: Guid = guid(0x790a45f7, 0x0d42, 0x4876, 0x983a_0a55cfe6f4aa);
 const IDXGI_SWAP_CHAIN2: Guid = guid(0xa8be2ac4, 0x199f, 0x4946, 0xb331_79599fb98de7);
 const IDXGI_SWAP_CHAIN3: Guid = guid(0x94d99bdb, 0xf1f8, 0x4ab0, 0xb236_7da0170edab1);
+const IDXGI_SWAP_CHAIN4: Guid = guid(0x3d585d5a, 0xbd4a, 0x489e, 0xb1f4_3dbcb6452ffb);
 
 const DXGI_ERROR_INVALID_CALL: Hresult = 0x887a_0001;
 const DXGI_ERROR_NOT_FOUND: Hresult = 0x887a_0002;
@@ -231,12 +237,14 @@ unsafe extern "win64" fn SetVideoMemoryReservation(_this: This<Adapter>, _node: 
 struct Output;
 impl Class for Output {
     fn interfaces(&self) -> &'static [Interface] {
-        interfaces!(Output, "IDXGIOutput"; [IDXGI_OUTPUT, IDXGI_OUTPUT1, IDXGI_OBJECT] {
+        interfaces!(Output, "IDXGIOutput"; [IDXGI_OUTPUT, IDXGI_OUTPUT1, IDXGI_OUTPUT2, IDXGI_OUTPUT3, IDXGI_OUTPUT4,
+            IDXGI_OUTPUT5, IDXGI_OUTPUT6, IDXGI_OBJECT] {
             (set_private::<Output>) (set_private_interface::<Output>) (get_private::<Output>) GetOutputParent
             GetOutputDesc (GetDisplayModeList::<7>) (FindClosestMatchingMode::<7>) WaitForVBlank TakeOwnership ReleaseOwnership
             "GetGammaControlCapabilities" SetGammaControl "GetGammaControl" "SetDisplaySurface" "GetDisplaySurfaceData"
             GetOutputStatistics (GetDisplayModeList::<8>) (FindClosestMatchingMode::<8>) "GetDisplaySurfaceData1"
-            "DuplicateOutput"
+            "DuplicateOutput" SupportsOverlays CheckOverlaySupport CheckOverlayColorSpaceSupport "DuplicateOutput1"
+            GetOutputDesc1 CheckHardwareCompositionSupport
         })
     }
 }
@@ -294,6 +302,47 @@ unsafe extern "win64" fn GetOutputDesc(_this: This<Output>, out: *mut OutputDesc
     }
     let place = [0, 0, width as i32, height as i32];
     out.write(OutputDesc { name, place, attached: 1, rotation: NOT_ROTATED, monitor: HOST.get().unwrap().monitor });
+    S_OK
+}
+/// DXGI_OUTPUT_DESC1
+#[repr(C)]
+struct OutputDesc1 {
+    basic: OutputDesc,
+    bits: u32,
+    color_space: u32,
+    /// Where red, green, blue and white are in the CIE diagram.
+    primaries: [[f32; 2]; 4],
+    /// The least and the greatest luminance, and the greatest one of the whole screen, in nits.
+    luminance: [f32; 3],
+}
+/// Describes a usual screen without HDR, since we cannot show that yet.
+unsafe extern "win64" fn GetOutputDesc1(this: This<Output>, out: *mut OutputDesc1) -> Hresult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    const SRGB: u32 = 0;
+    GetOutputDesc(this, &raw mut (*out).basic);
+    (*out).bits = 8;
+    (*out).color_space = SRGB;
+    (*out).primaries = [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06], [0.3127, 0.329]];
+    (*out).luminance = [0.5, 270.0, 270.0];
+    S_OK
+}
+unsafe extern "win64" fn SupportsOverlays(_this: This<Output>) -> i32 {
+    0
+}
+unsafe extern "win64" fn CheckOverlaySupport(_this: This<Output>, _format: u32, _device: usize, flags: *mut u32) -> Hresult {
+    *flags = 0;
+    S_OK
+}
+unsafe extern "win64" fn CheckOverlayColorSpaceSupport(
+    _this: This<Output>, _format: u32, _color_space: u32, _device: usize, flags: *mut u32,
+) -> Hresult {
+    *flags = 0;
+    S_OK
+}
+unsafe extern "win64" fn CheckHardwareCompositionSupport(_this: This<Output>, flags: *mut u32) -> Hresult {
+    *flags = 0;
     S_OK
 }
 unsafe extern "win64" fn GetDisplayModeList<const N: usize>(
@@ -417,14 +466,15 @@ struct ChainState {
 impl Class for Chain {
     fn interfaces(&self) -> &'static [Interface] {
         interfaces!(Chain, "IDXGISwapChain";
-            [IDXGI_SWAP_CHAIN, IDXGI_SWAP_CHAIN1, IDXGI_SWAP_CHAIN2, IDXGI_SWAP_CHAIN3, IDXGI_DEVICE_SUB_OBJECT, IDXGI_OBJECT] {
+            [IDXGI_SWAP_CHAIN, IDXGI_SWAP_CHAIN1, IDXGI_SWAP_CHAIN2, IDXGI_SWAP_CHAIN3, IDXGI_SWAP_CHAIN4,
+             IDXGI_DEVICE_SUB_OBJECT, IDXGI_OBJECT] {
                 (set_private::<Chain>) (set_private_interface::<Chain>) (get_private::<Chain>) GetChainParent
                 GetChainDevice Present GetBuffer SetFullscreenState GetFullscreenState GetDesc ResizeBuffers
                 ResizeTarget GetContainingOutput GetFrameStatistics GetLastPresentCount GetDesc1 GetFullscreenDesc GetHwnd
                 "GetCoreWindow" Present1 IsTemporaryMonoSupported GetRestrictToOutput SetBackgroundColor GetBackgroundColor
                 SetRotation GetRotation "SetSourceSize" GetSourceSize SetChainLatency GetChainLatency
                 GetFrameLatencyWaitableObject "SetMatrixTransform" "GetMatrixTransform" GetCurrentBackBufferIndex
-                CheckColorSpaceSupport SetColorSpace1 ResizeBuffers1
+                CheckColorSpaceSupport SetColorSpace1 ResizeBuffers1 SetHDRMetaData
             })
     }
 }
@@ -791,4 +841,15 @@ unsafe extern "win64" fn CheckColorSpaceSupport(_this: This<Chain>, space: u32, 
 }
 unsafe extern "win64" fn SetColorSpace1(_this: This<Chain>, space: u32) -> Hresult {
     if space == 0 { S_OK } else { DXGI_ERROR_NOT_CURRENTLY_AVAILABLE }
+}
+/// Only describes pictures in a color space for HDR, and there is none here. So it changes nothing.
+unsafe extern "win64" fn SetHDRMetaData(_this: This<Chain>, kind: u32, size: u32, data: *const u8) -> Hresult {
+    const HDR10: u32 = 1;
+    const HDR10_PLUS: u32 = 2;
+    match kind {
+        0 => S_OK,
+        HDR10 if size == 28 && !data.is_null() => S_OK,
+        HDR10_PLUS if size == 72 && !data.is_null() => S_OK,
+        _ => E_INVALIDARG,
+    }
 }

@@ -25,7 +25,7 @@ pub fn in_thread(f: impl FnOnce() + 'static) -> bool {
         0
     }
     let work = Box::into_raw(Box::new(Box::new(f) as Work));
-    match thread::spawn(0, start, work as usize, false) {
+    match thread::spawn(0, start, work as usize, 0) {
         Some((handle, _)) => sync::close(handle),
         None => {
             drop(unsafe { Box::from_raw(work) });

@@ -23,6 +23,7 @@ pub struct Format {
 
 pub const R16G16B16A16_FLOAT: u32 = 10;
 pub const R10G10B10A2_UNORM: u32 = 24;
+pub const R10G10B10A2_UINT: u32 = 25;
 pub const R8G8B8A8_UNORM: u32 = 28;
 pub const B8G8R8A8_UNORM: u32 = 87;
 pub const B8G8R8A8_UNORM_SRGB: u32 = 91;
@@ -70,7 +71,8 @@ pub fn format(dxgi: u32) -> Option<Format> {
         19..=21 => plain(DEPTH32_STENCIL8, 0, 8, Float),
         22 | 47 => swizzled(X32_STENCIL8, 0, if dxgi == 22 { 8 } else { 4 }, Uint, [ZERO, RED, ZERO, ONE]),
         23 | 24 => plain(90, 41, 4, Float),
-        25 => plain(91, 0, 4, Uint),
+        // Metal only reads such vertices as fractions, so shaders get one number and take it apart.
+        R10G10B10A2_UINT => plain(91, 36, 4, Uint),
         26 => plain(92, 54, 4, Float),
         27 | 28 => plain(70, 9, 4, Float),
         29 => plain(71, 0, 4, Float),

@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <winternl.h>
 
 static BOOL CALLBACK count_formats(LPWSTR format, LPARAM count) {
     return ++*(int *)count < 2 && wcsstr(format, L"mm:ss");
@@ -350,6 +351,16 @@ static void for_mono(void) {
     CHECK(CloseHandle(write) && WriteFile(copy, "abc", 3, &n, NULL) && CloseHandle(copy));
     CHECK(ReadFile(read, text, 3, &n, NULL) && n == 3 && !strcmp(text, "abc") && CloseHandle(read));
 
+    // Texts of ntdll.
+    HMODULE native = GetModuleHandleA("ntdll.dll");
+    NTSTATUS (WINAPI *widen)(UNICODE_STRING *, const ANSI_STRING *, BOOLEAN) = (void *)GetProcAddress(native, "RtlAnsiStringToUnicodeString");
+    ANSI_STRING narrow = { 4, 4, "wide?" };
+    WCHAR room[5];
+    UNICODE_STRING wide = { 0, sizeof room, room };
+    CHECK(widen && !widen(&wide, &narrow, FALSE) && wide.Length == 8 && !wcscmp(room, L"wide"));
+    wide.MaximumLength = 8;
+    CHECK(widen(&wide, &narrow, FALSE) == (NTSTATUS)0x80000005);
+
     // Programs that look for functions of msvcrt.dll by name.
     HMODULE old = LoadLibraryA("msvcrt.dll");
     int (*print)(char *, const char *, ...) = (void *)GetProcAddress(old, "sprintf");
@@ -395,15 +406,30 @@ static void pool(void) {
     CloseThreadpoolWork(work);
 
     HANDLE done = CreateEventW(NULL, FALSE, FALSE, NULL), start = CreateEventW(NULL, FALSE, FALSE, NULL);
+    // Work in a pool of its own.
+    PTP_POOL pool = CreateThreadpool(NULL);
+    TP_CALLBACK_ENVIRON environment;
+    InitializeThreadpoolEnvironment(&environment);
+    SetThreadpoolCallbackPool(&environment, pool);
+    SetThreadpoolThreadMaximum(pool, 2);
+    CHECK(pool && SetThreadpoolThreadMinimum(pool, 1));
+    LONG before = worked;
+    work = CreateThreadpoolWork(on_work, (void *)2, &environment);
+    SubmitThreadpoolWork(work);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CHECK(worked == before + 2);
+    CloseThreadpoolWork(work);
+    CloseThreadpool(pool);
+
     PTP_TIMER timer = CreateThreadpoolTimer(on_timer, done, NULL);
     LONGLONG due = -10000;
     SetThreadpoolTimer(timer, (FILETIME *)&due, 1, 0);
     CHECK(IsThreadpoolTimerSet(timer) && WaitForSingleObject(done, 5000) == WAIT_OBJECT_0);
     SetThreadpoolTimer(timer, NULL, 0, 0);
     WaitForThreadpoolTimerCallbacks(timer, TRUE);
-    LONG before = ticked;
+    LONG earlier = ticked;
     Sleep(20);
-    CHECK(ticked == before && !IsThreadpoolTimerSet(timer));
+    CHECK(ticked == earlier && !IsThreadpoolTimerSet(timer));
     CloseThreadpoolTimer(timer);
 
     PTP_WAIT wait = CreateThreadpoolWait(on_wait, done, NULL);

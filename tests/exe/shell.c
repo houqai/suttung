@@ -79,6 +79,8 @@ int main(int argc, char **argv) {
     HMODULE version = LoadLibraryW(L"version.dll");
     DWORD (WINAPI *size_ex)(DWORD, LPCWSTR, DWORD *) = (void *)GetProcAddress(version, "GetFileVersionInfoSizeExW");
     CHECK(size_ex && !size_ex(1, L"nonexistent-file.exe", NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    HMODULE same = LoadLibraryA("api-ms-win-core-version-l1-1-1.dll");
+    CHECK(same && GetProcAddress(same, "GetFileVersionInfoSizeExW") == (FARPROC)size_ex);
     BOOL (WINAPI *query)(LPCVOID, LPCWSTR, LPVOID *, PUINT) = (void *)GetProcAddress(version, "VerQueryValueW");
     WORD block[] = { 28, 0, 0, 'v', 0, 0, 16, 2, 1, 'k', 0, 0, 'a', 0 };
     void *value;

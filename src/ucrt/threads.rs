@@ -12,12 +12,11 @@ unsafe extern "win64" fn _beginthreadex(
     _security: usize, stack_size: u32, start: Option<unsafe extern "win64" fn(usize) -> u32>, argument: usize,
     flags: u32, id_out: *mut u32,
 ) -> Handle {
-    const CREATE_SUSPENDED: u32 = 4;
     let Some(start) = start else {
         set_errno(EINVAL);
         return 0;
     };
-    let Some((handle, id)) = thread::spawn(stack_size as usize, start, argument, flags & CREATE_SUSPENDED != 0) else {
+    let Some((handle, id)) = thread::spawn(stack_size as usize, start, argument, flags) else {
         set_errno(EAGAIN);
         return 0;
     };
@@ -39,7 +38,7 @@ unsafe extern "win64" fn _beginthread(start: Option<SimpleStart>, stack_size: u3
         return usize::MAX;
     };
     let data = Box::into_raw(Box::new((start, argument, 0usize)));
-    let Some((handle, _)) = thread::spawn(stack_size as usize, run_simple, data as usize, true) else {
+    let Some((handle, _)) = thread::spawn(stack_size as usize, run_simple, data as usize, thread::CREATE_SUSPENDED) else {
         drop(Box::from_raw(data));
         set_errno(EAGAIN);
         return usize::MAX;

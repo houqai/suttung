@@ -1,7 +1,7 @@
 // Direct3D 11: compute shaders, drawing, textures, queries and swap chains.
 #include <windows.h>
 #include <d3d11_1.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <cmath>
 #include <cstdio>
 #include "shader.h"
@@ -868,6 +868,14 @@ static void swap_chain() {
     CHECK(adapter->EnumOutputs(0, &output) == S_OK && adapter->EnumOutputs(1, &second) == DXGI_ERROR_NOT_FOUND);
     UINT modes = 0;
     CHECK(output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &modes, nullptr) == S_OK && modes);
+    Ptr<IDXGIOutput6> newest;
+    DXGI_OUTPUT_DESC old_desc;
+    DXGI_OUTPUT_DESC1 desc1;
+    UINT flags = 9;
+    CHECK(output->QueryInterface(__uuidof(IDXGIOutput6), (void **)&newest) == S_OK && output->GetDesc(&old_desc) == S_OK && newest->GetDesc1(&desc1) == S_OK);
+    CHECK(!wcscmp(old_desc.DeviceName, desc1.DeviceName) && desc1.Monitor == old_desc.Monitor && desc1.BitsPerColor == 8);
+    CHECK(desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && desc1.MaxLuminance > desc1.MinLuminance);
+    CHECK(newest->CheckHardwareCompositionSupport(&flags) == S_OK && !flags && !newest->SupportsOverlays());
 
     DXGI_SWAP_CHAIN_DESC1 d = {};
     d.Format = DXGI_FORMAT_B8G8R8A8_UNORM, d.SampleDesc.Count = 1, d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;

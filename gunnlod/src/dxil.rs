@@ -2256,17 +2256,22 @@ impl Writer<'_> {
             114 => self.set(id, &all(self, "simd_all")?),
             115 => {
                 let value = x(self, 0)?;
-                self.set(id, &format!("simd_all(simd_broadcast_first({value}) == {value})"))
+                let first = if self.name_of(a[0])? == "ulong" { "long_first" } else { "simd_broadcast_first" };
+                self.set(id, &format!("simd_all({first}({value}) == {value})"))
             }
             116 => {
                 let value = format!("uint(simd_vote::vote_t(simd_ballot({}))), 0, 0, 0", x(self, 0)?);
                 self.set_vector(id, 4, &value)
             }
             117 => {
-                let value = format!("simd_shuffle({}, ushort({}))", x(self, 0)?, x(self, 1)?);
+                let name = if self.name_of(id)? == "ulong" { "long_shuffle" } else { "simd_shuffle" };
+                let value = format!("{name}({}, ushort({}))", x(self, 0)?, x(self, 1)?);
                 self.set(id, &value)
             }
-            118 => self.set(id, &all(self, "simd_broadcast_first")?),
+            118 => {
+                let name = if self.name_of(id)? == "ulong" { "long_first" } else { "simd_broadcast_first" };
+                self.set(id, &all(self, name)?)
+            }
             119..=121 => {
                 let which = self.number(*a.get(1).ok_or("too few arguments")?)? as usize;
                 let name = match op {
@@ -2278,6 +2283,19 @@ impl Writer<'_> {
                 let ty = self.name_of(id)?;
                 let is_signed = op != 120 && self.constant(*a.get(2).ok_or("too few arguments")?) == Some(0)
                     && !matches!(ty, "half" | "float");
+                if ty == "ulong" {
+                    let name = match *name {
+                        "simd_product" | "simd_prefix_exclusive_product" => {
+                            return Err("products of whole numbers with 64 bits over a wave are not supported".into());
+                        }
+                        "simd_prefix_exclusive_sum" => "long_sum_before",
+                        _ => &name.replace("simd", "long"),
+                    };
+                    let value = x(self, 0)?;
+                    // With the other highest bit, signed numbers have the order of unsigned ones.
+                    let flip = if is_signed && matches!(which, 2 | 3) { " ^ (1ul << 63)" } else { "" };
+                    return self.set(id, &format!("{name}({value}{flip}){flip}"));
+                }
                 let value = if is_signed { self.as_signed(a[0])? } else { x(self, 0)? };
                 self.set(id, &format!("{ty}({name}({value}))"))
             }
@@ -2516,7 +2534,35 @@ fn write<'a>(
     Ok(w)
 }
 
-pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
+/// Metal has these functions only for numbers up to 32 bits, so they work with the two halves.
+const LONG_WAVES: &str = "\
+static ulong long_from(uint low, uint middle, uint high) { return ulong(low) + (ulong(middle) << 16) + (ulong(high) << 32); }
+static ulong long_sum(ulong x) {
+    uint2 p = as_type<uint2>(x);
+    return long_from(simd_sum(p.x & 0xffffu), simd_sum(p.x >> 16), simd_sum(p.y));
+}
+static ulong long_sum_before(ulong x) {
+    uint2 p = as_type<uint2>(x);
+    return long_from(simd_prefix_exclusive_sum(p.x & 0xffffu), simd_prefix_exclusive_sum(p.x >> 16), simd_prefix_exclusive_sum(p.y));
+}
+static ulong long_min(ulong x) {
+    uint2 p = as_type<uint2>(x);
+    uint high = simd_min(p.y);
+    return as_type<ulong>(uint2(simd_min(p.y == high ? p.x : ~0u), high));
+}
+static ulong long_max(ulong x) {
+    uint2 p = as_type<uint2>(x);
+    uint high = simd_max(p.y);
+    return as_type<ulong>(uint2(simd_max(p.y == high ? p.x : 0u), high));
+}
+static ulong long_and(ulong x) { return as_type<ulong>(simd_and(as_type<uint2>(x))); }
+static ulong long_or(ulong x) { return as_type<ulong>(simd_or(as_type<uint2>(x))); }
+static ulong long_xor(ulong x) { return as_type<ulong>(simd_xor(as_type<uint2>(x))); }
+static ulong long_first(ulong x) { return as_type<ulong>(simd_broadcast_first(as_type<uint2>(x))); }
+static ulong long_shuffle(ulong x, ushort lane) { return as_type<ulong>(simd_shuffle(as_type<uint2>(x), lane)); }
+";
+/// `packed` are the registers of vertices that `unpacked` takes apart, as bits.
+pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
     if shader.stage == Stage::Geometry {
         return Err("geometry shaders of model 6 are not supported".into());
     }
@@ -2736,7 +2782,7 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
             if is_vertex {
                 let register = p.register + row as u32;
                 let _ = writeln!(inputs, "    {ty}4 a{register} [[attribute({register})]];");
-                values.push(format!("in.a{register}"));
+                values.push(crate::msl::attribute(register, ty, packed));
                 continue;
             }
             let how = match p.interpolation {
@@ -2799,8 +2845,9 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
         _ => ("kernel".into(), "void"),
     };
     let early = if shader.early_tests && shader.stage == Stage::Pixel { "[[early_fragment_tests]] " } else { "" };
+    let waves = if w.body.contains("long_") { LONG_WAVES } else { "" };
     let source = format!(
-        "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
+        "{HELPERS}{waves}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );
     Ok(Translated { source, bindings, threads: shader.threads, registers: Some(registers), stride })
 }
@@ -3137,7 +3184,7 @@ mod tests {
                 _ => &[Role::Usual],
             };
             for role in roles {
-                let result = translate(&shader, *role).and_then(|t| {
+                let result = translate(&shader, *role, 0).and_then(|t| {
                     crate::metal::compile(&t.source, ENTRY).map_err(|e| format!("{e}\n{}", t.source))
                 });
                 problems.extend(result.err().map(|e| format!("{path:?} as {role:?}: {e}")));

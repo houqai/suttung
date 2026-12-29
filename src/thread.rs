@@ -227,7 +227,7 @@ pub fn start_main(entry: usize, stack_size: usize) -> Result<(), String> {
     let command_line = unsafe { str_w(command_line().1) };
     peb::set_parameters(&path, &command_line, &current_directory());
     let _ = PROGRAM.set(Program { stack_size, peb: peb::address() });
-    let (handle, _) = spawn(0, run_program, entry, false).ok_or("cannot create the main thread")?;
+    let (handle, _) = spawn(0, run_program, entry, 0).ok_or("cannot create the main thread")?;
     sync::close(handle);
     Ok(())
 }
@@ -262,15 +262,25 @@ struct NewThread {
     argument: usize,
 }
 
-/// Creates a thread and returns its handle and id.
-pub fn spawn(stack_size: usize, start: Start, argument: usize, suspended: bool) -> Option<(Handle, u32)> {
+pub const CREATE_SUSPENDED: u32 = 4;
+/// Creates a thread and returns its handle and id. The flags are those of `CreateThread`.
+pub fn spawn(stack_size: usize, start: Start, argument: usize, flags: u32) -> Option<(Handle, u32)> {
+    const STACK_SIZE_IS_A_RESERVATION: u32 = 0x1_0000;
+    const MEGABYTE: usize = 1 << 20;
     // Our own functions need room too, more than the smallest Windows stacks have.
     const MIN_STACK: usize = 512 * 1024;
-    let (id, object, control) = new_object(suspended);
+    let (id, object, control) = new_object(flags & CREATE_SUSPENDED != 0);
     let handle = objects().add(object.clone());
     let new = Box::into_raw(Box::new(NewThread { id, object, control, start, argument }));
 
-    let size = if stack_size == 0 { program().stack_size } else { stack_size };
+    // Without the flag, the size only tells how much is there at the start. The stack can grow to the size
+    // that the program has in its header, or more.
+    let size = match stack_size {
+        0 => program().stack_size,
+        n if flags & STACK_SIZE_IS_A_RESERVATION != 0 => n,
+        n if n < program().stack_size => program().stack_size,
+        n => n.next_multiple_of(MEGABYTE),
+    };
     let size = (size.max(MIN_STACK) + 0xffff) & !0xffff;
     ALIVE.fetch_add(1, SeqCst);
     let created = unsafe {
@@ -340,9 +350,8 @@ pub fn exit(code: u32) -> ! {
 pub unsafe extern "win64" fn CreateThread(
     _security: usize, stack_size: usize, start: Option<Start>, argument: usize, flags: u32, id_out: *mut u32,
 ) -> Handle {
-    const CREATE_SUSPENDED: u32 = 4;
     let Some(start) = start else { return fail(ERROR_INVALID_PARAMETER, 0) };
-    match spawn(stack_size, start, argument, flags & CREATE_SUSPENDED != 0) {
+    match spawn(stack_size, start, argument, flags) {
         Some((handle, id)) => {
             if !id_out.is_null() {
                 *id_out = id;

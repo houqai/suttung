@@ -174,14 +174,7 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     if !is_program_code(machine.rip as usize) && !bad_transfer {
         // A bug of ours, or a bad argument to one of our functions. Let macOS report it.
         eprintln!("suttung: signal {signal} in our own code at {:#x}, address {:#x}", machine.rip, machine.fault_address);
-        // Where the program may have come from: everything on the stack that looks like a return address.
-        if (low..high).contains(&(sp as usize)) {
-            let words = ((high - sp as usize) / 8).min(256);
-            let values = (0..words).map(|i| *(sp as *const usize).add(i));
-            for at in values.filter(|at| is_program_code(*at)).take(12) {
-                eprintln!("  perhaps {}", loader::describe(at));
-            }
-        }
+        print_callers(sp as usize, low, high);
         sys::set_signal_handler(signal, 0);
         return;
     }
@@ -189,7 +182,11 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     const ROOM: usize = 0x1_0000;
     let guard = low.saturating_sub(ROOM)..low + ROOM;
     if guard.contains(&(sp as usize)) || guard.contains(&(machine.fault_address as usize)) {
-        eprintln!("suttung: stack overflow at {:#x}", machine.rip);
+        eprintln!(
+            "suttung: stack overflow of thread {} at {}, address {:#x}, stack {low:#x}-{high:#x}",
+            thread::current_id(), loader::describe(machine.rip as usize), machine.fault_address
+        );
+        print_callers(sp as usize, low, high);
         sys::_exit(0xfd); // the low byte of STATUS_STACK_OVERFLOW
     }
 
@@ -201,6 +198,16 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     machine.regs[ORDER[1]] = payload as u64; // rcx, the first argument
     machine.regs[ORDER[RSP]] = payload as u64 - 0x28; // shadow space and a return address
     machine.rip = on_thread as *const () as u64;
+}
+/// Where the program may have come from: everything on the stack that looks like a return address.
+unsafe fn print_callers(sp: usize, low: usize, high: usize) {
+    if (low..high).contains(&sp) {
+        let words = ((high - sp) / 8).min(256);
+        let values = (0..words).map(|i| *(sp as *const usize).add(i));
+        for at in values.filter(|at| is_program_code(*at)).take(12) {
+            eprintln!("  perhaps {}", loader::describe(at));
+        }
+    }
 }
 /// Stops the thread here if it was in the program's code, else when it returns there.
 unsafe extern "C" fn on_suspend(_signal: c_int, _info: *const c_void, user: *mut UserContext) {

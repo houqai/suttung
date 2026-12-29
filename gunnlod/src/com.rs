@@ -93,6 +93,11 @@ impl Copies {
         }
     }
 }
+/// The same for a method with a name, whose calls can be printed.
+pub fn method(name: &str, function: usize) -> usize {
+    let function = entry(function);
+    crate::HOST.get().map_or(function, |host| (host.trace)(name, function))
+}
 /// Notes the stack pointer and jumps to a function.
 pub fn entry(function: usize) -> usize {
     let offset = ENTRY_OFFSET.load(SeqCst);
@@ -414,7 +419,7 @@ macro_rules! interfaces {
         &LIST.get_or_init(|| vec![$($crate::com::Interface {
             ids: vec![$($id),*],
             methods: vec![
-                $crate::com::entry($crate::com::query::<$t> as *const () as usize),
+                $crate::com::method(concat!($name, "::QueryInterface"), $crate::com::query::<$t> as *const () as usize),
                 $crate::com::entry($crate::com::add_ref::<$t> as *const () as usize),
                 $crate::com::entry($crate::com::release::<$t> as *const () as usize),
                 $($crate::method!($name, $method)),*
@@ -426,8 +431,12 @@ macro_rules! interfaces {
 macro_rules! method {
     ($name:literal, $missing:literal) => { $crate::com::missing($name, $missing) };
     // A generic function is written as (function::<T>).
-    ($name:literal, ($function:expr)) => { $crate::com::entry($function as *const () as usize) };
-    ($name:literal, $function:ident) => { $crate::com::entry($function as *const () as usize) };
+    ($name:literal, ($function:expr)) => {
+        $crate::com::method(concat!($name, "::", stringify!($function)), $function as *const () as usize)
+    };
+    ($name:literal, $function:ident) => {
+        $crate::com::method(concat!($name, "::", stringify!($function)), $function as *const () as usize)
+    };
 }
 
 #[cfg(test)]
