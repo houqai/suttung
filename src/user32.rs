@@ -1031,7 +1031,7 @@ fn show(hwnd: Hwnd, command: i32) -> bool {
         flags |= SIZE_CHANGE;
     } else if maximize && style & (WS_MAXIMIZE | WS_MINIMIZE) != WS_MAXIMIZE {
         new = match parent {
-            0 => cocoa::work_area(),
+            0 => largest(style),
             _ => {
                 let client = state().windows.get(&parent).map_or(Rect::default(), |w| w.client());
                 Rect::new(0, 0, client.width(), client.height())
@@ -1041,7 +1041,7 @@ fn show(hwnd: Hwnd, command: i32) -> bool {
         flags |= SIZE_CHANGE;
     } else if restore {
         let was_maximized = style & WS_MAXIMIZE != 0 && style & WS_MINIMIZE != 0;
-        new = if was_maximized && parent == 0 { cocoa::work_area() } else { restored };
+        new = if was_maximized && parent == 0 { largest(style) } else { restored };
         set_style(0, if was_maximized { WS_MINIMIZE } else { WS_MINIMIZE | WS_MAXIMIZE });
         flags |= SIZE_CHANGE;
     } else {
@@ -1055,6 +1055,13 @@ fn show(hwnd: Hwnd, command: i32) -> bool {
         leave(hwnd);
     }
     was_visible
+}
+/// Where a maximized window goes. One that has no button for it covers the menu bar and the Dock too, and so does
+/// a popup without a caption: games go to full screen that way.
+fn largest(style: u32) -> Rect {
+    const WS_MAXIMIZEBOX: u32 = 0x1_0000;
+    let is_usual = style & WS_CAPTION == WS_CAPTION || style & (WS_POPUP | WS_CHILD) == 0;
+    if style & WS_MAXIMIZEBOX != 0 && is_usual { cocoa::work_area() } else { cocoa::screen() }
 }
 /// The user has minimized the window, or brought it back.
 fn minimized_by_user(hwnd: Hwnd, minimized: bool) {

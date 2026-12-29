@@ -546,6 +546,23 @@ int main(void) {
     CHECK(ORDER(WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERWHEEL) && find(WM_RBUTTONUP) >= 0);
     CHECK(GET_WHEEL_DELTA_WPARAM(wparams[find(WM_POINTERWHEEL)]) == 120 && find(WM_MOUSEWHEEL) >= 0);
 
+    // Maximized: a popup covers the whole screen, a usual window leaves room for the taskbar.
+    MONITORINFO screen = {sizeof screen};
+    GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY), &screen);
+    HWND big = CreateWindowW(L"Main", L"big", WS_POPUP | WS_SYSMENU, 10, 10, 200, 100, NULL, NULL, NULL, NULL);
+    ShowWindow(big, SW_MAXIMIZE);
+    CHECK(GetWindowRect(big, &r) && EqualRect(&r, &screen.rcMonitor) && IsZoomed(big));
+    ShowWindow(big, SW_MINIMIZE), ShowWindow(big, SW_RESTORE);
+    CHECK(GetWindowRect(big, &r) && EqualRect(&r, &screen.rcMonitor));
+    ShowWindow(big, SW_RESTORE);
+    CHECK(GetWindowRect(big, &r) && r.left == 10 && r.right == 210);
+    SetWindowLongW(big, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+    ShowWindow(big, SW_MAXIMIZE);
+    CHECK(GetWindowRect(big, &r) && EqualRect(&r, &screen.rcWork));
+    DestroyWindow(big);
+    SetForegroundWindow(w);
+    pump();
+
     // A cursor from a file, 1 x 1 pixel
     BYTE file[22 + 40 + 4 + 4] = {0, 0, 2, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 48, 0, 0, 0, 22, 0, 0, 0,
         40, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32};
