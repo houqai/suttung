@@ -29,7 +29,7 @@ pub use d3d12::{
     D3D12CreateDevice, D3D12GetDebugInterface, D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature,
 };
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
-pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2};
+pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2, LUID};
 pub use hud::toggle_hud;
 
 /// What Gunnlod needs from the rest of the system. Windows are handles as numbers.

@@ -134,6 +134,7 @@ unsafe fn system_parameters(what: u32, value: u32, out: *mut u8, char_size: usiz
         0x03 => (out as *mut [u32; 3]).write([0, 0, 0]), // mouse speed: no acceleration
         0x68 | 0x6c => give(3),                          // lines and characters per step of the wheel
         0x70 => give(10),
+        0x72 => give(0), // No screen saver runs on the Windows desktop.
         0x05 | 0x16 | 0x2006 | 0x200e | 0x2010 => give(1), // borders, the delay of keys, and the caret
         0x0a => give(31),                                  // the speed of keys
         0x62 | 0x64 => give(4),                            // how far the mouse moves while it hovers
@@ -285,19 +286,105 @@ unsafe fn display_device<T: std::marker::Copy + Default>(index: u32, out: *mut u
 unsafe extern "win64" fn EnumDisplayDevicesA(_device: usize, index: u32, out: *mut u8, _flags: u32) -> Bool {
     display_device(index, out, |s| s.as_bytes().to_vec())
 }
-// How screens are connected is not known, so the list is empty.
-unsafe extern "win64" fn GetDisplayConfigBufferSizes(_flags: u32, paths: *mut u32, modes: *mut u32) -> u32 {
-    (*paths, *modes) = (0, 0);
+// One path connects the desktop to the output that DXGI reports. The two modes describe
+// the same pixels, first in desktop coordinates and then as a signal to the monitor.
+const DATABASE_CURRENT: u32 = 4;
+const INTERNAL: u32 = 0x8000_0000;
+const SOURCE: u32 = 0;
+const TARGET: u32 = 1;
+const ADAPTER_LOW: u32 = gunnlod::LUID as u32;
+const ADAPTER_HIGH: u32 = (gunnlod::LUID >> 32) as u32;
+
+/// DISPLAYCONFIG_VIDEO_SIGNAL_INFO. A virtual display has no blanking intervals.
+fn signal(w: u32, h: u32, hz: u32) -> [u32; 12] {
+    let rate = u64::from(w) * u64::from(h) * u64::from(hz);
+    [
+        rate as u32, (rate >> 32) as u32, h * hz, 1, hz, 1, // pixel rate and horizontal and vertical frequencies
+        w, h, w, h, 0, 1, // active and total size, no video standard, progressive scan
+    ]
+}
+
+unsafe extern "win64" fn GetDisplayConfigBufferSizes(flags: u32, paths: *mut u32, modes: *mut u32) -> u32 {
+    if paths.is_null() || modes.is_null() || !matches!(flags & 7, 1 | 2 | DATABASE_CURRENT) || flags & !0x77 != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    (*paths, *modes) = (1, 2);
     0
 }
 unsafe extern "win64" fn QueryDisplayConfig(
-    _flags: u32, paths: *mut u32, _path_list: usize, modes: *mut u32, _mode_list: usize, _topology: usize,
+    flags: u32, paths: *mut u32, path: *mut [u32; 18], modes: *mut u32, list: *mut [u32; 16], topology: *mut u32,
 ) -> u32 {
-    (*paths, *modes) = (0, 0);
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    if paths.is_null() || modes.is_null() || path.is_null() || list.is_null()
+        || (flags & DATABASE_CURRENT != 0) == topology.is_null()
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let (space, room) = (*paths, *modes);
+    let error = GetDisplayConfigBufferSizes(flags, paths, modes);
+    if error != 0 {
+        return error;
+    }
+    if space < *paths || room < *modes {
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if !topology.is_null() {
+        *topology = 1; // DISPLAYCONFIG_TOPOLOGY_INTERNAL
+    }
+    let screen = cocoa::screen();
+    let (w, h, hz) = (screen.width() as u32, screen.height() as u32, cocoa::refresh_rate());
+    *path = [
+        ADAPTER_LOW, ADAPTER_HIGH, SOURCE, 0, 1, // source in use, mode 0
+        ADAPTER_LOW, ADAPTER_HIGH, TARGET, 1, INTERNAL, 1, 1, hz, 1, 1, 1, 1, // mode 1, no rotation or scaling
+        1, // DISPLAYCONFIG_PATH_ACTIVE
+    ];
+    *list = [1, SOURCE, ADAPTER_LOW, ADAPTER_HIGH, w, h, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]; // 32 bits per pixel
+    let target = list.add(1).cast::<u32>();
+    *target.cast::<[u32; 4]>() = [2, TARGET, ADAPTER_LOW, ADAPTER_HIGH];
+    *target.add(4).cast::<[u32; 12]>() = signal(w, h, hz);
     0
 }
-unsafe extern "win64" fn DisplayConfigGetDeviceInfo(_data: usize) -> u32 {
-    ERROR_NOT_SUPPORTED
+unsafe extern "win64" fn DisplayConfigGetDeviceInfo(data: *mut u32) -> u32 {
+    if data.is_null() || *data.add(1) < 20 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let [kind, size, low, high, id] = *data.cast::<[u32; 5]>();
+    if (low, high) != (ADAPTER_LOW, ADAPTER_HIGH) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let out = data.add(5);
+    let text = |at: usize, name: &str, room| give_text(&name.encode_utf16().collect::<Vec<_>>(), out.add(at).cast(), room);
+    match kind {
+        1 if id == SOURCE && size >= 84 => {
+            text(0, DEVICE, 32);
+        }
+        2 if id == TARGET && size >= 420 => {
+            std::ptr::write_bytes(out, 0, 100);
+            *out.add(1) = INTERNAL;
+            text(4, "Display", 64);
+            text(36, r"\\?\DISPLAY#Default_Monitor#1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}", 128);
+        }
+        3 if id == TARGET && size >= 80 => {
+            let screen = cocoa::screen();
+            let (w, h) = (screen.width() as u32, screen.height() as u32);
+            *out.cast::<[u32; 3]>() = [w, h, 0]; // The signal starts at an eight-byte boundary.
+            *out.add(3).cast::<[u32; 12]>() = signal(w, h, cocoa::refresh_rate());
+        }
+        4 if size >= 276 => {
+            text(0, r"\\?\PCI#VEN_106B&DEV_0001#1#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", 128);
+        }
+        6 if id == TARGET && size >= 24 => *out = INTERNAL,
+        7 if id == TARGET && size >= 24 => *out = 1, // No virtual resolutions.
+        // Match the eight-bit RGB output of IDXGIOutput6::GetDesc1.
+        9 if id == TARGET && size >= 32 => *out.cast::<[u32; 3]>() = [0, 0, 8],
+        11 if id == TARGET && size >= 24 => *out = 1000, // SDR reference white at 80 nits.
+        1..=4 | 6 | 7 | 9 | 11 => return ERROR_INVALID_PARAMETER,
+        _ => {
+            gunnlod::once(format!("DisplayConfigGetDeviceInfo does not support request {kind}"));
+            return ERROR_NOT_SUPPORTED;
+        }
+    }
+    0
 }
 unsafe extern "win64" fn EnumDisplayDevicesW(_device: usize, index: u32, out: *mut u8, _flags: u32) -> Bool {
     display_device(index, out, |s| s.encode_utf16().collect::<Vec<u16>>())

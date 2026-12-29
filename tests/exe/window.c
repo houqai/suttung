@@ -224,7 +224,73 @@ static void layered(void) {
     DestroyWindow(w);
 }
 
+static void display_config(void) {
+    BOOL running = TRUE;
+    CHECK(SystemParametersInfoW(SPI_GETSCREENSAVERRUNNING, 0, &running, 0) && !running);
+    UINT32 n = 0, m = 0;
+    CHECK(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &n, &m) == ERROR_SUCCESS);
+    CHECK(n == 1 && m == 2);
+    if (n != 1 || m != 2) return;
+    DISPLAYCONFIG_PATH_INFO path;
+    DISPLAYCONFIG_MODE_INFO modes[2];
+    m = 1;
+    CHECK(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, &path, &m, modes, NULL) == ERROR_INSUFFICIENT_BUFFER);
+    n = 1, m = 2;
+    CHECK(!QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, &path, &m, modes, NULL));
+    CHECK(n == 1 && m == 2 && path.flags == DISPLAYCONFIG_PATH_ACTIVE && path.targetInfo.targetAvailable);
+    CHECK(path.sourceInfo.modeInfoIdx == 0 && path.targetInfo.modeInfoIdx == 1);
+    CHECK(modes[0].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
+    CHECK(modes[0].sourceMode.width == GetSystemMetrics(SM_CXSCREEN));
+    CHECK(modes[0].sourceMode.height == GetSystemMetrics(SM_CYSCREEN));
+    CHECK(modes[1].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET);
+    CHECK(modes[1].targetMode.targetVideoSignalInfo.activeSize.cx == modes[0].sourceMode.width);
+    CHECK(path.targetInfo.refreshRate.Numerator && path.targetInfo.refreshRate.Denominator == 1);
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME name = {0};
+    name.header = (DISPLAYCONFIG_DEVICE_INFO_HEADER){DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name,
+        path.sourceInfo.adapterId, path.sourceInfo.id};
+    CHECK(!DisplayConfigGetDeviceInfo(&name.header) && !wcscmp(name.viewGdiDeviceName, L"\\\\.\\DISPLAY1"));
+    name.header.size--;
+    CHECK(DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS);
+    DISPLAYCONFIG_TARGET_DEVICE_NAME monitor = {0};
+    monitor.header = (DISPLAYCONFIG_DEVICE_INFO_HEADER){DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof monitor,
+        path.targetInfo.adapterId, path.targetInfo.id};
+    CHECK(!DisplayConfigGetDeviceInfo(&monitor.header) && monitor.monitorFriendlyDeviceName[0]);
+    CHECK(monitor.outputTechnology == path.targetInfo.outputTechnology);
+    CHECK(monitor.monitorDevicePath[0]);
+    DISPLAYCONFIG_TARGET_PREFERRED_MODE preferred = {0};
+    preferred.header = (DISPLAYCONFIG_DEVICE_INFO_HEADER){DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+        sizeof preferred, path.targetInfo.adapterId, path.targetInfo.id};
+    CHECK(!DisplayConfigGetDeviceInfo(&preferred.header) && preferred.width == modes[0].sourceMode.width);
+    CHECK(!memcmp(&preferred.targetMode, &modes[1].targetMode, sizeof preferred.targetMode));
+    DISPLAYCONFIG_ADAPTER_NAME adapter = {0};
+    adapter.header = (DISPLAYCONFIG_DEVICE_INFO_HEADER){DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, sizeof adapter,
+        path.targetInfo.adapterId, 0};
+    CHECK(!DisplayConfigGetDeviceInfo(&adapter.header) && adapter.adapterDevicePath[0]);
+    DISPLAYCONFIG_TARGET_BASE_TYPE base = {0};
+    base.header = (DISPLAYCONFIG_DEVICE_INFO_HEADER){DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE, sizeof base,
+        path.targetInfo.adapterId, path.targetInfo.id};
+    CHECK(!DisplayConfigGetDeviceInfo(&base.header) && base.baseOutputTechnology == monitor.outputTechnology);
+    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color = {0};
+    color.header = (DISPLAYCONFIG_DEVICE_INFO_HEADER){DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO, sizeof color,
+        path.targetInfo.adapterId, path.targetInfo.id};
+    CHECK(!DisplayConfigGetDeviceInfo(&color.header) && color.bitsPerColorChannel == 8 && !color.advancedColorEnabled);
+    DISPLAYCONFIG_SDR_WHITE_LEVEL white = {0};
+    white.header = (DISPLAYCONFIG_DEVICE_INFO_HEADER){DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof white,
+        path.targetInfo.adapterId, path.targetInfo.id};
+    CHECK(!DisplayConfigGetDeviceInfo(&white.header) && white.SDRWhiteLevel == 1000);
+    DISPLAYCONFIG_SUPPORT_VIRTUAL_RESOLUTION resolution = {0};
+    resolution.header = (DISPLAYCONFIG_DEVICE_INFO_HEADER){DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION,
+        sizeof resolution, path.targetInfo.adapterId, path.targetInfo.id};
+    CHECK(!DisplayConfigGetDeviceInfo(&resolution.header) && resolution.disableMonitorVirtualResolution);
+    DISPLAYCONFIG_TOPOLOGY_ID topology;
+    CHECK(!QueryDisplayConfig(QDC_DATABASE_CURRENT, &n, &path, &m, modes, &topology));
+    CHECK(topology == DISPLAYCONFIG_TOPOLOGY_INTERNAL);
+    CHECK(GetDisplayConfigBufferSizes(0, &n, &m) == ERROR_INVALID_PARAMETER);
+    CHECK(QueryDisplayConfig(QDC_DATABASE_CURRENT, &n, &path, &m, modes, NULL) == ERROR_INVALID_PARAMETER);
+}
+
 int main(void) {
+    display_config();
     WNDCLASSW plain = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"STATIC_TEST" };
     CHECK(RegisterClassW(&plain));
     layered();

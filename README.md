@@ -73,6 +73,8 @@ neither do games that need protection against cheating.
   `~/Library/Application Support/Suttung/games/<program>/drive_c`. Steam Cloud loads saved games of
   Windows into the first one.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, DirectInput, message boxes.
+- The main screen and its current resolution, refresh rate and SDR color format through `QueryDisplayConfig`
+  and `DisplayConfigGetDeviceInfo`.
 - Drawing with GDI: shapes, bitmaps, text, regions.
 - Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.
