@@ -136,7 +136,9 @@ pub(super) struct Shared {
     clip: Option<Rect>,
     /// One of our windows is in front.
     active: bool,
-    /// The cursor only moves when we move it, see `hold_cursor`.
+    /// The window in front.
+    front: Option<cocoa::Native>,
+    /// The real cursor stays where it is, and only `cursor` moves, see `hold_cursor`.
     held: bool,
     /// The cursor set by the program, and how often it was shown minus how often it was hidden.
     shape: usize,
@@ -158,6 +160,7 @@ impl Default for Shared {
             keys: [0; 256],
             clip: None,
             active: false,
+            front: None,
             held: false,
             shape: CURSORS + ARROW,
             shown: 0,
@@ -228,6 +231,11 @@ pub fn deliver(root: Hwnd, event: Event) {
         }
         Event::Place(client) => {
             state.windows.get_mut(&root).unwrap().reported = Some(client);
+            if state.foreground == root {
+                // The area moves along with the window otherwise.
+                state.input.front = state.windows[&root].native;
+                state.input.hold_cursor();
+            }
             return native(&mut state, NativeEvent::Placed);
         }
         Event::Active(on) => {
@@ -242,6 +250,7 @@ pub fn deliver(root: Hwnd, event: Event) {
                 state.input.cursor = (x, y);
                 cocoa::move_cursor(x, y);
             }
+            state.input.front = state.windows[&root].native;
             state.input.hold_cursor();
             if !on {
                 state.input.keys.iter_mut().for_each(|k| *k &= TOGGLED);
@@ -285,10 +294,6 @@ pub fn deliver(root: Hwnd, event: Event) {
                 if !held {
                     cocoa::move_cursor(inside.0, inside.1);
                 }
-            }
-            let new = state.input.cursor;
-            if held && new != old {
-                cocoa::move_cursor(new.0, new.1);
             }
             direct_input::feed_move(dx, dy);
             if let Some(target) = state.input.raw_mouse {
@@ -947,7 +952,9 @@ unsafe extern "win64" fn ClipCursor(r: *const Rect) -> Bool {
     } else {
         state().input.cursor = at;
     }
-    state().input.hold_cursor();
+    let mut state = state();
+    state.input.front = state.windows.get(&state.foreground).and_then(|w| w.native);
+    state.input.hold_cursor();
     1
 }
 unsafe extern "win64" fn GetClipCursor(out: *mut Rect) -> Bool {
@@ -980,18 +987,40 @@ fn shape(cursor: usize) -> cocoa::Cursor {
     })
 }
 impl Shared {
-    /// The cursor is held as long as the program keeps it in a rectangle.
+    fn is_cursor_shown(&self) -> bool {
+        let is_drawn = self.shape == CURSORS + ARROW && WITH_OWN_CURSOR.contains(&&crate::loader::program().name[..]);
+        self.shape != 0 && self.shown >= 0 && !is_drawn && !self.hidden_shapes.contains(&self.shape)
+    }
+    /// Keeps the cursor where the program wants it. Games that turn a camera hide it or choose a single point:
+    /// then only the movements count, and the real cursor is held where it is. One that the user sees moves as
+    /// usual, and macOS watches the edges.
     fn hold_cursor(&mut self) {
-        self.held = self.clip.is_some() && (self.active || cocoa::hidden());
+        let clip = self.clip.filter(|_| self.active || cocoa::hidden());
+        let is_point = |r: &Rect| r.width() <= 1 && r.height() <= 1;
+        let was_held = self.held;
+        self.held = clip.as_ref().is_some_and(|r| is_point(r) || !self.is_cursor_shown());
         cocoa::hold_cursor(self.held);
+        if was_held && !self.held && self.active {
+            cocoa::move_cursor(self.cursor.0, self.cursor.1);
+        }
+        if let Some(clip) = clip.filter(|_| self.held && !cocoa::hidden()) {
+            // Movements only arrive while the real cursor is above our window, and the area may have changed.
+            let at = cocoa::cursor_position();
+            if nearest(clip, at.0, at.1) != at {
+                let (x, y) = nearest(clip, self.cursor.0, self.cursor.1);
+                cocoa::move_cursor(x, y);
+            }
+        }
+        if let Some(front) = self.front {
+            cocoa::confine_cursor(front, clip.filter(|_| !self.held));
+        }
     }
     fn apply_cursor(&mut self) {
-        let is_drawn = self.shape == CURSORS + ARROW && WITH_OWN_CURSOR.contains(&&crate::loader::program().name[..]);
-        let visible = self.shape != 0 && self.shown >= 0 && !is_drawn && !self.hidden_shapes.contains(&self.shape);
-        let wanted = visible.then(|| shape(self.shape));
+        let wanted = self.is_cursor_shown().then(|| shape(self.shape));
         if self.applied != Some(wanted) {
             self.applied = Some(wanted);
             cocoa::set_cursor(wanted);
+            self.hold_cursor();
         }
     }
     /// Outside of our windows the cursor is always visible.

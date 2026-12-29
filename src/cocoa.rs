@@ -593,6 +593,33 @@ pub fn hold_cursor(on: bool) {
     }
 }
 
+/// Lets macOS keep the cursor in a part of the screen while this window has the keyboard, or no longer.
+pub fn confine_cursor(native: Native, area: Option<Rect>) {
+    static LAST: Mutex<Option<(Native, Option<Rect>, Rect)>> = Mutex::new(None);
+    if hidden() {
+        return;
+    }
+    on_main(move || unsafe {
+        let window = native.window as Id;
+        // Since macOS 13.2. Without it, `deliver` brings a cursor back that has left the area.
+        if !send!(window, "respondsToSelector:", selector("setMouseConfinementRect:\0") => Sel; bool) {
+            return;
+        }
+        // Programs ask for the same area again and again.
+        let client = client_of(window);
+        let wanted = Some((native, area, client));
+        if std::mem::replace(&mut *LAST.lock().unwrap(), wanted) == wanted {
+            return;
+        }
+        // In the coordinates of the window, which start at the bottom left. The cursor cannot leave the screen anyway.
+        let inside = area.filter(|a| !is_whole_screen(*a)).map_or(CgRect::default(), |a| {
+            let (area, client) = (to_cocoa(a), to_cocoa(client));
+            CgRect { x: area.x - client.x, y: area.y - client.y, ..area }
+        });
+        send!(window, "setMouseConfinementRect:", inside => CgRect; ());
+    });
+}
+
 // --- Dialogs ---
 
 /// Shows a message and returns the index of the chosen button.
