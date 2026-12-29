@@ -1,0 +1,433 @@
+//! crypt32: reads signed messages and the certificates in them.
+//!
+//! It only takes them apart, whether a signature is good is decided in `wintrust`. The lists of
+//! certificates that belong to Windows itself are empty.
+#![allow(non_snake_case)]
+use crate::kernel32::{fail, str_w, unix_path, Bool, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE};
+use crate::modules::{api, Handle};
+use crate::sync;
+use crate::wintrust::{fields, item, items, seconds, Image, Item, Signed};
+use std::ffi::{c_char, OsStr};
+use std::os::unix::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+
+api! {
+    CertOpenStore CertOpenSystemStoreW CertOpenSystemStoreA CertCloseStore CertEnumCertificatesInStore
+    CertFindCertificateInStore CertFreeCertificateContext CertDuplicateCertificateContext
+    CryptQueryObject CryptMsgOpenToDecode CryptMsgUpdate CryptMsgGetParam CryptMsgClose CryptDecodeObjectEx
+}
+
+const ERROR_MORE_DATA: u32 = 234;
+const CRYPT_E_INVALID_MSG_TYPE: u32 = 0x8009_1004;
+const CRYPT_E_INVALID_INDEX: u32 = 0x8009_1008;
+const CRYPT_E_BAD_ENCODE: u32 = 0x8009_2002;
+const CRYPT_E_FILE_ERROR: u32 = 0x8009_2003;
+const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
+const CRYPT_E_NO_MATCH: u32 = 0x8009_2009;
+const X509_AND_PKCS7: u32 = 0x1_0001;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Blob {
+    len: u32,
+    at: *const u8,
+}
+impl Blob {
+    unsafe fn get(&self) -> &[u8] {
+        if self.at.is_null() { &[] } else { std::slice::from_raw_parts(self.at, self.len as usize) }
+    }
+}
+
+/// Builds a structure together with all that it points to, in one piece of memory at a known address.
+struct Builder {
+    base: usize,
+    bytes: Vec<u8>,
+}
+impl Builder {
+    /// `size` is that of the structure itself, which comes first.
+    fn new(base: usize, size: usize) -> Builder {
+        Builder { base, bytes: vec![0; size] }
+    }
+    /// Adds data behind the structure. Returns its address.
+    fn add(&mut self, data: &[u8]) -> u64 {
+        self.bytes.resize(self.bytes.len().next_multiple_of(8), 0);
+        let at = self.base + self.bytes.len();
+        self.bytes.extend_from_slice(data);
+        at as u64
+    }
+    fn words(&mut self, words: &[u64]) -> u64 {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        self.add(&bytes)
+    }
+    fn blob(&mut self, data: &[u8]) -> [u64; 2] {
+        [data.len() as u64, self.add(data)]
+    }
+    fn name(&mut self, name: &[u8]) -> u64 {
+        self.add(&[dotted(name).as_bytes(), b"\0"].concat())
+    }
+    /// An algorithm: its name and parameters.
+    fn algorithm(&mut self, list: &[u8]) -> Option<[u64; 3]> {
+        let list = items(list)?;
+        let [len, at] = self.blob(list.get(1).map_or(&[], |i| i.all));
+        Some([self.name(list.first()?.body), len, at])
+    }
+    fn attributes(&mut self, list: &[Item]) -> Option<[u64; 2]> {
+        let mut all = Vec::new();
+        for attribute in list {
+            let parts = items(attribute.body)?;
+            let mut values = Vec::new();
+            for value in items(parts.get(1)?.body)? {
+                values.extend(self.blob(value.all));
+            }
+            all.extend([self.name(parts[0].body), values.len() as u64 / 2, self.words(&values)]);
+        }
+        Some([list.len() as u64, self.words(&all)])
+    }
+    fn finish(mut self, structure: &[u64]) -> Vec<u8> {
+        for (place, word) in self.bytes.chunks_exact_mut(8).zip(structure) {
+            place.copy_from_slice(&word.to_le_bytes());
+        }
+        self.bytes
+    }
+}
+/// The usual way to write an object identifier, like 1.2.840.
+fn dotted(name: &[u8]) -> String {
+    let mut numbers = Vec::new();
+    let mut n = 0u64;
+    for byte in name {
+        n = n << 7 | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            if numbers.is_empty() {
+                let first = (n / 40).min(2);
+                numbers.push(first);
+                n -= first * 40;
+            }
+            numbers.push(n);
+            n = 0;
+        }
+    }
+    numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(".")
+}
+/// Windows has numbers with the lowest byte first.
+fn reversed(number: &[u8]) -> Vec<u8> {
+    number.iter().rev().copied().collect()
+}
+/// Gives a result to a program that asks for the size first.
+unsafe fn give(data: &[u8], out: *mut u8, len: *mut u32) -> Bool {
+    let room = std::mem::replace(&mut *len, data.len() as u32) as usize;
+    if out.is_null() {
+        return 1;
+    }
+    if room < data.len() {
+        return fail(ERROR_MORE_DATA, 0);
+    }
+    out.copy_from_nonoverlapping(data.as_ptr(), data.len());
+    1
+}
+
+// --- Certificates ---
+
+/// What programs get to see of a certificate. The rest belongs to us.
+#[repr(C)]
+struct Certificate {
+    encoding: u32,
+    encoded: *const u8,
+    len: u32,
+    info: *const u64,
+    store: Handle,
+    users: AtomicU32,
+    bytes: Vec<u8>,
+    _info: Vec<u64>,
+}
+/// Where these are in CERT_INFO, in words.
+const INFO_SERIAL: usize = 1;
+const INFO_ISSUER: usize = 6;
+const INFO_WORDS: usize = 26;
+
+fn certificate_info(from: &[u8]) -> Option<Vec<u64>> {
+    let list = fields(from)?;
+    let [serial, algorithm, issuer, times, subject, key] = list.get(..6)? else { return None };
+    let make = |base: usize| {
+        let mut b = Builder::new(base, INFO_WORDS * 8);
+        let mut info = vec![2]; // version 3
+        info.extend(b.blob(&reversed(serial.body)));
+        info.extend(b.algorithm(algorithm.body)?);
+        info.extend(b.blob(issuer.all));
+        info.extend(items(times.body)?.iter().map(file_time).collect::<Option<Vec<u64>>>()?);
+        info.extend(b.blob(subject.all));
+        let key = items(key.body)?;
+        info.extend(b.algorithm(key.first()?.body)?);
+        // Bits, with the number of unused ones in front.
+        let (unused, bits) = key.get(1)?.body.split_first()?;
+        info.extend(b.blob(bits));
+        info.push(u64::from(*unused));
+        info.extend([0; 8]); // unique identifiers, which nobody has, and extensions
+        Some(b.finish(&info))
+    };
+    // The addresses inside depend on where it is.
+    let mut memory = vec![0u64; make(0)?.len().div_ceil(8)];
+    let made = make(memory.as_ptr() as usize)?;
+    for (word, bytes) in memory.iter_mut().zip(made.chunks(8)) {
+        let mut whole = [0; 8];
+        whole[..bytes.len()].copy_from_slice(bytes);
+        *word = u64::from_le_bytes(whole);
+    }
+    Some(memory)
+}
+fn file_time(time: &Item) -> Option<u64> {
+    const UTC_TIME: u8 = 0x17;
+    const FROM_1601_TO_2001: f64 = 12_622_780_800.0;
+    let mut text = time.body.to_vec();
+    if time.tag == UTC_TIME {
+        // Two digits for the year.
+        let century: &[u8] = if *text.first()? >= b'5' { b"19" } else { b"20" };
+        text.splice(0..0, century.iter().copied());
+    }
+    Some(((seconds(&text)? + FROM_1601_TO_2001) * 1e7) as u64)
+}
+
+struct Store {
+    certificates: Vec<Vec<u8>>,
+}
+unsafe extern "win64" fn CertOpenStore(provider: usize, _encoding: u32, _key: usize, _flags: u32, parameter: usize) -> Handle {
+    const OF_MESSAGE: usize = 1;
+    const OF_PKCS7: usize = 5;
+    match provider {
+        OF_MESSAGE => match sync::other::<Message>(parameter) {
+            Some(message) => store_of(&message.0.lock().unwrap()),
+            None => fail(ERROR_INVALID_HANDLE, 0),
+        },
+        OF_PKCS7 if parameter != 0 => store_of((*(parameter as *const Blob)).get()),
+        _ => empty_store(),
+    }
+}
+fn store_of(message: &[u8]) -> Handle {
+    let Some(signed) = Signed::new(message) else { return fail(CRYPT_E_BAD_ENCODE, 0) };
+    let certificates = signed.certificates.iter().map(|c| c.to_vec()).collect();
+    sync::create(None, sync::Kind::Other(Arc::new(Store { certificates })))
+}
+fn empty_store() -> Handle {
+    sync::create(None, sync::Kind::Other(Arc::new(Store { certificates: Vec::new() })))
+}
+unsafe extern "win64" fn CertOpenSystemStoreW(_provider: usize, _name: usize) -> Handle {
+    empty_store()
+}
+unsafe extern "win64" fn CertOpenSystemStoreA(_provider: usize, _name: usize) -> Handle {
+    empty_store()
+}
+unsafe extern "win64" fn CertCloseStore(store: Handle, _flags: u32) -> Bool {
+    if store == 0 || sync::close(store) { 1 } else { fail(ERROR_INVALID_HANDLE, 0) }
+}
+unsafe extern "win64" fn CertEnumCertificatesInStore(store: Handle, previous: *mut Certificate) -> *mut Certificate {
+    next_certificate(store, previous, |_| true)
+}
+unsafe extern "win64" fn CertFindCertificateInStore(
+    store: Handle, _encoding: u32, _flags: u32, kind: u32, wanted: *const u64, previous: *mut Certificate,
+) -> *mut Certificate {
+    const ANY: u32 = 0;
+    const SUBJECT: u32 = 11 << 16;
+    match kind {
+        ANY => next_certificate(store, previous, |_| true),
+        // Its issuer has given a certificate this number.
+        SUBJECT if !wanted.is_null() => {
+            let wanted_blob = |at: usize| (*wanted.add(at).cast::<Blob>()).get();
+            let (issuer, mut serial) = (wanted_blob(INFO_ISSUER), reversed(wanted_blob(INFO_SERIAL)));
+            let zeros = serial.iter().take_while(|b| **b == 0).count();
+            serial.drain(..zeros);
+            next_certificate(store, previous, |c| {
+                fields(c).is_some_and(|f| {
+                    let zeros = f[0].body.iter().take_while(|b| **b == 0).count();
+                    f.get(2).is_some_and(|i| i.all == issuer) && f[0].body[zeros..] == serial
+                })
+            })
+        }
+        _ => {
+            eprintln!("suttung: cannot look for certificates by {:#x}", kind);
+            CertFreeCertificateContext(previous);
+            fail(CRYPT_E_NOT_FOUND, std::ptr::null_mut())
+        }
+    }
+}
+/// The first one after `previous`, which is given back, that fits.
+unsafe fn next_certificate(handle: Handle, previous: *mut Certificate, fits: impl Fn(&[u8]) -> bool) -> *mut Certificate {
+    let none = std::ptr::null_mut();
+    let Some(store) = sync::other::<Store>(handle) else { return fail(ERROR_INVALID_HANDLE, none) };
+    let list = &store.certificates;
+    let start = if previous.is_null() { 0 } else { list.iter().position(|c| *c == (*previous).bytes).map_or(list.len(), |i| i + 1) };
+    CertFreeCertificateContext(previous);
+    let found = list[start..].iter().filter(|c| fits(c)).find_map(|c| Some((c.clone(), certificate_info(c)?)));
+    let Some((bytes, info)) = found else { return fail(CRYPT_E_NOT_FOUND, none) };
+    Box::into_raw(Box::new(Certificate {
+        encoding: X509_AND_PKCS7,
+        encoded: bytes.as_ptr(),
+        len: bytes.len() as u32,
+        info: info.as_ptr(),
+        store: handle,
+        users: AtomicU32::new(1),
+        bytes,
+        _info: info,
+    }))
+}
+unsafe extern "win64" fn CertFreeCertificateContext(certificate: *mut Certificate) -> Bool {
+    if !certificate.is_null() && (*certificate).users.fetch_sub(1, SeqCst) == 1 {
+        drop(Box::from_raw(certificate));
+    }
+    1
+}
+unsafe extern "win64" fn CertDuplicateCertificateContext(certificate: *mut Certificate) -> *mut Certificate {
+    if !certificate.is_null() {
+        (*certificate).users.fetch_add(1, SeqCst);
+    }
+    certificate
+}
+
+// --- Messages ---
+
+/// A signed message, as it was given to us.
+struct Message(Mutex<Vec<u8>>);
+fn new_message(bytes: Vec<u8>) -> Handle {
+    sync::create(None, sync::Kind::Other(Arc::new(Message(Mutex::new(bytes)))))
+}
+
+unsafe extern "win64" fn CryptQueryObject(
+    from: u32, object: *const Blob, contents: u32, _formats: u32, _flags: u32, encoding: *mut u32, content: *mut u32,
+    format: *mut u32, store: *mut Handle, message: *mut Handle, context: *mut usize,
+) -> Bool {
+    const FROM_FILE: u32 = 1;
+    const PKCS7_SIGNED: u32 = 8;
+    const PKCS7_SIGNED_EMBED: u32 = 10;
+    const BINARY: u32 = 1;
+    let bytes = if from == FROM_FILE {
+        let path = unix_path(&str_w(object.cast()));
+        let Some(file) = path.and_then(|p| std::fs::read(OsStr::from_bytes(p.to_bytes())).ok()) else {
+            return fail(CRYPT_E_FILE_ERROR, 0);
+        };
+        file
+    } else {
+        (*object).get().to_vec()
+    };
+    let (kind, signature) = match Image::new(&bytes) {
+        Some(image) => (PKCS7_SIGNED_EMBED, image.signature),
+        None => (PKCS7_SIGNED, &bytes[..]),
+    };
+    if contents & 1 << kind == 0 || Signed::new(signature).is_none() {
+        return fail(CRYPT_E_NO_MATCH, 0);
+    }
+    for (out, value) in [(encoding, X509_AND_PKCS7), (content, kind), (format, BINARY)] {
+        if !out.is_null() {
+            *out = value;
+        }
+    }
+    if !store.is_null() {
+        *store = store_of(signature);
+    }
+    if !message.is_null() {
+        *message = new_message(signature.to_vec());
+    }
+    if !context.is_null() {
+        *context = 0;
+    }
+    1
+}
+unsafe extern "win64" fn CryptMsgOpenToDecode(
+    _encoding: u32, _flags: u32, _kind: u32, _provider: usize, _recipient: usize, _stream: usize,
+) -> Handle {
+    new_message(Vec::new())
+}
+unsafe extern "win64" fn CryptMsgUpdate(message: Handle, data: *const u8, len: u32, is_last: Bool) -> Bool {
+    let Some(message) = sync::other::<Message>(message) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let mut bytes = message.0.lock().unwrap();
+    bytes.extend_from_slice(Blob { len, at: data }.get());
+    if is_last != 0 && Signed::new(&bytes).is_none() {
+        return fail(CRYPT_E_BAD_ENCODE, 0);
+    }
+    1
+}
+unsafe extern "win64" fn CryptMsgClose(message: Handle) -> Bool {
+    if message == 0 || sync::close(message) { 1 } else { fail(ERROR_INVALID_HANDLE, 0) }
+}
+unsafe extern "win64" fn CryptMsgGetParam(message: Handle, what: u32, index: u32, out: *mut u8, len: *mut u32) -> Bool {
+    const SIGNER_COUNT: u32 = 5;
+    const SIGNER_INFO: u32 = 6;
+    const CERTIFICATE_COUNT: u32 = 11;
+    const CERTIFICATE: u32 = 12;
+    let Some(message) = sync::other::<Message>(message) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let bytes = message.0.lock().unwrap();
+    let Some(signed) = Signed::new(&bytes) else { return fail(CRYPT_E_BAD_ENCODE, 0) };
+    match what {
+        SIGNER_COUNT => give(&1u32.to_le_bytes(), out, len),
+        SIGNER_INFO if index > 0 => fail(CRYPT_E_INVALID_INDEX, 0),
+        SIGNER_INFO => match signer_info(&signed, out as usize) {
+            Some(info) => give(&info, out, len),
+            None => fail(CRYPT_E_BAD_ENCODE, 0),
+        },
+        CERTIFICATE_COUNT => give(&(signed.certificates.len() as u32).to_le_bytes(), out, len),
+        CERTIFICATE => match signed.certificates.get(index as usize) {
+            Some(certificate) => give(certificate, out, len),
+            None => fail(CRYPT_E_INVALID_INDEX, 0),
+        },
+        _ => {
+            eprintln!("suttung: CryptMsgGetParam cannot tell {what}");
+            fail(CRYPT_E_INVALID_MSG_TYPE, 0)
+        }
+    }
+}
+fn signer_info(signed: &Signed, base: usize) -> Option<Vec<u8>> {
+    const WORDS: usize = 17;
+    let mut b = Builder::new(base, WORDS * 8);
+    let mut info = vec![1]; // the version
+    info.extend(b.blob(signed.issuer));
+    info.extend(b.blob(&reversed(signed.serial)));
+    info.extend(b.algorithm(signed.hash_list)?);
+    info.extend(b.algorithm(signed.algorithm_list)?);
+    info.extend(b.blob(signed.signature));
+    let signed_too = signed.signed_too.map_or(Some(Vec::new()), |list| items(list.body))?;
+    info.extend(b.attributes(&signed_too)?);
+    info.extend(b.attributes(&signed.attributes)?);
+    Some(b.finish(&info))
+}
+
+/// Turns ASN.1 into structures. Only the two forms of a public RSA key are known.
+unsafe extern "win64" fn CryptDecodeObjectEx(
+    _encoding: u32, kind: *const c_char, from: *const u8, from_len: u32, flags: u32, _how: usize, out: *mut u8, len: *mut u32,
+) -> Bool {
+    const ALLOCATE: u32 = 0x8000;
+    const RSA_FOR_CSP: usize = 19;
+    const RSA_FOR_CNG: usize = 72;
+    let from = Blob { len: from_len, at: from };
+    let make: fn(&[u8], &[u8]) -> Vec<u8> = match kind as usize {
+        RSA_FOR_CSP => csp_key,
+        RSA_FOR_CNG => cng_key,
+        other => {
+            eprintln!("suttung: CryptDecodeObjectEx does not know type {other:#x}");
+            return fail(ERROR_FILE_NOT_FOUND, 0);
+        }
+    };
+    let numbers = item(from.get()).and_then(|key| items(key.body));
+    let Some([modulus, exponent]) = numbers.as_deref() else { return fail(CRYPT_E_BAD_ENCODE, 0) };
+    // A zero in front only says that the number is positive.
+    let positive = |i: &Item| i.body[i.body.iter().take_while(|b| **b == 0).count()..].to_vec();
+    let key = make(&positive(modulus), &positive(exponent));
+    if flags & ALLOCATE == 0 {
+        return give(&key, out, len);
+    }
+    // Programs free it with LocalFree.
+    let memory = crate::sys::malloc(key.len()).cast::<u8>();
+    memory.copy_from_nonoverlapping(key.as_ptr(), key.len());
+    out.cast::<*mut u8>().write_unaligned(memory);
+    *len = key.len() as u32;
+    1
+}
+const RSA1: u32 = u32::from_le_bytes(*b"RSA1");
+fn cng_key(modulus: &[u8], exponent: &[u8]) -> Vec<u8> {
+    let header = [RSA1, modulus.len() as u32 * 8, exponent.len() as u32, modulus.len() as u32, 0, 0];
+    [&header.map(u32::to_le_bytes).concat(), exponent, modulus].concat()
+}
+fn csp_key(modulus: &[u8], exponent: &[u8]) -> Vec<u8> {
+    const PUBLIC_KEY: u32 = 0x0206;
+    const RSA_KEY_EXCHANGE: u32 = 0xa400;
+    let exponent = exponent.iter().fold(0, |n, b| n << 8 | u32::from(*b));
+    let header = [PUBLIC_KEY, RSA_KEY_EXCHANGE, RSA1, modulus.len() as u32 * 8, exponent];
+    [header.map(u32::to_le_bytes).concat(), reversed(modulus)].concat()
+}

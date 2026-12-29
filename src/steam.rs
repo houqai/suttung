@@ -14,6 +14,7 @@
 #![allow(non_snake_case)]
 mod library;
 pub mod setup;
+mod wire;
 
 use crate::kernel32::{str_a, windows_path};
 use crate::modules::api;
@@ -52,10 +53,15 @@ pub fn windows_files() -> Option<&'static Path> {
     };
     FOLDER.get_or_init(find).as_deref()
 }
-/// Whether this is the library of Steam for Windows. It cannot work here, since it needs the Steam
-/// of Windows. So it is loaded, but its functions lead to the ones here, as in Proton.
+/// Whether this is the library of Steam for Windows. It looks for the Steam of Windows. So it either gets
+/// a connection that looks like that, see `wire`, or its functions lead to the ones here, as in Proton.
 pub fn is_windows_client(path: &Path) -> bool {
     windows_files().is_some_and(|folder| path == folder.join(WINDOWS_CLIENT))
+}
+/// Lets that library work on its own if everything it needs is there. Returns whether it can.
+pub fn connects_by_itself(path: &Path) -> bool {
+    let has = |name: &str| path.with_file_name(name).exists();
+    is_windows_client(path) && wire::COMPANIONS.into_iter().all(has) && wire::start()
 }
 /// Machine code for the start of one of its functions, which continues in the function here.
 pub fn redirection(name: &str) -> Vec<u8> {

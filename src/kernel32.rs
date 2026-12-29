@@ -29,9 +29,9 @@ pub type Bool = i32;
 
 const INVALID_HANDLE: Handle = usize::MAX;
 
-const ERROR_FILE_NOT_FOUND: u32 = 2;
+pub const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_ACCESS_DENIED: u32 = 5;
-const ERROR_INVALID_HANDLE: u32 = 6;
+pub const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_BAD_LENGTH: u32 = 24;
 const ERROR_GEN_FAILURE: u32 = 31;

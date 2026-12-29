@@ -30,6 +30,22 @@ int main(int argc, char **argv) {
     *a = 42;
     CHECK(CloseHandle(section) && UnmapViewOfFile(a));
     CHECK(*b == 42 && UnmapViewOfFile(b));
+    // Shared memory can be found by its name for as long as somebody has it.
+    CHECK(!OpenFileMappingA(FILE_MAP_WRITE, FALSE, "test memory") && GetLastError() == ERROR_FILE_NOT_FOUND);
+    section = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x400, "test memory");
+    HANDLE same = OpenFileMappingW(FILE_MAP_WRITE, FALSE, L"test memory");
+    a = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0);
+    b = MapViewOfFile(same, FILE_MAP_WRITE, 0, 0, 0);
+    CHECK(same && a && b && !*b && (*a = 42) == *b);
+    HANDLE event = CreateEventA(NULL, FALSE, FALSE, "test event");
+    CHECK(event && !OpenFileMappingA(FILE_MAP_WRITE, FALSE, "test event") && CloseHandle(event));
+    CHECK(UnmapViewOfFile(a) && UnmapViewOfFile(b) && CloseHandle(section) && CloseHandle(same));
+    // Pipes without a name can tell how much is in them.
+    HANDLE from, to;
+    DWORD waiting = 9;
+    CHECK(CreatePipe(&from, &to, NULL, 0) && PeekNamedPipe(from, NULL, 0, NULL, &waiting, NULL) && !waiting);
+    CHECK(WriteFile(to, "hello", 5, &n, NULL) && PeekNamedPipe(from, NULL, 0, NULL, &waiting, NULL) && waiting == 5);
+    CHECK(ReadFile(from, data, 5, &n, NULL) && n == 5 && CloseHandle(from) && CloseHandle(to));
     WCHAR name[128], path[MAX_PATH];
     swprintf(name, 128, L"\\\\.\\pipe\\test-%lu", GetCurrentProcessId());
     HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE,

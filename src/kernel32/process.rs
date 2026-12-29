@@ -35,7 +35,7 @@ api! {
     K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleInformation K32GetProcessMemoryInfo
     EnumProcessModules GetModuleFileNameExA GetModuleFileNameExW GetModuleBaseNameA GetModuleBaseNameW
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
-    RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile OpenFileMappingW
+    RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile
     GetSystemTimes SetThreadStackGuarantee GetEnabledXStateFeatures InitializeContext CancelSynchronousIo
     CreatePipe InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
     SetThreadContext FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
@@ -606,10 +606,6 @@ unsafe extern "win64" fn LockFile(file: Handle, _low: u32, _high: u32, _len_low:
 }
 unsafe extern "win64" fn UnlockFile(file: Handle, low: u32, high: u32, len_low: u32, len_high: u32) -> Bool {
     LockFile(file, low, high, len_low, len_high)
-}
-/// No other program shares memory by name.
-unsafe extern "win64" fn OpenFileMappingW(_access: u32, _inherit: Bool, _name: *const u16) -> Handle {
-    fail(ERROR_FILE_NOT_FOUND, 0)
 }
 /// Nothing waits in the way that this could end.
 unsafe extern "win64" fn CancelSynchronousIo(_thread: Handle) -> Bool {

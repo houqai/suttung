@@ -350,6 +350,13 @@ static void for_mono(void) {
     CHECK(CloseHandle(write) && WriteFile(copy, "abc", 3, &n, NULL) && CloseHandle(copy));
     CHECK(ReadFile(read, text, 3, &n, NULL) && n == 3 && !strcmp(text, "abc") && CloseHandle(read));
 
+    // Programs that look for functions of msvcrt.dll by name.
+    HMODULE old = LoadLibraryA("msvcrt.dll");
+    int (*print)(char *, const char *, ...) = (void *)GetProcAddress(old, "sprintf");
+    char line[64];
+    CHECK(print && GetProcAddress(old, "vsprintf"));
+    CHECK(print(line, "%d %s %.2f %c %d", 1, "two", 3.25, '4', 5) == 14 && !strcmp(line, "1 two 3.25 4 5"));
+
     // Code in a heap: mov eax, 42; ret
     HANDLE heap = HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0);
     BYTE *code = HeapAlloc(heap, HEAP_ZERO_MEMORY, 100);

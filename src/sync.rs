@@ -306,7 +306,7 @@ unsafe fn name_w(p: *const u16) -> Option<String> {
 }
 
 /// Opens an existing object. Access rights are not checked.
-fn open(name: Option<String>, expected: fn(&Kind) -> bool) -> Handle {
+pub fn open(name: Option<String>, expected: fn(&Kind) -> bool) -> Handle {
     let Some(name) = name else { return fail(ERROR_INVALID_PARAMETER, 0) };
     let mut objects = objects();
     let Some(object) = objects.names.get(&name).and_then(Weak::upgrade) else {

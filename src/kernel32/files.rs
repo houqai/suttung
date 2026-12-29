@@ -27,7 +27,7 @@ api! {
     GetDiskFreeSpaceExA GetDiskFreeSpaceExW GetDriveTypeA GetDriveTypeW GetLogicalDrives
     GetFinalPathNameByHandleW ReOpenFile GetFileInformationByHandle GetFileInformationByHandleEx SetFileInformationByHandle
     CreateHardLinkW CreateSymbolicLinkW CreateDirectoryExW
-    CreateFileMappingA CreateFileMappingW MapViewOfFile MapViewOfFileEx UnmapViewOfFile FlushViewOfFile
+    CreateFileMappingA CreateFileMappingW OpenFileMappingA OpenFileMappingW MapViewOfFile MapViewOfFileEx UnmapViewOfFile FlushViewOfFile
 }
 
 extern "C" {
@@ -665,6 +665,16 @@ unsafe extern "win64" fn CreateFileMappingW(
 ) -> Handle {
     let size = (high as usize) << 32 | low as usize;
     create_mapping(file, protect, size, (!name.is_null()).then(|| str_w(name)))
+}
+/// Only finds what this program has made. Others do not share memory by name.
+unsafe extern "win64" fn OpenFileMappingA(_access: u32, _inherit: Bool, name: *const i8) -> Handle {
+    sync::open((!name.is_null()).then(|| str_a(name)), is_section)
+}
+unsafe extern "win64" fn OpenFileMappingW(_access: u32, _inherit: Bool, name: *const u16) -> Handle {
+    sync::open((!name.is_null()).then(|| str_w(name)), is_section)
+}
+fn is_section(kind: &Kind) -> bool {
+    matches!(kind, Kind::Other(thing) if thing.is::<Section>())
 }
 pub unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, low: u32, size: usize, hint: usize) -> usize {
     const FILE_MAP_COPY: u32 = 1;

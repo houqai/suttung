@@ -24,6 +24,7 @@ api! {
     _XcptFilter _amsg_exit _purecall _crt_at_quick_exit quick_exit _set_new_handler _callnewh _get_heap_handle _heapchk
     _get_narrow_winmain_command_line _get_wide_winmain_command_line _calloc_base _malloc_base _free_base _recalloc
     __stdio_common_vfprintf_s __stdio_common_vfwprintf_s __stdio_common_vswprintf_s _cputs _vsnprintf _vsnwprintf
+    sprintf vsprintf vfprintf vprintf
     _wfsopen _fsopen _wfopen_s _get_stream_buffer_pointers fgetpos fsetpos
     _dclass _fdclass _putenv _wputenv _wgetenv _wgetenv_s _putenv_s _wdupenv_s _dupenv_s _getcwd _wgetcwd _chdir _wchdir _mkdir _wmkdir _rmdir _wrmdir
     _wremove _wrename _wunlink _access _waccess _fullpath _wfullpath
@@ -690,6 +691,23 @@ unsafe extern "win64" fn _vsnprintf(buf: *mut u8, size: usize, fmt: *const u8, a
 }
 unsafe extern "win64" fn _vsnwprintf(buf: *mut u16, size: usize, fmt: *const u16, args: *const u64) -> c_int {
     __stdio_common_vswprintf(LEGACY, buf, size, fmt, 0, args)
+}
+/// Newer programs have these inside, and call the functions above. Those of msvcrt.dll look for them there.
+unsafe extern "win64" fn vsprintf(buf: *mut u8, fmt: *const u8, args: *const u64) -> c_int {
+    __stdio_common_vsprintf(LEGACY, buf, usize::MAX, fmt, 0, args)
+}
+unsafe extern "win64" fn vfprintf(f: Ptr, fmt: *const u8, args: *const u64) -> c_int {
+    __stdio_common_vfprintf(0, f, fmt, 0, args)
+}
+unsafe extern "win64" fn vprintf(fmt: *const u8, args: *const u64) -> c_int {
+    vfprintf(__acrt_iob_func(1), fmt, args)
+}
+/// Puts the arguments that came in registers before the others, which makes a list of them all.
+#[unsafe(naked)]
+unsafe extern "win64" fn sprintf(_buf: *mut u8, _fmt: *const u8) -> c_int {
+    std::arch::naked_asm!(
+        "mov [rsp + 24], r8", "mov [rsp + 32], r9", "lea r8, [rsp + 24]", "jmp {vsprintf}", vsprintf = sym vsprintf
+    )
 }
 unsafe extern "win64" fn _cputs(s: Str) -> c_int {
     print!("{}", str_a(s));

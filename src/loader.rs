@@ -178,7 +178,8 @@ fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String>
         Module::load_first();
     }
 
-    let is_client = steam::is_windows_client(&library.path);
+    // With its companions it works unchanged. Else its functions lead to our bridge.
+    let is_client = steam::is_windows_client(&library.path) && !steam::connects_by_itself(&library.path);
     let finish = || {
         // Set up TLS before imports, because compilers can rely on the program having index 0.
         if is_client {

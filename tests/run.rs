@@ -189,6 +189,12 @@ fn images() {
 }
 
 #[test]
+fn signatures() {
+    let exe = build("wintrust", &["-static", "-lwintrust", "-lcrypt32"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
 fn named_pipes() {
     let exe = build("pipes", &["-static", "-lshell32"]);
     assert_eq!(run_ok(&exe, 42), "");

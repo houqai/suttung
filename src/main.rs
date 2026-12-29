@@ -4,6 +4,7 @@ compile_error!("suttung must be built for x86_64-apple-darwin");
 mod about;
 mod bundle;
 mod cocoa;
+mod crypt32;
 mod dwrite;
 mod exceptions;
 mod facade;
@@ -35,6 +36,7 @@ mod watch;
 mod wasapi;
 mod wic;
 mod winmm;
+mod wintrust;
 
 pub const EXIT_LOADER_ERROR: i32 = 127;
 

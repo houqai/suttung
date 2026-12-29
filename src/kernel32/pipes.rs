@@ -1,6 +1,6 @@
 //! Local byte pipes use Unix sockets. A server keeps its listener between connections.
 use super::files::Overlapped;
-use super::{fail, str_a, str_w, Bool, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE};
+use super::{fail, str_a, str_w, to_fd, Bool, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE};
 use super::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, INVALID_HANDLE};
 use crate::modules::{api, Handle};
 use crate::{sync, thread};
@@ -288,14 +288,23 @@ unsafe extern "win64" fn PeekNamedPipe(
     const FIONREAD: usize = 0x4004_667f;
     const MSG_PEEK: i32 = 2;
     const MSG_DONTWAIT: i32 = 0x80;
-    let Some(pipe) = sync::other::<Pipe>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
-    if pipe.access & 1 == 0 { return fail(ERROR_ACCESS_DENIED, 0) }
-    let Some(stream) = pipe.state.lock().unwrap().stream.clone() else { return fail(ERROR_PIPE_NOT_CONNECTED, 0) };
+    // Keeps the stream open for as long as its descriptor is used.
+    let stream;
+    let fd = if let Some(pipe) = sync::other::<Pipe>(h) {
+        if pipe.access & 1 == 0 { return fail(ERROR_ACCESS_DENIED, 0) }
+        stream = pipe.state.lock().unwrap().stream.clone();
+        let Some(stream) = &stream else { return fail(ERROR_PIPE_NOT_CONNECTED, 0) };
+        stream.as_raw_fd()
+    } else {
+        // An end of CreatePipe.
+        let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+        fd
+    };
     let mut n = 0u32;
-    if ioctl(stream.as_raw_fd(), FIONREAD, &mut n) != 0 { return fail(ERROR_INVALID_HANDLE, 0) }
+    if ioctl(fd, FIONREAD, &mut n) != 0 { return fail(ERROR_INVALID_HANDLE, 0) }
     let mut count = 0;
     if !out.is_null() && room.min(n) > 0 {
-        count = recv(stream.as_raw_fd(), out, room.min(n) as usize, MSG_PEEK | MSG_DONTWAIT).max(0) as u32;
+        count = recv(fd, out, room.min(n) as usize, MSG_PEEK | MSG_DONTWAIT).max(0) as u32;
     }
     if !read.is_null() { *read = count }
     if !available.is_null() { *available = n }

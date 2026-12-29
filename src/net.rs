@@ -1,4 +1,4 @@
-//! The network and certificates: ws2_32, winhttp, iphlpapi, crypt32 and bcrypt.
+//! The network: ws2_32, winhttp and iphlpapi, and bcrypt.
 //!
 //! There is no network yet. Programs find a computer that is not connected.
 #![allow(non_snake_case)]
@@ -11,7 +11,6 @@ const WSAENETDOWN: i32 = 10050;
 const WSAHOST_NOT_FOUND: i32 = 11001;
 const INVALID_SOCKET: usize = usize::MAX;
 const SOCKET_ERROR: i32 = -1;
-const CRYPT_E_NOT_FOUND: u32 = 0x8009_2004;
 const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
 
 api! {
@@ -26,8 +25,6 @@ api! {
     WinHttpCloseHandle WinHttpReadData WinHttpSetTimeouts WinHttpWriteData WinHttpQueryDataAvailable
     WinHttpAddRequestHeaders WinHttpQueryOption WinHttpCrackUrl NotifyAddrChange
     GetAdaptersAddresses GetAdaptersInfo GetNetworkParams
-    CertOpenStore CertOpenSystemStoreW CertOpenSystemStoreA CertCloseStore CertEnumCertificatesInStore
-    CertFindCertificateInStore CertFreeCertificateContext CertDuplicateCertificateContext
     BCryptGenRandom BCryptOpenAlgorithmProvider BCryptCloseAlgorithmProvider
 }
 pub const ORDINALS: &[(u16, &str)] = &[
@@ -264,36 +261,6 @@ unsafe extern "win64" fn GetAdaptersInfo(_out: usize, _len: usize) -> u32 {
 }
 unsafe extern "win64" fn GetNetworkParams(_out: usize, _len: usize) -> u32 {
     ERROR_NO_DATA
-}
-
-// --- crypt32: all lists of certificates are empty ---
-
-const EMPTY_STORE: Handle = 0x5e80_0000;
-unsafe extern "win64" fn CertOpenStore(_provider: usize, _encoding: u32, _key: usize, _flags: u32, _parameter: usize) -> Handle {
-    EMPTY_STORE
-}
-unsafe extern "win64" fn CertOpenSystemStoreW(_provider: usize, _name: usize) -> Handle {
-    EMPTY_STORE
-}
-unsafe extern "win64" fn CertOpenSystemStoreA(_provider: usize, _name: usize) -> Handle {
-    EMPTY_STORE
-}
-unsafe extern "win64" fn CertCloseStore(_store: Handle, _flags: u32) -> Bool {
-    1
-}
-unsafe extern "win64" fn CertEnumCertificatesInStore(_store: Handle, _previous: usize) -> usize {
-    fail(CRYPT_E_NOT_FOUND, 0)
-}
-unsafe extern "win64" fn CertFindCertificateInStore(
-    _store: Handle, _encoding: u32, _flags: u32, _kind: u32, _wanted: usize, _previous: usize,
-) -> usize {
-    fail(CRYPT_E_NOT_FOUND, 0)
-}
-unsafe extern "win64" fn CertFreeCertificateContext(_certificate: usize) -> Bool {
-    1
-}
-unsafe extern "win64" fn CertDuplicateCertificateContext(certificate: usize) -> usize {
-    certificate
 }
 
 // --- bcrypt ---
