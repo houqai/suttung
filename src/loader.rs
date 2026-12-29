@@ -188,12 +188,12 @@ fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String>
     }
 
     let finish = || {
-        library.image.bind_imports(pe, resolve_import)?;
-        // Writes the index, so it comes before the protection of the pages.
+        // Before the imports, which may load DLLs: compilers can rely on the program having index 0.
         if let Some(mut tls) = library.image.tls(pe)? {
             let _ = library.tls_callbacks.set(std::mem::take(&mut tls.callbacks));
             thread::add_tls(tls)?;
         }
+        library.image.bind_imports(pe, resolve_import)?;
         library.image.protect(pe)
     };
     finish().inspect_err(|_| library.failed.store(true, SeqCst))?;

@@ -14,6 +14,8 @@ __declspec(dllimport) int first_raise(DWORD code);
 typedef int (*Function)(void);
 static Function second_local;
 static HANDLE ready, go;
+extern ULONG _tls_index;
+static __declspec(thread) int own = 7;
 static volatile LONG seen;
 
 static DWORD WINAPI early(void *arg) {
@@ -39,6 +41,8 @@ static LONG CALLBACK handler(EXCEPTION_POINTERS *p) {
 int main(void) {
     char path[MAX_PATH];
     CHECK(first_count(0) == 1 && first_count(1) == 0 && first_data == 7);
+    // The program is the first one, although its DLLs are loaded before it starts. Compilers rely on it.
+    CHECK(_tls_index == 0 && own == 7);
     HMODULE first = GetModuleHandleA("FIRST");
     CHECK(first && first == first_module() && first == LoadLibraryA("first.dll"));
     DWORD n = GetModuleFileNameA(first, path, MAX_PATH);
