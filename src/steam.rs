@@ -12,6 +12,7 @@
 //! Windows: the number of the message, both sizes, and where how many bytes are inserted. Both
 //! are facts about the interfaces of Valve, collected from the descriptions in Proton.
 #![allow(non_snake_case)]
+pub mod arguments;
 mod library;
 pub mod setup;
 mod wire;

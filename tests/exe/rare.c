@@ -35,6 +35,9 @@ int main(void) {
     char path[MAX_PATH] = "C:\\folder\\file.txt";
     PathStripPathA(path);
     CHECK(!strcmp(path, "file.txt"));
+    strcpy(path, "C:\\folder\\file.txt");
+    CHECK(PathRemoveFileSpecA(path) && !strcmp(path, "C:\\folder"));
+    CHECK(PathRemoveFileSpecA(path) && !strcmp(path, "C:\\") && !PathRemoveFileSpecA(path));
 
     ACTCTXW what = {sizeof what};
     ULONG_PTR cookie = 0;

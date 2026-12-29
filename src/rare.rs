@@ -57,7 +57,7 @@ unsafe extern "win64" fn wsprintfW(_out: *mut u16, _format: *const u16) -> c_int
 
 // --- shlwapi ---
 
-api! { lookup_paths: PathCombineA PathStripPathA AssocQueryStringW }
+api! { lookup_paths: PathCombineA PathStripPathA PathRemoveFileSpecA AssocQueryStringW }
 const MAX_PATH: usize = 260;
 unsafe extern "win64" fn PathCombineA(out: *mut u8, folder: *const i8, file: *const i8) -> *mut u8 {
     let text = |p: *const i8| if p.is_null() { String::new() } else { str_a(p) };
@@ -99,6 +99,21 @@ unsafe extern "win64" fn PathStripPathA(path: *mut u8) {
     if start < text.len() {
         std::ptr::copy(path.add(start), path, text.len() - start + 1);
     }
+}
+/// Cuts off the last part. Returns whether there was one.
+unsafe extern "win64" fn PathRemoveFileSpecA(path: *mut u8) -> i32 {
+    let text = str_a(path.cast());
+    let end = match text.rfind(['\\', '/']) {
+        // The root keeps its backslash.
+        Some(at) if at == 0 || text[..at].ends_with(':') => at + 1,
+        Some(at) => at,
+        None => 0,
+    };
+    let is_shorter = end < text.len();
+    if is_shorter {
+        *path.add(end) = 0;
+    }
+    is_shorter.into()
 }
 /// No kind of file belongs to a program.
 unsafe extern "win64" fn AssocQueryStringW(

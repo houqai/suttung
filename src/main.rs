@@ -71,6 +71,7 @@ fn run() -> Result<std::convert::Infallible, String> {
                 std::process::exit(0);
             }
             args.drain(..2);
+            steam::arguments::restore(&mut args);
             if let Some(program) = args.first_mut() {
                 steam::prefer_x64(program);
             }

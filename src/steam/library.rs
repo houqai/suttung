@@ -7,15 +7,31 @@ use std::path::Path;
 
 /// The games that exist for Windows, but not for macOS.
 pub fn windows_only(folder: &Path) -> BTreeSet<u32> {
+    let mut found = BTreeSet::new();
+    for file in files(folder) {
+        read(&file, |game, fields| if fields.is_windows_only() { found.insert(game); });
+    }
+    found
+}
+/// The arguments that the game has in each of the ways to start it.
+pub fn arguments(folder: &Path, wanted: u32) -> Vec<String> {
+    let mut found = Vec::new();
+    for file in files(folder) {
+        read(&file, |game, fields| if game == wanted { found.append(&mut fields.arguments); });
+    }
+    found
+}
+fn files(folder: &Path) -> impl Iterator<Item = Vec<u8>> {
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten();
     let files = files.map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "vdf"));
-    files.filter_map(|p| std::fs::read(p).ok()).filter_map(|file| read(&file)).flatten().collect()
+    files.filter_map(|p| std::fs::read(p).ok())
 }
 
 fn number(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
-fn read(file: &[u8]) -> Option<Vec<u32>> {
+/// Calls a function for each game.
+fn read(file: &[u8], mut f: impl FnMut(u32, &mut Fields)) -> Option<()> {
     const MAGIC: u32 = 0x0756_442a;
     const HEADER: usize = 44;
     const ENTRY: usize = 80;
@@ -31,19 +47,18 @@ fn read(file: &[u8]) -> Option<Vec<u32>> {
     let names_start = HEADER + index_size;
     let data = file.get(names_start.checked_add(names_size)?..)?;
     let names: Vec<&[u8]> = file[names_start..].get(..names_size)?.split(|b| *b == 0).collect();
-    let mut found = Vec::new();
     for i in 0..count {
         let entry = HEADER + i * ENTRY;
         let (game, start, size) = (number(file, entry)?, number(file, entry + 4)? as usize, number(file, entry + 8)? as usize);
         // A checksum comes first. Some games have no data yet.
         const CHECKSUM: usize = 20;
         let Some(tree) = data.get(start..).and_then(|d| d.get(..size)?.get(CHECKSUM..)) else { continue };
-        let mut game_fields = Fields { names: &names, bytes: tree, at: 0, kind: None, systems: None };
-        if game_fields.tree(&mut Vec::new()).is_some() && game_fields.is_windows_only() {
-            found.push(game);
+        let mut game_fields = Fields { names: &names, bytes: tree, at: 0, kind: None, systems: None, arguments: Vec::new() };
+        if game_fields.tree(&mut Vec::new()).is_some() {
+            f(game, &mut game_fields);
         }
     }
-    Some(found)
+    Some(())
 }
 
 struct Fields<'a> {
@@ -54,6 +69,7 @@ struct Fields<'a> {
     kind: Option<String>,
     /// Like "windows,macos". Old games for Windows have none.
     systems: Option<String>,
+    arguments: Vec<String>,
 }
 impl<'a> Fields<'a> {
     fn is_windows_only(&self) -> bool {
@@ -97,6 +113,8 @@ impl<'a> Fields<'a> {
                             b"oslist" => self.systems = Some(text),
                             _ => {}
                         }
+                    } else if name == b"arguments" {
+                        self.arguments.push(text);
                     }
                 }
                 2..=4 | 6 => self.at += 4, // whole numbers, fractions, pointers and colors
@@ -150,11 +168,13 @@ mod tests {
             (10, "Game", Some("windows")), (20, "game", Some("windows,macos")), (30, "Demo", None),
             (40, "Tool", Some("windows")), (50, "Game", Some("macos")), (60, "game", Some("windows,linux")),
         ]);
-        assert_eq!(read(&good), Some(vec![10, 30, 60]));
+        let mut found = Vec::new();
+        read(&good, |game, fields| if fields.is_windows_only() { found.push(game) }).unwrap();
+        assert_eq!(found, [10, 30, 60]);
         // Broken files must not stop anything.
         for len in 0..good.len() {
-            read(&good[..len]);
+            read(&good[..len], |_, _| {});
         }
-        assert_eq!(read(b"something else"), None);
+        assert_eq!(read(b"something else", |_, _| {}), None);
     }
 }
