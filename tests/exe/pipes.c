@@ -4,6 +4,25 @@
 
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d, error %lu\n", __LINE__, GetLastError()); return 1; } } while (0)
 
+/// A file with a completion port gives one packet for each read, and never succeeds at once.
+static int port_of_file(void) {
+    wchar_t folder[MAX_PATH], path[MAX_PATH];
+    char text[8] = "";
+    DWORD n;
+    ULONG_PTR key;
+    OVERLAPPED at = {.Offset = 2}, *done;
+    GetTempPathW(MAX_PATH, folder), GetTempFileNameW(folder, L"prt", 0, path);
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(WriteFile(file, "abcdef", 6, &n, NULL) && n == 6 && CloseHandle(file));
+    file = CreateFileW(path, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    HANDLE port = CreateIoCompletionPort(file, NULL, 77, 1);
+    CHECK(!ReadFile(file, text, 3, NULL, &at) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &done, 1000) && n == 3 && key == 77 && done == &at && !strcmp(text, "cde"));
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &done, 0) && GetLastError() == WAIT_TIMEOUT && !done);
+    CloseHandle(file), CloseHandle(port), DeleteFileW(path);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     DWORD n;
     char data[8];
@@ -15,6 +34,7 @@ int main(int argc, char **argv) {
         CHECK(CloseHandle(client));
         return 73;
     }
+    if (port_of_file()) return 1;
     BOOL ready;
     HANDLE low = CreateMemoryResourceNotification(LowMemoryResourceNotification);
     CHECK(low && QueryMemoryResourceNotification(low, &ready));

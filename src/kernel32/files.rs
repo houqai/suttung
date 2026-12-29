@@ -51,7 +51,7 @@ fn done(result: std::io::Result<()>) -> Bool {
     }
 }
 
-// --- Overlapped reading and writing. It happens at once, so nothing is ever pending. ---
+// --- Overlapped reading and writing. It happens at once, so nothing is ever really pending. ---
 
 #[repr(C)]
 pub struct Overlapped {
@@ -85,7 +85,10 @@ pub unsafe fn overlapped(h: Handle, buf: *mut c_void, n: u32, done: *mut u32, o:
     if at_end {
         return fail(ERROR_HANDLE_EOF, 0);
     }
-    super::pool::completed(h, count as u32, o as usize);
+    if super::pool::completed(h, count as u32, o as usize) {
+        // The packet tells the rest. DirectStorage takes success to mean that no packet comes, and posts one itself.
+        return fail(super::pool::ERROR_IO_PENDING, 0);
+    }
     1
 }
 pub unsafe fn overlapped_result(o: *const Overlapped, done: *mut u32) -> Bool {

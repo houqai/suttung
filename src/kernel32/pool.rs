@@ -1,6 +1,6 @@
 //! Work for threads that the program does not start itself: completion ports, timers, waiting in
 //! the background, and single pieces of work. Each timer and each wait has a thread of its own.
-use super::{fail, Bool, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE};
+use super::{fail, Bool, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_MEMORY, INVALID_HANDLE};
 use crate::modules::{api, Handle};
 use crate::sync::{self, objects, Kind, Object, INFINITE, WAIT_TIMEOUT};
 use crate::thread;
@@ -15,7 +15,7 @@ api! {
     RegisterWaitForSingleObject UnregisterWait UnregisterWaitEx QueueUserWorkItem QueueUserAPC
 }
 
-const ERROR_IO_PENDING: u32 = 997;
+pub const ERROR_IO_PENDING: u32 = 997;
 
 /// Runs a function in a new thread of the program.
 pub fn in_thread(f: impl FnOnce() + 'static) -> bool {
@@ -72,11 +72,12 @@ impl Port {
 /// The port and the key of each file that has one.
 static FILES: Mutex<Option<HashMap<Handle, (Arc<Port>, usize)>>> = Mutex::new(None);
 
-/// Reports that reading or writing a file is done, if its program wants that.
-pub fn completed(file: Handle, count: u32, overlapped: usize) {
-    if let Some((port, key)) = FILES.lock().unwrap().as_ref().and_then(|all| all.get(&file)) {
-        port.post((count, *key, overlapped));
-    }
+/// Reports that reading or writing a file is done, and tells whether the file has a port for that.
+pub fn completed(file: Handle, count: u32, overlapped: usize) -> bool {
+    let files = FILES.lock().unwrap();
+    let Some((port, key)) = files.as_ref().and_then(|all| all.get(&file)) else { return false };
+    port.post((count, *key, overlapped));
+    true
 }
 pub fn file_closed(file: Handle) {
     if let Some(all) = FILES.lock().unwrap().as_mut() {
@@ -126,8 +127,9 @@ unsafe extern "win64" fn GetQueuedCompletionStatusEx(
     *taken = packets.len() as u32;
     1
 }
+/// The modes only concern reads that succeed at once. With a port there are none.
 unsafe extern "win64" fn SetFileCompletionNotificationModes(_file: Handle, _modes: u8) -> Bool {
-    fail(ERROR_INVALID_PARAMETER, 0)
+    1
 }
 
 // --- Timers and waits ---
