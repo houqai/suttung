@@ -337,9 +337,20 @@ unsafe fn pass_on(function: usize, numbers: &[u64; WORDS], floats: &[f64; 8]) ->
 /// The object and up to 13 arguments.
 const WORDS: usize = 14;
 
+/// Prints the call when tracing. Large numbers can be the account of the user, so they stay out.
+unsafe extern "win64" fn call(index: u32, slots: *const u64, floats: *const f64) -> u64 {
+    let result = run(index, slots, floats);
+    trace::event(|| {
+        let object = &*(*slots as *const Object);
+        let short = |n: u64| if n < 0x1000_0000 { format!("{n:#x}") } else { "...".to_owned() };
+        let argument = short(*slots.add(1));
+        format!("Steam: {} method {index}({argument}) gives {}", object.version.name, short(result))
+    });
+    result
+}
 /// `slots` are the object and the arguments, and `floats` what is in the first four registers
 /// for floating point numbers.
-unsafe extern "win64" fn call(index: u32, slots: *const u64, floats: *const f64) -> u64 {
+unsafe fn run(index: u32, slots: *const u64, floats: *const f64) -> u64 {
     let _blocking = Blocking::enter();
     let _without_peb = WithoutPeb::enter();
     let object = &*(*slots as *const Object);
