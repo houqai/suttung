@@ -282,7 +282,13 @@ pub fn new_texture(device: Id, desc: &Desc) -> Option<Vec<Obj>> {
         const VIEWS: usize = 0x10;
         let mut usage = READ;
         if desc.bind & bind::UNORDERED_ACCESS != 0 {
-            usage |= WRITE;
+            // All views of a texture share its usage, so it must have the format for atomic functions itself.
+            const R32G32_TYPELESS: u32 = 15;
+            const R32G32_UINT: u32 = 17;
+            if desc.format == R32G32_TYPELESS {
+                pixel = format::format(R32G32_UINT)?.pixel;
+            }
+            usage |= WRITE | crate::metal::long_atomic_usage(pixel);
         }
         if desc.bind & (bind::RENDER_TARGET | bind::DEPTH_STENCIL) != 0 {
             usage |= TARGET;

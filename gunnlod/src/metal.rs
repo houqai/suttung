@@ -107,6 +107,18 @@ pub fn error(error: Id) -> String {
     if error.is_null() { "unknown error".into() } else { text(msg!(error, "localizedDescription"; Id)) }
 }
 
+/// Whether shaders can store the greater or the lesser one of two numbers with 64 bits.
+pub fn has_long_atomics() -> bool {
+    const APPLE_9: usize = 1009;
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| device().is_some_and(|d| msg!(d, "supportsFamily:", APPLE_9 => usize; bool)))
+}
+/// What a texture that shaders write to needs for that, in addition to its usage.
+pub fn long_atomic_usage(pixel: u32) -> usize {
+    const RG32_UINT: u32 = 103;
+    const SHADER_ATOMIC: usize = 0x20;
+    if pixel == RG32_UINT && has_long_atomics() { SHADER_ATOMIC } else { 0 }
+}
 /// The graphics card. None if there is no usable one.
 pub fn device() -> Option<Id> {
     static DEVICE: OnceLock<Option<Obj>> = OnceLock::new();

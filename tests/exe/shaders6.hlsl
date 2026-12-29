@@ -70,6 +70,37 @@ void cs_heap(uint3 id : SV_DispatchThreadID) {
     Texture2D<float4> from = ResourceDescriptorHeap[first + 1 + id.x];
     to[id.x] = uint(from.Load(uint3(0, 0, 0)).x) + 100;
 }
+
+// Atomic functions with 64 bits, on resources with a register and then on the same out of the heap.
+RWStructuredBuffer<uint64_t> best : register(u0, space1);
+RWByteAddressBuffer raw_best : register(u1, space1);
+RWTexture2D<uint64_t> picture : register(u0, space2);
+
+void compete(RWStructuredBuffer<uint64_t> numbers, RWByteAddressBuffer raw, RWTexture2D<uint64_t> texels, uint2 id) {
+    // The upper half decides, except between two in a row.
+    uint64_t value = (uint64_t(id.y + 1) << 32) | (100 - id.x);
+    InterlockedMax(numbers[0], value);
+    InterlockedMin(numbers[1], value);
+    raw.InterlockedMax64(24, value);
+    InterlockedMax(texels[id / 4], value);
+}
+[numthreads(8, 8, 1)]
+void cs_long(uint3 id : SV_DispatchThreadID) { compete(best, raw_best, picture, id.xy); }
+
+[numthreads(8, 8, 1)]
+void cs_longheap(uint3 id : SV_DispatchThreadID) {
+    RWStructuredBuffer<uint64_t> numbers = ResourceDescriptorHeap[first];
+    RWByteAddressBuffer raw = ResourceDescriptorHeap[first + 1];
+    RWTexture2D<uint64_t> texels = ResourceDescriptorHeap[first + 2];
+    compete(numbers, raw, texels, id.xy);
+}
+
+// Reads and writes such a texture in the usual way.
+[numthreads(1, 1, 1)]
+void cs_longcopy(uint3 id : SV_DispatchThreadID) {
+    picture[uint2(id.x, 1)] = picture[uint2(id.x, 0)] + 5;
+    InterlockedMin(picture[uint2(id.x, 1)], uint64_t(-1));
+}
 #endif
 
 // --- Tessellation ---

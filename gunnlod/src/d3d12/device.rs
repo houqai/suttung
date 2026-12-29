@@ -209,9 +209,11 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         (30, _) => &[0, 0, 0, 0, 0],
         (32, _) => if has_mesh_shaders() { &[10, 0] } else { &[0, 0] },
         (36, _) => &[1], // sizes of compressed textures that are no multiple of 4
-        (37, _) => &[0, 0, 0, 0, 0, 0],
+        // Atomic functions with 64 bits, on textures but not in the memory of a group.
+        (37, _) => if metal::has_long_atomics() { &[0, 0, 1, 0, 0, 0] } else { &[0, 0, 0, 0, 0, 0] },
         (39, _) => &[0, 0],
-        (40, _) => &[0],
+        // The same for resources out of the heap.
+        (40, _) => if metal::has_long_atomics() { &[1] } else { &[0] },
         // The newer kind of barriers.
         (41, _) => &[0, 1, 0],
         (42, _) => &[0, 0, 0, 0, 0, 0],

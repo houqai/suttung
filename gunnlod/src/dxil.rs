@@ -35,6 +35,8 @@ enum Base {
     F,
     I,
     U,
+    /// Two halves of a number with 64 bits, which atomic functions need as a whole.
+    Long,
 }
 impl Base {
     fn name(self) -> &'static str {
@@ -42,6 +44,7 @@ impl Base {
             Base::F => "float",
             Base::I => "int",
             Base::U => "uint",
+            Base::Long => "ulong",
         }
     }
     /// From DXIL::ComponentType.
@@ -400,6 +403,13 @@ struct Use {
     atomic: bool,
     compares: bool,
     counts: bool,
+    /// Atomic functions with 64 bits need a texture.
+    wide: bool,
+}
+impl Use {
+    fn base(&self, base: Base) -> Base {
+        if self.wide { Base::Long } else { base }
+    }
 }
 type Key = (Class, u32, u32);
 
@@ -1114,6 +1124,7 @@ impl Writer<'_> {
             Operation::Atomic(op, address, value) => {
                 const NAMES: [&str; 11] = ["exchange", "add", "sub", "and", "", "or", "xor", "imax", "imin", "umax", "umin"];
                 let name = NAMES.get(*op as usize).filter(|n| !n.is_empty()).ok_or("unknown atomic function")?;
+                self.expect_word(*value)?;
                 let (text, _) = self.memory(*address)?;
                 let value = self.plain(*value)?;
                 let old = self.atomic("threadgroup", &text, name, &value, None)?;
@@ -1121,6 +1132,7 @@ impl Writer<'_> {
                 self.set(id, &old)
             }
             Operation::Exchange(address, expected, new) => {
+                self.expect_word(*new)?;
                 let (text, _) = self.memory(*address)?;
                 let (expected, new) = (self.plain(*expected)?, self.plain(*new)?);
                 let old = self.atomic("threadgroup", &text, "compare", &new, Some(&expected))?;
@@ -1165,6 +1177,13 @@ impl Writer<'_> {
             }
             _ => Err("an instruction is not supported".into()),
         }
+    }
+    /// Metal has no atomic functions with 64 bits for the memory of a group.
+    fn expect_word(&self, value: ValueId) -> Result {
+        if self.name_of(value)? == "ulong" {
+            return Err("atomic functions with 64 bits in the memory of a group are not supported".into());
+        }
+        Ok(())
     }
     /// Returns the old value as `uint`.
     fn atomic(&mut self, space: &str, place: &str, name: &str, value: &str, expected: Option<&str>) -> Result<String> {
@@ -1218,6 +1237,7 @@ impl Writer<'_> {
                 all.atomic |= used.atomic;
                 all.compares |= used.compares;
                 all.counts |= used.counts;
+                all.wide |= used.wide;
                 self.whats.insert(key, h.what);
                 return fixed_name(key);
             }
@@ -1256,10 +1276,11 @@ impl Writer<'_> {
     /// A texture, with its shape, its type, and whether it gives single numbers.
     fn texture(&mut self, h: &Handle, used: Use) -> Result<(String, Shape, Base, bool)> {
         let What::Texture(shape, base) = h.what else { return Err("a buffer is used as a texture".into()) };
-        let depth = match h.place {
-            Place::Fixed(register, space) => self.known.get(&(h.class, register, space)).is_some_and(|u| u.compares),
-            _ => used.compares,
+        let all = match h.place {
+            Place::Fixed(register, space) => self.known.get(&(h.class, register, space)).copied().unwrap_or_default(),
+            _ => used,
         };
+        let (depth, base) = (all.compares, all.base(base));
         let access = if h.class == Class::Access { Some(Use { reads: true, writes: true, ..used }) } else { None };
         let name = self.resource(h, &texture_type(shape, base, depth, access), used);
         Ok((name, shape, base, depth))
@@ -1461,7 +1482,11 @@ impl Writer<'_> {
                 None => format!("{t}.read({place})"),
             },
         };
-        let value = if depth { format!("float4({value}, 0, 0, 1)") } else { value };
+        let value = match base {
+            Base::Long => format!("uint4(as_type<uint2>({value}.x), 0, 1)"),
+            _ if depth => format!("float4({value}, 0, 0, 1)"),
+            _ => value,
+        };
         self.set_vector(id, 4, &value)
     }
     fn store(&mut self, h: &Handle, at: &[ValueId], values: &[ValueId]) -> Result {
@@ -1475,7 +1500,11 @@ impl Writer<'_> {
         let (t, shape, base, _) = self.texture(h, Use { writes: true, ..Use::default() })?;
         let place = self.texel(shape, at, &[])?;
         let parts = values.iter().take(4).map(|v| self.plain(*v)).collect::<Result<Vec<_>>>()?;
-        let text = format!("{t}.write({}4({}), {place});", base.name(), parts.join(", "));
+        let value = match base {
+            Base::Long => format!("as_type<ulong>(uint2({}, {}))", parts[0], parts[1]),
+            _ => parts.join(", "),
+        };
+        let text = format!("{t}.write({}4({value}), {place});", base.name());
         self.line(&if shape == Shape::Buffer { format!("if ({place} < {t}.get_width()) {text}") } else { text });
         Ok(())
     }
@@ -1512,8 +1541,8 @@ impl Writer<'_> {
     }
     /// An atomic function on a resource. `expected` is there for comparing.
     fn atomic_access(&mut self, id: ValueId, h: &Handle, name: &str, at: &[ValueId], value: ValueId, expected: Option<ValueId>) -> Result {
-        if self.name_of(value)? != "uint" {
-            return Err("atomic functions with 64 bits are not supported".into());
+        if self.name_of(value)? == "ulong" {
+            return self.long_atomic_access(h, name, at, value);
         }
         let value = self.plain(value)?;
         let expected = expected.map(|e| self.plain(e)).transpose()?;
@@ -1552,6 +1581,33 @@ impl Writer<'_> {
                 self.set(id, &result)
             }
         }
+    }
+
+    /// Metal only knows the greater and the lesser one of two numbers with 64 bits, and it does not tell the
+    /// old value. So the result stays without a value, and a shader that uses it is not accepted.
+    fn long_atomic_access(&mut self, h: &Handle, name: &str, at: &[ValueId], value: ValueId) -> Result {
+        let function = match name {
+            "umin" => "atomic_min",
+            "umax" => "atomic_max",
+            _ => return Err(format!("the atomic function \"{name}\" with 64 bits is not supported")),
+        };
+        let value = self.plain(value)?;
+        let used = Use { reads: true, writes: true, ..Use::default() };
+        if let What::Texture(shape, _) = h.what {
+            let (t, ..) = self.texture(h, Use { wide: true, ..used })?;
+            let place = self.texel(shape, at, &[])?;
+            let text = format!("{t}.{function}({place}, ulong4({value}));");
+            self.line(&if shape == Shape::Buffer { format!("if ({place} < {t}.get_width()) {text}") } else { text });
+            return Ok(());
+        }
+        let (memory, size) = self.words(h, used)?;
+        let place = self.temporary();
+        let word = self.start(h, at[0], at[1], 2)?;
+        self.line(&format!("uint {place} = {word};"));
+        self.line(&format!(
+            "if ({place} + 1 < {size}) {function}_explicit((device atomic_ulong*)&{memory}[{place}], {value}, memory_order_relaxed);"
+        ));
+        Ok(())
     }
 
     // --- Functions of Direct3D ---
@@ -2537,7 +2593,7 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
     // How resources are used is known only at the end, so the code is written twice.
     let mut known = BTreeMap::new();
     let first = write(shader, role, function, &flow, &epilogue, &known)?;
-    if first.uses.values().any(|u| u.atomic || u.compares) {
+    if first.uses.values().any(|u| u.atomic || u.compares || u.wide) {
         let uses = first.uses.clone();
         drop(first);
         known = uses;
@@ -2588,7 +2644,7 @@ pub fn translate(shader: &Shader, role: Role) -> Result<Translated> {
             What::Texture(shape, base) => {
                 let is_access = class == Class::Access;
                 let at = take(&mut textures, if is_access { Kind::UavTexture } else { Kind::Texture }, (register, space));
-                let ty = texture_type(shape, base, used.compares, is_access.then_some(*used));
+                let ty = texture_type(shape, used.base(base), used.compares, is_access.then_some(*used));
                 parameters.push(format!("{ty} {name} [[texture({at})]]"));
             }
             What::Scene => {
@@ -2964,7 +3020,7 @@ pub fn translate_ray(shader: &Shader, name: &str, find: &dyn Fn(Class, u32, u32)
             What::Constants if matches!(f.how, How::Table(_)) => "constant uint4*".into(),
             What::Constants => "const device packed_uint4*".into(),
             What::Sampler => "sampler".into(),
-            What::Texture(shape, base) => texture_type(shape, base, used.compares, is_access.then_some(*used)),
+            What::Texture(shape, base) => texture_type(shape, used.base(base), used.compares, is_access.then_some(*used)),
             What::Scene => SCENE.to_string(),
             What::Raw | What::Structured(_) => continue, // only its counter is used
         };

@@ -703,6 +703,64 @@ static void model_6(const std::string &version) {
     });
     v = read(out);
     CHECK(v[0] == 101 && v[1] == 177 && v[2] == 104 && v[3] == 108);
+
+    // --- Atomic functions with 64 bits ---
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 typed;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS11 from_heap;
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &typed, sizeof(typed)) == S_OK);
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS11, &from_heap, sizeof(from_heap)) == S_OK);
+    CHECK(typed.AtomicInt64OnTypedResourceSupported == from_heap.AtomicInt64OnDescriptorHeapResourceSupported);
+    if (!from_heap.AtomicInt64OnDescriptorHeapResourceSupported) return;
+    D3D12_DESCRIPTOR_RANGE picture_range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 2, 0};
+    D3D12_ROOT_PARAMETER best = address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), raw_best = address(D3D12_ROOT_PARAMETER_TYPE_UAV, 1);
+    best.Descriptor.RegisterSpace = raw_best.Descriptor.RegisterSpace = 1;
+    RootSignature bound = root({best, raw_best, table(&picture_range, 1)});
+    Pipeline with_registers = compute(bound, "cs_long" + version), out_of_heap = compute(direct, "cs_longheap" + version),
+             copying = compute(bound, "cs_longcopy" + version);
+    for (int i = 0; i < 2; i++) {
+        uint32_t start_with[16] = {0, 0, ~0u, ~0u};
+        Resource begin = upload(start_with, sizeof(start_with)), best_of = storage(64);
+        Resource picture = texture(2, 2, i ? DXGI_FORMAT_R32G32_TYPELESS : DXGI_FORMAT_R32G32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        D3D12_UNORDERED_ACCESS_VIEW_DESC numbers_view = {DXGI_FORMAT_UNKNOWN, D3D12_UAV_DIMENSION_BUFFER};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC raw_view = {DXGI_FORMAT_R32_TYPELESS, D3D12_UAV_DIMENSION_BUFFER};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC picture_view = {DXGI_FORMAT_R32G32_UINT, D3D12_UAV_DIMENSION_TEXTURE2D};
+        numbers_view.Buffer = {0, 8, 8, 0, D3D12_BUFFER_UAV_FLAG_NONE};
+        raw_view.Buffer = {0, 16, 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
+        device->CreateUnorderedAccessView(best_of, nullptr, &numbers_view, cpu(49));
+        device->CreateUnorderedAccessView(best_of, nullptr, &raw_view, cpu(50));
+        device->CreateUnorderedAccessView(picture, nullptr, &picture_view, cpu(51));
+        auto go = [&](bool uses_heap, ID3D12PipelineState *with, UINT threads) {
+            run([&](auto *list) {
+                if (uses_heap) {
+                    list->SetComputeRootSignature(direct);
+                    list->SetComputeRoot32BitConstant(0, 49, 0);
+                } else {
+                    list->SetComputeRootSignature(bound);
+                    list->SetComputeRootUnorderedAccessView(0, best_of->GetGPUVirtualAddress());
+                    list->SetComputeRootUnorderedAccessView(1, best_of->GetGPUVirtualAddress());
+                    list->SetComputeRootDescriptorTable(2, gpu(51));
+                }
+                list->SetPipelineState(with);
+                list->Dispatch(threads, 1, 1);
+            });
+        };
+        for (bool uses_heap : {false, true}) {
+            run([&](auto *list) {
+                uint32_t zero[4] = {};
+                list->ClearUnorderedAccessViewUint(gpu(51), cpu(51), picture, zero, 0, nullptr);
+                list->CopyBufferRegion(best_of, 0, begin, 0, 64);
+            });
+            go(uses_heap, uses_heap ? out_of_heap : with_registers, 1);
+            // The lower half comes first.
+            v = read(best_of);
+            CHECK(v[0] == 100 && v[1] == 8 && v[2] == 93 && v[3] == 1 && v[6] == 100 && v[7] == 8);
+            v = read_texture(picture);
+            CHECK((v == std::vector<uint32_t>{100, 4, 96, 4, 100, 8, 96, 8}));
+        }
+        go(false, copying, 2);
+        v = read_texture(picture);
+        CHECK((v == std::vector<uint32_t>{100, 4, 96, 4, 105, 4, 101, 4}));
+    }
 }
 
 /// One part of the description of a pipeline.

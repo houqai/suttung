@@ -17,7 +17,7 @@ compile() {
 }
 for entry in $(sed -nE 's/^[A-Za-z0-9]+ ([a-z]s_[a-z]+)\(.*/\1/p' shaders6.hlsl); do
     case $entry in
-        cs_heap) ;; # needs model 6.6
+        cs_heap | cs_long*) ;; # need model 6.6
         as_* | ms_* | ps_mesh | cs_rays) compile "$entry" 6_5 "$entry" ;;
         *) compile "$entry" 6_2 "$entry" ;;
     esac
