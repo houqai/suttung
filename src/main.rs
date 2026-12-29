@@ -27,6 +27,7 @@ mod peb;
 mod rare;
 mod redist;
 mod registry;
+mod security;
 mod shell;
 mod small;
 mod steam;

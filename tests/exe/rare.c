@@ -82,5 +82,32 @@ int main(void) {
     search = FindFirstFileA("dots\\._*", &data);
     CHECK(search != INVALID_HANDLE_VALUE && !strcmp(data.cFileName, "._b") && !FindNextFileA(search, &data));
     FindClose(search);
+
+    // Who may use an object
+    BYTE rights[256], everyone[SECURITY_MAX_SID_SIZE], copy[SECURITY_MAX_SID_SIZE];
+    DWORD size = 4;
+    CHECK(!CreateWellKnownSid(WinWorldSid, NULL, everyone, &size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size == 12);
+    CHECK(CreateWellKnownSid(WinWorldSid, NULL, everyone, &size) && IsValidSid(everyone) && GetLengthSid(everyone) == 12);
+    SID_IDENTIFIER_AUTHORITY world = {SECURITY_WORLD_SID_AUTHORITY}, nt = {SECURITY_NT_AUTHORITY};
+    PSID same, admins;
+    CHECK(AllocateAndInitializeSid(&world, 1, 0, 0, 0, 0, 0, 0, 0, 0, &same) && EqualSid(everyone, same));
+    CHECK(AllocateAndInitializeSid(&nt, 2, 32, 544, 0, 0, 0, 0, 0, 0, &admins) && !EqualSid(admins, same));
+    CHECK(*GetSidSubAuthority(admins, 1) == 544 && CopySid(sizeof copy, copy, admins) && EqualSid(copy, admins));
+    CHECK(!CopySid(8, copy, admins) && !FreeSid(same));
+    PACL acl = (PACL)rights;
+    CHECK(InitializeAcl(acl, 8 + 20 + 24, ACL_REVISION) && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, everyone));
+    CHECK(AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_READ, admins) && acl->AceCount == 2 && IsValidAcl(acl));
+    CHECK(!AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_READ, admins) && GetLastError() == ERROR_ALLOTTED_SPACE_EXCEEDED);
+    ACCESS_ALLOWED_ACE *second = (void *)(rights + 8 + 20);
+    CHECK(second->Header.AceSize == 24 && second->Mask == GENERIC_READ && EqualSid(&second->SidStart, admins));
+    FreeSid(admins);
+    SECURITY_DESCRIPTOR about;
+    BOOL present, defaulted;
+    PACL found;
+    CHECK(InitializeSecurityDescriptor(&about, SECURITY_DESCRIPTOR_REVISION) && IsValidSecurityDescriptor(&about));
+    CHECK(GetSecurityDescriptorDacl(&about, &present, &found, &defaulted) && !present);
+    CHECK(SetSecurityDescriptorDacl(&about, TRUE, acl, FALSE) && about.Dacl == acl && about.Control == SE_DACL_PRESENT);
+    CHECK(GetSecurityDescriptorDacl(&about, &present, &found, &defaulted) && present && found == acl && !defaulted);
+    CHECK(GetSecurityDescriptorLength(&about) == 20 + 8 + 20 + 24);
     return failures ? 1 : 42;
 }

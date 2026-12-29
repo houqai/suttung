@@ -1,6 +1,6 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
 use crate::facade::Facade;
-use crate::{exceptions, gdi32, graphics, kernel32, locks, media, mscoree, net, ole32, registry, shell, small, steam, sync, thread, ucrt, user32, winmm};
+use crate::{exceptions, gdi32, graphics, kernel32, locks, media, mscoree, net, ole32, registry, security, shell, small, steam, sync, thread, ucrt, user32, winmm};
 use crate::{hashes, notices, peb, rare, trace};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -82,7 +82,7 @@ static BUILTINS: [Builtin; 54] = [
     dll(&["ole32", "combase"], ole32::lookup),
     Builtin { names: &["oleaut32"], lookup: ole32::lookup, ordinals: ole32::OLEAUT32_ORDINALS },
     dll(&["shell32"], shell::lookup),
-    dll(&["advapi32"], |name| shell::lookup(name).or_else(|| registry::lookup(name)).or_else(|| hashes::lookup_old(name)).or_else(|| rare::lookup_keys(name))),
+    dll(&["advapi32"], |name| shell::lookup(name).or_else(|| registry::lookup(name)).or_else(|| hashes::lookup_old(name)).or_else(|| rare::lookup_keys(name)).or_else(|| security::lookup(name))),
     dll(&["version"], shell::lookup),
     dll(&["setupapi", "cfgmgr32"], shell::lookup),
     dll(&["imm32"], shell::lookup),
