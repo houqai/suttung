@@ -256,7 +256,22 @@ fn files_of_games() {
     std::fs::copy(&exe, &second).unwrap();
     run(&exe, None);
     run(&second, None);
+    // Steam Cloud has put a file on the drive before the start. The folder of macOS is not used then.
+    let cloud = home.join("4711/pfx/drive_c/users/steamuser/AppData/LocalLow/Old Studio");
+    std::fs::create_dir_all(&cloud).unwrap();
+    std::fs::write(cloud.join("save.txt"), "old from the cloud").unwrap();
+    // It also makes folders with old names, which are links later.
+    let documents = home.join("4711/pfx/drive_c/users/steamuser/My Documents/My Games");
+    std::fs::create_dir_all(&documents).unwrap();
+    std::fs::write(documents.join("cloud.txt"), "documents").unwrap();
     run(&exe, Some(&home.join("4711")));
+    assert_eq!(std::fs::read(home.join("4711/pfx/drive_c/users/steamuser/Documents/My Games/cloud.txt")).unwrap(), b"documents");
+    assert_eq!(std::fs::read(cloud.join("save.txt")).unwrap(), b"old and newe cloud");
+    let user = home.join("4711/pfx/drive_c/users/steamuser");
+    for (old, new) in [("My Documents/My Games", "Documents/My Games"), ("Application Data", "AppData/Roaming"),
+        ("Local Settings/Application Data", "AppData/Local")] {
+        assert_eq!(user.join(old).canonicalize().unwrap(), user.join(new).canonicalize().unwrap());
+    }
     let first = support.join("Suttung/games").join(exe.file_stem().unwrap()).join("drive_c");
     for drive in [first, support.join("Suttung/games/second/drive_c"), home.join("4711/pfx/drive_c")] {
         for file in ["users/steamuser/AppData/LocalLow/New Studio/save.txt", "users/steamuser/Documents/My Games/save.txt",

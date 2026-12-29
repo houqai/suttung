@@ -5,8 +5,10 @@
 //! place as with Proton. For others it is named after the program:
 //! `~/Library/Application Support/Suttung/games/<program>/drive_c`.
 //!
-//! macOS programs keep settings in `~/Library/Application Support/<studio>`, and Steam Cloud
-//! watches these folders. So if one exists already, the drive gets a link to it.
+//! Steam Cloud loads saved games of Windows into that folder before the game starts.
+//!
+//! macOS programs keep settings in `~/Library/Application Support/<studio>`. If a program that is not
+//! from Steam finds its studio there, the drive gets a link to it.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -38,23 +40,61 @@ pub fn place() -> Option<&'static Path> {
 /// The folder of the drive, with the usual folders in it. They are made when something needs them first.
 pub fn root() -> Option<&'static Path> {
     static ROOT: OnceLock<Option<&Path>> = OnceLock::new();
-    let make = || {
-        const USUAL: [&str; 16] = [
-            "Program Files/Common Files", "Program Files (x86)/Common Files", "ProgramData", "windows/system32", "windows/Temp",
-            "users/Public/Documents", "users/steamuser/AppData/Local/Temp", "users/steamuser/AppData/LocalLow",
-            "users/steamuser/AppData/Roaming", "users/steamuser/Desktop", "users/steamuser/Documents", "users/steamuser/Downloads",
-            "users/steamuser/Music", "users/steamuser/Pictures", "users/steamuser/Saved Games", "users/steamuser/Videos",
-        ];
-        let root = place()?;
-        for folder in USUAL {
-            if let Err(e) = std::fs::create_dir_all(root.join(folder)) {
-                eprintln!("suttung: cannot make drive C in {}: {e}", root.display());
-                return None;
+    *ROOT.get_or_init(|| place().filter(|root| make(root)))
+}
+fn make(root: &Path) -> bool {
+    const USUAL: [&str; 17] = [
+        "Program Files/Common Files", "Program Files (x86)/Common Files", "ProgramData", "windows/system32", "windows/Temp",
+        "users/Public/Documents", "users/steamuser/AppData/Local/Temp", "users/steamuser/AppData/LocalLow",
+        "users/steamuser/AppData/Roaming", "users/steamuser/Desktop", "users/steamuser/Documents", "users/steamuser/Downloads",
+        "users/steamuser/Music", "users/steamuser/Pictures", "users/steamuser/Saved Games", "users/steamuser/Videos",
+        "users/steamuser/Local Settings",
+    ];
+    /// Names of Windows XP. Steam Cloud uses these.
+    const OLD_NAMES: [(&str, &str); 3] = [
+        ("My Documents", "Documents"),
+        ("Application Data", "AppData/Roaming"),
+        ("Local Settings/Application Data", "../AppData/Local"),
+    ];
+    let made = USUAL.iter().try_for_each(|folder| std::fs::create_dir_all(root.join(folder))).and_then(|()| {
+        OLD_NAMES.iter().try_for_each(|(old, new)| link_folder(&root.join(PROFILE).join(old), new))
+    });
+    if let Err(e) = &made {
+        eprintln!("suttung: cannot make drive C in {}: {e}", root.display());
+    }
+    made.is_ok()
+}
+/// Makes a link to a folder. If Steam Cloud has made a folder in its place, the files of that move to the new one.
+fn link_folder(link: &Path, target: &str) -> std::io::Result<()> {
+    match link.symlink_metadata() {
+        Ok(data) if data.is_dir() => {
+            move_files(link, &link.with_file_name(target))?;
+            if std::fs::read_dir(link)?.next().is_some() {
+                eprintln!("suttung: {} has files that also exist in {target}", link.display());
+                return Ok(());
+            }
+            std::fs::remove_dir(link)?;
+        }
+        Ok(_) => return Ok(()),
+        Err(_) => {}
+    }
+    std::os::unix::fs::symlink(target, link)
+}
+/// Moves what is not in the other folder yet. The rest stays.
+fn move_files(from: &Path, to: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (old, new) = (entry.path(), to.join(entry.file_name()));
+        if new.symlink_metadata().is_err() {
+            std::fs::rename(old, new)?;
+        } else if entry.file_type()?.is_dir() && new.is_dir() {
+            move_files(&old, &new)?;
+            if std::fs::read_dir(&old)?.next().is_none() {
+                std::fs::remove_dir(old)?;
             }
         }
-        Some(root)
-    };
-    *ROOT.get_or_init(make)
+    }
+    Ok(())
 }
 /// A folder of the user, such as `Documents`. Nothing stands for the home folder itself.
 pub fn of_user(folder: &str) -> Option<PathBuf> {
@@ -73,6 +113,10 @@ pub fn file(path: &str) -> Option<PathBuf> {
 fn link_settings(root: &Path, path: &str) {
     /// These are not of games.
     const OTHERS: [&str; 3] = ["steam", "suttung", "temp"];
+    if root.parent().is_some_and(|folder| folder.ends_with("pfx")) {
+        // Steam Cloud knows this drive. With a link, it would have the same files in two places.
+        return;
+    }
     static SEEN: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).take(5).collect();
     let [users, user, data, kind, studio] = parts[..] else { return };

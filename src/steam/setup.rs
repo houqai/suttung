@@ -11,7 +11,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const TOOL: &str = "suttung";
+/// The folder of the tool.
+const FOLDER: &str = "suttung";
+/// The name of the tool in the settings. Only for tools with "proton" in this name, Steam Cloud
+/// knows where Windows has its folders for saved games. People see "Suttung".
+const TOOL: &str = "suttung-proton";
+/// The name of the tool in the past.
+const OLD_TOOL: &str = "suttung";
 const PLATFORM: &str = "@sSteamCmdForcePlatformType linux\n";
 
 type Result<T> = std::result::Result<T, String>;
@@ -30,7 +36,6 @@ pub fn run(games: &[String]) -> Result<()> {
     let wanted = games.iter().map(|g| number(g).ok_or(format!("{g} is not a game of Steam"))).collect::<Result<BTreeSet<_>>>()?;
 
     let tools = support.join("Suttung/compatibilitytools.d");
-    install(&tools.join(TOOL)).map_err(|e| format!("the tool cannot be installed: {e}"))?;
     if is_running() {
         println!("Steam is running. Quit it, and it starts again with Suttung.");
         while is_running() {
@@ -38,6 +43,8 @@ pub fn run(games: &[String]) -> Result<()> {
         }
     }
 
+    // Steam must not look for tools between this and the change of the settings: the name may be new.
+    install(&tools.join(FOLDER)).map_err(|e| format!("the tool cannot be installed: {e}"))?;
     let read = |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
     let text = read(&settings)?;
     let mut all = library::windows_only(&steam.join("appcache/appinfo"));
@@ -77,7 +84,7 @@ pub fn remove() -> Result<()> {
     if std::fs::read_to_string(&config).is_ok_and(|t| t == PLATFORM) {
         std::fs::remove_file(&config).map_err(|e| e.to_string())?;
     }
-    let tool = support.join("Suttung/compatibilitytools.d").join(TOOL);
+    let tool = support.join("Suttung/compatibilitytools.d").join(FOLDER);
     if tool.exists() {
         std::fs::remove_dir_all(&tool).map_err(|e| e.to_string())?;
     }
@@ -206,15 +213,28 @@ fn with_tools(text: &str, games: &BTreeSet<u32>) -> Option<String> {
             "{}\n\t\t\t\t\"CompatToolMapping\"\n\t\t\t\t{{\n{entries}\t\t\t\t}}{}", &text[..start], &text[start..]
         ));
     };
-    let chosen = chosen(&text[start..end])?;
+    let content = &renamed(&text[start..end])?;
+    let chosen = chosen(content)?;
     let is_open = |n: &&u32| chosen.get(*n).is_none_or(|name| name.is_empty());
     let new: Vec<&u32> = games.iter().filter(is_open).collect();
     if new.is_empty() {
-        return Some(text.to_string());
+        return Some(format!("{}{content}{}", &text[..start], &text[end..]));
     }
     // An empty choice stays there from the past. The first entry for a game counts.
     let entries: String = new.into_iter().map(entry).collect();
-    Some(format!("{}\n{}{}", &text[..start], entries.trim_end_matches('\n'), &text[start..]))
+    Some(format!("{}\n{}{}", &text[..start], entries.trim_end_matches('\n'), &format!("{content}{}", &text[end..])))
+}
+/// Replaces the old name of the tool.
+fn renamed(content: &str) -> Option<String> {
+    let (mut out, mut done) = (String::new(), 0);
+    for pair in pieces(content)?.windows(2) {
+        let (value, start, end) = &pair[1];
+        if pair[0].0 == "\"name\"" && value.trim_matches('"') == OLD_TOOL {
+            out += &format!("{}\"{TOOL}\"", &content[done..*start]);
+            done = *end;
+        }
+    }
+    Some(out + &content[done..])
 }
 /// The name of the tool of each game.
 fn chosen(content: &str) -> Option<BTreeMap<u32, String>> {
@@ -274,6 +294,10 @@ mod tests {
         let two = with_tools(&other, &[7, 9, 480].into()).unwrap();
         assert_eq!(tools(&two).unwrap(), [(7, "proton".to_string()), (9, TOOL.to_string()), (480, TOOL.to_string())].into());
         assert_eq!(with_tools(&two, &[7, 9, 480].into()).unwrap(), two);
+        // The tool had another name in the past.
+        let old = two.replace(TOOL, OLD_TOOL);
+        assert_ne!(old, two);
+        assert_eq!(with_tools(&old, &[7, 9, 480].into()).unwrap(), two);
         assert_eq!(with_tools("\"InstallConfigStore\" {", &[7].into()), None);
     }
 }

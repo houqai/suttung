@@ -70,8 +70,8 @@ neither do games that need protection against cheating.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
 - A drive C for each program, for its saved games and settings: in the folder that Steam makes for
   the game (`steamapps/compatdata/<number>/pfx/drive_c`, as with Proton), or in
-  `~/Library/Application Support/Suttung/games/<program>/drive_c`. If macOS has a folder of the same
-  studio in `~/Library/Application Support`, the game uses that one, so Steam Cloud finds it.
+  `~/Library/Application Support/Suttung/games/<program>/drive_c`. Steam Cloud loads saved games of
+  Windows into the first one.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, DirectInput, message boxes.
 - Drawing with GDI: shapes, bitmaps, text, regions.
 - Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
