@@ -260,6 +260,12 @@ fn windows_drawing_and_input() {
 }
 
 #[test]
+fn direct_input() {
+    let exe = build("dinput", &["-static", "-luser32", "-ldinput8", "-ldxguid"]);
+    assert_eq!(run_ok(&exe, 42), "done\n");
+}
+
+#[test]
 fn clipboard_sound_and_system() {
     let exe = build("system", &["-static", "-lgdi32", "-luser32", "-lwinmm", "-lole32", "-lshell32", "-ladvapi32", "-luuid"]);
     assert_eq!(run_ok(&exe, 42), "done\n");

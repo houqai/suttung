@@ -572,7 +572,7 @@ static void model_6(const std::string &version) {
     for (uint64_t i = 0; i < 16; sum += long_of(i++)) CHECK(i > 7 || !memcmp(&longs[i * 2], &sum, 8));
     dispatch("cs_wavesums", numbers_, raw);
     longs = read(raw);
-    uint64_t results[8] = {sum, long_of(0), long_of(15), uint64_t(-12), 3, 0xfffffffffull, long_of(5), 2};
+    uint64_t results[8] = {sum, long_of(0), long_of(15), uint64_t(-12), 3, 0xfffffffffull, long_of(5), 2 + 4 + 8};
     CHECK(!memcmp(longs.data(), results, sizeof(results)));
 
     // --- Loops in loops ---

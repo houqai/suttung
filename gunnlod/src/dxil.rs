@@ -2256,7 +2256,7 @@ impl Writer<'_> {
             114 => self.set(id, &all(self, "simd_all")?),
             115 => {
                 let value = x(self, 0)?;
-                let first = if self.name_of(a[0])? == "ulong" { "long_first" } else { "simd_broadcast_first" };
+                let first = lane_function(self.name_of(a[0])?, true);
                 self.set(id, &format!("simd_all({first}({value}) == {value})"))
             }
             116 => {
@@ -2264,12 +2264,12 @@ impl Writer<'_> {
                 self.set_vector(id, 4, &value)
             }
             117 => {
-                let name = if self.name_of(id)? == "ulong" { "long_shuffle" } else { "simd_shuffle" };
+                let name = lane_function(self.name_of(id)?, false);
                 let value = format!("{name}({}, ushort({}))", x(self, 0)?, x(self, 1)?);
                 self.set(id, &value)
             }
             118 => {
-                let name = if self.name_of(id)? == "ulong" { "long_first" } else { "simd_broadcast_first" };
+                let name = lane_function(self.name_of(id)?, true);
                 self.set(id, &all(self, name)?)
             }
             119..=121 => {
@@ -2534,8 +2534,21 @@ fn write<'a>(
     Ok(w)
 }
 
+/// The function that reads a value from another lane, or from the first one.
+fn lane_function(ty: &str, first: bool) -> &'static str {
+    match (ty, first) {
+        ("ulong", true) => "long_first",
+        ("ulong", false) => "long_shuffle",
+        ("bool", true) => "bool_first",
+        ("bool", false) => "bool_shuffle",
+        (_, true) => "simd_broadcast_first",
+        (_, false) => "simd_shuffle",
+    }
+}
+
 /// Metal has these functions only for numbers up to 32 bits, so they work with the two halves.
-const LONG_WAVES: &str = "\
+/// It does not have those for other lanes for bool either.
+const WAVE_HELPERS: &str = "\
 static ulong long_from(uint low, uint middle, uint high) { return ulong(low) + (ulong(middle) << 16) + (ulong(high) << 32); }
 static ulong long_sum(ulong x) {
     uint2 p = as_type<uint2>(x);
@@ -2560,6 +2573,8 @@ static ulong long_or(ulong x) { return as_type<ulong>(simd_or(as_type<uint2>(x))
 static ulong long_xor(ulong x) { return as_type<ulong>(simd_xor(as_type<uint2>(x))); }
 static ulong long_first(ulong x) { return as_type<ulong>(simd_broadcast_first(as_type<uint2>(x))); }
 static ulong long_shuffle(ulong x, ushort lane) { return as_type<ulong>(simd_shuffle(as_type<uint2>(x), lane)); }
+static bool bool_first(bool x) { return simd_broadcast_first(uint(x)) != 0; }
+static bool bool_shuffle(bool x, ushort lane) { return simd_shuffle(uint(x), lane) != 0; }
 ";
 /// `packed` are the registers of vertices that `unpacked` takes apart, as bits.
 pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
@@ -2845,7 +2860,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         _ => ("kernel".into(), "void"),
     };
     let early = if shader.early_tests && shader.stage == Stage::Pixel { "[[early_fragment_tests]] " } else { "" };
-    let waves = if w.body.contains("long_") { LONG_WAVES } else { "" };
+    let waves = if ["long_", "bool_"].iter().any(|n| w.body.contains(n)) { WAVE_HELPERS } else { "" };
     let source = format!(
         "{HELPERS}{waves}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );

@@ -172,6 +172,18 @@ impl Default for Shared {
     }
 }
 
+impl Shared {
+    /// Without the codes that do not tell left and right apart.
+    pub fn held_keys(&self) -> Vec<Key> {
+        let is_key = |code: &u8| !matches!(code, 0x10..=0x12);
+        (8..=0xfe).filter(is_key).filter(|c| self.keys[*c as usize] & DOWN != 0).map(cocoa::key_for).collect()
+    }
+    pub fn held_buttons(&self) -> Vec<Button> {
+        let all = [Button::Left, Button::Right, Button::Middle, Button::X1, Button::X2];
+        all.into_iter().filter(|b| self.keys[b.key() as usize] & DOWN != 0).collect()
+    }
+}
+
 /// Updates an array of key states.
 fn set_key(keys: &mut [u8; 256], code: u8, down: bool) {
     let mut set = |code: u8, down: bool| {
@@ -234,12 +246,16 @@ pub fn deliver(root: Hwnd, event: Event) {
             if !on {
                 state.input.keys.iter_mut().for_each(|k| *k &= TOGGLED);
                 state.input.leave();
+                direct_input::lose_focus();
             }
             return native(&mut state, NativeEvent::Active(on));
         }
         Event::Minimized(on) => return native(&mut state, NativeEvent::Minimized(on)),
         Event::Key { key, down, repeated, text } => {
             set_key(&mut state.input.keys, key.code, down);
+            if !repeated {
+                direct_input::feed_key(key, down);
+            }
             if let Some(target) = state.input.raw_keyboard {
                 raw_event(&mut state, thread, root, target, RawInput::keyboard(key, down));
             }
@@ -251,6 +267,7 @@ pub fn deliver(root: Hwnd, event: Event) {
                     .collect();
                 for code in held {
                     set_key(&mut state.input.keys, code, false);
+                    direct_input::feed_key(cocoa::key_for(code), false);
                     let what = What::Key { key: cocoa::key_for(code), down: false, repeated: false, text: None };
                     push(&mut state, thread, root, what);
                 }
@@ -273,6 +290,7 @@ pub fn deliver(root: Hwnd, event: Event) {
             if held && new != old {
                 cocoa::move_cursor(new.0, new.1);
             }
+            direct_input::feed_move(dx, dy);
             if let Some(target) = state.input.raw_mouse {
                 raw_event(&mut state, thread, root, target, RawInput::mouse(dx, dy, 0, 0));
                 if target.replaces {
@@ -286,6 +304,7 @@ pub fn deliver(root: Hwnd, event: Event) {
                 state.input.cursor = (x, y);
             }
             set_key(&mut state.input.keys, button.key(), down);
+            direct_input::feed_button(button, down);
             if let Some(target) = state.input.raw_mouse {
                 let (flag, data) = match button {
                     Button::Left => (1, 0),
@@ -305,6 +324,9 @@ pub fn deliver(root: Hwnd, event: Event) {
         Event::Wheel { x, y, delta, horizontal } => {
             if !state.input.held {
                 state.input.cursor = (x, y);
+            }
+            if !horizontal {
+                direct_input::feed_wheel(delta);
             }
             if let Some(target) = state.input.raw_mouse {
                 let flag = if horizontal { 0x800 } else { 0x400 };
@@ -620,7 +642,7 @@ unsafe extern "win64" fn VkKeyScanW(c: u16) -> i16 {
 unsafe extern "win64" fn VkKeyScanA(c: u8) -> i16 {
     VkKeyScanW(c.into())
 }
-fn key_name(l: i32) -> String {
+pub(super) fn key_name(l: i32) -> String {
     let Some(key) = cocoa::key_for_scan((l >> 16) as u8, l >> 24 & 1 != 0) else { return String::new() };
     let name = match key.code {
         0x08 => "Backspace",

@@ -1,10 +1,9 @@
 //! System DLLs of which only a few functions exist here: d3d9, dwmapi, uxtheme, uiautomationcore,
-//! shlwapi, dsound, dinput8, xinput, hid, secur32, wininet, avrt, propsys, wtsapi32 and dbghelp.
+//! shlwapi, dsound, xinput, hid, secur32, wininet, avrt, propsys, wtsapi32 and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
 use crate::modules::api;
-use gunnlod::com::{guid, Class, Guid, Interface, Ref, This, Unknown, IUNKNOWN};
-use gunnlod::interfaces;
+use gunnlod::com::{guid, Guid, Unknown, IUNKNOWN};
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -25,7 +24,7 @@ api! {
     XInputGetStateEx
     InitSecurityInterfaceA InitSecurityInterfaceW InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
-    QISearch DirectInput8Create HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
+    QISearch HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
     WTSRegisterSessionNotification WTSUnRegisterSessionNotification WTSQuerySessionInformationW WTSFreeMemory
     HidD_FreePreparsedData HidD_GetAttributes HidD_GetFeature HidD_SetFeature HidD_GetInputReport HidD_SetOutputReport
     HidD_GetManufacturerString HidD_GetProductString HidD_GetSerialNumberString HidD_GetPreparsedData
@@ -205,48 +204,6 @@ unsafe extern "win64" fn QISearch(object: usize, table: *const (*const Guid, u32
         }
     }
     E_NOINTERFACE
-}
-
-// --- dinput8: no devices. Keyboard and mouse come as messages and raw input. ---
-
-const DIERR_DEVICENOTREG: u32 = 0x8004_0154;
-const DIRECT_INPUT_8A: Guid = guid(0xbf79_8030, 0x483a, 0x4da2, 0xaa99_5d64_ed36_9700);
-const DIRECT_INPUT_8W: Guid = guid(0xbf79_8031, 0x483a, 0x4da2, 0xaa99_5d64_ed36_9700);
-
-struct DirectInput;
-impl Class for DirectInput {
-    fn interfaces(&self) -> &'static [Interface] {
-        interfaces!(DirectInput, "IDirectInput8"; [DIRECT_INPUT_8A, DIRECT_INPUT_8W] {
-            CreateDevice EnumDevices GetDeviceStatus "RunControlPanel" Initialize FindDevice EnumDevicesBySemantics
-            "ConfigureDevices" })
-    }
-}
-unsafe extern "win64" fn CreateDevice(_this: This<DirectInput>, _id: usize, out: *mut usize, _outer: usize) -> u32 {
-    *out = 0;
-    DIERR_DEVICENOTREG
-}
-unsafe extern "win64" fn EnumDevices(_this: This<DirectInput>, _class: u32, _f: usize, _argument: usize, _flags: u32) -> u32 {
-    S_OK
-}
-unsafe extern "win64" fn GetDeviceStatus(_this: This<DirectInput>, _id: usize) -> u32 {
-    DIERR_DEVICENOTREG
-}
-unsafe extern "win64" fn Initialize(_this: This<DirectInput>, _instance: usize, _version: u32) -> u32 {
-    S_OK
-}
-unsafe extern "win64" fn FindDevice(_this: This<DirectInput>, _class: usize, _name: usize, _out: usize) -> u32 {
-    DIERR_DEVICENOTREG
-}
-unsafe extern "win64" fn EnumDevicesBySemantics(
-    _this: This<DirectInput>, _user: usize, _format: usize, _f: usize, _argument: usize, _flags: u32,
-) -> u32 {
-    S_OK
-}
-unsafe extern "win64" fn DirectInput8Create(
-    _instance: usize, _version: u32, _id: usize, out: *mut usize, _outer: usize,
-) -> u32 {
-    Ref::new(DirectInput).give_to(out);
-    S_OK
 }
 
 // --- hid ---

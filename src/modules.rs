@@ -96,7 +96,7 @@ static BUILTINS: [Builtin; 46] = [
     dll(&["uxtheme"], small::lookup),
     dll(&["uiautomationcore"], small::lookup),
     Builtin { names: &["shlwapi"], lookup: |name| small::lookup(name).or_else(|| registry::lookup(name)), ordinals: small::SHLWAPI_ORDINALS },
-    dll(&["dinput8"], small::lookup),
+    dll(&["dinput8"], user32::direct_input::lookup),
     dll(&["hid"], small::lookup),
     dll(&["propsys"], small::lookup),
     dll(&["dbghelp"], small::lookup),

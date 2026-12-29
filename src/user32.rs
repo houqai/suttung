@@ -11,6 +11,7 @@
 //! title bars. The title bar of macOS is the only frame that windows have.
 #![allow(non_snake_case)]
 mod clipboard;
+pub mod direct_input;
 pub mod graphics;
 pub mod input;
 pub mod messages;

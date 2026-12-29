@@ -390,7 +390,8 @@ void cs_wavesums(uint i : SV_GroupIndex) {
     int64_t negative = int64_t(3) - int64_t(i);
     uint64_t results[8] = {
         WaveActiveSum(value), WaveActiveMin(value), WaveActiveMax(value), uint64_t(WaveActiveMin(negative)),
-        uint64_t(WaveActiveMax(negative)), WaveActiveBitOr(value), WaveReadLaneAt(value, 5), WaveActiveAllEqual(value) ? 1 : 2,
+        uint64_t(WaveActiveMax(negative)), WaveActiveBitOr(value), WaveReadLaneAt(value, 5),
+        (WaveActiveAllEqual(value) ? 1 : 2) + (WaveReadLaneAt(i == 5, 5) ? 4 : 0) + (WaveReadLaneFirst(i == 0) ? 8 : 0),
     };
     if (i < 8) raw.Store<uint64_t>(i * 8, results[i]);
 }
