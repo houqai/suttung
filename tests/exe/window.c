@@ -410,6 +410,14 @@ int main(void) {
     jump.mi.dx = -20, jump.mi.dy = 0;
     SendInput(1, &jump, sizeof jump);
     CHECK(GetCursorPos(&p) && p.x == 179 && p.y == 110);
+    // Without a size it stays in one point.
+    RECT point = {150, 120, 150, 120}, wrong = {150, 120, 140, 120};
+    CHECK(ClipCursor(&point) && GetClipCursor(&seen) && EqualRect(&seen, &point));
+    SendInput(1, &jump, sizeof jump);
+    CHECK(GetCursorPos(&p) && p.x == 150 && p.y == 120);
+    CHECK(!ClipCursor(&wrong) && GetClipCursor(&seen) && EqualRect(&seen, &point));
+    ClipCursor(&cage);
+    SetCursorPos(179, 110);
     ClipCursor(NULL);
     SendInput(1, &jump, sizeof jump), SendInput(1, &jump, sizeof jump), SendInput(1, &jump, sizeof jump), SendInput(1, &jump, sizeof jump);
     CHECK(GetCursorPos(&p) && p.x == 99);

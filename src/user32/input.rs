@@ -226,7 +226,7 @@ pub fn deliver(root: Hwnd, event: Event) {
             }
             if let (true, Some(clip)) = (on, state.input.clip) {
                 let (x, y) = if cocoa::hidden() { state.input.cursor } else { cocoa::cursor_position() };
-                let (x, y) = (x.clamp(clip.left, clip.right - 1), y.clamp(clip.top, clip.bottom - 1));
+                let (x, y) = nearest(clip, x, y);
                 state.input.cursor = (x, y);
                 cocoa::move_cursor(x, y);
             }
@@ -263,7 +263,7 @@ pub fn deliver(root: Hwnd, event: Event) {
             let (x, y) = if held { (old.0 + dx, old.1 + dy) } else { (x, y) };
             state.input.cursor = (x, y);
             if let Some(clip) = state.input.clip.filter(|c| !c.contains(x, y)) {
-                let inside = (x.clamp(clip.left, clip.right - 1), y.clamp(clip.top, clip.bottom - 1));
+                let inside = nearest(clip, x, y);
                 state.input.cursor = inside;
                 if !held {
                     cocoa::move_cursor(inside.0, inside.1);
@@ -905,14 +905,23 @@ unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> Bool {
     }
     1
 }
+/// The point of a rectangle that is nearest to another one. A rectangle without a size is a point.
+fn nearest(r: Rect, x: i32, y: i32) -> Point {
+    (x.clamp(r.left, r.left.max(r.right - 1)), y.clamp(r.top, r.top.max(r.bottom - 1)))
+}
+/// Games that turn a camera keep the cursor in a rectangle without a size.
 unsafe extern "win64" fn ClipCursor(r: *const Rect) -> Bool {
-    let clip = r.as_ref().copied().filter(|r| !r.is_empty());
+    let clip = r.as_ref().copied();
+    if clip.is_some_and(|r| r.left > r.right || r.top > r.bottom) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
     let mut at = (0, 0);
     GetCursorPos(&mut at);
     let (x, y) = at;
     state().input.clip = clip;
     if let Some(clip) = clip.filter(|c| !c.contains(x, y)) {
-        SetCursorPos(x.clamp(clip.left, clip.right - 1), y.clamp(clip.top, clip.bottom - 1));
+        let (x, y) = nearest(clip, x, y);
+        SetCursorPos(x, y);
     } else {
         state().input.cursor = at;
     }
