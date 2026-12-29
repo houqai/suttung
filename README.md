@@ -6,7 +6,8 @@ Early stage: programs built with mingw-w64 work, on the console and with simple 
 their own. SDL2 works, and draws through Direct3D 11 on Metal. That part is called Gunnlod, and
 has Direct3D 12 as well. The first real game runs too: Severed Steel, made with Unreal Engine 4,
 gets into its first level with `-dx11` and with `-dx12`, and its movies play. The Planet Crafter,
-made with Unity 6, runs from its menu into the world and back, and saves.
+made with Unity 6, runs from its menu into the world and back, and saves. Hades, with Direct3D 11,
+gets into its first room.
 
 ## Usage
 
@@ -134,7 +135,7 @@ neither do games that need protection against cheating.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
 - Services, fibers, starting other programs, and the keys that Windows itself has in the registry.
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
-  cursors with a picture, hooks, dropping files, input methods, and game controllers.
+  cursors with a picture that are not in files of their own, hooks, dropping files, input methods, and game controllers.
 - Other screen resolutions, and all monitors but the main one. On Retina screens one pixel
   of the program covers several of the screen.
 - Stack overflow ends the program instead of raising an exception.

@@ -5,7 +5,7 @@ api! {
     GetWindowInfo GetProcessWindowStation GetUserObjectInformationA GetUserObjectInformationW GetThreadDesktop
     GetWindowDisplayAffinity SetWindowDisplayAffinity DisableProcessWindowsGhosting
     GetTouchInputInfo CloseTouchInputHandle RegisterTouchWindow UnregisterTouchWindow IsTouchWindow
-    RegisterHotKey UnregisterHotKey LoadCursorFromFileW
+    RegisterHotKey UnregisterHotKey
     GetKeyboardLayoutNameW
     DialogBoxParamA DialogBoxParamW SetDlgItemTextA SetDlgItemTextW DrawStateW LoadStringA LoadStringW
 }
@@ -114,9 +114,6 @@ unsafe extern "win64" fn RegisterHotKey(_hwnd: Hwnd, _id: i32, _modifiers: u32, 
 }
 unsafe extern "win64" fn UnregisterHotKey(_hwnd: Hwnd, _id: i32) -> Bool {
     1
-}
-unsafe extern "win64" fn LoadCursorFromFileW(_path: usize) -> usize {
-    fail(ERROR_CALL_NOT_IMPLEMENTED, 0)
 }
 
 // Dialogs from templates and their controls do not exist yet.

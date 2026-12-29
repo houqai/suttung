@@ -546,6 +546,19 @@ int main(void) {
     CHECK(ORDER(WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERWHEEL) && find(WM_RBUTTONUP) >= 0);
     CHECK(GET_WHEEL_DELTA_WPARAM(wparams[find(WM_POINTERWHEEL)]) == 120 && find(WM_MOUSEWHEEL) >= 0);
 
+    // A cursor from a file, 1 x 1 pixel
+    BYTE file[22 + 40 + 4 + 4] = {0, 0, 2, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 48, 0, 0, 0, 22, 0, 0, 0,
+        40, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32};
+    *(DWORD *)(file + 62) = 0xffff0000;
+    DWORD written;
+    HANDLE f = CreateFileW(L"window-test.cur", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(WriteFile(f, file, sizeof file, &written, NULL) && CloseHandle(f));
+    HCURSOR red = LoadCursorFromFileW(L"window-test.cur"), before = SetCursor(red);
+    CHECK(red && red != LoadCursorW(NULL, IDC_ARROW) && GetCursor() == red && SetCursor(before) == red);
+    CHECK(LoadCursorFromFileA("window-test.cur") == red);
+    CHECK(LoadImageW(NULL, L"window-test.cur", IMAGE_CURSOR, 0, 0, LR_LOADFROMFILE) == red);
+    CHECK(DeleteFileW(L"window-test.cur") && !LoadCursorFromFileW(L"window-test.cur") && GetLastError() == ERROR_FILE_NOT_FOUND);
+
     // Closing: Alt+F4, which also destroys the child and the owned window.
     forget();
     SetFocus(w);

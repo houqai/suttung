@@ -11,6 +11,7 @@
 //! title bars. The title bar of macOS is the only frame that windows have.
 #![allow(non_snake_case)]
 mod clipboard;
+mod cursors;
 pub mod direct_input;
 pub mod graphics;
 pub mod input;
@@ -120,7 +121,7 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| system::lookup(name))
         .or_else(|| clipboard::lookup(name))
         .or_else(|| pointer::lookup(name))
-        .or_else(|| more::lookup(name))
+        .or_else(|| more::lookup(name).or_else(|| cursors::lookup(name)))
 }
 /// The functions of shcore.dll.
 pub fn lookup_shcore(name: &str) -> Option<usize> {

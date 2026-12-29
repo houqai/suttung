@@ -69,6 +69,10 @@ extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: c_int) -> c_int;
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> c_int;
     fn CGColorSpaceCreateDeviceRGB() -> *const c_void;
+    fn CGBitmapContextCreate(
+        data: *mut u8, width: usize, height: usize, bits: usize, stride: usize, space: *const c_void, info: u32,
+    ) -> *const c_void;
+    fn CGBitmapContextCreateImage(context: *const c_void) -> *const c_void;
     fn CGDataProviderCreateWithCFData(data: *const c_void) -> *const c_void;
     fn CGImageCreate(
         width: usize, height: usize, bits: usize, pixel_bits: usize, stride: usize, space: *const c_void, info: u32,
@@ -472,8 +476,68 @@ pub fn remove_layer(layer: Obj) {
 static CURSOR: AtomicUsize = AtomicUsize::new(0);
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
-/// Sets the cursor to one of the shapes of macOS, or hides it.
-pub fn set_cursor(shape: Option<&'static str>) {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Cursor {
+    /// The name of a method of NSCursor, with a NUL.
+    System(&'static str),
+    Picture(&'static Picture),
+}
+/// A cursor of the program.
+pub struct Picture {
+    pub width: usize,
+    pub height: usize,
+    /// The point that clicks.
+    pub hot: (usize, usize),
+    /// Red, green, blue and alpha, from the top left. The colors are multiplied by alpha.
+    pub pixels: Vec<u8>,
+    /// Its NSCursor, once it was needed.
+    made: OnceLock<usize>,
+}
+impl PartialEq for Picture {
+    fn eq(&self, other: &Picture) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Picture {
+    pub fn new(width: usize, height: usize, hot: (usize, usize), pixels: Vec<u8>) -> Picture {
+        assert_eq!(pixels.len(), width * height * 4);
+        Picture { width, height, hot, pixels, made: OnceLock::new() }
+    }
+    pub fn has_same_look(&self, other: &Picture) -> bool {
+        (self.width, self.height, self.hot) == (other.width, other.height, other.hot) && self.pixels == other.pixels
+    }
+    /// None if macOS cannot make it.
+    unsafe fn cursor(&self) -> Option<Id> {
+        let made = *self.made.get_or_init(|| {
+            const PREMULTIPLIED_LAST: u32 = 1;
+            let space = CGColorSpaceCreateDeviceRGB();
+            // The image gets a copy of the pixels, which are only read.
+            let bytes = self.pixels.as_ptr() as *mut u8;
+            let context = CGBitmapContextCreate(bytes, self.width, self.height, 8, self.width * 4, space, PREMULTIPLIED_LAST);
+            CFRelease(space);
+            if context.is_null() {
+                return 0;
+            }
+            let image = CGBitmapContextCreateImage(context);
+            CFRelease(context);
+            if image.is_null() {
+                return 0;
+            }
+            let size = CgPoint { x: self.width as f64, y: self.height as f64 };
+            let picture = send!(class(c"NSImage"), "alloc");
+            let picture = send!(picture, "initWithCGImage:size:", image => *const c_void, size => CgPoint);
+            CFRelease(image);
+            let hot = CgPoint { x: self.hot.0 as f64, y: self.hot.1 as f64 };
+            let cursor = send!(send!(class(c"NSCursor"), "alloc"), "initWithImage:hotSpot:", picture => Id, hot => CgPoint);
+            send!(picture, "release"; ());
+            cursor as usize
+        });
+        (made != 0).then_some(made as Id)
+    }
+}
+
+/// Sets the cursor, or hides it.
+pub fn set_cursor(shape: Option<Cursor>) {
     if hidden() {
         return;
     }
@@ -482,7 +546,11 @@ pub fn set_cursor(shape: Option<&'static str>) {
         let cursors = class(c"NSCursor");
         if let Some(shape) = shape {
             let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
-            let cursor = f(cursors, selector(shape));
+            let system = |name| f(cursors, selector(name));
+            let cursor = match shape {
+                Cursor::System(name) => system(name),
+                Cursor::Picture(picture) => picture.cursor().unwrap_or_else(|| system("arrowCursor\0")),
+            };
             CURSOR.store(cursor as usize, SeqCst);
             send!(cursor, "set"; ());
         }

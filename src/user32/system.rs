@@ -518,21 +518,23 @@ unsafe extern "win64" fn LoadIconA(_instance: usize, _name: usize) -> Handle {
 unsafe extern "win64" fn LoadIconW(_instance: usize, _name: usize) -> Handle {
     ICON
 }
-unsafe fn load_image(name: usize, kind: u32) -> Handle {
+unsafe fn load_image(name: usize, kind: u32, flags: u32, unicode: bool) -> Handle {
+    const LR_LOADFROMFILE: u32 = 0x10;
     const IMAGE_ICON: u32 = 1;
     const IMAGE_CURSOR: u32 = 2;
     const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
     match kind {
         IMAGE_ICON => ICON,
+        IMAGE_CURSOR if flags & LR_LOADFROMFILE != 0 => cursors::load(&string(name, unicode)),
         IMAGE_CURSOR => input::load_cursor(name),
         _ => fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0),
     }
 }
-unsafe extern "win64" fn LoadImageA(_instance: usize, name: usize, kind: u32, _w: i32, _h: i32, _flags: u32) -> Handle {
-    load_image(name, kind)
+unsafe extern "win64" fn LoadImageA(_instance: usize, name: usize, kind: u32, _w: i32, _h: i32, flags: u32) -> Handle {
+    load_image(name, kind, flags, false)
 }
-unsafe extern "win64" fn LoadImageW(_instance: usize, name: usize, kind: u32, _w: i32, _h: i32, _flags: u32) -> Handle {
-    load_image(name, kind)
+unsafe extern "win64" fn LoadImageW(_instance: usize, name: usize, kind: u32, _w: i32, _h: i32, flags: u32) -> Handle {
+    load_image(name, kind, flags, true)
 }
 /// An icon, or a cursor, which then looks like an arrow.
 unsafe extern "win64" fn CreateIconIndirect(info: *const Bool) -> Handle {

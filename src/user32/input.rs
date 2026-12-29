@@ -142,7 +142,7 @@ pub(super) struct Shared {
     shape: usize,
     shown: i32,
     /// What macOS was told last.
-    applied: Option<Option<&'static str>>,
+    applied: Option<Option<cocoa::Cursor>>,
     hidden_shapes: Vec<usize>,
     raw_mouse: Option<RawTarget>,
     raw_keyboard: Option<RawTarget>,
@@ -964,8 +964,11 @@ const ARROW: usize = 32512;
 /// Programs that draw a cursor of their own, but leave the arrow of Windows visible above it.
 const WITH_OWN_CURSOR: [&str; 1] = ["pragmata_sketchbook.exe"];
 
-fn shape(cursor: usize) -> &'static str {
-    match cursor.wrapping_sub(CURSORS) {
+fn shape(cursor: usize) -> cocoa::Cursor {
+    if let Some(picture) = cursors::picture(cursor) {
+        return cocoa::Cursor::Picture(picture);
+    }
+    cocoa::Cursor::System(match cursor.wrapping_sub(CURSORS) {
         32513 => "IBeamCursor\0",
         32515 => "crosshairCursor\0",
         32644 => "resizeLeftRightCursor\0",
@@ -973,8 +976,8 @@ fn shape(cursor: usize) -> &'static str {
         32646 => "openHandCursor\0",
         32648 => "operationNotAllowedCursor\0",
         32649 => "pointingHandCursor\0",
-        _ => "arrowCursor\0", // also stands for cursors of the program
-    }
+        _ => "arrowCursor\0", // also stands for cursors in the resources of the program
+    })
 }
 impl Shared {
     /// The cursor is held as long as the program keeps it in a rectangle.
