@@ -12,7 +12,7 @@ use crate::kernel32::{command_line, fail, str_w, system::current_directory, Bool
 use crate::loader::{self, Tls};
 use crate::modules::{api, Handle, Module};
 use crate::sync::{self, objects, Kind, Object};
-use crate::{peb, sys};
+use crate::{peb, sys, watch};
 use std::arch::asm;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -51,7 +51,9 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(MAIN_THREAD);
 const MAIN_THREAD: u32 = 4;
 
 /// Memory that Windows code reaches through GS.
-type Teb = Box<[usize; 0x2000 / 8]>;
+#[repr(align(0x1000))]
+struct TebBlock([usize; 0x2000 / 8]);
+type Teb = Box<TebBlock>;
 
 /// The thread-local variables of all modules for all threads. A DLL may be loaded while
 /// threads are running, and then each of them needs memory for its variables.
@@ -167,7 +169,8 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
         (sys::pthread_get_stackaddr_np(t) as usize, sys::pthread_get_stacksize_np(t))
     };
     STACK.set((stack_top - stack_size, stack_top));
-    let mut block: Teb = Box::new([0; 0x2000 / 8]);
+    let mut teb_block: Teb = Box::new(TebBlock([0; 0x2000 / 8]));
+    let block = &mut teb_block.0;
     let teb = block.as_ptr() as usize;
     let tls = attach_tls(id);
     block[0x08 / 8] = stack_top;
@@ -177,7 +180,9 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
     block[0x48 / 8] = id as usize;
     block[0x58 / 8] = tls;
     block[0x60 / 8] = program().peb;
-    TEB.set(Some(block));
+    TEB.set(Some(teb_block));
+    // The second page is written at every call, see `returns`.
+    watch::add("TEB", teb, 0x1000);
     BLOCKS.lock().unwrap().insert(id, (teb, false));
     unsafe {
         asm!("mov gs:[0x30], {}", in(reg) teb, options(nostack, preserves_flags));

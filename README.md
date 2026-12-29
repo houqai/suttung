@@ -36,6 +36,9 @@ Steam believes to be in Linux then. So games for macOS cannot be installed or st
 turns this part of Steam on. A copy of the settings from before is in
 `config/config.vdf.before-suttung`. No program of Valve is changed.
 
+Some games look into the file `steamclient64.dll` of Steam for Windows. If it is in
+`~/Library/Application Support/Suttung/steam`, they get it in `C:\Program Files (x86)\Steam`.
+
 Games talk to the running Steam through a bridge in Suttung: the user, ownership, achievements
 and the rest of the Steam API. Their messages go to `~/Library/Logs/Suttung`. The overlay, Steam
 Cloud, lists of game servers and the newer functions for network messages do not work yet, and

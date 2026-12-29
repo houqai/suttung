@@ -6,7 +6,7 @@ use crate::image::Image;
 use crate::kernel32::{fail, unix_path, windows_path};
 use crate::modules::{Handle, Module};
 use crate::thread::{self, Blocking};
-use crate::{pe, pe::Pe, peb, trace};
+use crate::{pe, pe::Pe, peb, steam, trace};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -178,6 +178,15 @@ fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String>
         Module::load_first();
     }
 
+    if steam::is_windows_client(&library.path) {
+        // Its own code never runs, so it needs nothing else.
+        library.initialized.store(true, SeqCst);
+        library.wants_threads.store(false, SeqCst);
+        library.redirect_exports(steam::redirection)?;
+        library.image.protect(pe)?;
+        return Ok(library);
+    }
+
     let finish = || {
         library.image.bind_imports(pe, resolve_import)?;
         // Writes the index, so it comes before the protection of the pages.
@@ -202,6 +211,9 @@ pub enum Symbol<'a> {
 /// Our replacement for a DLL of Windows, unless the program has brought its own along.
 fn replacement(dll: &str) -> Option<Module> {
     let module = Module::by_name(dll)?;
+    if module.file_name() == "steamclient64.dll" && steam::windows_files().is_some() {
+        return None;
+    }
     let own = || program().path.with_file_name(module.file_name()).exists();
     (!module.is_often_brought_along() || !own()).then_some(module)
 }
@@ -322,6 +334,22 @@ impl Library {
             Some(module) => builtin(module, symbol),
             None => open(dll).ok()?.export(symbol, depth + 1),
         }
+    }
+
+    /// Replaces the start of all exported functions. The pages must still be writable.
+    fn redirect_exports(&self, code: fn(&str) -> Vec<u8>) -> Result<(), String> {
+        let (dir, _) = self.exports;
+        let u32_at = |rva: usize| self.image.read::<u32>(rva).map(|v| v as usize);
+        let (count, functions, names, ordinals) = (u32_at(dir + 24)?, u32_at(dir + 28)?, u32_at(dir + 32)?, u32_at(dir + 36)?);
+        for i in 0..count {
+            let name = self.image.string(u32_at(names + i * 4)?)?;
+            let index = self.image.read::<u16>(ordinals + i * 2)? as usize;
+            let function = u32_at(functions + index * 4)?;
+            for (n, byte) in code(&name).into_iter().enumerate() {
+                self.image.write(function + n, byte)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn entry(&self) -> usize {

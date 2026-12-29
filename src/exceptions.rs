@@ -16,7 +16,7 @@ pub mod signals;
 mod unwind;
 
 use crate::kernel32::is_program_code;
-use crate::{loader, trace};
+use crate::{loader, trace, watch};
 use crate::modules::api;
 use crate::thread::{self, returns};
 use context::{restore, with_caller_context, Context, RtlCaptureContext, RAX, RSP};
@@ -249,6 +249,10 @@ unsafe fn report(record: &Record, context: &Context) {
         _ => String::new(),
     };
     eprintln!("suttung: unhandled exception {:#x}{name} at {}{detail}", record.code, loader::describe(record.address as usize));
+    if watch::counts_fields() {
+        let image = &loader::program().image;
+        watch::count_fields("the program", image.base, image.base + image.size);
+    }
     // Rosetta does not know all instructions, such as those of AVX-512.
     if record.code == 0xc000_001d {
         let bytes = std::slice::from_raw_parts(record.address as *const u8, 15);

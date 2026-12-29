@@ -25,7 +25,7 @@ impl Image {
     pub fn read<T: Copy>(&self, rva: usize) -> Result<T, String> {
         self.ptr::<T>(rva).map(|p| unsafe { p.read_unaligned() })
     }
-    fn write<T>(&self, rva: usize, v: T) -> Result<(), String> {
+    pub fn write<T>(&self, rva: usize, v: T) -> Result<(), String> {
         self.ptr::<T>(rva).map(|p| unsafe { p.write_unaligned(v) })
     }
     pub fn string(&self, rva: usize) -> Result<String, String> {

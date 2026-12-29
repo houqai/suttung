@@ -14,7 +14,7 @@ mod work;
 
 use crate::loader::{self, Symbol};
 use crate::modules::{api, Handle, Module};
-use crate::{sync, sys, thread};
+use crate::{steam, sync, sys, thread};
 use files::Overlapped;
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -133,7 +133,8 @@ fn quote(arg: &str) -> String {
     out
 }
 
-/// `Z:\` is the macOS root, as in Wine. On drive C there are only the DLLs that we replace.
+/// `Z:\` is the macOS root, as in Wine. On drive C there are only the DLLs that we replace, and
+/// perhaps files of Steam.
 /// Other drives, devices and servers do not exist.
 pub fn unix_path(path: &str) -> Option<CString> {
     const SYSTEM: &str = "c:/windows/system32/";
@@ -141,6 +142,9 @@ pub fn unix_path(path: &str) -> Option<CString> {
     if let Some(name) = lower.trim_start_matches("//?/").strip_prefix(SYSTEM) {
         let module = Module::by_name(name).filter(|m| m.file_name() == name)?;
         return CString::new(module.file()?.to_str()?).ok();
+    }
+    if let Some(name) = lower.trim_start_matches("//?/").strip_prefix(steam::WINDOWS_FOLDER) {
+        return CString::new(steam::windows_files()?.join(name).to_str()?).ok();
     }
     let path = path.replace('\\', "/");
     let path = path.strip_prefix("//?/").unwrap_or(&path);
@@ -156,6 +160,9 @@ pub fn unix_path(path: &str) -> Option<CString> {
 }
 
 pub fn windows_path(path: &std::path::Path) -> String {
+    if let Some(name) = steam::windows_files().and_then(|folder| path.strip_prefix(folder).ok()) {
+        return format!("C:\\Program Files (x86)\\Steam\\{}", name.to_string_lossy().replace('/', "\\"));
+    }
     format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
 }
 

@@ -28,11 +28,43 @@ pub fn is_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SUTTUNG_WATCH").is_some())
 }
+/// `SUTTUNG_FIELDS` asks for `count_fields` when the program crashes.
+pub fn counts_fields() -> bool {
+    std::env::var_os("SUTTUNG_FIELDS").is_some()
+}
 /// Watches whole pages.
 pub fn add(name: &str, start: usize, len: usize) {
     if is_on() {
         AREAS.lock().unwrap().push(Area { name: name.to_owned(), start, len });
         unsafe { sys::mprotect(start as *mut _, len, sys::PROT_NONE) };
+    }
+}
+
+/// Prints which fields of the TEB the code between two addresses reads straight through GS.
+/// Most of them belong to macOS here, see `thread`.
+pub unsafe fn count_fields(name: &str, start: usize, end: usize) {
+    let mut fields = std::collections::BTreeMap::new();
+    let mut at = start;
+    while let Some(region) = sys::region(at).filter(|r| r.start < end) {
+        let from = region.start.max(at);
+        at = region.start + region.size;
+        if region.prot & sys::PROT_READ == 0 {
+            continue;
+        }
+        let code = std::slice::from_raw_parts(from as *const u8, at.min(end) - from);
+        for (i, c) in code.windows(10).enumerate() {
+            // The prefix, perhaps REX, a move, and an address that is a plain number.
+            let rest = if c[0] != 0x65 { continue } else if c[1] & 0xf0 == 0x40 { &c[2..] } else { &c[1..] };
+            if matches!(rest[0], 0x8b | 0x89 | 0x3b | 0x39 | 0x2b | 0x03 | 0x33) && rest[1] & 0xc7 == 4 && rest[2] == 0x25 {
+                let field = u32::from_le_bytes(rest[3..7].try_into().unwrap());
+                if field < 0x2000 {
+                    fields.entry(field).or_insert_with(Vec::new).push(from + i - start);
+                }
+            }
+        }
+    }
+    for (field, places) in fields {
+        eprintln!("  {name} uses gs:{field:#x} in {} places, such as {:x?}", places.len(), &places[..places.len().min(4)]);
     }
 }
 

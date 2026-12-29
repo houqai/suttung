@@ -19,6 +19,7 @@ use crate::kernel32::{str_a, windows_path};
 use crate::modules::api;
 use crate::registry::{Key, Value, CURRENT_USER, LOCAL_MACHINE};
 use crate::thread::{returns::ENTRY_OFFSET, Blocking, WithoutPeb};
+use crate::{image, trace};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,34 @@ fn folder() -> Option<PathBuf> {
     let all = folders.flat_map(|f| [f.join("Steam.AppBundle/Steam/Contents/MacOS"), f]);
     { all }.find(|f| f.join("steamclient.dylib").exists())
 }
+/// The place of Steam in Windows, in lower case and with slashes.
+pub const WINDOWS_FOLDER: &str = "c:/program files (x86)/steam/";
+const WINDOWS_CLIENT: &str = "steamclient64.dll";
+
+/// The folder with files of Steam for Windows, if there is one. Some programs look into them.
+pub fn windows_files() -> Option<&'static Path> {
+    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let find = || {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let folder = std::fs::canonicalize(home.join("Library/Application Support/Suttung/steam")).ok()?;
+        (is_there() && folder.join(WINDOWS_CLIENT).exists()).then_some(folder)
+    };
+    FOLDER.get_or_init(find).as_deref()
+}
+/// Whether this is the library of Steam for Windows. It cannot work here, since it needs the Steam
+/// of Windows. So it is loaded, but its functions lead to the ones here, as in Proton.
+pub fn is_windows_client(path: &Path) -> bool {
+    windows_files().is_some_and(|folder| path == folder.join(WINDOWS_CLIENT))
+}
+/// Machine code for the start of one of its functions, which continues in the function here.
+pub fn redirection(name: &str) -> Vec<u8> {
+    let Some(function) = lookup(name) else { return image::missing_stub(name) };
+    let mut code = vec![0x49, 0xbb]; // mov r11, function
+    code.extend(trace::wrap(name, function).to_le_bytes());
+    code.extend([0x41, 0xff, 0xe3]); // jmp r11
+    code
+}
+
 pub fn registry_keys() -> Vec<Key> {
     if !is_there() {
         return Vec::new();
@@ -44,24 +73,25 @@ pub fn registry_keys() -> Vec<Key> {
     let text = |t: &str| Value::Text(t.into());
     // steam_api64.dll wants to know whether this process runs. Programs only see their own.
     let id = Value::Number(std::process::id());
-    const FOLDER: &str = "C:\\windows\\system32";
+    let folder = if windows_files().is_some() { "C:\\Program Files (x86)\\Steam" } else { "C:\\windows\\system32" };
+    let file = |name: &str| text(&format!("{folder}\\{name}"));
     vec![
         Key {
             root: CURRENT_USER,
             path: "Software\\Valve\\Steam\\ActiveProcess",
             values: vec![
                 ("pid", id),
-                ("SteamClientDll64", text("C:\\windows\\system32\\steamclient64.dll")),
-                ("SteamClientDll", text("C:\\windows\\system32\\steamclient.dll")),
+                ("SteamClientDll64", file(WINDOWS_CLIENT)),
+                ("SteamClientDll", file("steamclient.dll")),
                 ("Universe", text("Public")),
             ],
         },
         Key {
             root: CURRENT_USER,
             path: "Software\\Valve\\Steam",
-            values: vec![("SteamPath", text(FOLDER)), ("SteamExe", text("C:\\windows\\system32\\steam.exe"))],
+            values: vec![("SteamPath", text(folder)), ("SteamExe", file("steam.exe"))],
         },
-        Key { root: LOCAL_MACHINE, path: "Software\\Valve\\Steam", values: vec![("InstallPath", text(FOLDER))] },
+        Key { root: LOCAL_MACHINE, path: "Software\\Valve\\Steam", values: vec![("InstallPath", text(folder))] },
     ]
 }
 
