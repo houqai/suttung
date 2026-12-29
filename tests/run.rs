@@ -343,6 +343,17 @@ fn windows_drawing_and_input() {
     assert_eq!(run_ok(&exe, 42), "done\n");
 }
 
+/// Under this name, a program gets all pixels of a Retina screen.
+#[test]
+fn windows_in_all_pixels() {
+    let exe = build("window", &["-static", "-lgdi32", "-luser32"]);
+    let dir = exe.with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    let renamed = dir.join("Hades.exe");
+    std::fs::copy(&exe, &renamed).unwrap();
+    assert_eq!(run_ok(&renamed, 42), "done\n");
+}
+
 #[test]
 fn direct_input() {
     let exe = build("dinput", &["-static", "-luser32", "-ldinput8", "-ldxguid"]);

@@ -563,6 +563,42 @@ int main(void) {
     SetForegroundWindow(w);
     pump();
 
+    // Other sizes of the screen. The last mode in the list is the largest one.
+    DEVMODEW usual = {.dmSize = sizeof usual}, mode = usual, now = usual;
+    int modes = 0;
+    BOOL has_usual = FALSE;
+    CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &usual));
+    CHECK(usual.dmPelsWidth == GetSystemMetrics(SM_CXSCREEN) && usual.dmPelsHeight == GetSystemMetrics(SM_CYSCREEN));
+    for (; EnumDisplaySettingsW(NULL, modes, &mode); modes++) {
+        has_usual |= mode.dmPelsWidth == usual.dmPelsWidth && mode.dmPelsHeight == usual.dmPelsHeight;
+    }
+    CHECK(modes > 0 && has_usual && ChangeDisplaySettingsW(&usual, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL);
+    big = CreateWindowW(L"Main", L"big", WS_POPUP, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    ShowWindow(big, SW_MAXIMIZE);
+    forget();
+    CHECK(ChangeDisplaySettingsW(&mode, CDS_TEST) == DISP_CHANGE_SUCCESSFUL);
+    CHECK(GetSystemMetrics(SM_CXSCREEN) == usual.dmPelsWidth && find(WM_DISPLAYCHANGE) < 0);
+    CHECK(ChangeDisplaySettingsW(&mode, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL);
+    CHECK(GetSystemMetrics(SM_CXSCREEN) == mode.dmPelsWidth && GetSystemMetrics(SM_CYSCREEN) == mode.dmPelsHeight);
+    CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &now) && now.dmPelsWidth == mode.dmPelsWidth);
+    CHECK(EnumDisplaySettingsW(NULL, ENUM_REGISTRY_SETTINGS, &now) && now.dmPelsWidth == usual.dmPelsWidth);
+    if (mode.dmPelsWidth != usual.dmPelsWidth) {
+        int told = find(WM_DISPLAYCHANGE);
+        CHECK(told >= 0 && wparams[told] == 32 && lparams[told] == MAKELPARAM(mode.dmPelsWidth, mode.dmPelsHeight));
+    }
+    pump();
+    CHECK(GetWindowRect(big, &r) && r.right == mode.dmPelsWidth && r.bottom == mode.dmPelsHeight);
+    // The places in pixels stay, although the points of macOS are coarser.
+    CHECK(MoveWindow(w, 121, 133, 301, 203, TRUE));
+    pump();
+    CHECK(GetWindowRect(w, &r) && r.left == 121 && r.top == 133 && r.right == 422 && r.bottom == 336);
+    mode.dmPelsWidth = 123;
+    CHECK(ChangeDisplaySettingsW(&mode, 0) == DISP_CHANGE_BADMODE);
+    CHECK(ChangeDisplaySettingsW(NULL, 0) == DISP_CHANGE_SUCCESSFUL && GetSystemMetrics(SM_CXSCREEN) == usual.dmPelsWidth);
+    DestroyWindow(big);
+    SetForegroundWindow(w);
+    pump();
+
     // A cursor from a file, 1 x 1 pixel
     BYTE file[22 + 40 + 4 + 4] = {0, 0, 2, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 48, 0, 0, 0, 22, 0, 0, 0,
         40, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32};

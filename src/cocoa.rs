@@ -62,6 +62,12 @@ extern "C" {
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CgRect;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+    fn CGDisplayCopyAllDisplayModes(display: u32, options: *const c_void) -> *const c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
+    fn CFArrayGetCount(array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
     fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
     fn CGEventCreate(source: *const c_void) -> *const c_void;
     fn CGEventGetLocation(event: *const c_void) -> CgPoint;
@@ -213,18 +219,106 @@ fn owner(view: Id) -> Option<Hwnd> {
     OWNERS.lock().unwrap().as_ref().and_then(|o| o.get(&(view as usize)).copied())
 }
 
+/// Programs that get the real pixels of a Retina screen, as on Windows, and not the points of macOS. Most games
+/// would draw four times as much then. These draw at a size of their own, and only the last step is sharper.
+const WITH_ALL_PIXELS: [&str; 1] = ["hades.exe"];
+
+/// The size of the screen that the program has chosen, if it is not the usual one. The Mac keeps its own
+/// one: everything is stretched instead, so other programs do not notice.
+static MODE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// The main screen in points of macOS.
+fn desktop() -> CgRect {
+    unsafe { CGDisplayBounds(CGMainDisplayID()) }
+}
+/// How many pixels the usual size has for each point.
+fn density() -> i32 {
+    static DENSITY: OnceLock<i32> = OnceLock::new();
+    *DENSITY.get_or_init(|| unsafe {
+        if !WITH_ALL_PIXELS.contains(&&crate::loader::program().name.to_lowercase()[..]) {
+            return 1;
+        }
+        let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
+        if mode.is_null() {
+            return 1;
+        }
+        let density = CGDisplayModeGetPixelWidth(mode) / CGDisplayModeGetWidth(mode).max(1);
+        CFRelease(mode);
+        density.max(1) as i32
+    })
+}
+/// The size of the screen until the program chooses another one.
+pub fn usual_size() -> (i32, i32) {
+    let r = desktop();
+    (r.width as i32 * density(), r.height as i32 * density())
+}
+/// The windows have to be placed again after this.
+pub fn set_mode(size: (i32, i32)) {
+    *MODE.lock().unwrap() = Some(size).filter(|s| *s != usual_size());
+}
+/// The main screen in pixels of the program, as all places in the other parts of this program.
 pub fn screen() -> Rect {
-    let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
-    Rect::new(r.x as i32, r.y as i32, (r.x + r.width) as i32, (r.y + r.height) as i32)
+    let (width, height) = MODE.lock().unwrap().unwrap_or_else(usual_size);
+    Rect::new(0, 0, width, height)
+}
+/// How many pixels of the program are in one point of macOS.
+fn scale() -> (f64, f64) {
+    match *MODE.lock().unwrap() {
+        Some((width, height)) => {
+            let r = desktop();
+            (f64::from(width) / r.width, f64::from(height) / r.height)
+        }
+        None => (density().into(), density().into()),
+    }
+}
+/// Points can be too coarse to give back the place that a program has set.
+pub fn is_same_place(a: Rect, b: Rect) -> bool {
+    let most = if scale() == (1.0, 1.0) { 0 } else { scale().0.max(scale().1).ceil() as i32 };
+    [(a.left, b.left), (a.top, b.top), (a.right, b.right), (a.bottom, b.bottom)].iter().all(|(a, b)| (a - b).abs() <= most)
+}
+/// The sizes that the main screen can have: the usual one, and those of macOS with the same shape that
+/// are round or the largest. macOS offers many more in between, which would only fill the lists of games.
+pub fn screen_sizes() -> Vec<(i32, i32)> {
+    const LARGEST: usize = 3;
+    let usual = usual_size();
+    let mut all = Vec::new();
+    unsafe {
+        let modes = CGDisplayCopyAllDisplayModes(CGMainDisplayID(), std::ptr::null());
+        if !modes.is_null() {
+            for i in 0..CFArrayGetCount(modes) {
+                let mode = CFArrayGetValueAtIndex(modes, i);
+                all.push((CGDisplayModeGetWidth(mode) as i32, CGDisplayModeGetHeight(mode) as i32));
+            }
+            CFRelease(modes);
+        }
+    }
+    let shape = |(w, h): (i32, i32)| f64::from(w) / f64::from(h);
+    all.retain(|size| size.0 >= 1024 && (shape(*size) / shape(usual) - 1.0).abs() < 0.01);
+    all.sort();
+    all.dedup();
+    let first_large = all.len().saturating_sub(LARGEST);
+    let is_round = |(w, h): (i32, i32)| w % 64 == 0 && h % 4 == 0;
+    let mut chosen: Vec<_> = all.iter().enumerate().filter(|(i, s)| *i >= first_large || is_round(**s)).map(|(_, s)| *s).collect();
+    chosen.push(usual);
+    chosen.sort();
+    chosen.dedup();
+    chosen
 }
 fn to_cocoa(r: Rect) -> CgRect {
-    let height = f64::from(screen().height());
-    CgRect { x: r.left.into(), y: height - f64::from(r.bottom), width: r.width().into(), height: r.height().into() }
+    let (x, y) = scale();
+    let bottom = desktop().height - f64::from(r.bottom) / y;
+    CgRect { x: f64::from(r.left) / x, y: bottom, width: f64::from(r.width()) / x, height: f64::from(r.height()) / y }
 }
 fn from_cocoa(r: CgRect) -> Rect {
-    let top = f64::from(screen().height()) - r.y - r.height;
-    let (x, y) = (r.x.round() as i32, top.round() as i32);
-    Rect::new(x, y, x + r.width.round() as i32, y + r.height.round() as i32)
+    let (x, y) = scale();
+    let top = desktop().height - r.y - r.height;
+    let round = |v: f64| v.round() as i32;
+    Rect::new(round(r.x * x), round(top * y), round((r.x + r.width) * x), round((top + r.height) * y))
+}
+/// The pixel of the program at a point of the screen.
+fn pixel_at(at: CgPoint) -> (i32, i32) {
+    let (x, y) = scale();
+    ((at.x * x).floor() as i32, (at.y * y).floor() as i32)
 }
 /// The screen without the menu bar and the Dock.
 pub fn work_area() -> Rect {
@@ -259,16 +353,17 @@ fn is_whole_screen(r: Rect) -> bool {
 
 /// The height of a title bar.
 pub fn caption_height() -> i32 {
-    static HEIGHT: OnceLock<i32> = OnceLock::new();
-    *HEIGHT.get_or_init(|| {
+    static HEIGHT: OnceLock<f64> = OnceLock::new();
+    let points = *HEIGHT.get_or_init(|| {
         on_main_sync(|| unsafe {
             let f: unsafe extern "C" fn(Id, Sel, CgRect, usize) -> CgRect =
                 std::mem::transmute(objc_msgSend_stret as *const ());
             let content = CgRect { x: 0.0, y: 0.0, width: 100.0, height: 100.0 };
             let frame = f(class(c"NSWindow"), selector("frameRectForContentRect:styleMask:\0"), content, 1);
-            (frame.height - content.height).round() as i32
+            frame.height - content.height
         })
-    })
+    });
+    (points * scale().1).round() as i32
 }
 
 /// Creates a hidden window. `client` is the area without the title bar.
@@ -290,7 +385,7 @@ pub fn create(hwnd: Hwnd, client: Rect, frame: Frame, title: String) -> Native {
         // One pixel of the program is one point, and nothing is stretched while the size changes.
         // The coordinates are flipped, so this is the top left.
         send!(layer, "setContentsGravity:", string("bottomLeft") => Id; ());
-        send!(layer, "setContentsScale:", 1.0 => f64; ());
+        send!(layer, "setContentsScale:", scale().0 => f64; ());
 
         send!(window, "setReleasedWhenClosed:", false => bool; ());
         send!(window, "setContentView:", view => Id; ());
@@ -396,6 +491,7 @@ pub fn place(native: Native, client: Rect, frame: Frame) {
         let f: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
         let outer = f(window, selector("frameRectForContentRect:\0"), to_cocoa(client));
         send!(window, "setFrame:display:", outer => CgRect, false => bool; ());
+        send!(send!(native.view as Id, "layer"), "setContentsScale:", scale().0 => f64; ());
     });
 }
 
@@ -438,8 +534,10 @@ pub fn present(native: Native, width: usize, height: usize, pixels: &[u8]) {
 // --- Layers for Metal ---
 
 fn layer_frame(r: Rect) -> CgRect {
+    let (x, y) = scale();
     CgRect {
-        x: r.left.into(), y: r.top.into(), width: (r.right - r.left).into(), height: (r.bottom - r.top).into(),
+        x: f64::from(r.left) / x, y: f64::from(r.top) / y,
+        width: f64::from(r.width()) / x, height: f64::from(r.height()) / y,
     }
 }
 /// Runs something without the animations that layers have otherwise.
@@ -565,7 +663,7 @@ pub fn cursor_position() -> (i32, i32) {
         let event = CGEventCreate(std::ptr::null());
         let at = CGEventGetLocation(event);
         CFRelease(event);
-        (at.x.floor() as i32, at.y.floor() as i32)
+        pixel_at(at)
     }
 }
 pub fn move_cursor(x: i32, y: i32) {
@@ -573,7 +671,10 @@ pub fn move_cursor(x: i32, y: i32) {
         return;
     }
     unsafe {
-        CGWarpMouseCursorPosition(CgPoint { x: x.into(), y: y.into() });
+        // A little inside of the pixel, so that rounding does not lead to the one before.
+        let (scale_x, scale_y) = scale();
+        let inside = |v: i32, scale: f64| if scale == 1.0 { v.into() } else { (f64::from(v) + 0.5) / scale };
+        CGWarpMouseCursorPosition(CgPoint { x: inside(x, scale_x), y: inside(y, scale_y) });
         if !HELD.load(SeqCst) {
             CGAssociateMouseAndMouseCursorPosition(1); // ends the pause that follows
         }
@@ -595,7 +696,7 @@ pub fn hold_cursor(on: bool) {
 
 /// Lets macOS keep the cursor in a part of the screen while this window has the keyboard, or no longer.
 pub fn confine_cursor(native: Native, area: Option<Rect>) {
-    static LAST: Mutex<Option<(Native, Option<Rect>, Rect)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(Native, Option<Rect>, Rect, Rect)>> = Mutex::new(None);
     if hidden() {
         return;
     }
@@ -607,7 +708,7 @@ pub fn confine_cursor(native: Native, area: Option<Rect>) {
         }
         // Programs ask for the same area again and again.
         let client = client_of(window);
-        let wanted = Some((native, area, client));
+        let wanted = Some((native, area, client, screen()));
         if std::mem::replace(&mut *LAST.lock().unwrap(), wanted) == wanted {
             return;
         }
@@ -909,8 +1010,7 @@ extern "C" fn on_mouse(this: Id, _: Sel, event: Id) {
         if !cursor.is_null() {
             send!(cursor, "set"; ());
         }
-        let at = CGEventGetLocation(send!(event, "CGEvent"; *const c_void));
-        let (x, y) = (at.x.floor() as i32, at.y.floor() as i32);
+        let (x, y) = pixel_at(CGEventGetLocation(send!(event, "CGEvent"; *const c_void)));
         let button = |down: bool, button: Button| Event::Button { x, y, button, down };
         let event = match send!(event, "type"; usize) {
             1 => button(true, Button::Left),

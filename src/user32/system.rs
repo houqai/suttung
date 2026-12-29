@@ -210,24 +210,34 @@ unsafe extern "win64" fn EnumDisplayMonitors(_dc: Handle, _clip: *const Rect, f:
     callback(f, MONITOR, 0, &mut screen as *mut _ as usize, parameter) as Bool
 }
 
-/// Only the current mode exists, since the resolution of the Mac is not changed.
+/// The Mac keeps its resolution. Other modes only exist for the program, see `cocoa::set_mode`.
 /// `at` has the offsets of the fields from dmSize to dmDisplayFrequency in DEVMODE.
 unsafe fn display_mode(mode: u32, out: *mut u8, at: [usize; 6], size: u16) -> Bool {
     const CURRENT: u32 = -1i32 as u32;
     const REGISTRY: u32 = -2i32 as u32;
     // Bits per pixel, width, height, flags and frequency.
     const FIELDS: u32 = 0x4_0000 | 0x8_0000 | 0x10_0000 | 0x20_0000 | 0x40_0000;
-    if !matches!(mode, 0 | CURRENT | REGISTRY) {
-        return 0;
-    }
-    let screen = cocoa::screen();
+    let (screen_width, screen_height) = match mode {
+        CURRENT => (cocoa::screen().width(), cocoa::screen().height()),
+        REGISTRY => cocoa::usual_size(),
+        // Programs count up until there is none left, and asking macOS takes a while.
+        _ => {
+            static SIZES: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+            let mut sizes = SIZES.lock().unwrap();
+            if mode == 0 {
+                *sizes = cocoa::screen_sizes();
+            }
+            let Some(size) = sizes.get(mode as usize) else { return 0 };
+            *size
+        }
+    };
     let [size_at, fields, bits, width, height, frequency] = at;
     (out.add(size_at) as *mut u16).write_unaligned(size);
     for (at, value) in [
         (fields, FIELDS),
         (bits, 32),
-        (width, screen.width() as u32),
-        (height, screen.height() as u32),
+        (width, screen_width as u32),
+        (height, screen_height as u32),
         (frequency, cocoa::refresh_rate()),
     ] {
         (out.add(at) as *mut u32).write_unaligned(value);
@@ -246,31 +256,49 @@ unsafe extern "win64" fn EnumDisplaySettingsExW(device: usize, mode: u32, out: *
 unsafe extern "win64" fn EnumDisplaySettingsExA(device: usize, mode: u32, out: *mut u8, _flags: u32) -> Bool {
     EnumDisplaySettingsA(device, mode, out)
 }
-unsafe fn change_mode(mode: *const u8, width_at: usize) -> i32 {
+/// `at` has the offsets of dmFields and dmPelsWidth in DEVMODE. Without a mode, the screen gets the usual one back.
+unsafe fn change_mode(mode: *const u8, [fields_at, width_at]: [usize; 2], flags: u32) -> i32 {
+    const CDS_TEST: u32 = 2;
+    const HAS_WIDTH: u32 = 0x8_0000;
+    const HAS_HEIGHT: u32 = 0x10_0000;
     const DISP_CHANGE_SUCCESSFUL: i32 = 0;
     const DISP_CHANGE_BADMODE: i32 = -2;
     let screen = cocoa::screen();
-    if mode.is_null() {
+    let old = (screen.width(), screen.height());
+    let new = if mode.is_null() {
+        cocoa::usual_size()
+    } else {
+        let fields = (mode.add(fields_at) as *const u32).read_unaligned();
+        let [width, height] = (mode.add(width_at) as *const [i32; 2]).read_unaligned();
+        (if fields & HAS_WIDTH != 0 { width } else { old.0 }, if fields & HAS_HEIGHT != 0 { height } else { old.1 })
+    };
+    if new == old {
         return DISP_CHANGE_SUCCESSFUL;
     }
-    let [width, height] = (mode.add(width_at) as *const [i32; 2]).read_unaligned();
-    if (width, height) == (screen.width(), screen.height()) { DISP_CHANGE_SUCCESSFUL } else { DISP_CHANGE_BADMODE }
+    if !cocoa::screen_sizes().contains(&new) {
+        return DISP_CHANGE_BADMODE;
+    }
+    if flags & CDS_TEST == 0 {
+        cocoa::set_mode(new);
+        screen_changed();
+    }
+    DISP_CHANGE_SUCCESSFUL
 }
-unsafe extern "win64" fn ChangeDisplaySettingsW(mode: *const u8, _flags: u32) -> i32 {
-    change_mode(mode, 172)
+unsafe extern "win64" fn ChangeDisplaySettingsW(mode: *const u8, flags: u32) -> i32 {
+    change_mode(mode, [72, 172], flags)
 }
-unsafe extern "win64" fn ChangeDisplaySettingsA(mode: *const u8, _flags: u32) -> i32 {
-    change_mode(mode, 108)
+unsafe extern "win64" fn ChangeDisplaySettingsA(mode: *const u8, flags: u32) -> i32 {
+    change_mode(mode, [40, 108], flags)
 }
 unsafe extern "win64" fn ChangeDisplaySettingsExW(
-    _device: usize, mode: *const u8, _hwnd: Hwnd, _flags: u32, _parameter: usize,
+    _device: usize, mode: *const u8, _hwnd: Hwnd, flags: u32, _parameter: usize,
 ) -> i32 {
-    change_mode(mode, 172)
+    change_mode(mode, [72, 172], flags)
 }
 unsafe extern "win64" fn ChangeDisplaySettingsExA(
-    _device: usize, mode: *const u8, _hwnd: Hwnd, _flags: u32, _parameter: usize,
+    _device: usize, mode: *const u8, _hwnd: Hwnd, flags: u32, _parameter: usize,
 ) -> i32 {
-    change_mode(mode, 108)
+    change_mode(mode, [40, 108], flags)
 }
 /// DISPLAY_DEVICE: a size, two names of 32 and 128 characters, flags, and more names.
 unsafe fn display_device<T: std::marker::Copy + Default>(index: u32, out: *mut u8, text: fn(&str) -> Vec<T>) -> Bool {

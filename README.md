@@ -77,7 +77,8 @@ neither do games that need protection against cheating.
   Windows into the first one.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, DirectInput, message boxes.
 - The main screen and its current resolution, refresh rate and SDR color format through `QueryDisplayConfig`
-  and `DisplayConfigGetDeviceInfo`.
+  and `DisplayConfigGetDeviceInfo`. Programs can choose another resolution: the Mac keeps its own one, and the
+  windows of the program are stretched.
 - Drawing with GDI: shapes, bitmaps, text, regions.
 - Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.
@@ -136,8 +137,8 @@ neither do games that need protection against cheating.
 - Services, fibers, starting other programs, and the keys that Windows itself has in the registry.
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
   cursors with a picture that are not in files of their own, hooks, dropping files, input methods, and game controllers.
-- Other screen resolutions, and all monitors but the main one. On Retina screens one pixel
-  of the program covers several of the screen.
+- All monitors but the main one. On Retina screens one pixel of the program covers several of the screen,
+  except in Hades.
 - Stack overflow ends the program instead of raising an exception.
 - Exceptions cannot pass through functions of ours that call back into the program, such as
   `qsort` or `DispatchMessage`.

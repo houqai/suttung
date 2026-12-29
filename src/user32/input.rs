@@ -936,6 +936,16 @@ unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> Bool {
 fn nearest(r: Rect, x: i32, y: i32) -> Point {
     (x.clamp(r.left, r.left.max(r.right - 1)), y.clamp(r.top, r.top.max(r.bottom - 1)))
 }
+/// The cursor is at the same point of macOS, which is another pixel now, and an area for it counted in the old ones.
+pub fn screen_changed() {
+    let at = if cocoa::hidden() { None } else { Some(cocoa::cursor_position()) };
+    let mut state = state();
+    state.input.clip = None;
+    if let Some(at) = at {
+        state.input.cursor = at;
+    }
+    state.input.hold_cursor();
+}
 /// Games that turn a camera keep the cursor in a rectangle without a size.
 unsafe extern "win64" fn ClipCursor(r: *const Rect) -> Bool {
     let clip = r.as_ref().copied();

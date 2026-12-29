@@ -955,12 +955,37 @@ fn set_position(hwnd: Hwnd, after: Hwnd, r: Rect, flags: u32, by_user: bool) -> 
 }
 
 /// The user has moved or resized a window, or macOS has corrected its place.
+/// The size of the screen has changed. The windows keep their places in pixels, only maximized ones follow.
+fn screen_changed() {
+    const WM_DISPLAYCHANGE: u32 = 0x7e;
+    const BITS_PER_PIXEL: usize = 32;
+    let screen = cocoa::screen();
+    let all: Vec<(Hwnd, u32)> = {
+        let state = state();
+        state.order.iter().filter_map(|h| Some((*h, state.windows.get(h).filter(|w| w.native.is_some())?.style))).collect()
+    };
+    layout_changed();
+    input::screen_changed();
+    for (hwnd, style) in all {
+        const SAME: u32 = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+        if style & (WS_MAXIMIZE | WS_MINIMIZE) == WS_MAXIMIZE {
+            set_position(hwnd, 0, largest(style), SAME, false);
+        } else {
+            set_position(hwnd, 0, Rect::default(), SAME | SWP_NOMOVE | SWP_NOSIZE, false);
+        }
+        // What macOS has told before was in the old pixels.
+        if let Some(w) = state().windows.get_mut(&hwnd) {
+            w.reported = None;
+        }
+        send(hwnd, WM_DISPLAYCHANGE, BITS_PER_PIXEL, (screen.width() | screen.height() << 16) as isize, true);
+    }
+}
 fn moved_by_user(hwnd: Hwnd) {
     let new = {
         let state = state();
         let Some(w) = state.windows.get(&hwnd) else { return };
         let Some(client) = w.reported else { return };
-        if w.client() == client || w.style & WS_MINIMIZE != 0 {
+        if cocoa::is_same_place(w.client(), client) || w.style & WS_MINIMIZE != 0 {
             return;
         }
         let caption = w.client().top - w.rect.top;
