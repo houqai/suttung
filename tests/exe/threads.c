@@ -104,11 +104,21 @@ static DWORD WINAPI once_thread(void *arg) {
 }
 
 static void CALLBACK on_call(ULONG_PTR add) { by_mutex += (int)add; }
+
+// Runs before the entry point. The call that it leaves for its thread has to run before that too.
+static int early_calls;
+static void CALLBACK on_early_call(ULONG_PTR add) { early_calls += (int)add; }
+static void NTAPI before_entry(PVOID module, DWORD reason, PVOID reserved) {
+    (void)module, (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) QueueUserAPC(on_early_call, GetCurrentThread(), 1);
+}
+__attribute__((section(".CRT$XLY"), used)) static PIMAGE_TLS_CALLBACK early = before_entry;
 static DWORD WINAPI sleeper(void *arg) { return SleepEx(INFINITE, TRUE); }
 
 int main(void) {
     HANDLE h[THREADS], pair[2];
     DWORD id, code;
+    CHECK(early_calls == 1);
     InitializeCriticalSection(&cs);
     slot = TlsAlloc();
     TlsSetValue(slot, &cs);

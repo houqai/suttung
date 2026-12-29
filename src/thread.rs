@@ -237,6 +237,8 @@ unsafe extern "win64" fn run_program(entry: usize) -> u32 {
         eprintln!("suttung: a DLL could not be initialized");
         std::process::exit(STATUS_DLL_INIT_FAILED as i32);
     }
+    // Calls that DLLs left for this thread while they were loaded run before the program does.
+    sync::make_calls();
     let entry: extern "win64" fn(usize) -> u32 = std::mem::transmute(entry);
     entry(program().peb)
 }

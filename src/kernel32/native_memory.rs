@@ -112,7 +112,9 @@ unsafe extern "win64" fn NtUnmapViewOfSection(process: Handle, at: usize) -> u32
     if !is_own(process) {
         return STATUS_INVALID_HANDLE;
     }
-    status(files::UnmapViewOfFile(at))
+    // Unlike the function of kernel32, this one takes any address in the view.
+    let start = files::view_containing(at).or_else(|| crate::loader::containing(at).map(|l| l.image.base));
+    status(files::UnmapViewOfFile(start.unwrap_or(at)))
 }
 
 /// Negative times count from now, in units of 100 ns.

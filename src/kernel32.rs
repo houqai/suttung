@@ -5,9 +5,10 @@
 pub mod files;
 mod heap;
 mod locale;
-mod native;
+pub mod native;
 mod native_files;
 mod native_memory;
+mod native_threads;
 pub mod parent;
 mod pipes;
 pub mod pool;
@@ -57,6 +58,7 @@ pub fn lookup(name: &str) -> Option<usize> {
             // ntdll has two names for each of these.
             let name = name.strip_prefix("Zw").map_or(name.to_owned(), |rest| format!("Nt{rest}"));
             native::lookup(&name).or_else(|| native_files::lookup(&name)).or_else(|| native_memory::lookup(&name))
+                .or_else(|| native_threads::lookup(&name))
         })
 }
 

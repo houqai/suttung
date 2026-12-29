@@ -18,6 +18,7 @@ mod locks;
 mod media;
 mod modules;
 mod net;
+mod notices;
 mod ole32;
 mod pe;
 mod peb;

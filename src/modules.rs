@@ -1,7 +1,7 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
 use crate::facade::Facade;
 use crate::{exceptions, gdi32, graphics, kernel32, locks, media, net, ole32, registry, shell, small, steam, sync, thread, ucrt, user32, winmm};
-use crate::{peb, trace};
+use crate::{notices, peb, trace};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -65,6 +65,7 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| locks::lookup(name))
         .or_else(|| thread::lookup(name))
         .or_else(|| exceptions::lookup(name))
+        .or_else(|| notices::lookup(name))
 }
 const NTDLL: usize = 2;
 static BUILTINS: [Builtin; 46] = [
@@ -161,7 +162,9 @@ impl Module {
             Facade::new(&self.file_name(), functions, others).expect("cannot allocate the image of a DLL")
         });
         if is_new {
-            peb::add_module(facade.base, 0, facade.size, &format!("C:\\Windows\\System32\\{}", self.file_name()));
+            let path = format!("C:\\Windows\\System32\\{}", self.file_name());
+            peb::add_module(facade.base, 0, facade.size, &path);
+            notices::loaded(facade.base, facade.size, &path);
         }
         facade
     }

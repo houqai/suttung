@@ -2,6 +2,7 @@
 //! shlwapi, dsound, xinput, hid, secur32, wininet, avrt, propsys, wtsapi32 and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
+use crate::loader;
 use crate::modules::api;
 use gunnlod::com::{guid, Guid, Unknown, IUNKNOWN};
 
@@ -25,6 +26,7 @@ api! {
     InitSecurityInterfaceA InitSecurityInterfaceW InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
     QISearch HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
+    EnumerateLoadedModules64 EnumerateLoadedModulesW64
     WTSRegisterSessionNotification WTSUnRegisterSessionNotification WTSQuerySessionInformationW WTSFreeMemory
     HidD_FreePreparsedData HidD_GetAttributes HidD_GetFeature HidD_SetFeature HidD_GetInputReport HidD_SetOutputReport
     HidD_GetManufacturerString HidD_GetProductString HidD_GetSerialNumberString HidD_GetPreparsedData
@@ -279,6 +281,30 @@ unsafe extern "win64" fn ImageDirectoryEntryToData(image: usize, mapped: u8, ind
     let [start, len] = *((headers + FIRST + usize::from(index) * 8) as *const [u32; 2]);
     *size = len;
     if start == 0 { 0 } else { (image & !3) + start as usize }
+}
+
+/// Calls a function for each module of this process, until it returns 0.
+fn each_module(f: impl Fn(&str, usize, u32) -> i32) -> i32 {
+    for module in loader::handles() {
+        let (Some(path), Some((size, _))) = (loader::path_of(module), loader::extent_of(module)) else { continue };
+        if f(&path, module, size as u32) == 0 {
+            break;
+        }
+    }
+    1
+}
+unsafe extern "win64" fn EnumerateLoadedModules64(
+    _process: usize, f: unsafe extern "win64" fn(*const u8, usize, u32, usize) -> i32, argument: usize,
+) -> i32 {
+    each_module(|path, base, size| f(format!("{path}\0").as_ptr(), base, size, argument))
+}
+unsafe extern "win64" fn EnumerateLoadedModulesW64(
+    _process: usize, f: unsafe extern "win64" fn(*const u16, usize, u32, usize) -> i32, argument: usize,
+) -> i32 {
+    each_module(|path, base, size| {
+        let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        f(path.as_ptr(), base, size, argument)
+    })
 }
 
 /// Programs write their memory to a file when they crash. Reports without it have to do.

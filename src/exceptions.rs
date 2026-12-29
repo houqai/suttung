@@ -448,7 +448,7 @@ fn broken(target: u64) -> ! {
     std::process::exit(crate::EXIT_LOADER_ERROR)
 }
 
-unsafe extern "win64" fn RtlRestoreContext(context: *const Context, record: *const Record) {
+pub unsafe extern "win64" fn RtlRestoreContext(context: *const Context, record: *const Record) {
     let mut context = *context;
     if let Some(record) = record.as_ref() {
         let _bridge = Bridge::new(&context, &0);

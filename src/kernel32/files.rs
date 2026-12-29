@@ -4,7 +4,7 @@ use super::{create_file, fail, fail_errno, file_time, str_a, str_w, to_fd, unix_
 use super::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, INVALID_HANDLE};
 use crate::modules::{api, Handle};
 use crate::sync::{self, Kind};
-use crate::sys;
+use crate::{loader, sys};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::Metadata;
@@ -720,7 +720,9 @@ pub fn view_len(at: usize) -> usize {
     VIEWS.lock().unwrap().get(&at).copied().unwrap_or(0)
 }
 pub unsafe extern "win64" fn UnmapViewOfFile(at: usize) -> Bool {
-    let Some(len) = VIEWS.lock().unwrap().remove(&at) else { return fail(ERROR_INVALID_ADDRESS, 0) };
+    // Programs and DLLs are views too. Some put a view of their own in the place of one.
+    let view = VIEWS.lock().unwrap().remove(&at);
+    let Some(len) = view.or_else(|| loader::mapped_size(at)) else { return fail(ERROR_INVALID_ADDRESS, 0) };
     sys::munmap(at as *mut c_void, len);
     1
 }

@@ -25,7 +25,7 @@ api! {
     WinHttpSetOption WinHttpConnect WinHttpSendRequest WinHttpQueryHeaders WinHttpReceiveResponse WinHttpOpenRequest
     WinHttpCloseHandle WinHttpReadData WinHttpSetTimeouts WinHttpWriteData WinHttpQueryDataAvailable
     WinHttpAddRequestHeaders WinHttpQueryOption WinHttpCrackUrl NotifyAddrChange CancelIPChangeNotify
-    GetAdaptersAddresses GetAdaptersInfo GetNetworkParams
+    GetAdaptersAddresses GetAdaptersInfo GetNetworkParams if_nametoindex
     BCryptGenRandom BCryptOpenAlgorithmProvider BCryptCloseAlgorithmProvider
 }
 pub const ORDINALS: &[(u16, &str)] = &[
@@ -245,6 +245,10 @@ unsafe extern "win64" fn WinHttpGetDefaultProxyConfiguration(out: *mut [usize; 3
 const ERROR_NO_DATA: u32 = 232;
 unsafe extern "win64" fn GetAdaptersAddresses(_family: u32, _flags: u32, _reserved: usize, _out: usize, _len: usize) -> u32 {
     ERROR_NO_DATA
+}
+/// 0 stands for an unknown name, and there are no adapters.
+unsafe extern "win64" fn if_nametoindex(_name: usize) -> u32 {
+    0
 }
 unsafe extern "win64" fn GetAdaptersInfo(_out: usize, _len: usize) -> u32 {
     ERROR_NO_DATA

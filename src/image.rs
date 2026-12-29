@@ -14,6 +14,30 @@ fn page_up(n: usize) -> usize {
     (n + PAGE - 1) & !(PAGE - 1)
 }
 
+/// Memory for an image. Windows only puts them at multiples of 64 KB.
+fn place(hint: usize, size: usize) -> Option<usize> {
+    const STEP: usize = 0x1_0000;
+    let writable = sys::PROT_READ | sys::PROT_WRITE;
+    let base = sys::map_anon(hint, size, writable)?;
+    if base % STEP == 0 {
+        return Some(base);
+    }
+    // Take more than needed, and give back what is around the part with a good start.
+    unsafe { sys::munmap(base as *mut c_void, size) };
+    let start = sys::map_anon(hint, size + STEP, writable)?;
+    let base = start.next_multiple_of(STEP);
+    let (before, after) = (base - start, start + STEP - base);
+    unsafe {
+        if before > 0 {
+            sys::munmap(start as *mut c_void, before);
+        }
+        if after > 0 {
+            sys::munmap((base + size) as *mut c_void, after);
+        }
+    }
+    Some(base)
+}
+
 impl Image {
     /// Checked RVA to pointer. Values may be unaligned, so callers use read/write_unaligned.
     fn ptr<T>(&self, rva: usize) -> Result<*mut T, String> {
@@ -43,8 +67,7 @@ impl Image {
             return Err("image size is zero".into());
         }
         let hint = if use_preferred_base { pe.image_base } else { 0 };
-        let base = sys::map_anon(hint, size, sys::PROT_READ | sys::PROT_WRITE)
-            .ok_or("cannot allocate memory for the image")?;
+        let base = place(hint, size).ok_or("cannot allocate memory for the image")?;
         let img = Image { base, size };
 
         img.copy(file, 0, 0, pe.headers_size)?;

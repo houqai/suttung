@@ -28,7 +28,7 @@ api! {
     OpenProcess OpenThread GetProcessId GetExitCodeProcess GetProcessTimes GetThreadTimes GetProcessHandleCount
     IsProcessInJob QueryInformationJobObject
     WerRegisterRuntimeExceptionModule WerUnregisterRuntimeExceptionModule
-    GetPriorityClass SetPriorityClass GetProcessWorkingSetSize SetProcessWorkingSetSize IsWow64Process
+    GetPriorityClass SetPriorityClass GetProcessWorkingSetSize SetProcessWorkingSetSize IsWow64Process IsWow64Process2
     GetThreadContext TerminateThread SetThreadErrorMode GetErrorMode CreateProcessA CreateProcessW
     SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost
     EnumProcesses K32EnumProcesses K32EnumProcessModules K32EnumProcessModulesEx K32GetModuleFileNameExA K32GetModuleFileNameExW
@@ -648,6 +648,19 @@ unsafe extern "win64" fn IsWow64Process(_process: Handle, out: *mut Bool) -> Boo
     *out = 0;
     1
 }
+/// The first kind of processor is only named for programs that are not made for this one.
+unsafe extern "win64" fn IsWow64Process2(process: Handle, other: *mut u16, native: *mut u16) -> Bool {
+    const UNKNOWN: u16 = 0;
+    const AMD64: u16 = 0x8664;
+    if !super::native::is_own(process) {
+        return 0;
+    }
+    *other = UNKNOWN;
+    if !native.is_null() {
+        *native = AMD64;
+    }
+    1
+}
 /// Fills those parts that the flags in `out` ask for. Another thread must be suspended, and its
 /// floating-point registers are not known. The debug registers are not in use in any thread.
 pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context) -> Bool {
@@ -845,8 +858,9 @@ unsafe extern "win64" fn K32GetModuleInformation(process: Handle, module: Handle
         *out = parent.module;
         return 1;
     }
-    let Some(library) = loader::containing(module) else { return fail(ERROR_INVALID_HANDLE, 0) };
-    *out = [library.image.base, library.image.size, library.entry()];
+    let module = if module == 0 { loader::program().image.base } else { module };
+    let Some((size, entry)) = loader::extent_of(module) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    *out = [module, size, entry];
     1
 }
 unsafe extern "win64" fn GetModuleInformation(process: Handle, module: Handle, out: *mut [usize; 3], len: u32) -> Bool {

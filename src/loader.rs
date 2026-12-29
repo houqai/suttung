@@ -6,7 +6,7 @@ use crate::image::Image;
 use crate::kernel32::{fail, unix_path, windows_path};
 use crate::modules::{Handle, Module};
 use crate::thread::{self, Blocking};
-use crate::{pe, pe::Pe, peb, redist, steam, trace};
+use crate::{notices, pe, pe::Pe, peb, redist, steam, trace};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -119,6 +119,22 @@ impl Drop for Locked {
     }
 }
 
+/// Takes the lock for a program, which gives it back with `unlock`. Returns false if another
+/// thread has it and this one shall not wait.
+pub fn lock(wait: bool) -> bool {
+    let locked = if wait { Some(LOCK.enter()) } else { LOCK.try_enter() };
+    locked.map(std::mem::forget).is_some()
+}
+/// Returns false if the current thread does not have the lock.
+pub fn unlock() -> bool {
+    let owner = *LOCK.owner.lock().unwrap();
+    let is_ours = owner.1 > 0 && owner.0 == thread::current_id();
+    if is_ours {
+        drop(Locked);
+    }
+    is_ours
+}
+
 // --- Loading ---
 
 /// Loads the program and all DLLs that it needs. Returns the address of its entry point.
@@ -192,6 +208,7 @@ fn load(file: &[u8], pe: &Pe, path: PathBuf) -> Result<&'static Library, String>
         library.image.protect(pe)
     };
     finish().inspect_err(|_| library.failed.store(true, SeqCst))?;
+    notices::loaded(library.image.base, library.image.size, &windows_path(&library.path));
     // Steam's dependencies need normal initialization, but the bridge never runs the Windows client.
     if !is_client {
         ORDER.lock().unwrap().push(library);
@@ -548,6 +565,19 @@ pub fn path_of(handle: Handle) -> Option<String> {
         Some(library) => Some(windows_path(&library.path)),
         None => fail(ERROR_MOD_NOT_FOUND, None),
     }
+}
+/// The size of a module in memory and its entry point. Our own modules have none.
+pub fn extent_of(handle: Handle) -> Option<(usize, usize)> {
+    if let Some(module) = Module::by_handle(handle) {
+        return Some((module.size(), 0));
+    }
+    by_handle(handle).map(|l| (l.image.size, l.entry))
+}
+/// The size of a program or DLL that starts at an address and still has its first pages there. Its
+/// entry stays in the list when they are taken away, as it does on Windows.
+pub fn mapped_size(base: usize) -> Option<usize> {
+    let library = all().find(|l| l.image.base == base)?;
+    crate::sys::region(base).is_some_and(|r| r.start <= base).then_some(library.image.size)
 }
 pub fn disable_thread_calls(handle: Handle) -> bool {
     match by_handle(handle) {

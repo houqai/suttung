@@ -167,7 +167,7 @@ fn dlls() {
     link(dir, &["-shared", "first.o", exports, "-o", "first.dll", "-Wl,--out-implib,libfirst.a"]);
     link(dir, &["-shared", "second.o", "libfirst.a", "-o", "second.dll"]);
     link(dir, &["-shared", "refuses.o", "-o", "refuses.dll"]);
-    link(dir, &["dll.o", "libfirst.a", "-o", "dll.exe"]);
+    link(dir, &["dll.o", "libfirst.a", "-ldbghelp", "-lpsapi", "-o", "dll.exe"]);
     let exe = dir.join("dll.exe");
     for flags in [&[][..], &["--relocate"]] {
         let out = suttung(&[flags, &[exe.to_str().unwrap()]].concat());
