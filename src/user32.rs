@@ -856,7 +856,8 @@ fn set_position(hwnd: Hwnd, after: Hwnd, r: Rect, flags: u32, by_user: bool) -> 
         let was_visible = w.is_visible();
         let exposed = w.rect;
         w.rect = new;
-        if flags & SWP_FRAMECHANGED != 0 {
+        // A new style counts from the next change of the size on, too.
+        if flags & SWP_FRAMECHANGED != 0 || (new.width(), new.height()) != (old.width(), old.height()) {
             w.caption = has_caption(w.style);
         }
         shown = flags & SWP_SHOWWINDOW != 0 && !was_visible;

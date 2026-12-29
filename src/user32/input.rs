@@ -134,6 +134,10 @@ pub(super) struct Shared {
     pub cursor: Point,
     keys: [u8; 256],
     clip: Option<Rect>,
+    /// One of our windows is in front.
+    active: bool,
+    /// The cursor only moves when we move it, see `hold_cursor`.
+    held: bool,
     /// The cursor set by the program, and how often it was shown minus how often it was hidden.
     shape: usize,
     shown: i32,
@@ -153,6 +157,8 @@ impl Default for Shared {
             cursor: cocoa::cursor_position(),
             keys: [0; 256],
             clip: None,
+            active: false,
+            held: false,
             shape: CURSORS + ARROW,
             shown: 0,
             applied: None,
@@ -213,6 +219,18 @@ pub fn deliver(root: Hwnd, event: Event) {
             return native(&mut state, NativeEvent::Placed);
         }
         Event::Active(on) => {
+            state.input.active = on;
+            if !on {
+                // Windows does this too when another program comes to the front.
+                state.input.clip = None;
+            }
+            if let (true, Some(clip)) = (on, state.input.clip) {
+                let (x, y) = if cocoa::hidden() { state.input.cursor } else { cocoa::cursor_position() };
+                let (x, y) = (x.clamp(clip.left, clip.right - 1), y.clamp(clip.top, clip.bottom - 1));
+                state.input.cursor = (x, y);
+                cocoa::move_cursor(x, y);
+            }
+            state.input.hold_cursor();
             if !on {
                 state.input.keys.iter_mut().for_each(|k| *k &= TOGGLED);
                 state.input.leave();
@@ -240,11 +258,20 @@ pub fn deliver(root: Hwnd, event: Event) {
             What::Key { key, down, repeated, text }
         }
         Event::Move { x, y, dx, dy } => {
+            let held = state.input.held;
+            let old = state.input.cursor;
+            let (x, y) = if held { (old.0 + dx, old.1 + dy) } else { (x, y) };
             state.input.cursor = (x, y);
             if let Some(clip) = state.input.clip.filter(|c| !c.contains(x, y)) {
                 let inside = (x.clamp(clip.left, clip.right - 1), y.clamp(clip.top, clip.bottom - 1));
                 state.input.cursor = inside;
-                cocoa::move_cursor(inside.0, inside.1);
+                if !held {
+                    cocoa::move_cursor(inside.0, inside.1);
+                }
+            }
+            let new = state.input.cursor;
+            if held && new != old {
+                cocoa::move_cursor(new.0, new.1);
             }
             if let Some(target) = state.input.raw_mouse {
                 raw_event(&mut state, thread, root, target, RawInput::mouse(dx, dy, 0, 0));
@@ -255,7 +282,9 @@ pub fn deliver(root: Hwnd, event: Event) {
             What::Move
         }
         Event::Button { x, y, button, down } => {
-            state.input.cursor = (x, y);
+            if !state.input.held {
+                state.input.cursor = (x, y);
+            }
             set_key(&mut state.input.keys, button.key(), down);
             if let Some(target) = state.input.raw_mouse {
                 let (flag, data) = match button {
@@ -274,7 +303,9 @@ pub fn deliver(root: Hwnd, event: Event) {
             What::Button { button, down }
         }
         Event::Wheel { x, y, delta, horizontal } => {
-            state.input.cursor = (x, y);
+            if !state.input.held {
+                state.input.cursor = (x, y);
+            }
             if let Some(target) = state.input.raw_mouse {
                 let flag = if horizontal { 0x800 } else { 0x400 };
                 raw_event(&mut state, thread, root, target, RawInput::mouse(0, 0, flag, delta as u16));
@@ -851,11 +882,11 @@ unsafe extern "win64" fn SwapMouseButton(_swap: Bool) -> Bool {
     0
 }
 unsafe extern "win64" fn GetCursorPos(out: *mut Point) -> Bool {
-    if !cocoa::hidden() {
-        *out = cocoa::cursor_position();
-        return 1;
-    }
-    *out = state().input.cursor;
+    let (held, at) = {
+        let state = state();
+        (state.input.held, state.input.cursor)
+    };
+    *out = if held || cocoa::hidden() { at } else { cocoa::cursor_position() };
     1
 }
 unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> Bool {
@@ -882,7 +913,10 @@ unsafe extern "win64" fn ClipCursor(r: *const Rect) -> Bool {
     state().input.clip = clip;
     if let Some(clip) = clip.filter(|c| !c.contains(x, y)) {
         SetCursorPos(x.clamp(clip.left, clip.right - 1), y.clamp(clip.top, clip.bottom - 1));
+    } else {
+        state().input.cursor = at;
     }
+    state().input.hold_cursor();
     1
 }
 unsafe extern "win64" fn GetClipCursor(out: *mut Rect) -> Bool {
@@ -909,6 +943,11 @@ fn shape(cursor: usize) -> &'static str {
     }
 }
 impl Shared {
+    /// The cursor is held as long as the program keeps it in a rectangle.
+    fn hold_cursor(&mut self) {
+        self.held = self.clip.is_some() && (self.active || cocoa::hidden());
+        cocoa::hold_cursor(self.held);
+    }
     fn apply_cursor(&mut self) {
         let visible = self.shape != 0 && self.shown >= 0 && !self.hidden_shapes.contains(&self.shape);
         let wanted = visible.then(|| shape(self.shape));

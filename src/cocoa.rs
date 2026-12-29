@@ -41,6 +41,7 @@ pub struct CgRect {
 extern "C" {
     fn objc_msgSend();
     fn objc_msgSend_stret();
+    fn objc_msgSendSuper_stret();
     fn objc_getClass(name: *const c_char) -> Class;
     fn sel_registerName(name: *const c_char) -> Sel;
     fn objc_allocateClassPair(parent: Class, name: *const c_char, extra: usize) -> Class;
@@ -61,6 +62,7 @@ extern "C" {
     fn CGEventGetLocation(event: *const c_void) -> CgPoint;
     fn CGWarpMouseCursorPosition(at: CgPoint) -> c_int;
     fn CGAssociateMouseAndMouseCursorPosition(connected: c_int) -> c_int;
+    fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> c_int;
     fn CGColorSpaceCreateDeviceRGB() -> *const c_void;
     fn CGDataProviderCreateWithCFData(data: *const c_void) -> *const c_void;
     fn CGImageCreate(
@@ -341,13 +343,17 @@ pub fn minimize(native: Native, on: bool) {
         }
     });
 }
+/// Above the menu bar and the Dock, as games want. Only for active windows, so that the windows of
+/// other programs can come to the front.
+const WHOLE_SCREEN: isize = 25;
 /// How far in front a window is.
 fn level(client: Rect, frame: Frame) -> isize {
     const FLOATING: isize = 3;
-    // Above the menu bar and the Dock if it covers the screen, as games want.
-    const STATUS: isize = 25;
     match frame {
-        Frame { caption: false, .. } if is_whole_screen(client) => STATUS,
+        Frame { caption: false, .. } if is_whole_screen(client) => {
+            let app = unsafe { send!(class(c"NSApplication"), "sharedApplication") };
+            if unsafe { send!(app, "isActive"; bool) } { WHOLE_SCREEN } else { 0 }
+        }
         Frame { topmost: true, .. } => FLOATING,
         _ => 0,
     }
@@ -491,7 +497,22 @@ pub fn move_cursor(x: i32, y: i32) {
     }
     unsafe {
         CGWarpMouseCursorPosition(CgPoint { x: x.into(), y: y.into() });
-        CGAssociateMouseAndMouseCursorPosition(1); // ends the pause that follows
+        if !HELD.load(SeqCst) {
+            CGAssociateMouseAndMouseCursorPosition(1); // ends the pause that follows
+        }
+    }
+}
+static HELD: AtomicBool = AtomicBool::new(false);
+/// Takes the cursor away from the mouse, or gives it back. While it is held, movements are still
+/// reported, but only `move_cursor` moves the cursor. So it cannot leave the window.
+pub fn hold_cursor(on: bool) {
+    if hidden() || HELD.swap(on, SeqCst) == on {
+        return;
+    }
+    unsafe {
+        // Otherwise macOS ignores the mouse for a moment after each call of `move_cursor`.
+        CGSetLocalEventsSuppressionInterval(if on { 0.0 } else { 0.25 });
+        CGAssociateMouseAndMouseCursorPosition(!on as c_int);
     }
 }
 
@@ -585,6 +606,8 @@ unsafe fn register_classes() {
     let window = objc_allocateClassPair(class(c"NSWindow"), c"SuttungWindow".as_ptr(), 0);
     add(window, "canBecomeKeyWindow\0", yes as *const (), c"c@:");
     add(window, "canBecomeMainWindow\0", yes as *const (), c"c@:");
+    let types = c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{CGRect={CGPoint=dd}{CGSize=dd}}@";
+    add(window, "constrainFrameRect:toScreen:\0", constrain as *const (), types);
     objc_registerClassPair(window);
 
     let view = objc_allocateClassPair(class(c"NSView"), c"SuttungView".as_ptr(), 0);
@@ -619,6 +642,23 @@ unsafe fn register_classes() {
 extern "C" fn yes(_this: Id, _: Sel) -> bool {
     true
 }
+/// macOS moves windows below the menu bar. Those without a title bar may cover it.
+extern "C" fn constrain(this: Id, name: Sel, frame: CgRect, screen: Id) -> CgRect {
+    const TITLED: usize = 1;
+    #[repr(C)]
+    struct Super {
+        object: Id,
+        class: Class,
+    }
+    unsafe {
+        if send!(this, "styleMask"; usize) & TITLED == 0 {
+            return frame;
+        }
+        let f: unsafe extern "C" fn(*const Super, Sel, CgRect, Id) -> CgRect =
+            std::mem::transmute(objc_msgSendSuper_stret as *const ());
+        f(&Super { object: this, class: class(c"NSWindow") }, name, frame, screen)
+    }
+}
 extern "C" fn nothing(_this: Id, _: Sel) {}
 
 fn report(view: Id, event: Event) {
@@ -636,16 +676,32 @@ extern "C" fn on_place(this: Id, _: Sel, _: Id) {
         if window.is_null() {
             return;
         }
-        let f: unsafe extern "C" fn(Id, Sel) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
-        let outer = f(window, selector("frame\0"));
-        let f: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
-        report(this, Event::Place(from_cocoa(f(window, selector("contentRectForFrameRect:\0"), outer))));
+        report(this, Event::Place(client_of(window)));
     }
 }
+/// The area of a window on the screen, without the title bar.
+unsafe fn client_of(window: Id) -> Rect {
+    let f: unsafe extern "C" fn(Id, Sel) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
+    let outer = f(window, selector("frame\0"));
+    let f: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
+    from_cocoa(f(window, selector("contentRectForFrameRect:\0"), outer))
+}
 extern "C" fn on_activate(this: Id, _: Sel, _: Id) {
+    unsafe {
+        let window = send!(this, "window");
+        if send!(window, "styleMask"; usize) == 0 && is_whole_screen(client_of(window)) {
+            send!(window, "setLevel:", WHOLE_SCREEN => isize; ());
+        }
+    }
     report(this, Event::Active(true));
 }
 extern "C" fn on_deactivate(this: Id, _: Sel, _: Id) {
+    unsafe {
+        let window = send!(this, "window");
+        if send!(window, "level"; isize) == WHOLE_SCREEN {
+            send!(window, "setLevel:", 0 => isize; ());
+        }
+    }
     report(this, Event::Active(false));
 }
 extern "C" fn on_minimize(this: Id, _: Sel, _: Id) {

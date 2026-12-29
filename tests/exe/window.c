@@ -389,6 +389,33 @@ int main(void) {
 
     drawing();
 
+    // A borderless window over the whole screen. The new style counts as soon as the size changes.
+    HWND full = CreateWindowW(L"Ansi", L"\x041e\x043a\x043d\x043e", WS_OVERLAPPEDWINDOW, 10, 10, 200, 100, NULL, NULL, NULL, NULL);
+    RECT inner;
+    CHECK(GetClientRect(full, &inner) && inner.bottom < 100);
+    SetWindowLongA(full, GWL_STYLE, (LONG)WS_POPUP);
+    SetWindowPos(full, HWND_NOTOPMOST, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), SWP_SHOWWINDOW);
+    p.x = p.y = 0;
+    CHECK(GetClientRect(full, &inner) && inner.bottom == GetSystemMetrics(SM_CYSCREEN) && ClientToScreen(full, &p) && !p.x && !p.y);
+    DestroyWindow(full);
+
+    // The cursor stays in a rectangle, however far the mouse moves, and comes back at once.
+    RECT cage = {100, 100, 200, 150}, seen;
+    SetCursorPos(500, 120);
+    CHECK(ClipCursor(&cage) && GetClipCursor(&seen) && EqualRect(&seen, &cage));
+    CHECK(GetCursorPos(&p) && p.x == 199 && p.y == 120);
+    INPUT jump = {.type = INPUT_MOUSE, .mi = {.dx = 5000, .dy = -10, .dwFlags = MOUSEEVENTF_MOVE}};
+    SendInput(1, &jump, sizeof jump);
+    CHECK(GetCursorPos(&p) && p.x == 199 && p.y == 110);
+    jump.mi.dx = -20, jump.mi.dy = 0;
+    SendInput(1, &jump, sizeof jump);
+    CHECK(GetCursorPos(&p) && p.x == 179 && p.y == 110);
+    ClipCursor(NULL);
+    SendInput(1, &jump, sizeof jump), SendInput(1, &jump, sizeof jump), SendInput(1, &jump, sizeof jump), SendInput(1, &jump, sizeof jump);
+    CHECK(GetCursorPos(&p) && p.x == 99);
+    pump();
+    SetForegroundWindow(w);
+
     // The mouse as a pointer, which DefWindowProc turns back into a mouse
     CHECK(!IsMouseInPointerEnabled() && EnableMouseInPointer(TRUE) && IsMouseInPointerEnabled());
     CHECK(!EnableMouseInPointer(FALSE) && GetLastError() == ERROR_ACCESS_DENIED);
