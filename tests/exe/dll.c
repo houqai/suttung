@@ -120,6 +120,8 @@ int main(void) {
     CHECK(EnumerateLoadedModulesW64(GetCurrentProcess(), on_module, &known) && known == 2);
     CHECK(second && ((Function)GetProcAddress(second, "second_sum"))() == 107);
     second_local = (Function)GetProcAddress(second, "second_local");
+    // Refused, since both have thread-local variables: the calls below still arrive.
+    CHECK(!DisableThreadLibraryCalls(first) && !DisableThreadLibraryCalls(second));
     CHECK(second_local() == 71 && second_local() == 72);
     SetEvent(go);
     threads[1] = CreateThread(NULL, 0, late, NULL, 0, NULL);

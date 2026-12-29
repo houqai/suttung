@@ -579,8 +579,10 @@ pub fn mapped_size(base: usize) -> Option<usize> {
     let library = all().find(|l| l.image.base == base)?;
     crate::sys::region(base).is_some_and(|r| r.start <= base).then_some(library.image.size)
 }
+/// Fails for a DLL with thread-local variables, as on Windows: its callbacks give them their first values in
+/// each thread. The runtime of Visual C++ asks for this anyway.
 pub fn disable_thread_calls(handle: Handle) -> bool {
-    match by_handle(handle) {
+    match by_handle(handle).filter(|l| l.tls_callbacks.get().is_none()) {
         Some(library) => {
             library.wants_threads.store(false, SeqCst);
             true
