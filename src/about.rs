@@ -1,36 +1,43 @@
-//! The name and the icon of the program, for the Dock of macOS.
-use crate::loader::{program, resource, ResourceId};
+//! The name and the icon of a program, read from its file and from Steam.
+use crate::loader::{resource_in, ResourceId};
+use crate::pe::{self, Pe};
 use std::path::Path;
 
-/// The name in Steam, or the one that the program gives itself, or that of its file.
-pub fn name() -> String {
-    let path = &program().path;
-    let own = || product_name(contents(16, None)?);
-    let file = || path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    name_in_steam(path).or_else(own).unwrap_or_else(file)
+pub struct Program<'a> {
+    pub path: &'a Path,
+    pub file: &'a [u8],
+    pub pe: &'a Pe,
 }
-/// The icon that Windows shows for the program, as an .ico file.
-pub fn icon() -> Option<Vec<u8>> {
-    const RT_ICON: u32 = 3;
-    const RT_GROUP_ICON: u32 = 14;
-    icon_file(contents(RT_GROUP_ICON, None)?, |id| contents(RT_ICON, Some(id)))
-}
-
-/// The bytes of a resource of the program. Without an id it is the first one of its kind.
-fn contents(kind: u32, id: Option<u32>) -> Option<&'static [u8]> {
-    let image = &program().image;
-    let entry = resource(0, &ResourceId::Number(kind), id.map(ResourceId::Number).as_ref())? - image.base;
-    let start = image.read::<u32>(entry).ok()? as usize;
-    let len = image.read::<u32>(entry + 4).ok()? as usize;
-    if start.checked_add(len)? > image.size {
-        return None;
+impl<'a> Program<'a> {
+    /// The name in Steam, or the one that the program gives itself, or that of its file.
+    pub fn name(&self) -> String {
+        const RT_VERSION: u32 = 16;
+        let own = || product_name(self.resource(RT_VERSION, None)?);
+        let file = || self.path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        name_in_steam(self.path).or_else(own).unwrap_or_else(file)
     }
-    // Resources stay in memory as long as the program.
-    Some(unsafe { std::slice::from_raw_parts((image.base + start) as *const u8, len) })
+    /// The icon that Windows shows for the program, as an .ico file.
+    pub fn icon(&self) -> Option<Vec<u8>> {
+        const RT_ICON: u32 = 3;
+        const RT_GROUP_ICON: u32 = 14;
+        icon_file(self.resource(RT_GROUP_ICON, None)?, |id| self.resource(RT_ICON, Some(id)))
+    }
+    /// The bytes of a resource. Without an id it is the first one of its kind.
+    fn resource(&self, kind: u32, id: Option<u32>) -> Option<&'a [u8]> {
+        let all = self.from(self.pe.dirs[pe::DIR_RESOURCE].0)?;
+        let entry = resource_in(all, &ResourceId::Number(kind), id.map(ResourceId::Number).as_ref())?;
+        let number = |at: usize| Some(u32::from_le_bytes(all.get(at..at + 4)?.try_into().unwrap()) as usize);
+        self.from(number(entry)?)?.get(..number(entry + 4)?)
+    }
+    /// The bytes from an address to the end of its section.
+    fn from(&self, rva: usize) -> Option<&'a [u8]> {
+        let section = self.pe.sections.iter().find(|s| (s.rva..s.rva + s.file_size).contains(&rva))?;
+        self.file.get(section.file_offset..section.file_offset + section.file_size)?.get(rva - section.rva..)
+    }
 }
 
 /// In a resource, the pictures of an icon have numbers. In a file, they have positions instead.
-fn icon_file(group: &[u8], picture: impl Fn(u32) -> Option<&'static [u8]>) -> Option<Vec<u8>> {
+fn icon_file<'a>(group: &[u8], picture: impl Fn(u32) -> Option<&'a [u8]>) -> Option<Vec<u8>> {
     const HEADER: usize = 6;
     const IN_RESOURCE: usize = 14;
     const IN_FILE: usize = 16;

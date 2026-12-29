@@ -23,6 +23,8 @@ pub struct Section {
 #[derive(Debug)]
 pub struct Pe {
     pub is_dll: bool,
+    /// It has windows, and is not a program for the command line.
+    pub has_windows: bool,
     pub image_base: usize,
     pub entry_rva: usize,
     pub image_size: usize,
@@ -85,6 +87,7 @@ pub fn parse(d: &[u8]) -> Result<Pe, String> {
 
     Ok(Pe {
         is_dll,
+        has_windows: u16_at(d, opt + 68)? == 2,
         entry_rva: u32_at(d, opt + 16)?,
         image_base: u64::from_le_bytes(bytes(d, opt + 24)?) as usize,
         image_size: u32_at(d, opt + 56)?,

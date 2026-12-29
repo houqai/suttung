@@ -50,7 +50,6 @@ extern "C" {
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
 
-    fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
     static _dispatch_main_q: c_void;
     fn dispatch_async_f(queue: *const c_void, context: *mut c_void, f: extern "C" fn(*mut c_void));
     fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, f: extern "C" fn(*mut c_void));
@@ -120,6 +119,10 @@ pub fn serve() -> ! {
     drop(wanted);
     unsafe {
         let _pool = objc_autoreleasePoolPush();
+        // After a crash, macOS would ask whether to open the windows of a program again.
+        let yes = send!(class(c"NSNumber"), "numberWithBool:", true => bool);
+        let ignore = send!(class(c"NSDictionary"), "dictionaryWithObject:forKey:", yes => Id, string("ApplePersistenceIgnoreState") => Id);
+        send!(send!(class(c"NSUserDefaults"), "standardUserDefaults"), "registerDefaults:", ignore => Id; ());
         let app = send!(class(c"NSApplication"), "sharedApplication");
         const REGULAR: isize = 0;
         const PROHIBITED: isize = 2;
@@ -127,39 +130,11 @@ pub fn serve() -> ! {
         send!(app, "setActivationPolicy:", policy => isize; bool);
         register_classes();
         if !hidden() {
-            introduce(app);
             send!(app, "activateIgnoringOtherApps:", true => bool; ());
         }
         loop {
             send!(app, "run"; ());
         }
-    }
-}
-/// Shows the name and the icon of the program in the Dock, instead of those of Suttung.
-unsafe fn introduce(app: Id) {
-    if let Some(icon) = crate::about::icon() {
-        let data = send!(class(c"NSData"), "dataWithBytes:length:", icon.as_ptr() => *const u8, icon.len() => usize);
-        let image = send!(send!(class(c"NSImage"), "alloc"), "initWithData:", data => Id);
-        if !image.is_null() {
-            send!(app, "setApplicationIconImage:", image => Id; ());
-            send!(image, "release"; ());
-        }
-    }
-    // Only bundles can choose their name in a documented way. Without these functions the old name stays.
-    const DEFAULT_SESSION: c_int = -2;
-    type Current = unsafe extern "C" fn() -> *const c_void;
-    type Change = unsafe extern "C" fn(c_int, *const c_void, *const c_void, Id, *mut c_void) -> c_int;
-    const EVERYWHERE: *mut c_void = -2isize as *mut c_void; // RTLD_DEFAULT
-    let current = dlsym(EVERYWHERE, c"_LSGetCurrentApplicationASN".as_ptr());
-    let change = dlsym(EVERYWHERE, c"_LSSetApplicationInformationItem".as_ptr());
-    let key = dlsym(EVERYWHERE, c"_kLSDisplayNameKey".as_ptr()) as *const *const c_void;
-    if current.is_null() || change.is_null() || key.is_null() {
-        return;
-    }
-    let (current, change) = (std::mem::transmute::<_, Current>(current), std::mem::transmute::<_, Change>(change));
-    let this = current();
-    if !this.is_null() {
-        change(DEFAULT_SESSION, this, *key, string(&crate::about::name()), std::ptr::null_mut());
     }
 }
 fn want_main_thread() {

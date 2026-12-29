@@ -35,7 +35,7 @@ pub struct Tls {
 pub struct Library {
     /// The file name in lower case.
     name: String,
-    pub path: PathBuf,
+    path: PathBuf,
     pub image: Image,
     /// The address of the entry point, or 0.
     entry: usize,
@@ -420,19 +420,27 @@ pub enum ResourceId {
     /// In upper case.
     Name(String),
 }
-/// Finds a resource in any language. Without a name it is the first one of its kind. Returns the address of its IMAGE_RESOURCE_DATA_ENTRY.
-pub fn resource(module: Handle, kind: &ResourceId, name: Option<&ResourceId>) -> Option<usize> {
+/// Finds a resource in any language. Returns the address of its IMAGE_RESOURCE_DATA_ENTRY.
+pub fn resource(module: Handle, kind: &ResourceId, name: &ResourceId) -> Option<usize> {
     let library = if module == 0 { program() } else { by_handle(module)? };
     let (start, len) = library.resources;
     let image = &library.image;
-    let u16_at = |at: usize| image.read::<u16>(start + at).ok().map(usize::from);
-    let u32_at = |at: usize| image.read::<u32>(start + at).ok().map(|v| v as usize);
-    if len == 0 {
+    if len == 0 || start >= image.size {
         return None;
     }
+    let at = image.base + start;
+    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, image.size - start) };
+    Some(at + resource_in(bytes, kind, Some(name))?)
+}
+/// The same in the bytes that the resources start with. Without a name it is the first one of its
+/// kind. Returns the position of the entry.
+pub fn resource_in(bytes: &[u8], kind: &ResourceId, name: Option<&ResourceId>) -> Option<usize> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().unwrap()).into());
+    let u32_at = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().unwrap()) as usize);
     const HIGH_BIT: usize = 1 << 31;
     let text = |at: usize| {
-        let units = (0..u16_at(at)?).map(|i| Some(u16_at(at + 2 + i * 2)? as u16)).collect::<Option<Vec<u16>>>()?;
+        let len: usize = u16_at(at)?;
+        let units = (0..len).map(|i| u16_at(at + 2 + i * 2).map(|u: usize| u as u16)).collect::<Option<Vec<u16>>>()?;
         Some(String::from_utf16_lossy(&units).to_uppercase())
     };
     // Three levels of folders: kind, name and language.
@@ -448,7 +456,7 @@ pub fn resource(module: Handle, kind: &ResourceId, name: Option<&ResourceId>) ->
         })?;
         folder = u32_at(entry + 4)? & !HIGH_BIT;
     }
-    Some(image.base + start + folder)
+    Some(folder)
 }
 
 // --- For kernel32 ---

@@ -155,7 +155,7 @@ are drawn in every frame may be missing from a few frames.
 | `src/graphics.rs` | The connection to Gunnlod |
 | `src/ole32.rs`, `src/shell.rs`, `src/small.rs` | COM basics, and small parts of other system DLLs |
 | `src/media.rs` | Movies: Media Foundation on top of AVFoundation |
-| `src/about.rs` | The name and the icon of the program |
+| `src/about.rs`, `src/bundle.rs` | The name and the icon of the program, and an application of macOS that shows them |
 | `src/net.rs` | Network functions, which all fail |
 | `src/cocoa.rs` | The connection to the windows and the clipboard of macOS |
 | `gunnlod/src/com.rs` | COM objects written in Rust |

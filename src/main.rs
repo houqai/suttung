@@ -2,6 +2,7 @@
 compile_error!("suttung must be built for x86_64-apple-darwin");
 
 mod about;
+mod bundle;
 mod cocoa;
 mod exceptions;
 mod facade;
@@ -65,6 +66,9 @@ fn run() -> Result<std::convert::Infallible, String> {
         _ => {}
     }
     let path = args.first().ok_or(USAGE)?;
+    if let Err(e) = bundle::enter(path) {
+        eprintln!("suttung: no name and icon for the Dock: {e}");
+    }
 
     kernel32::init(&args);
     ucrt::init(&args);

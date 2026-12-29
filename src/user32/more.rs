@@ -142,7 +142,7 @@ unsafe extern "win64" fn DrawStateW(
 fn string_resource(module: usize, id: u32) -> Option<Vec<u16>> {
     use crate::loader::{containing, program, resource, ResourceId};
     const RT_STRING: u32 = 6;
-    let entry = resource(module, &ResourceId::Number(RT_STRING), Some(&ResourceId::Number(id / 16 + 1)))?;
+    let entry = resource(module, &ResourceId::Number(RT_STRING), &ResourceId::Number(id / 16 + 1))?;
     let library = if module == 0 { program() } else { containing(module)? };
     let read = |at: usize| library.image.read::<u16>(at).ok();
     let mut at = library.image.read::<u32>(entry - library.image.base).ok()? as usize;
