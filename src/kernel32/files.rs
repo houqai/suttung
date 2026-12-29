@@ -55,10 +55,10 @@ fn done(result: std::io::Result<()>) -> Bool {
 
 #[repr(C)]
 pub struct Overlapped {
-    pub(super) status: usize,
-    pub(super) count: usize,
+    pub(crate) status: usize,
+    pub(crate) count: usize,
     offset: u64,
-    pub(super) event: Handle,
+    pub(crate) event: Handle,
 }
 const STATUS_END_OF_FILE: usize = 0xc000_0011;
 

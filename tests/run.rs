@@ -196,6 +196,12 @@ fn signatures() {
 }
 
 #[test]
+fn network_address_changes() {
+    let exe = build("network", &["-static", "-lws2_32", "-liphlpapi"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
 fn named_pipes() {
     let exe = build("pipes", &["-static", "-lshell32"]);
     assert_eq!(run_ok(&exe, 42), "");

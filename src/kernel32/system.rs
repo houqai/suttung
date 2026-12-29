@@ -201,6 +201,9 @@ unsafe extern "win64" fn GetOverlappedResultEx(
     if let Some(pipe) = crate::sync::other::<super::pipes::Pipe>(h) {
         return super::pipes::result(pipe, overlapped, done, ms);
     }
+    if crate::net::changes::owns(h) {
+        return crate::net::changes::result(overlapped, done, ms);
+    }
     super::files::overlapped_result(overlapped, done)
 }
 /// It would have to call the program back while this thread waits, which is not supported yet.

@@ -228,7 +228,7 @@ pub fn to_fd(h: Handle) -> Option<i32> {
 unsafe extern "win64" fn ExitProcess(code: u32) {
     thread::exit_process(code)
 }
-unsafe extern "win64" fn GetLastError() -> u32 {
+pub(crate) unsafe extern "win64" fn GetLastError() -> u32 {
     LAST_ERROR.get()
 }
 unsafe extern "win64" fn SetLastError(code: u32) {

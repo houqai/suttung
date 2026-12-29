@@ -98,7 +98,7 @@ neither do games that need protection against cheating.
 ## What is missing
 
 - Our own Visual C++ runtime, for programs that find none in the ways above.
-- The network: programs are told that there is none.
+- Programs can watch for changes to local IPv4 addresses. Network connections are still unavailable.
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
   to textures, recording, and cameras.
 - In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output, deferred contexts, atomic

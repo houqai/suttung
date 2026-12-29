@@ -1,0 +1,189 @@
+//! One-shot notifications of changes to the IPv4 addresses of the Mac.
+use super::{fail, Bool, Handle};
+use crate::kernel32::files::Overlapped;
+use crate::sync;
+use std::ffi::{c_char, c_void, CStr};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
+
+const INTERVAL: Duration = Duration::from_millis(500);
+const PENDING: usize = 0x103;
+const CANCELLED: usize = 0xc000_0120;
+const ERROR_INVALID_PARAMETER: u32 = 87;
+const ERROR_IO_PENDING: u32 = 997;
+
+#[repr(C)]
+struct Interface {
+    next: *const Interface,
+    name: *const c_char,
+    flags: u32,
+    address: *const u8,
+    mask: *const u8,
+    destination: *const u8,
+    data: *const c_void,
+}
+type Addresses = Vec<(Vec<u8>, [u8; 4])>;
+
+fn addresses() -> Option<Addresses> {
+    extern "C" {
+        fn getifaddrs(first: *mut *const Interface) -> i32;
+        fn freeifaddrs(first: *const Interface);
+    }
+    let mut list = Vec::new();
+    unsafe {
+        let mut first = std::ptr::null();
+        if getifaddrs(&mut first) != 0 {
+            return None;
+        }
+        let mut next = first;
+        while let Some(item) = next.as_ref() {
+            next = item.next;
+            // A macOS sockaddr starts with its length and family, followed by the port for IPv4.
+            let p = item.address;
+            if !p.is_null() && *p >= 8 && *p.add(1) == 2 {
+                list.push((CStr::from_ptr(item.name).to_bytes().to_vec(), *p.add(4).cast::<[u8; 4]>()));
+            }
+        }
+        freeifaddrs(first);
+    }
+    list.sort_unstable();
+    Some(list)
+}
+
+// The caller must not close this handle. Use the same one for all requests.
+static HANDLE: OnceLock<Handle> = OnceLock::new();
+pub fn owns(h: Handle) -> bool {
+    HANDLE.get() == Some(&h)
+}
+
+struct Watches {
+    running: bool,
+    pending: Vec<(usize, Addresses)>,
+}
+static WATCHES: Mutex<Watches> = Mutex::new(Watches { running: false, pending: Vec::new() });
+static DONE: Condvar = Condvar::new();
+
+impl Watches {
+    // The lock keeps cancellation from returning while we still use the caller's OVERLAPPED.
+    fn update(&mut self, current: &Addresses) {
+        self.pending.retain(|(at, old)| {
+            if old == current {
+                return true;
+            }
+            unsafe {
+                let request = *at as *mut Overlapped;
+                (*request).status = 0;
+                let event = (*request).event;
+                if event != 0 {
+                    sync::set_event(event, true);
+                }
+            }
+            DONE.notify_all();
+            false
+        });
+    }
+}
+
+fn watch() {
+    loop {
+        std::thread::sleep(INTERVAL);
+        let mut watches = WATCHES.lock().unwrap();
+        if watches.pending.is_empty() {
+            watches.running = false;
+            return;
+        }
+        if let Some(current) = addresses() {
+            watches.update(&current);
+        }
+    }
+}
+
+pub unsafe extern "win64" fn NotifyAddrChange(out: *mut Handle, request: *mut Overlapped) -> u32 {
+    const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+    if out.is_null() != request.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, ERROR_INVALID_PARAMETER);
+    }
+    let Some(old) = addresses() else { return fail(ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_MEMORY) };
+    if request.is_null() {
+        let _blocking = crate::thread::Blocking::enter();
+        loop {
+            std::thread::sleep(INTERVAL);
+            if addresses().is_some_and(|new| new != old) {
+                return 0;
+            }
+        }
+    }
+    let mut watches = WATCHES.lock().unwrap();
+    if watches.pending.iter().any(|(at, _)| *at == request as usize) {
+        return fail(ERROR_INVALID_PARAMETER, ERROR_INVALID_PARAMETER);
+    }
+    if (*request).event != 0 && sync::set_event((*request).event, false) == 0 {
+        return fail(ERROR_INVALID_PARAMETER, ERROR_INVALID_PARAMETER);
+    }
+    if !watches.running {
+        if std::thread::Builder::new().spawn(watch).is_err() {
+            return fail(ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_ENOUGH_MEMORY);
+        }
+        watches.running = true;
+    }
+    *out = *HANDLE.get_or_init(|| sync::create(None, sync::Kind::Other(Arc::new(()))));
+    (*request).status = PENDING;
+    (*request).count = 0;
+    watches.pending.push((request as usize, old));
+    fail(ERROR_IO_PENDING, ERROR_IO_PENDING)
+}
+
+pub unsafe extern "win64" fn CancelIPChangeNotify(request: *mut Overlapped) -> Bool {
+    const ERROR_NOT_FOUND: u32 = 1168;
+    let mut watches = WATCHES.lock().unwrap();
+    let Some(index) = watches.pending.iter().position(|(at, _)| *at == request as usize) else {
+        return fail(ERROR_NOT_FOUND, 0);
+    };
+    watches.pending.swap_remove(index);
+    (*request).status = CANCELLED;
+    DONE.notify_all();
+    1
+}
+
+pub unsafe fn result(request: *const Overlapped, done: *mut u32, ms: u32) -> Bool {
+    const ERROR_IO_INCOMPLETE: u32 = 996;
+    const ERROR_OPERATION_ABORTED: u32 = 995;
+    let _blocking = crate::thread::Blocking::enter();
+    let watches = WATCHES.lock().unwrap();
+    let pending = |_: &mut Watches| (*request).status == PENDING;
+    let _guard = if ms == sync::INFINITE {
+        DONE.wait_while(watches, pending).unwrap()
+    } else {
+        DONE.wait_timeout_while(watches, Duration::from_millis(ms.into()), pending).unwrap().0
+    };
+    match (*request).status {
+        PENDING => fail(if ms == 0 { ERROR_IO_INCOMPLETE } else { sync::WAIT_TIMEOUT }, 0),
+        CANCELLED => fail(ERROR_OPERATION_ABORTED, 0),
+        _ => {
+            *done = 0;
+            1
+        }
+    }
+}
+
+#[test]
+fn only_a_change_completes_a_watch_and_only_once() {
+    let mut request: Overlapped = unsafe { std::mem::zeroed() };
+    request.status = PENDING;
+    request.event = sync::new_event(false);
+    let event = sync::objects().get(request.event).unwrap();
+    let old = vec![(b"en0".to_vec(), [192, 0, 2, 1])];
+    let new = vec![(b"en0".to_vec(), [192, 0, 2, 2])];
+    let at = &mut request as *mut Overlapped as usize;
+    let mut watches = Watches { running: false, pending: vec![(at, old.clone())] };
+    watches.update(&old);
+    assert_eq!(request.status, PENDING);
+    assert_eq!(sync::wait(vec![event.clone()], false, 0), sync::WAIT_TIMEOUT);
+    watches.update(&new);
+    assert_eq!(request.status, 0);
+    assert_eq!(sync::wait(vec![event.clone()], false, 0), 0);
+    sync::set_event(request.event, false);
+    watches.update(&old);
+    assert_eq!(sync::wait(vec![event], false, 0), sync::WAIT_TIMEOUT);
+    sync::close(request.event);
+}

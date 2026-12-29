@@ -1,11 +1,12 @@
 //! The network: ws2_32, winhttp and iphlpapi, and bcrypt.
 //!
-//! There is no network yet. Programs find a computer that is not connected.
+//! Programs can watch local IPv4 address changes. Connections are not supported yet.
 #![allow(non_snake_case)]
 use crate::kernel32::{fail, Bool};
 use crate::modules::{api, Handle};
-use std::cell::Cell;
 use std::ffi::c_void;
+pub(crate) mod changes;
+use changes::{NotifyAddrChange, CancelIPChangeNotify};
 
 const WSAENETDOWN: i32 = 10050;
 const WSAHOST_NOT_FOUND: i32 = 11001;
@@ -23,7 +24,7 @@ api! {
     WinHttpOpen WinHttpSetStatusCallback WinHttpGetIEProxyConfigForCurrentUser WinHttpGetDefaultProxyConfiguration
     WinHttpSetOption WinHttpConnect WinHttpSendRequest WinHttpQueryHeaders WinHttpReceiveResponse WinHttpOpenRequest
     WinHttpCloseHandle WinHttpReadData WinHttpSetTimeouts WinHttpWriteData WinHttpQueryDataAvailable
-    WinHttpAddRequestHeaders WinHttpQueryOption WinHttpCrackUrl NotifyAddrChange
+    WinHttpAddRequestHeaders WinHttpQueryOption WinHttpCrackUrl NotifyAddrChange CancelIPChangeNotify
     GetAdaptersAddresses GetAdaptersInfo GetNetworkParams
     BCryptGenRandom BCryptOpenAlgorithmProvider BCryptCloseAlgorithmProvider
 }
@@ -64,12 +65,8 @@ pub const ORDINALS: &[(u16, &str)] = &[
     (151, "__WSAFDIsSet"),
 ];
 
-thread_local! {
-    static ERROR: Cell<i32> = const { Cell::new(0) };
-}
 fn no_network<T>(result: T) -> T {
-    ERROR.set(WSAENETDOWN);
-    result
+    fail(WSAENETDOWN as u32, result)
 }
 
 // --- Sockets ---
@@ -85,10 +82,10 @@ unsafe extern "win64" fn WSACleanup() -> i32 {
     0
 }
 unsafe extern "win64" fn WSAGetLastError() -> i32 {
-    ERROR.get()
+    crate::kernel32::GetLastError() as i32
 }
 unsafe extern "win64" fn WSASetLastError(code: i32) {
-    ERROR.set(code)
+    fail(code as u32, ())
 }
 unsafe extern "win64" fn socket(_family: i32, _kind: i32, _protocol: i32) -> usize {
     no_network(INVALID_SOCKET)
@@ -133,8 +130,7 @@ unsafe extern "win64" fn gethostname(out: *mut u8, room: i32) -> i32 {
     const NAME: &[u8] = b"suttung\0";
     const WSAEFAULT: i32 = 10014;
     if (room as usize) < NAME.len() {
-        ERROR.set(WSAEFAULT);
-        return SOCKET_ERROR;
+        return fail(WSAEFAULT as u32, SOCKET_ERROR);
     }
     std::ptr::copy_nonoverlapping(NAME.as_ptr(), out, NAME.len());
     0
@@ -142,8 +138,7 @@ unsafe extern "win64" fn gethostname(out: *mut u8, room: i32) -> i32 {
 macro_rules! not_found {
     ($($name:ident)*) => {
         $(unsafe extern "win64" fn $name() -> usize {
-            ERROR.set(WSAHOST_NOT_FOUND);
-            0
+            fail(WSAHOST_NOT_FOUND as u32, 0)
         })*
     };
 }
@@ -151,8 +146,7 @@ not_found! { gethostbyname gethostbyaddr getservbyname getservbyport getprotobyn
 
 unsafe extern "win64" fn getaddrinfo(_name: usize, _service: usize, _hints: usize, out: *mut usize) -> i32 {
     *out = 0;
-    ERROR.set(WSAHOST_NOT_FOUND);
-    WSAHOST_NOT_FOUND
+    fail(WSAHOST_NOT_FOUND as u32, WSAHOST_NOT_FOUND)
 }
 unsafe extern "win64" fn GetAddrInfoW(name: usize, service: usize, hints: usize, out: *mut usize) -> i32 {
     getaddrinfo(name, service, hints, out)
@@ -237,10 +231,6 @@ no_connection! {
 unsafe extern "win64" fn WinHttpCrackUrl(_url: usize, _len: u32, _flags: u32, _out: usize) -> Bool {
     const ERROR_WINHTTP_INVALID_URL: u32 = 12005;
     fail(ERROR_WINHTTP_INVALID_URL, 0)
-}
-unsafe extern "win64" fn NotifyAddrChange(_out: usize, _overlapped: usize) -> u32 {
-    const ERROR_NOT_SUPPORTED: u32 = 50;
-    ERROR_NOT_SUPPORTED
 }
 /// No proxy.
 unsafe extern "win64" fn WinHttpGetIEProxyConfigForCurrentUser(out: *mut [usize; 4]) -> Bool {
