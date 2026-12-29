@@ -25,6 +25,7 @@ api! {
     GetCurrentProcessorNumberEx GetThreadGroupAffinity SetThreadGroupAffinity FlushProcessWriteBuffers
     GetCurrentProcessorNumber SetThreadAffinityMask SetProcessAffinityMask SetThreadIdealProcessor
     OpenProcess OpenThread GetProcessId GetExitCodeProcess GetProcessTimes GetThreadTimes GetProcessHandleCount
+    IsProcessInJob QueryInformationJobObject
     GetPriorityClass SetPriorityClass GetProcessWorkingSetSize SetProcessWorkingSetSize IsWow64Process
     GetThreadContext TerminateThread SetThreadErrorMode GetErrorMode CreateProcessA CreateProcessW
     SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost
@@ -34,7 +35,7 @@ api! {
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
     RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile OpenFileMappingW
     GetSystemTimes SetThreadStackGuarantee CancelSynchronousIo
-    CreatePipe InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
+    CreatePipe CreateNamedPipeA InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
     SetThreadContext PeekNamedPipe FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
     FindResourceA FindResourceW FindResourceExW LoadResource LockResource SizeofResource FreeResource
     GetComputerNameA GetComputerNameW SetDllDirectoryA SetDllDirectoryW GetDllDirectoryW SetDefaultDllDirectories
@@ -397,9 +398,23 @@ unsafe extern "win64" fn SetThreadIdealProcessor(_thread: Handle, _processor: u3
     0
 }
 
-// --- Processes and threads. Only this process is visible. ---
+// --- Processes and threads. Children are visible through their handles. ---
 
 struct Process;
+
+// Suttung does not assign processes to Windows jobs.
+unsafe extern "win64" fn IsProcessInJob(process: Handle, job: Handle, out: *mut Bool) -> Bool {
+    if job != 0 || GetProcessId(process) == 0 {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    *out = 0;
+    1
+}
+unsafe extern "win64" fn QueryInformationJobObject(
+    job: Handle, _class: u32, _info: usize, _size: u32, _written: usize,
+) -> Bool {
+    fail(if job == 0 { ERROR_ACCESS_DENIED } else { ERROR_INVALID_HANDLE }, 0)
+}
 
 pub fn is_own(process: Handle) -> bool {
     process == CURRENT_PROCESS || sync::other::<Process>(process).is_some()
@@ -417,9 +432,20 @@ unsafe extern "win64" fn OpenThread(_access: u32, _inherit: Bool, id: u32) -> Ha
     }
 }
 unsafe extern "win64" fn GetProcessId(process: Handle) -> u32 {
+    if let Some(child) = objects().get(process) {
+        if let Kind::Child { id, .. } = *child.kind() {
+            return id;
+        }
+    }
     if is_own(process) { std::process::id() } else { fail(ERROR_INVALID_HANDLE, 0) }
 }
 unsafe extern "win64" fn GetExitCodeProcess(process: Handle, out: *mut u32) -> Bool {
+    if let Some(child) = objects().get(process) {
+        if let Kind::Child { exit_code, .. } = *child.kind() {
+            *out = exit_code.unwrap_or(STILL_ACTIVE);
+            return 1;
+        }
+    }
     if !is_own(process) {
         return fail(ERROR_INVALID_HANDLE, 0);
     }
@@ -623,6 +649,13 @@ unsafe extern "win64" fn CreatePipe(read: *mut Handle, write: *mut Handle, _secu
     (*read, *write) = (super::to_handle(ends[0]), super::to_handle(ends[1]));
     1
 }
+unsafe extern "win64" fn CreateNamedPipeA(
+    _name: *const i8, _open: u32, _mode: u32, _instances: u32, _out: u32, _in: u32, _timeout: u32, _security: usize,
+) -> Handle {
+    static NOTICE: std::sync::Once = std::sync::Once::new();
+    NOTICE.call_once(|| eprintln!("suttung: named pipes are not supported"));
+    fail(ERROR_NOT_SUPPORTED, super::INVALID_HANDLE)
+}
 /// More settings for a new process. They are accepted, see `CreateProcessW`.
 unsafe extern "win64" fn InitializeProcThreadAttributeList(list: *mut u8, count: u32, _flags: u32, size: *mut usize) -> Bool {
     let needed = 24 + count as usize * 24;
@@ -640,7 +673,7 @@ unsafe extern "win64" fn UpdateProcThreadAttribute(
 }
 unsafe extern "win64" fn DeleteProcThreadAttributeList(_list: usize) {}
 
-/// A program cannot start another one yet.
+/// Creating a process with a primary thread handle is not supported yet.
 unsafe extern "win64" fn CreateProcessA(
     _name: usize, _line: usize, _security: usize, _thread_security: usize, _inherit: Bool, _flags: u32,
     _environment: usize, _directory: usize, _startup: usize, _out: usize,

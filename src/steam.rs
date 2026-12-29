@@ -102,8 +102,11 @@ extern "C" {
     fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
     fn dlerror() -> *const c_char;
 }
+static LIBRARY: OnceLock<Option<usize>> = OnceLock::new();
+pub fn is_loaded() -> bool {
+    matches!(LIBRARY.get(), Some(Some(_)))
+}
 fn library() -> Option<usize> {
-    static LIBRARY: OnceLock<Option<usize>> = OnceLock::new();
     *LIBRARY.get_or_init(|| {
         const NOW: c_int = 2;
         let Some(folder) = folder() else {

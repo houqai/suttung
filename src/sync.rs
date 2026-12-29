@@ -45,6 +45,7 @@ pub enum Kind {
     Mutex { owner: u32, count: u32, abandoned: bool },
     Semaphore { count: i32, max: i32 },
     Thread { id: u32, exit_code: Option<u32>, control: Arc<Control> },
+    Child { id: u32, exit_code: Option<u32> },
     Timer { manual: bool, due: Option<Instant>, period: Duration },
     /// Something that belongs to another part, and that is never ready.
     Other(Arc<dyn Any + Send + Sync>),
@@ -65,7 +66,7 @@ impl Object {
             Kind::Event { set, .. } => set,
             Kind::Mutex { owner, .. } => owner == 0 || owner == thread,
             Kind::Semaphore { count, .. } => count > 0,
-            Kind::Thread { exit_code, .. } => exit_code.is_some(),
+            Kind::Thread { exit_code, .. } | Kind::Child { exit_code, .. } => exit_code.is_some(),
             Kind::Timer { due, .. } => due.is_some_and(|due| due <= Instant::now()),
             Kind::Other(_) => false,
         }
@@ -91,7 +92,7 @@ impl Object {
             Kind::Timer { manual: false, due, period } => {
                 *due = (!period.is_zero()).then(|| Instant::now() + *period);
             }
-            Kind::Timer { .. } | Kind::Thread { .. } | Kind::Other(_) => {}
+            Kind::Timer { .. } | Kind::Thread { .. } | Kind::Child { .. } | Kind::Other(_) => {}
         }
         false
     }

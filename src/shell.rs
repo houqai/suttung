@@ -108,16 +108,107 @@ unsafe extern "win64" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: u32, 
     *out = copy;
     0
 }
-unsafe extern "win64" fn ShellExecuteExW(_info: usize) -> Bool {
-    const ERROR_NO_ASSOCIATION: u32 = 1155;
-    fail(ERROR_NO_ASSOCIATION, 0)
+#[repr(C)]
+struct ExecuteInfo {
+    size: u32,
+    mask: u32,
+    owner: Handle,
+    verb: *const u16,
+    file: *const u16,
+    parameters: *const u16,
+    directory: *const u16,
+    show: i32,
+    instance: Handle,
+    list: usize,
+    class: usize,
+    key: Handle,
+    hot_key: u32,
+    icon: Handle,
+    process: Handle,
+}
+
+const ERROR_NO_ASSOCIATION: u32 = 1155;
+const ERROR_DIRECTORY: u32 = 267;
+const ERROR_BAD_EXE_FORMAT: u32 = 193;
+
+unsafe extern "win64" fn ShellExecuteExW(info: *mut ExecuteInfo) -> Bool {
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    if info.is_null() || (*info).size as usize != size_of::<ExecuteInfo>() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let info = &mut *info;
+    info.process = 0;
+    match launch(info) {
+        Ok(handle) => {
+            info.instance = 33;
+            info.process = handle;
+            1
+        }
+        Err(code) => {
+            // Older callers use the shell error in hInstApp instead of GetLastError.
+            info.instance = match code {
+                ERROR_NO_ASSOCIATION => 31,
+                ERROR_BAD_EXE_FORMAT => 11,
+                ERROR_DIRECTORY => 3,
+                _ => code as usize,
+            };
+            fail(code, 0)
+        }
+    }
+}
+
+unsafe fn launch(info: &ExecuteInfo) -> Result<Handle, u32> {
+    use crate::sync::{objects, Kind, Object};
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
+    let text = |p: *const u16| if p.is_null() { String::new() } else { str_w(p) };
+    let verb = text(info.verb);
+    let file = text(info.file);
+    if file.is_empty() {
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
+    if (!verb.is_empty() && !verb.eq_ignore_ascii_case("open")) || !file.to_ascii_lowercase().ends_with(".exe") {
+        return Err(ERROR_NO_ASSOCIATION);
+    }
+    let path = |s: &str| crate::kernel32::unix_path(s).map(|p| PathBuf::from(p.to_string_lossy().as_ref()));
+    let directory = text(info.directory);
+    let dir = path(if directory.is_empty() { "." } else { &directory }).ok_or(ERROR_DIRECTORY)?;
+    if !dir.is_dir() {
+        return Err(ERROR_DIRECTORY);
+    }
+    let file = dir.join(path(&file).ok_or(ERROR_FILE_NOT_FOUND)?);
+    let file = file.canonicalize().map_err(|_| ERROR_FILE_NOT_FOUND)?;
+    if !file.is_file() {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    let bytes = std::fs::read(&file).map_err(|_| ERROR_ACCESS_DENIED)?;
+    let pe = crate::pe::parse(&bytes).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
+    if pe.is_dll || pe.entry_rva == 0 || pe.entry_rva >= pe.image_size {
+        return Err(ERROR_BAD_EXE_FORMAT);
+    }
+    // Only the interpreter is a host command. An absolute path cannot be mistaken for an option.
+    let own = std::env::current_exe().map_err(|_| ERROR_FILE_NOT_FOUND)?;
+    // The first word has special quoting rules. All parameters use the ordinary rules.
+    let args = split(&format!("program {}", text(info.parameters)));
+    let mut child = std::process::Command::new(own).arg(file).args(&args[1..]).current_dir(dir)
+        .spawn().map_err(|_| ERROR_ACCESS_DENIED)?;
+    let object = Object::new(Kind::Child { id: child.id(), exit_code: None });
+    let handle = if info.mask & SEE_MASK_NOCLOSEPROCESS != 0 { objects().add(object.clone()) } else { 0 };
+    // Reap the child even if the caller closes its handle immediately.
+    std::thread::spawn(move || {
+        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
+        let objects = objects();
+        if let Kind::Child { exit_code, .. } = &mut *object.kind() {
+            *exit_code = Some(code);
+        }
+        objects.wake(&object);
+    });
+    Ok(handle)
 }
 /// A Windows program must not start programs of macOS, so nothing is opened.
 unsafe extern "win64" fn ShellExecuteW(
     _owner: usize, _verb: *const u16, _file: *const u16, _parameters: *const u16, _directory: *const u16, _show: i32,
 ) -> usize {
     const SE_ERR_NOASSOC: usize = 31;
-    const ERROR_NO_ASSOCIATION: u32 = 1155;
     fail(ERROR_NO_ASSOCIATION, SE_ERR_NOASSOC)
 }
 

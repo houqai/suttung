@@ -177,6 +177,16 @@ fn dlls() {
 }
 
 #[test]
+fn shell_execute() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shell_execute/child dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("marker"), []).unwrap();
+    std::fs::write(dir.join("invalid.exe"), b"not an executable").unwrap();
+    let exe = build("shell", &["-static", "-lshell32"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
 fn steam_dependencies() {
     let dir = &Path::new(env!("CARGO_TARGET_TMPDIR")).join("steam_files");
     let steam = "Library/Application Support/Suttung/steam";

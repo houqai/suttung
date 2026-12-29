@@ -246,6 +246,10 @@ pub fn exit_process(code: u32) -> ! {
     loader::finish();
     Module::remove_files();
     crate::registry::save();
+    // Steam's native thread-local destructors can fault after Windows DLLs have detached.
+    if crate::steam::is_loaded() {
+        unsafe { sys::_exit(code as i32) }
+    }
     std::process::exit(code as i32)
 }
 

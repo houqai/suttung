@@ -51,6 +51,9 @@ neither do games that need protection against cheating.
 - Loading PE32+ programs: relocations, imports, thread-local storage.
 - The C runtime (UCRT): files, printf, scanf, strings, math, time.
 - Threads, events, mutexes, semaphores, critical sections, SRW locks, condition variables.
+- `ShellExecuteExW` opens Windows x64 executables through Suttung with arguments and a working directory.
+  The caller can wait on the process handle and read the low byte of the exit code. URLs, documents,
+  native applications and elevation are unsupported.
 - C++ exceptions, `__try`/`__except`/`__finally`, processor faults as Windows exceptions.
   A jump to an invalid address reaches Windows exception handlers even after the program clears its stack.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
