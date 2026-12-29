@@ -17,9 +17,9 @@ api! {
     GetACP GetOEMCP GetCPInfo GetCPInfoExW IsValidCodePage AreFileApisANSI
     GetThreadLocale SetThreadLocale GetUserDefaultLCID GetSystemDefaultLCID GetUserDefaultLangID GetSystemDefaultLangID
     GetUserDefaultUILanguage GetSystemDefaultUILanguage GetUserDefaultLocaleName GetSystemDefaultLocaleName
-    GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName EnumSystemLocalesW
+    GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName EnumSystemLocalesW EnumSystemLocalesEx
     LCIDToLocaleName LocaleNameToLCID ResolveLocaleName GetLocaleInfoEx
-    GetStringTypeW GetStringTypeExW LCMapStringW LCMapStringEx CompareStringOrdinal CompareStringEx FindStringOrdinal
+    GetStringTypeA GetStringTypeW GetStringTypeExW LCMapStringA LCMapStringW LCMapStringEx CompareStringOrdinal CompareStringEx FindStringOrdinal
     FindNLSStringEx lstrcmpA lstrcmpiA lstrcmpiW lstrcpyW lstrcpynW lstrcatW
 }
 
@@ -492,6 +492,13 @@ unsafe extern "win64" fn EnumSystemLocalesW(f: unsafe extern "win64" fn(*const u
     f(wide("00000409\0").as_ptr());
     1
 }
+unsafe extern "win64" fn EnumSystemLocalesEx(
+    f: unsafe extern "win64" fn(*const u16, u32, usize) -> Bool, _flags: u32, argument: usize, _reserved: usize,
+) -> Bool {
+    const WINDOWS_AND_SPECIFIC: u32 = 0x21;
+    f(wide("en-US\0").as_ptr(), WINDOWS_AND_SPECIFIC, argument);
+    1
+}
 unsafe extern "win64" fn LCIDToLocaleName(_locale: u32, out: *mut u16, room: i32, _flags: u32) -> i32 {
     write_text("en-US", out, room)
 }
@@ -549,6 +556,12 @@ unsafe extern "win64" fn GetStringTypeW(what: u32, text: *const u16, len: i32, o
     }
     1
 }
+/// One answer for each byte. Those of longer characters are only known to be defined.
+unsafe extern "win64" fn GetStringTypeA(_locale: u32, what: u32, text: *const u8, len: i32, out: *mut u16) -> Bool {
+    let Some(text) = input(text, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let units: Vec<u16> = text.iter().map(|b| if b.is_ascii() { u16::from(*b) } else { 0xfffd }).collect();
+    GetStringTypeW(what, units.as_ptr(), units.len() as i32, out)
+}
 unsafe extern "win64" fn GetStringTypeExW(_locale: u32, what: u32, text: *const u16, len: i32, out: *mut u16) -> Bool {
     GetStringTypeW(what, text, len, out)
 }
@@ -572,6 +585,22 @@ unsafe extern "win64" fn LCMapStringW(_locale: u32, flags: u32, text: *const u16
         return output(&key, out as *mut u8, room);
     }
     output(&mapped.collect::<Vec<_>>(), out, room)
+}
+unsafe extern "win64" fn LCMapStringA(_locale: u32, flags: u32, text: *const u8, len: i32, out: *mut u8, room: i32) -> i32 {
+    const LOWERCASE: u32 = 0x100;
+    const UPPERCASE: u32 = 0x200;
+    const SORT_KEY: u32 = 0x400;
+    let Some(text) = input(text, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let mut text = text.to_vec();
+    match flags {
+        f if f & LOWERCASE != 0 => text.make_ascii_lowercase(),
+        f if f & UPPERCASE != 0 => text.make_ascii_uppercase(),
+        _ => {}
+    }
+    if flags & SORT_KEY != 0 {
+        text.push(0);
+    }
+    output(&text, out, room)
 }
 unsafe extern "win64" fn LCMapStringEx(
     _locale: usize, flags: u32, text: *const u16, len: i32, out: *mut u16, room: i32, _version: usize, _reserved: usize,

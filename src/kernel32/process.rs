@@ -20,7 +20,7 @@ api! {
     EncodePointer DecodePointer EncodeSystemPointer DecodeSystemPointer ReadProcessMemory
     IsBadReadPtr IsBadWritePtr IsBadCodePtr VirtualLock VirtualUnlock GetLargePageMinimum
     InitializeSListHead InterlockedPushEntrySList InterlockedPopEntrySList InterlockedFlushSList QueryDepthSList RtlInterlockedFlushSList
-    FlsAlloc FlsFree FlsGetValue FlsSetValue IsThreadAFiber
+    
     IsProcessorFeaturePresent GetLogicalProcessorInformation GetLogicalProcessorInformationEx
     GetNumaHighestNodeNumber GetActiveProcessorCount GetActiveProcessorGroupCount GetMaximumProcessorCount
     GetCurrentProcessorNumberEx GetThreadGroupAffinity SetThreadGroupAffinity FlushProcessWriteBuffers
@@ -250,53 +250,6 @@ unsafe extern "win64" fn RtlInterlockedFlushSList(list: *mut ListHead) -> *mut L
 unsafe extern "win64" fn QueryDepthSList(list: *const ListHead) -> u16 {
     let _lock = LISTS.lock().unwrap();
     (*list).len as u16
-}
-
-// --- Fiber-local storage. There are no fibers, so it belongs to the thread. ---
-
-type FlsCallback = unsafe extern "win64" fn(usize);
-/// What to call for the values of a thread when it ends, by index.
-static FLS: Mutex<Vec<(u32, FlsCallback)>> = Mutex::new(Vec::new());
-
-unsafe extern "win64" fn FlsAlloc(callback: Option<FlsCallback>) -> u32 {
-    let index = thread::TlsAlloc();
-    if let (Some(callback), true) = (callback, index != u32::MAX) {
-        FLS.lock().unwrap().push((index, callback));
-    }
-    index
-}
-unsafe extern "win64" fn FlsFree(index: u32) -> Bool {
-    let callback = {
-        let mut all = FLS.lock().unwrap();
-        all.iter().position(|(i, _)| *i == index).map(|at| all.remove(at).1)
-    };
-    let value = thread::TlsGetValue(index);
-    if let (Some(callback), true) = (callback, value != 0) {
-        callback(value);
-    }
-    thread::TlsFree(index)
-}
-unsafe extern "win64" fn FlsGetValue(index: u32) -> usize {
-    thread::TlsGetValue(index)
-}
-unsafe extern "win64" fn FlsSetValue(index: u32, value: usize) -> Bool {
-    thread::TlsSetValue(index, value)
-}
-/// Called when the current thread ends.
-pub fn thread_ended() {
-    let all = FLS.lock().unwrap().clone();
-    for (index, callback) in all {
-        unsafe {
-            let value = thread::TlsGetValue(index);
-            if value != 0 {
-                thread::TlsSetValue(index, 0);
-                callback(value);
-            }
-        }
-    }
-}
-unsafe extern "win64" fn IsThreadAFiber() -> Bool {
-    0
 }
 
 // --- Processors ---

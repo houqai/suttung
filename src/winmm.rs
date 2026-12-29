@@ -29,7 +29,7 @@ api! { lookup_here:
     waveOutGetNumDevs waveOutGetDevCapsA waveOutGetDevCapsW waveOutGetErrorTextA waveOutGetErrorTextW
     waveOutOpen waveOutClose waveOutPrepareHeader waveOutUnprepareHeader waveOutWrite waveOutReset
     waveOutPause waveOutRestart waveOutGetPosition waveOutGetVolume waveOutSetVolume
-    waveInGetNumDevs waveInGetDevCapsW waveInOpen waveInClose waveInPrepareHeader waveInUnprepareHeader
+    waveInGetNumDevs waveInGetDevCapsA waveInGetDevCapsW waveInMessage waveOutMessage waveInOpen waveInClose waveInPrepareHeader waveInUnprepareHeader
     waveInAddBuffer waveInStart waveInReset
 }
 /// The timers are next to the other clocks.
@@ -514,6 +514,16 @@ unsafe extern "win64" fn waveInGetNumDevs() -> u32 {
 }
 unsafe extern "win64" fn waveInGetDevCapsW(_id: usize, _out: usize, _len: u32) -> u32 {
     MMSYSERR_BADDEVICEID
+}
+unsafe extern "win64" fn waveInGetDevCapsA(_id: usize, _out: usize, _len: u32) -> u32 {
+    MMSYSERR_BADDEVICEID
+}
+/// Messages for drivers, which there are none of.
+unsafe extern "win64" fn waveInMessage(_h: Handle, _message: u32, _a: usize, _b: usize) -> u32 {
+    MMSYSERR_NOTSUPPORTED
+}
+unsafe extern "win64" fn waveOutMessage(_h: Handle, _message: u32, _a: usize, _b: usize) -> u32 {
+    MMSYSERR_NOTSUPPORTED
 }
 unsafe extern "win64" fn waveInOpen(
     _out: usize, _id: u32, _format: usize, _target: usize, _instance: usize, _flags: u32,

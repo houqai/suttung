@@ -10,7 +10,7 @@ mod files;
 mod format;
 mod jump;
 mod locale;
-mod more;
+pub mod more;
 mod scan;
 mod threads;
 

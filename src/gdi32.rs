@@ -33,7 +33,7 @@ unsafe extern "win64" fn D3DKMTCloseAdapter(_data: usize) -> u32 {
 api! {
     D3DKMTOpenAdapterFromLuid D3DKMTQueryAdapterInfo D3DKMTCloseAdapter
     GetDeviceGammaRamp SetDeviceGammaRamp GetICMProfileA GetICMProfileW
-    CreateCompatibleDC CreateDCA CreateDCW DeleteDC SaveDC RestoreDC GetDeviceCaps GdiFlush GetObjectType
+    CreateCompatibleDC CreateDCA CreateDCW DeleteDC SaveDC RestoreDC GetDeviceCaps GdiFlush GdiSetBatchLimit GetObjectType
     CreateCompatibleBitmap CreateBitmap CreateDIBSection CreateDIBitmap GetDIBits SetDIBits SetDIBColorTable
     GetBitmapBits GetDIBColorTable
     SetDIBitsToDevice StretchDIBits BitBlt StretchBlt PatBlt AlphaBlend GdiAlphaBlend TransparentBlt GdiTransparentBlt
@@ -569,6 +569,10 @@ unsafe extern "win64" fn GetDeviceCaps(_dc: Handle, what: i32) -> i32 {
 }
 /// A number that is another one after each change of the screen. WPF calls it without checking that it exists.
 unsafe extern "win64" fn GdiEntry13() -> u32 {
+    1
+}
+/// Returns the old limit. Nothing is put off here, so there is always none.
+unsafe extern "win64" fn GdiSetBatchLimit(_limit: u32) -> u32 {
     1
 }
 unsafe extern "win64" fn GdiFlush() -> Bool {

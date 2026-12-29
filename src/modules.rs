@@ -1,7 +1,7 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
 use crate::facade::Facade;
 use crate::{exceptions, gdi32, graphics, kernel32, locks, media, net, ole32, registry, shell, small, steam, sync, thread, ucrt, user32, winmm};
-use crate::{notices, peb, trace};
+use crate::{hashes, notices, peb, rare, trace};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -64,22 +64,25 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| sync::lookup(name))
         .or_else(|| locks::lookup(name))
         .or_else(|| thread::lookup(name))
+        .or_else(|| thread::fls::lookup(name))
+        .or_else(|| thread::fibers::lookup(name))
         .or_else(|| exceptions::lookup(name))
         .or_else(|| notices::lookup(name))
+        .or_else(|| rare::lookup_kernel(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 46] = [
+static BUILTINS: [Builtin; 51] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
     dll(&["ntdll"], lookup_system),
-    dll(&["user32"], user32::lookup),
+    dll(&["user32"], |name| user32::lookup(name).or_else(|| rare::lookup_user(name))),
     dll(&["gdi32", "gdi32full", "msimg32"], gdi32::lookup),
     dll(&["winmm"], winmm::lookup),
     dll(&["ole32", "combase"], ole32::lookup),
     Builtin { names: &["oleaut32"], lookup: ole32::lookup, ordinals: ole32::OLEAUT32_ORDINALS },
     dll(&["shell32"], shell::lookup),
-    dll(&["advapi32"], |name| shell::lookup(name).or_else(|| registry::lookup(name))),
+    dll(&["advapi32"], |name| shell::lookup(name).or_else(|| registry::lookup(name)).or_else(|| hashes::lookup_old(name)).or_else(|| rare::lookup_keys(name))),
     dll(&["version"], shell::lookup),
     dll(&["setupapi", "cfgmgr32"], shell::lookup),
     dll(&["imm32"], shell::lookup),
@@ -90,13 +93,13 @@ static BUILTINS: [Builtin; 46] = [
     Builtin { names: &["ws2_32", "wsock32"], lookup: net::lookup, ordinals: net::ORDINALS },
     dll(&["winhttp"], net::lookup),
     dll(&["iphlpapi"], net::lookup),
-    dll(&["crypt32"], crate::crypt32::lookup),
-    dll(&["bcrypt"], net::lookup),
+    dll(&["crypt32"], |name| crate::crypt32::lookup(name).or_else(|| rare::lookup_certificates(name))),
+    dll(&["bcrypt"], hashes::lookup),
     dll(&["d3d9"], small::lookup),
     dll(&["dwmapi"], small::lookup),
     dll(&["uxtheme"], small::lookup),
     dll(&["uiautomationcore"], small::lookup),
-    Builtin { names: &["shlwapi"], lookup: |name| small::lookup(name).or_else(|| registry::lookup(name)), ordinals: small::SHLWAPI_ORDINALS },
+    Builtin { names: &["shlwapi"], lookup: |name| small::lookup(name).or_else(|| registry::lookup(name)).or_else(|| rare::lookup_paths(name)), ordinals: small::SHLWAPI_ORDINALS },
     dll(&["dinput8"], user32::direct_input::lookup),
     dll(&["hid"], small::lookup),
     dll(&["propsys"], small::lookup),
@@ -111,6 +114,11 @@ static BUILTINS: [Builtin; 46] = [
     dll(&["steamclient64"], steam::lookup),
     dll(&["windowscodecs"], crate::wic::lookup),
     dll(&["wtsapi32"], small::lookup),
+    dll(&["rpcrt4"], rare::lookup_rpc),
+    dll(&["sensapi"], rare::lookup_system),
+    dll(&["sfc", "sfc_os"], rare::lookup_system),
+    dll(&["tbs"], rare::lookup_system),
+    dll(&["wevtapi"], rare::lookup_system),
     dll(&["wintrust"], crate::wintrust::lookup),
     dll(&["shcore"], user32::lookup_shcore),
     dll(&["dwrite"], crate::dwrite::lookup),
@@ -198,7 +206,8 @@ impl Module {
         };
         let dll = dll.strip_suffix(".dll").unwrap_or(dll);
         // Sets of functions that are not in kernel32.
-        const OTHER_SETS: [(&str, &str); 7] = [
+        const OTHER_SETS: [(&str, &str); 8] = [
+            ("api-ms-win-mm-time-", "winmm"),
             ("api-ms-win-core-com-", "ole32"),
             ("api-ms-win-core-winrt-", "ole32"),
             ("api-ms-win-core-registry-", "advapi32"),

@@ -689,8 +689,10 @@ const LEGACY: u64 = 1;
 unsafe extern "win64" fn _vsnprintf(buf: *mut u8, size: usize, fmt: *const u8, args: *const u64) -> c_int {
     __stdio_common_vsprintf(LEGACY, buf, size, fmt, 0, args)
 }
-unsafe extern "win64" fn _vsnwprintf(buf: *mut u16, size: usize, fmt: *const u16, args: *const u64) -> c_int {
-    __stdio_common_vswprintf(LEGACY, buf, size, fmt, 0, args)
+pub unsafe extern "win64" fn _vsnwprintf(buf: *mut u16, size: usize, fmt: *const u16, args: *const u64) -> c_int {
+    // In wide formats of these, %s stands for wide text too.
+    const WIDE_SPECIFIERS: u64 = 4;
+    __stdio_common_vswprintf(LEGACY | WIDE_SPECIFIERS, buf, size, fmt, 0, args)
 }
 /// Newer programs have these inside, and call the functions above. Those of msvcrt.dll look for them there.
 unsafe extern "win64" fn vsprintf(buf: *mut u8, fmt: *const u8, args: *const u64) -> c_int {

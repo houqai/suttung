@@ -156,6 +156,24 @@ fn structured_exceptions() {
 }
 
 #[test]
+fn fibers() {
+    let exe = build("fibers", &["-static"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
+fn hashes() {
+    let exe = build("hashes", &["-static", "-lbcrypt", "-ladvapi32"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
+fn rare_functions() {
+    let exe = build("rare", &["-static", "-lrpcrt4", "-lshlwapi"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
 fn dlls() {
     let dir = &Path::new(env!("CARGO_TARGET_TMPDIR")).join("dll_files");
     std::fs::create_dir_all(dir).unwrap();

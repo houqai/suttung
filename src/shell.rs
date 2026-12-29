@@ -23,7 +23,7 @@ api! {
     SetupDiGetClassDevsA SetupDiGetClassDevsW SetupDiEnumDeviceInfo SetupDiEnumDeviceInterfaces
     SetupDiGetDeviceInterfaceDetailA SetupDiGetDeviceInterfaceDetailW SetupDiGetDeviceRegistryPropertyA
     SetupDiDestroyDeviceInfoList CM_Locate_DevNodeA CM_Get_Parent CM_Get_Device_IDA
-    ImmAssociateContextEx ImmGetConversionStatus
+    ImmAssociateContextEx ImmGetConversionStatus ImmSetConversionStatus
     ImmGetContext ImmReleaseContext ImmAssociateContext ImmGetCompositionStringW ImmSetCompositionStringW
     ImmSetCompositionWindow ImmSetCandidateWindow ImmGetCandidateListW ImmNotifyIME ImmGetIMEFileNameA
     InitCommonControls InitCommonControlsEx TaskDialogIndirect
@@ -32,7 +32,7 @@ api! {
     AdjustTokenPrivileges AllocateLocallyUniqueId RegisterEventSourceW DeregisterEventSource ReportEventW
     RegisterTraceGuidsW RegisterTraceGuidsA UnregisterTraceGuids GetTraceLoggerHandle GetTraceEnableLevel
     GetTraceEnableFlags TraceMessage TraceEvent EventRegister EventUnregister EventWriteTransfer
-    CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom CryptCreateHash CryptEnumProvidersW
+    CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom CryptEnumProvidersW
     CryptGetUserKey SystemFunction036
     OpenSCManagerA OpenSCManagerW OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx
     StartServiceA StartServiceW ControlService EnumServicesStatusW
@@ -476,7 +476,7 @@ no_services! {
     ControlService EnumServicesStatusW
 }
 
-// Of the old cryptography only random numbers work.
+// Of the old cryptography only random numbers and hashes work, the latter are in `hashes`.
 const NTE_NO_KEY: u32 = 0x8009_000d;
 const CRYPTOGRAPHY: Handle = 0x5ea0_0000;
 unsafe extern "win64" fn CryptAcquireContextW(
@@ -503,9 +503,6 @@ unsafe extern "win64" fn SystemFunction036(out: *mut u8, len: u32) -> Bool {
     }
     arc4random_buf(out as *mut _, len as usize);
     1
-}
-unsafe extern "win64" fn CryptCreateHash(_provider: Handle, _kind: u32, _key: Handle, _flags: u32, _out: usize) -> Bool {
-    fail(NTE_NO_KEY, 0)
 }
 unsafe extern "win64" fn CryptGetUserKey(_provider: Handle, _kind: u32, _out: usize) -> Bool {
     fail(NTE_NO_KEY, 0)
@@ -731,6 +728,9 @@ unsafe extern "win64" fn ImmAssociateContext(_hwnd: usize, _context: Handle) -> 
 }
 unsafe extern "win64" fn ImmAssociateContextEx(_hwnd: usize, _context: Handle, _flags: u32) -> Bool {
     1
+}
+unsafe extern "win64" fn ImmSetConversionStatus(_context: Handle, _conversion: u32, _sentence: u32) -> Bool {
+    0
 }
 unsafe extern "win64" fn ImmGetConversionStatus(_context: Handle, conversion: *mut u32, sentence: *mut u32) -> Bool {
     for out in [conversion, sentence] {

@@ -382,7 +382,7 @@ pub fn set_event(handle: Handle, value: bool) -> Bool {
 unsafe extern "win64" fn SetEvent(handle: Handle) -> Bool {
     set_event(handle, true)
 }
-unsafe extern "win64" fn ResetEvent(handle: Handle) -> Bool {
+pub unsafe extern "win64" fn ResetEvent(handle: Handle) -> Bool {
     set_event(handle, false)
 }
 

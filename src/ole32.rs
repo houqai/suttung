@@ -292,7 +292,7 @@ unsafe extern "win64" fn StringFromGUID2(guid: *const Guid, out: *mut u16, room:
     std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
     text.len() as i32
 }
-unsafe extern "win64" fn CoCreateGuid(out: *mut Guid) -> u32 {
+pub unsafe extern "win64" fn CoCreateGuid(out: *mut Guid) -> u32 {
     extern "C" {
         fn arc4random_buf(p: *mut c_void, n: usize);
     }

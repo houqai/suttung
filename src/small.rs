@@ -26,7 +26,7 @@ api! {
     InitSecurityInterfaceA InitSecurityInterfaceW InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
     QISearch HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
-    EnumerateLoadedModules64 EnumerateLoadedModulesW64
+    EnumerateLoadedModules64 EnumerateLoadedModulesW64 StackWalk64
     WTSRegisterSessionNotification WTSUnRegisterSessionNotification WTSQuerySessionInformationW WTSFreeMemory
     HidD_FreePreparsedData HidD_GetAttributes HidD_GetFeature HidD_SetFeature HidD_GetInputReport HidD_SetOutputReport
     HidD_GetManufacturerString HidD_GetProductString HidD_GetSerialNumberString HidD_GetPreparsedData
@@ -307,6 +307,10 @@ unsafe extern "win64" fn EnumerateLoadedModulesW64(
     })
 }
 
+/// Says at once that the stack has ended, so reports of crashes only have the first place.
+unsafe extern "win64" fn StackWalk64() -> i32 {
+    0
+}
 /// Programs write their memory to a file when they crash. Reports without it have to do.
 unsafe extern "win64" fn MiniDumpWriteDump(
     _process: usize, _id: u32, _file: usize, _kind: u32, _exception: usize, _streams: usize, _callback: usize,

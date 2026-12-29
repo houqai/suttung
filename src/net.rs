@@ -4,7 +4,6 @@
 #![allow(non_snake_case)]
 use crate::kernel32::{fail, Bool};
 use crate::modules::{api, Handle};
-use std::ffi::c_void;
 pub(crate) mod changes;
 use changes::{NotifyAddrChange, CancelIPChangeNotify};
 
@@ -12,7 +11,6 @@ const WSAENETDOWN: i32 = 10050;
 const WSAHOST_NOT_FOUND: i32 = 11001;
 const INVALID_SOCKET: usize = usize::MAX;
 const SOCKET_ERROR: i32 = -1;
-const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
 
 api! {
     WSAStartup WSACleanup WSAGetLastError WSASetLastError socket WSASocketA WSASocketW closesocket shutdown
@@ -26,7 +24,7 @@ api! {
     WinHttpCloseHandle WinHttpReadData WinHttpSetTimeouts WinHttpWriteData WinHttpQueryDataAvailable
     WinHttpAddRequestHeaders WinHttpQueryOption WinHttpCrackUrl NotifyAddrChange CancelIPChangeNotify
     GetAdaptersAddresses GetAdaptersInfo GetNetworkParams if_nametoindex
-    BCryptGenRandom BCryptOpenAlgorithmProvider BCryptCloseAlgorithmProvider
+    WSARecvFrom WSASendTo WSAResetEvent GetBestInterface WinHttpGetProxyForUrl
 }
 pub const ORDINALS: &[(u16, &str)] = &[
     (1, "accept"),
@@ -109,13 +107,16 @@ macro_rules! need_socket {
 }
 need_socket! {
     closesocket shutdown bind connect listen send sendto recv recvfrom select ioctlsocket WSAIoctl WSAPoll getsockopt
-    setsockopt getsockname getpeername WSASend WSARecv WSAEventSelect WSAEnumNetworkEvents
+    setsockopt getsockname getpeername WSASend WSARecv WSAEventSelect WSAEnumNetworkEvents WSARecvFrom WSASendTo
 }
 unsafe extern "win64" fn __WSAFDIsSet(_socket: usize, _set: usize) -> i32 {
     0
 }
 unsafe extern "win64" fn WSACreateEvent() -> Handle {
     crate::sync::new_event(false)
+}
+unsafe extern "win64" fn WSAResetEvent(event: Handle) -> Bool {
+    crate::sync::ResetEvent(event)
 }
 unsafe extern "win64" fn WSACloseEvent(event: Handle) -> Bool {
     crate::sync::close(event) as Bool
@@ -250,26 +251,17 @@ unsafe extern "win64" fn GetAdaptersAddresses(_family: u32, _flags: u32, _reserv
 unsafe extern "win64" fn if_nametoindex(_name: usize) -> u32 {
     0
 }
+unsafe extern "win64" fn GetBestInterface(_address: u32, _out: usize) -> u32 {
+    const ERROR_NETWORK_UNREACHABLE: u32 = 1231;
+    ERROR_NETWORK_UNREACHABLE
+}
+unsafe extern "win64" fn WinHttpGetProxyForUrl(_session: usize, _url: usize, _options: usize, _out: usize) -> Bool {
+    const ERROR_WINHTTP_AUTODETECTION_FAILED: u32 = 12180;
+    fail(ERROR_WINHTTP_AUTODETECTION_FAILED, 0)
+}
 unsafe extern "win64" fn GetAdaptersInfo(_out: usize, _len: usize) -> u32 {
     ERROR_NO_DATA
 }
 unsafe extern "win64" fn GetNetworkParams(_out: usize, _len: usize) -> u32 {
     ERROR_NO_DATA
-}
-
-// --- bcrypt ---
-
-unsafe extern "win64" fn BCryptGenRandom(_algorithm: usize, out: *mut c_void, len: u32, _flags: u32) -> u32 {
-    extern "C" {
-        fn arc4random_buf(p: *mut c_void, n: usize);
-    }
-    arc4random_buf(out, len as usize);
-    0
-}
-unsafe extern "win64" fn BCryptOpenAlgorithmProvider(out: *mut usize, _name: usize, _provider: usize, _flags: u32) -> u32 {
-    *out = 0;
-    STATUS_NOT_SUPPORTED
-}
-unsafe extern "win64" fn BCryptCloseAlgorithmProvider(_algorithm: usize, _flags: u32) -> u32 {
-    0
 }

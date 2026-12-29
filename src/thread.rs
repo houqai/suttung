@@ -5,6 +5,8 @@
 //! (TLS array) free for Windows compatibility. We also take gs:0x60 (PEB).
 //! Code that reads other fields straight from GS is not supported.
 #![allow(non_snake_case)]
+pub mod fibers;
+pub mod fls;
 pub mod returns;
 
 use crate::exceptions::context::{Registers, RSP};
@@ -322,7 +324,7 @@ pub fn exit(code: u32) -> ! {
         exit_process(code);
     }
     crate::user32::thread_ended();
-    crate::kernel32::process::thread_ended();
+    fls::finish();
     loader::notify_thread(loader::THREAD_DETACH);
     // From here on the thread cannot be suspended.
     if let Some(control) = CONTROL.take() {
