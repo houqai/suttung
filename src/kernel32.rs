@@ -8,6 +8,7 @@ mod locale;
 mod native;
 mod native_files;
 mod native_memory;
+mod pipes;
 pub mod pool;
 pub mod process;
 pub mod system;
@@ -46,6 +47,7 @@ pub fn lookup(name: &str) -> Option<usize> {
     lookup_here(name)
         .or_else(|| system::lookup(name))
         .or_else(|| files::lookup(name))
+        .or_else(|| pipes::lookup(name))
         .or_else(|| process::lookup(name))
         .or_else(|| locale::lookup(name))
         .or_else(|| pool::lookup(name))
@@ -265,6 +267,10 @@ fn create_file(path: &str, access: u32, disposition: u32, flags: u32) -> Handle 
     const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const ERROR_PATH_NOT_FOUND: u32 = 3;
     const ERROR_ALREADY_EXISTS: u32 = 183;
+    if pipes::is_pipe(path) {
+        if disposition != 3 { return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE) }
+        return pipes::open(path, access & READ != 0, access & WRITE != 0);
+    }
     let Some(path) = unix_path(path) else {
         return fail(ERROR_FILE_NOT_FOUND, INVALID_HANDLE);
     };
@@ -310,6 +316,9 @@ unsafe extern "win64" fn CreateFileW(
 }
 
 unsafe extern "win64" fn ReadFile(h: Handle, buf: *mut c_void, n: u32, done: *mut u32, overlapped: *mut Overlapped) -> Bool {
+    if let Some(pipe) = sync::other::<pipes::Pipe>(h) {
+        return pipes::transfer(pipe, buf.cast(), n, done, overlapped, false);
+    }
     if !done.is_null() {
         *done = 0;
     }
@@ -347,6 +356,9 @@ unsafe fn report(result: Option<()>, n: u32, done: *mut u32) -> Bool {
     result.is_some() as Bool
 }
 unsafe extern "win64" fn WriteFile(h: Handle, buf: *const u8, n: u32, done: *mut u32, overlapped: *mut Overlapped) -> Bool {
+    if let Some(pipe) = sync::other::<pipes::Pipe>(h) {
+        return pipes::transfer(pipe, buf.cast_mut(), n, done, overlapped, true);
+    }
     if !overlapped.is_null() {
         return files::overlapped(h, buf as *mut c_void, n, done, overlapped, true);
     }

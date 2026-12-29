@@ -1,0 +1,78 @@
+#include <windows.h>
+#include <shellapi.h>
+#include <stdio.h>
+
+#define CHECK(x) do { if (!(x)) { printf("FAIL line %d, error %lu\n", __LINE__, GetLastError()); return 1; } } while (0)
+
+int main(int argc, char **argv) {
+    DWORD n;
+    char data[8];
+    if (argc > 1) {
+        HANDLE client = CreateFileA(argv[1], GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(client != INVALID_HANDLE_VALUE && GetFileType(client) == FILE_TYPE_PIPE);
+        CHECK(WriteFile(client, "hello", 5, &n, NULL) && n == 5);
+        CHECK(ReadFile(client, data, 3, &n, NULL) && n == 3 && !memcmp(data, "bye", 3));
+        CHECK(CloseHandle(client));
+        return 73;
+    }
+    BOOL ready;
+    HANDLE low = CreateMemoryResourceNotification(LowMemoryResourceNotification);
+    CHECK(low && QueryMemoryResourceNotification(low, &ready));
+    DWORD status = WaitForSingleObject(low, 0);
+    CHECK(status == WAIT_TIMEOUT || status == WAIT_OBJECT_0);
+    CHECK(CloseHandle(low));
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 65536, NULL);
+    CHECK(section);
+    char *a = MapViewOfFile(section, FILE_MAP_WRITE | FILE_MAP_EXECUTE, 0, 0, 0);
+    CHECK(a && !((ULONG_PTR)a & 65535));
+    char *b = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+    CHECK(b && a != b);
+    *a = 42;
+    CHECK(CloseHandle(section) && UnmapViewOfFile(a));
+    CHECK(*b == 42 && UnmapViewOfFile(b));
+    WCHAR name[128], path[MAX_PATH];
+    swprintf(name, 128, L"\\\\.\\pipe\\test-%lu", GetCurrentProcessId());
+    HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE,
+                                     1, 4096, 4096, 0, NULL);
+    CHECK(server != INVALID_HANDLE_VALUE);
+    OVERLAPPED o = {0};
+    o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!ConnectNamedPipe(server, &o) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(!GetOverlappedResult(server, &o, &n, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE);
+    CHECK(GetModuleFileNameW(NULL, path, MAX_PATH));
+    SHELLEXECUTEINFOW info = {0};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpFile = path;
+    info.lpParameters = name;
+    CHECK(ShellExecuteExW(&info));
+    CHECK(WaitForSingleObject(o.hEvent, 5000) == WAIT_OBJECT_0);
+    CHECK(GetOverlappedResult(server, &o, &n, FALSE) && !n);
+    DWORD available = 0;
+    for (int i = 0; i < 500 && !available; i++) {
+        CHECK(PeekNamedPipe(server, data, 2, &n, &available, NULL));
+        if (!available) Sleep(10);
+    }
+    CHECK(available == 5 && n == 2 && !memcmp(data, "he", 2));
+    CHECK(ReadFile(server, data, 5, &n, NULL) && n == 5 && !memcmp(data, "hello", 5));
+    CHECK(WriteFile(server, "bye", 3, &n, NULL) && n == 3);
+    CHECK(WaitForSingleObject(info.hProcess, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(info.hProcess, &n) && n == 73);
+    CHECK(!ReadFile(server, data, 1, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE);
+    CHECK(DisconnectNamedPipe(server));
+    CHECK(!ConnectNamedPipe(server, &o) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(CancelIoEx(server, &o));
+    CHECK(!GetOverlappedResult(server, &o, &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+    CHECK(WaitNamedPipeW(name, 5));
+    HANDLE client = CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(client != INVALID_HANDLE_VALUE);
+    CHECK(CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL) == INVALID_HANDLE_VALUE);
+    CHECK(GetLastError() == ERROR_PIPE_BUSY);
+    CHECK(!WaitNamedPipeW(name, 5) && GetLastError() == ERROR_SEM_TIMEOUT);
+    CHECK(!ConnectNamedPipe(server, NULL) && GetLastError() == ERROR_PIPE_CONNECTED);
+    CHECK(WriteFile(client, "x", 1, &n, NULL));
+    CHECK(ReadFile(server, data, 1, &n, NULL) && n == 1 && data[0] == 'x');
+    CHECK(DisconnectNamedPipe(server) && CloseHandle(client));
+    CHECK(CloseHandle(server) && CloseHandle(o.hEvent) && CloseHandle(info.hProcess));
+    return 42;
+}

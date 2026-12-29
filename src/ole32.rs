@@ -17,7 +17,7 @@ const CO_E_CLASSSTRING: u32 = 0x8004_01f3;
 const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
 
 api! {
-    CoInitialize CoInitializeEx CoUninitialize OleInitialize OleUninitialize CoCreateInstance
+    CoInitialize CoInitializeEx CoUninitialize OleInitialize OleUninitialize CoCreateInstance CoGetContextToken
     CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree CoGetMalloc PropVariantClear
     CLSIDFromString IIDFromString StringFromGUID2 CoCreateGuid IsEqualGUID
     SysAllocString SysAllocStringLen SysReAllocStringLen SysFreeString SysStringLen SysStringByteLen
@@ -53,6 +53,26 @@ const VT_BYTES: u16 = 0x1011;
 thread_local! {
     /// How often this thread was initialized, and with which kind of apartment.
     static APARTMENT: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    static STA: std::cell::RefCell<Option<com::Ref<Context>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Context;
+impl com::Class for Context {
+    fn interfaces(&self) -> &'static [com::Interface] {
+        gunnlod::interfaces!(Context, "Context"; [] {})
+    }
+}
+unsafe extern "win64" fn CoGetContextToken(out: *mut usize) -> u32 {
+    const CO_E_NOTINITIALIZED: u32 = 0x8004_01f0;
+    static MTA: std::sync::OnceLock<com::Ref<Context>> = std::sync::OnceLock::new();
+    if out.is_null() { return E_POINTER }
+    // The token borrows the identity of the apartment without taking another reference.
+    *out = match APARTMENT.get() {
+        (0, _) => return CO_E_NOTINITIALIZED,
+        (_, 0) => MTA.get_or_init(|| com::Ref::new(Context)).address(),
+        _ => STA.with_borrow_mut(|slot| slot.get_or_insert_with(|| com::Ref::new(Context)).address()),
+    };
+    S_OK
 }
 
 unsafe extern "win64" fn CoInitializeEx(_reserved: usize, flags: u32) -> u32 {
@@ -79,6 +99,9 @@ unsafe extern "win64" fn OleInitialize(reserved: usize) -> u32 {
 unsafe extern "win64" fn CoUninitialize() {
     let (n, kind) = APARTMENT.get();
     APARTMENT.set((n.saturating_sub(1), kind));
+    if n == 1 && kind != 0 {
+        STA.with_borrow_mut(|slot| drop(slot.take()));
+    }
 }
 unsafe extern "win64" fn OleUninitialize() {
     CoUninitialize()

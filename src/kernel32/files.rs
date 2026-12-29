@@ -55,10 +55,10 @@ fn done(result: std::io::Result<()>) -> Bool {
 
 #[repr(C)]
 pub struct Overlapped {
-    status: usize,
-    count: usize,
+    pub(super) status: usize,
+    pub(super) count: usize,
     offset: u64,
-    event: Handle,
+    pub(super) event: Handle,
 }
 const STATUS_END_OF_FILE: usize = 0xc000_0011;
 
@@ -584,12 +584,17 @@ unsafe extern "win64" fn CreateDirectoryExW(_template: *const u16, path: *const 
 
 struct Section {
     fd: c_int,
+    pages: Option<usize>,
     size: usize,
     writable: bool,
 }
 impl Drop for Section {
     fn drop(&mut self) {
-        unsafe { sys::close(self.fd) };
+        if let Some(base) = self.pages {
+            unsafe { sys::munmap(base as *mut c_void, self.size) };
+        } else {
+            unsafe { sys::close(self.fd) };
+        }
     }
 }
 /// The mapped views: start and length.
@@ -616,6 +621,15 @@ pub fn create_mapping(file: Handle, protect: u32, size: usize, name: Option<Stri
         if size == 0 {
             return fail(ERROR_INVALID_PARAMETER, 0);
         }
+        // macOS rejects shared executable mappings of temporary files. CoreCLR uses this
+        // kind of section for code, so give its views a common anonymous backing instead.
+        if protect & 0xff == 0x40 {
+            let Some(base) = sys::map_anon(0, size, sys::PROT_READ | sys::PROT_WRITE) else {
+                return fail(super::ERROR_NOT_ENOUGH_MEMORY, 0);
+            };
+            let section = Section { fd: -1, pages: Some(base), size, writable };
+            return sync::create(name, Kind::Other(Arc::new(section)));
+        }
         let Some(fd) = unnamed_file() else { return 0 };
         (fd, 0)
     } else {
@@ -623,7 +637,7 @@ pub fn create_mapping(file: Handle, protect: u32, size: usize, name: Option<Stri
         let fd = to_fd(file).map_or(-1, |fd| unsafe { dup(fd) });
         (fd, data.len() as usize)
     };
-    let section = Section { fd, size: if size == 0 { old } else { size }, writable };
+    let section = Section { fd, pages: None, size: if size == 0 { old } else { size }, writable };
     if section.size == 0 {
         return fail(ERROR_FILE_INVALID, 0);
     }
@@ -644,7 +658,7 @@ unsafe extern "win64" fn CreateFileMappingW(
     let size = (high as usize) << 32 | low as usize;
     create_mapping(file, protect, size, (!name.is_null()).then(|| str_w(name)))
 }
-pub unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, low: u32, size: usize, _at: usize) -> usize {
+pub unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, low: u32, size: usize, hint: usize) -> usize {
     const FILE_MAP_COPY: u32 = 1;
     const FILE_MAP_WRITE: u32 = 2;
     const FILE_MAP_EXECUTE: u32 = 0x20;
@@ -662,6 +676,13 @@ pub unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, 
     }
     if access & FILE_MAP_EXECUTE != 0 {
         protection |= sys::PROT_EXEC;
+    }
+    if let Some(base) = section.pages {
+        let Some(view) = sys::view(base + offset, len, hint, copy, protection) else {
+            return fail(ERROR_INVALID_ADDRESS, 0);
+        };
+        VIEWS.lock().unwrap().insert(view, len);
+        return view;
     }
     let flags = if copy { sys::MAP_PRIVATE } else { MAP_SHARED };
     let at = sys::mmap(std::ptr::null_mut(), len, protection, flags, section.fd, offset as i64);

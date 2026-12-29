@@ -100,6 +100,30 @@ pub struct Region {
     pub prot: c_int,
 }
 
+/// Another view of anonymous pages in this process. A fixed address must be free.
+pub unsafe fn view(source: usize, size: usize, mut base: usize, copy: bool, prot: c_int) -> Option<usize> {
+    extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_remap(
+            task: u32, target: *mut usize, size: usize, mask: usize, flags: c_int, source_task: u32,
+            source: usize, copy: c_int, current: *mut c_int, maximum: *mut c_int, inheritance: c_int,
+        ) -> c_int;
+    }
+    const VM_INHERIT_NONE: c_int = 2;
+    let anywhere = (base == 0) as c_int;
+    let (mut current, mut maximum) = (0, 0);
+    let result = mach_vm_remap(mach_task_self_, &mut base, size, 0xffff, anywhere, mach_task_self_,
+        source, copy as c_int, &mut current, &mut maximum, VM_INHERIT_NONE);
+    if result != 0 {
+        return None;
+    }
+    if mprotect(base as *mut c_void, size, prot) != 0 {
+        munmap(base as *mut c_void, size);
+        return None;
+    }
+    Some(base)
+}
+
 /// The mapped region that contains `addr`, or the next one after it.
 pub fn region(addr: usize) -> Option<Region> {
     extern "C" {

@@ -242,7 +242,11 @@ static void runtime(void) {
 static void other(void) {
     IID id;
     void *object = &id;
+    ULONG_PTR token, again;
+    CHECK(CoGetContextToken(&token) == CO_E_NOTINITIALIZED);
     CHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK && CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_FALSE);
+    CHECK(CoGetContextToken(&token) == S_OK && token);
+    CHECK(CoGetContextToken(&again) == S_OK && token == again);
     CHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == RPC_E_CHANGED_MODE);
     CHECK(CLSIDFromString(L"{00000000-0000-0000-C000-000000000046}", &id) == S_OK && IsEqualGUID(&id, &IID_IUnknown));
     CHECK(CoCreateInstance(&id, NULL, CLSCTX_ALL, &IID_IUnknown, &object) == REGDB_E_CLASSNOTREG && !object);

@@ -46,6 +46,7 @@ pub enum Kind {
     Semaphore { count: i32, max: i32 },
     Thread { id: u32, exit_code: Option<u32>, control: Arc<Control> },
     Child { id: u32, exit_code: Option<u32> },
+    Memory { low: bool },
     Timer { manual: bool, due: Option<Instant>, period: Duration },
     /// Something that belongs to another part, and that is never ready.
     Other(Arc<dyn Any + Send + Sync>),
@@ -64,6 +65,7 @@ impl Object {
     fn is_ready(&self, thread: u32) -> bool {
         match *self.kind() {
             Kind::Event { set, .. } => set,
+            Kind::Memory { low } => crate::kernel32::system::low_memory() == low,
             Kind::Mutex { owner, .. } => owner == 0 || owner == thread,
             Kind::Semaphore { count, .. } => count > 0,
             Kind::Thread { exit_code, .. } | Kind::Child { exit_code, .. } => exit_code.is_some(),
@@ -75,6 +77,7 @@ impl Object {
     fn due(&self) -> Option<Instant> {
         match *self.kind() {
             Kind::Timer { due, .. } => due,
+            Kind::Memory { .. } => Some(Instant::now() + Duration::from_millis(250)),
             _ => None,
         }
     }
@@ -92,7 +95,7 @@ impl Object {
             Kind::Timer { manual: false, due, period } => {
                 *due = (!period.is_zero()).then(|| Instant::now() + *period);
             }
-            Kind::Timer { .. } | Kind::Thread { .. } | Kind::Child { .. } | Kind::Other(_) => {}
+            Kind::Timer { .. } | Kind::Thread { .. } | Kind::Child { .. } | Kind::Memory { .. } | Kind::Other(_) => {}
         }
         false
     }
@@ -284,6 +287,10 @@ pub fn create(name: Option<String>, kind: Kind) -> Handle {
 }
 /// What another part has stored with `Kind::Other`.
 pub fn other<T: Any + Send + Sync>(handle: Handle) -> Option<Arc<T>> {
+    // Ordinary reads and writes use file descriptors and need no kernel object lock.
+    if handle < FIRST_HANDLE {
+        return None;
+    }
     let object = objects().get(handle)?;
     let found = match &*object.kind() {
         Kind::Other(thing) => thing.clone().downcast().ok(),

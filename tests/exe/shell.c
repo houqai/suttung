@@ -16,8 +16,14 @@ int main(int argc, char **argv) {
         return 73;
     }
     WCHAR path[MAX_PATH];
-    HANDLE pipe = CreateNamedPipeA("\\\\.\\pipe\\shell-test", PIPE_ACCESS_INBOUND, 0, 1, 0, 1024, 0, NULL);
-    CHECK(pipe == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOT_SUPPORTED);
+    HMODULE wer = LoadLibraryW(L"api-ms-win-core-windowserrorreporting-l1-1-0.dll");
+    typedef HRESULT (WINAPI *Registration)(PCWSTR, void *);
+    Registration add = (void *)GetProcAddress(wer, "WerRegisterRuntimeExceptionModule");
+    Registration remove_module = (void *)GetProcAddress(wer, "WerUnregisterRuntimeExceptionModule");
+    CHECK(add && remove_module);
+    CHECK(add(L"runtime.dll", &path) == S_OK);
+    CHECK(FAILED(remove_module(L"runtime.dll", NULL)));
+    CHECK(remove_module(L"runtime.dll", &path) == S_OK);
     CHECK(GetModuleFileNameW(NULL, path, MAX_PATH));
     SHELLEXECUTEINFOW info = {0};
     CHECK(!ShellExecuteExW(&info) && GetLastError() == ERROR_INVALID_PARAMETER);

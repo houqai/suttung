@@ -24,6 +24,7 @@ api! {
     CancelIo CancelIoEx GetOverlappedResult GetOverlappedResultEx ReadFileEx CreateFile2 DeviceIoControl
     GetEnvironmentVariableA GetEnvironmentVariableW SetEnvironmentVariableA SetEnvironmentVariableW
     GetSystemInfo GetNativeSystemInfo GlobalMemoryStatus GlobalMemoryStatusEx GetSystemPowerStatus SetThreadExecutionState
+    CreateMemoryResourceNotification QueryMemoryResourceNotification
     GetVersion GetVersionExA GetVersionExW RtlGetVersion VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW
     GlobalAlloc GlobalReAlloc GlobalLock GlobalUnlock GlobalSize GlobalFree LocalAlloc LocalFree
     FormatMessageA FormatMessageW OutputDebugStringW SetErrorMode TerminateProcess
@@ -116,6 +117,7 @@ unsafe extern "win64" fn GetFileType(h: Handle) -> u32 {
     const FILE_TYPE_DISK: u32 = 1;
     const FILE_TYPE_CHAR: u32 = 2;
     const FILE_TYPE_PIPE: u32 = 3;
+    if crate::sync::other::<super::pipes::Pipe>(h).is_some() { return FILE_TYPE_PIPE }
     let Some(data) = metadata(h) else { return 0 };
     match data.mode() & 0o170000 {
         0o020000 => FILE_TYPE_CHAR,
@@ -184,17 +186,20 @@ unsafe extern "win64" fn GetCurrentDirectoryW(room: u32, out: *mut u16) -> u32 {
 unsafe extern "win64" fn CancelIo(_h: Handle) -> Bool {
     1
 }
-unsafe extern "win64" fn CancelIoEx(_h: Handle, _overlapped: usize) -> Bool {
+unsafe extern "win64" fn CancelIoEx(h: Handle, overlapped: usize) -> Bool {
     const ERROR_NOT_FOUND: u32 = 1168;
+    if super::pipes::cancel(h, overlapped) { return 1 }
     fail(ERROR_NOT_FOUND, 0)
 }
-unsafe extern "win64" fn GetOverlappedResult(_h: Handle, overlapped: *const Overlapped, done: *mut u32, _wait: Bool) -> Bool {
-    super::files::overlapped_result(overlapped, done)
+unsafe extern "win64" fn GetOverlappedResult(h: Handle, overlapped: *const Overlapped, done: *mut u32, wait: Bool) -> Bool {
+    GetOverlappedResultEx(h, overlapped, done, if wait != 0 { u32::MAX } else { 0 }, 0)
 }
-/// Nothing is ever pending, so there is no need to wait.
 unsafe extern "win64" fn GetOverlappedResultEx(
-    _h: Handle, overlapped: *const Overlapped, done: *mut u32, _ms: u32, _alertable: Bool,
+    h: Handle, overlapped: *const Overlapped, done: *mut u32, ms: u32, _alertable: Bool,
 ) -> Bool {
+    if let Some(pipe) = crate::sync::other::<super::pipes::Pipe>(h) {
+        return super::pipes::result(pipe, overlapped, done, ms);
+    }
     super::files::overlapped_result(overlapped, done)
 }
 /// It would have to call the program back while this thread waits, which is not supported yet.
@@ -323,6 +328,22 @@ fn system_value<T: Default>(name: &CStr) -> Option<T> {
 }
 pub fn physical_memory() -> u64 {
     system_value(c"hw.memsize").unwrap_or(8 << 30)
+}
+pub fn low_memory() -> bool {
+    // macOS reports normal pressure as 1, warning as 2 and critical as 4.
+    system_value::<c_int>(c"kern.memorystatus_vm_pressure_level").unwrap_or(1) > 1
+}
+unsafe extern "win64" fn CreateMemoryResourceNotification(kind: u32) -> Handle {
+    if kind > 1 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    crate::sync::create(None, crate::sync::Kind::Memory { low: kind == 0 })
+}
+unsafe extern "win64" fn QueryMemoryResourceNotification(handle: Handle, out: *mut Bool) -> Bool {
+    let Some(object) = crate::sync::objects().get(handle) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let crate::sync::Kind::Memory { low } = *object.kind() else { return fail(ERROR_INVALID_HANDLE, 0) };
+    *out = (low_memory() == low) as Bool;
+    1
 }
 #[repr(C)]
 struct MemoryStatus {

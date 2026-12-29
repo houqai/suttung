@@ -32,31 +32,67 @@ pub fn find_function(pc: usize) -> Option<&'static RuntimeFunction> {
     Some(found)
 }
 
-/// A table for code that the program has made itself. The program keeps its memory.
+type Lookup = unsafe extern "win64" fn(usize, usize) -> *const RuntimeFunction;
+/// The runtime either provides an array of entries or looks them up for an address range.
 #[derive(Clone, Copy)]
 struct Added {
     table: usize,
+    /// Number of entries for an array, or length in bytes for a callback.
     count: usize,
     base: usize,
+    callback: Option<(Lookup, usize)>,
 }
 static ADDED: Mutex<Vec<Added>> = Mutex::new(Vec::new());
 
 /// Such a table need not be sorted.
 fn find_added(pc: usize) -> Option<(usize, &'static RuntimeFunction)> {
     let added = ADDED.lock().unwrap();
-    added.iter().rev().find_map(|a| {
-        let rva = u32::try_from(pc.checked_sub(a.base)?).ok()?;
+    for a in added.iter().rev() {
+        let Some(rva) = pc.checked_sub(a.base).and_then(|r| u32::try_from(r).ok()) else { continue };
+        if let Some((lookup, context)) = a.callback {
+            if rva as usize >= a.count {
+                continue;
+            }
+            // The runtime may change its tables during the callback.
+            let base = a.base;
+            drop(added);
+            return unsafe { lookup(pc, context).as_ref().map(|entry| (base, entry)) };
+        }
         let table: &'static [RuntimeFunction] = unsafe { std::slice::from_raw_parts(a.table as *const _, a.count) };
-        Some((a.base, table.iter().find(|f| (f.begin..f.end).contains(&rva))?))
-    })
+        if let Some(entry) = table.iter().find(|f| (f.begin..f.end).contains(&rva)) {
+            return Some((a.base, entry));
+        }
+    }
+    None
 }
 /// The start of the program, the DLL, or the code with a table of its own that contains an address, or 0.
 pub fn image_base(pc: usize) -> usize {
-    let added = || find_added(pc).map(|(base, _)| base);
+    let added = || {
+        let tables = ADDED.lock().unwrap();
+        for a in tables.iter().rev() {
+            if a.callback.is_some() && pc.wrapping_sub(a.base) < a.count {
+                return Some(a.base);
+            }
+        }
+        drop(tables);
+        find_added(pc).map(|(base, _)| base)
+    };
     loader::containing(pc).map(|l| l.image.base).or_else(added).unwrap_or(0)
 }
 pub unsafe extern "win64" fn RtlAddFunctionTable(table: usize, count: u32, base: usize) -> u8 {
-    ADDED.lock().unwrap().push(Added { table, count: count as usize, base });
+    ADDED.lock().unwrap().push(Added { table, count: count as usize, base, callback: None });
+    1
+}
+pub unsafe extern "win64" fn RtlInstallFunctionTableCallback(
+    table: usize, base: usize, length: u32, lookup: Option<Lookup>, context: usize, _dll: usize,
+) -> u8 {
+    let Some(lookup) = lookup else { return 0 };
+    if table & 3 != 3 || length == 0 {
+        return 0;
+    }
+    let mut tables = ADDED.lock().unwrap();
+    let callback = Some((lookup, context));
+    tables.push(Added { table, count: length as usize, base, callback });
     1
 }
 pub unsafe extern "win64" fn RtlDeleteFunctionTable(table: usize) -> u8 {

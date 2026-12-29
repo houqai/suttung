@@ -14,6 +14,7 @@
 pub mod context;
 pub mod signals;
 mod unwind;
+use unwind::RtlInstallFunctionTableCallback;
 
 use crate::kernel32::is_program_code;
 use crate::{loader, trace, watch};
@@ -33,7 +34,7 @@ api! { raw:
     RtlAddVectoredExceptionHandler RtlRemoveVectoredExceptionHandler
     AddVectoredContinueHandler RemoveVectoredContinueHandler
     RtlAddVectoredContinueHandler RtlRemoveVectoredContinueHandler
-    RtlAddFunctionTable RtlDeleteFunctionTable
+    RtlAddFunctionTable RtlDeleteFunctionTable RtlInstallFunctionTableCallback
     RtlAddGrowableFunctionTable RtlGrowFunctionTable RtlDeleteGrowableFunctionTable
 }
 

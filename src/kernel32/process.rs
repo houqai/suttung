@@ -26,6 +26,7 @@ api! {
     GetCurrentProcessorNumber SetThreadAffinityMask SetProcessAffinityMask SetThreadIdealProcessor
     OpenProcess OpenThread GetProcessId GetExitCodeProcess GetProcessTimes GetThreadTimes GetProcessHandleCount
     IsProcessInJob QueryInformationJobObject
+    WerRegisterRuntimeExceptionModule WerUnregisterRuntimeExceptionModule
     GetPriorityClass SetPriorityClass GetProcessWorkingSetSize SetProcessWorkingSetSize IsWow64Process
     GetThreadContext TerminateThread SetThreadErrorMode GetErrorMode CreateProcessA CreateProcessW
     SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost
@@ -35,8 +36,8 @@ api! {
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
     RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile OpenFileMappingW
     GetSystemTimes SetThreadStackGuarantee CancelSynchronousIo
-    CreatePipe CreateNamedPipeA InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
-    SetThreadContext PeekNamedPipe FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
+    CreatePipe InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
+    SetThreadContext FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
     FindResourceA FindResourceW FindResourceExW LoadResource LockResource SizeofResource FreeResource
     GetComputerNameA GetComputerNameW SetDllDirectoryA SetDllDirectoryW GetDllDirectoryW SetDefaultDllDirectories
     AddDllDirectory SetHandleInformation GetHandleInformation SetHandleCount SetStdHandle
@@ -402,6 +403,30 @@ unsafe extern "win64" fn SetThreadIdealProcessor(_thread: Handle, _processor: u3
 
 struct Process;
 
+// Runtimes register a module and a context during startup. There is no external WER service on macOS.
+static REPORTERS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+unsafe extern "win64" fn WerRegisterRuntimeExceptionModule(path: *const u16, context: usize) -> u32 {
+    if path.is_null() || *path == 0 {
+        return 0x8007_0057;
+    }
+    let mut reporters = REPORTERS.lock().unwrap();
+    let entry = (str_w(path).to_lowercase(), context);
+    if !reporters.contains(&entry) {
+        reporters.push(entry);
+    }
+    0
+}
+unsafe extern "win64" fn WerUnregisterRuntimeExceptionModule(path: *const u16, context: usize) -> u32 {
+    if path.is_null() || *path == 0 {
+        return 0x8007_0057;
+    }
+    let mut reporters = REPORTERS.lock().unwrap();
+    let entry = (str_w(path).to_lowercase(), context);
+    let Some(i) = reporters.iter().position(|r| *r == entry) else { return 0x8007_0490 };
+    reporters.remove(i);
+    0
+}
+
 // Suttung does not assign processes to Windows jobs.
 unsafe extern "win64" fn IsProcessInJob(process: Handle, job: Handle, out: *mut Bool) -> Bool {
     if job != 0 || GetProcessId(process) == 0 {
@@ -621,11 +646,6 @@ pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context)
 unsafe extern "win64" fn SetThreadContext(_thread: Handle, _context: usize) -> Bool {
     fail(ERROR_NOT_SUPPORTED, 0)
 }
-unsafe extern "win64" fn PeekNamedPipe(
-    _pipe: Handle, _out: usize, _room: u32, _read: usize, _available: usize, _left: usize,
-) -> Bool {
-    fail(ERROR_INVALID_HANDLE, 0)
-}
 unsafe extern "win64" fn TerminateThread(_thread: Handle, _code: u32) -> Bool {
     fail(ERROR_ACCESS_DENIED, 0)
 }
@@ -648,13 +668,6 @@ unsafe extern "win64" fn CreatePipe(read: *mut Handle, write: *mut Handle, _secu
     }
     (*read, *write) = (super::to_handle(ends[0]), super::to_handle(ends[1]));
     1
-}
-unsafe extern "win64" fn CreateNamedPipeA(
-    _name: *const i8, _open: u32, _mode: u32, _instances: u32, _out: u32, _in: u32, _timeout: u32, _security: usize,
-) -> Handle {
-    static NOTICE: std::sync::Once = std::sync::Once::new();
-    NOTICE.call_once(|| eprintln!("suttung: named pipes are not supported"));
-    fail(ERROR_NOT_SUPPORTED, super::INVALID_HANDLE)
 }
 /// More settings for a new process. They are accepted, see `CreateProcessW`.
 unsafe extern "win64" fn InitializeProcThreadAttributeList(list: *mut u8, count: u32, _flags: u32, size: *mut usize) -> Bool {

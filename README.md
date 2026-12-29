@@ -51,6 +51,10 @@ neither do games that need protection against cheating.
 - Loading PE32+ programs: relocations, imports, thread-local storage.
 - The C runtime (UCRT): files, printf, scanf, strings, math, time.
 - Threads, events, mutexes, semaphores, critical sections, SRW locks, condition variables.
+- Local named byte pipes with one server instance per name, synchronous reads and writes,
+  and synchronous or overlapped connections. Message mode and remote pipes are unsupported.
+- Memory pressure notifications, shared executable sections and unwind callbacks for generated code.
+  Runtimes can register Windows Error Reporting modules locally. Suttung does not submit reports.
 - `ShellExecuteExW` opens Windows x64 executables through Suttung with arguments and a working directory.
   The caller can wait on the process handle and read the low byte of the exit code. URLs, documents,
   native applications and elevation are unsupported.

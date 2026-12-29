@@ -177,6 +177,12 @@ fn dlls() {
 }
 
 #[test]
+fn named_pipes() {
+    let exe = build("pipes", &["-static", "-lshell32"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
 fn shell_execute() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("shell_execute/child dir");
     std::fs::create_dir_all(&dir).unwrap();

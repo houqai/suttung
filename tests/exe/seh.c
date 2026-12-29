@@ -208,6 +208,13 @@ static NOINLINE void empty_stack(void) {
                      "jmp *%%rax" ::: "rax", "memory");
 }
 
+static RUNTIME_FUNCTION generated = { 0, 32, 64 };
+static int lookups;
+static PRUNTIME_FUNCTION CALLBACK lookup(DWORD64 pc, PVOID context) {
+    lookups++;
+    return pc == 0x12340008 && context == &generated ? &generated : NULL;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) {
         if (!strcmp(argv[1], "empty")) empty_stack();
@@ -220,6 +227,12 @@ int main(int argc, char **argv) {
         load((int *)0x10);
         return 0;
     }
+    DWORD64 base;
+    CHECK(RtlInstallFunctionTableCallback(0x12340003, 0x12340000, 32, lookup, &generated, NULL));
+    CHECK(RtlLookupFunctionEntry(0x12340008, &base, NULL) == &generated && base == 0x12340000);
+    CHECK(!RtlLookupFunctionEntry(0x12340020, &base, NULL) && lookups == 1);
+    CHECK(RtlDeleteFunctionTable((PRUNTIME_FUNCTION)0x12340003));
+    CHECK(!RtlLookupFunctionEntry(0x12340008, &base, NULL));
     for (int i = 0; i < 100; i++) {
         faults();
         order();
