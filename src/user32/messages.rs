@@ -353,6 +353,9 @@ pub(super) fn handle_events() {
             NativeEvent::Placed => moved_by_user(hwnd),
             NativeEvent::Active(true) => {
                 if state().windows.get(&hwnd).is_some_and(|w| w.style & WS_DISABLED == 0) {
+                    // Games that cover the screen minimize themselves when another program comes to the front.
+                    // macOS does not minimize windows without a title bar, so it does not tell their return.
+                    minimized_by_user(hwnd, false);
                     activate(hwnd, true)
                 }
             }
