@@ -31,7 +31,7 @@ api! {
 }
 
 extern "C" {
-    fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+    pub fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
     fn dup(fd: c_int) -> c_int;
     fn ftruncate(fd: c_int, len: i64) -> c_int;
     fn mkstemp(template: *mut c_char) -> c_int;
@@ -598,7 +598,15 @@ impl Drop for Section {
     }
 }
 /// The mapped views: start and length.
-static VIEWS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+pub static VIEWS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// The first use of a lock allocates memory, which a signal handler must not do.
+pub fn prepare_views() {
+    drop(VIEWS.lock());
+}
+/// The start of the view that contains an address.
+pub fn view_containing(at: usize) -> Option<usize> {
+    VIEWS.lock().unwrap().range(..=at).next_back().filter(|(base, len)| at - **base < **len).map(|(base, _)| *base)
+}
 
 /// A file without a name, for memory that is not from a file.
 fn unnamed_file() -> Option<c_int> {

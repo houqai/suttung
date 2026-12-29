@@ -114,6 +114,9 @@ unsafe extern "win64" fn CoCreateInstance(
         return E_POINTER;
     }
     *out = 0;
+    if crate::wic::FACTORIES.contains(&*class) && outer == 0 {
+        return crate::wic::create_factory(interface, out);
+    }
     if *class != wasapi::CLSID_MM_DEVICE_ENUMERATOR {
         return REGDB_E_CLASSNOTREG;
     }

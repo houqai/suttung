@@ -15,7 +15,7 @@ pub mod graphics;
 pub mod input;
 pub mod messages;
 mod more;
-mod paint;
+pub mod paint;
 mod pointer;
 pub mod procedure;
 pub mod system;
@@ -142,7 +142,7 @@ api! { lookup_windows:
     EnumWindows EnumChildWindows EnumThreadWindows FindWindowA FindWindowW FindWindowExA FindWindowExW
     WindowFromPoint ChildWindowFromPoint GetWindowThreadProcessId GetDlgItem GetDlgCtrlID
     SetForegroundWindow GetForegroundWindow SetActiveWindow GetActiveWindow SetFocus GetFocus
-    SetWindowRgn SetLayeredWindowAttributes FlashWindow FlashWindowEx AllowSetForegroundWindow
+    SetWindowRgn SetLayeredWindowAttributes GetLayeredWindowAttributes FlashWindow FlashWindowEx AllowSetForegroundWindow
 }
 
 struct Class {
@@ -191,6 +191,8 @@ struct Window {
     /// The client area on the screen, as macOS last reported it.
     reported: Option<Rect>,
     surface: Option<Arc<Surface>>,
+    /// The last arguments of SetLayeredWindowAttributes: a colour, the opacity and flags.
+    layered: Option<(u32, u8, u32)>,
     update: Region,
     erase: bool,
     being_destroyed: bool,
@@ -631,6 +633,7 @@ unsafe fn create(mut c: CreateStruct, unicode: bool) -> Hwnd {
             native: None,
             reported: None,
             surface: None,
+            layered: None,
             update: Region::default(),
             erase: false,
             being_destroyed: false,
@@ -1643,11 +1646,31 @@ unsafe extern "win64" fn AllowSetForegroundWindow(_process: u32) -> Bool {
 unsafe extern "win64" fn SetWindowRgn(_hwnd: Hwnd, _region: Handle, _redraw: Bool) -> i32 {
     1 // windows stay rectangular
 }
-unsafe extern "win64" fn SetLayeredWindowAttributes(hwnd: Hwnd, _key: u32, alpha: u8, flags: u32) -> Bool {
+unsafe extern "win64" fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> Bool {
     const LWA_ALPHA: u32 = 2;
-    let Some(native) = state().get(hwnd).map(|w| w.native) else { return 0 };
+    let native = {
+        let mut state = state();
+        let Some(w) = state.get_mut(hwnd) else { return 0 };
+        w.layered = Some((key, alpha, flags));
+        w.native
+    };
     if let (Some(native), true) = (native, flags & LWA_ALPHA != 0) {
         cocoa::set_alpha(native, f64::from(alpha) / 255.0);
+    }
+    1
+}
+/// Fails if they were never set.
+unsafe extern "win64" fn GetLayeredWindowAttributes(hwnd: Hwnd, key: *mut u32, alpha: *mut u8, flags: *mut u32) -> Bool {
+    let Some(set) = state().get(hwnd).map(|w| w.layered) else { return 0 };
+    let Some(set) = set else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    if let Some(key) = key.as_mut() {
+        *key = set.0;
+    }
+    if let Some(alpha) = alpha.as_mut() {
+        *alpha = set.1;
+    }
+    if let Some(flags) = flags.as_mut() {
+        *flags = set.2;
     }
     1
 }

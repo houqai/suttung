@@ -67,7 +67,7 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| exceptions::lookup(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 43] = [
+static BUILTINS: [Builtin; 45] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
@@ -108,6 +108,8 @@ static BUILTINS: [Builtin; 43] = [
     dll(&["mfplay"], media::lookup),
     dll(&["mfreadwrite"], media::lookup),
     dll(&["steamclient64"], steam::lookup),
+    dll(&["windowscodecs"], crate::wic::lookup),
+    dll(&["wtsapi32"], small::lookup),
     dll(&["shcore"], user32::lookup_shcore),
     dll(&["dwrite"], crate::dwrite::lookup),
     Builtin { names: &["dsound"], lookup: small::lookup, ordinals: small::DSOUND_ORDINALS },

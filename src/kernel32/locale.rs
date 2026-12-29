@@ -12,7 +12,7 @@ api! {
     GetSystemTime GetLocalTime GetSystemTimePreciseAsFileTime FileTimeToSystemTime SystemTimeToFileTime CompareFileTime
     FileTimeToLocalFileTime LocalFileTimeToFileTime SystemTimeToTzSpecificLocalTime TzSpecificLocalTimeToSystemTime
     GetTimeZoneInformation GetDynamicTimeZoneInformation
-    FileTimeToDosDateTime DosDateTimeToFileTime EnumCalendarInfoA GetDateFormatA GetTimeFormatA
+    FileTimeToDosDateTime DosDateTimeToFileTime EnumCalendarInfoA EnumCalendarInfoExEx GetCalendarInfoEx EnumDateFormatsExEx EnumTimeFormatsEx GetDateFormatA GetTimeFormatA
     GetDateFormatW GetDateFormatEx GetTimeFormatW GetTimeFormatEx GetNumberFormatEx GetCurrencyFormatEx
     GetACP GetOEMCP GetCPInfo GetCPInfoExW IsValidCodePage AreFileApisANSI
     GetThreadLocale SetThreadLocale GetUserDefaultLCID GetSystemDefaultLCID GetUserDefaultLangID GetSystemDefaultLangID
@@ -277,14 +277,84 @@ unsafe extern "win64" fn DosDateTimeToFileTime(date: u16, clock: u16, out: *mut 
     out.write_unaligned(time);
     1
 }
-/// Only the Gregorian calendar, of which nothing but the number is known.
+/// The number of the only calendar, the Gregorian one.
+const GREGORIAN: u32 = 1;
+/// What programs can ask about it. Most of that is in the data of the language too, with other numbers.
+fn calendar_info(what: u32) -> Option<&'static str> {
+    const TWO_LETTERS: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
+    let same = match what {
+        1 => return Some("1"),
+        2 => return Some("Gregorian Calendar"),
+        3 => return Some("0"),
+        4 => return Some("A.D."),
+        5 => 0x1f,                     // short date
+        6 => 0x20,                     // long date
+        7..=20 => 0x2a + (what - 7),   // days, then short ones
+        21..=32 => 0x38 + (what - 21), // months
+        34..=45 => 0x44 + (what - 34), // short ones
+        33 | 46 => return Some(""),    // a 13th month
+        47 => 0x1006,                  // year and month
+        48 => return Some("2049"),     // the last year that two digits can mean
+        49..=55 => return Some(TWO_LETTERS[what as usize - 49]),
+        56 => 0x78, // month and day
+        57 => return Some("AD"),
+        _ => return fail(ERROR_INVALID_PARAMETER, None),
+    };
+    super::system::locale_info(same)
+}
 unsafe extern "win64" fn EnumCalendarInfoA(
     f: unsafe extern "win64" fn(*const i8) -> Bool, _locale: u32, _calendar: u32, what: u32,
 ) -> Bool {
-    const NUMBER: u32 = 1;
-    if what == NUMBER {
-        f(c"1".as_ptr());
+    let Some(text) = calendar_info(what) else { return 0 };
+    f(format!("{text}\0").as_ptr().cast());
+    1
+}
+unsafe extern "win64" fn EnumCalendarInfoExEx(
+    f: unsafe extern "win64" fn(*const u16, u32, usize, usize) -> Bool, _locale: usize, _calendar: u32, _: usize, what: u32,
+    argument: usize,
+) -> Bool {
+    let Some(text) = calendar_info(what) else { return 0 };
+    f([wide(text), vec![0]].concat().as_ptr(), GREGORIAN, 0, argument);
+    1
+}
+/// Gives out a text, or a number if the flag for that is set.
+unsafe extern "win64" fn GetCalendarInfoEx(
+    _locale: usize, _calendar: u32, _: usize, what: u32, out: *mut u16, room: i32, number: *mut u32,
+) -> i32 {
+    const RETURN_NUMBER: u32 = 0x2000_0000;
+    let Some(text) = calendar_info(what & 0xffff) else { return 0 };
+    if what & RETURN_NUMBER == 0 {
+        return write_text(text, out, room);
     }
+    let Ok(value) = text.parse() else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    if number.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    number.write_unaligned(value);
+    2 // units of two bytes
+}
+unsafe extern "win64" fn EnumDateFormatsExEx(
+    f: unsafe extern "win64" fn(*const u16, u32, usize) -> Bool, _locale: usize, flags: u32, argument: usize,
+) -> Bool {
+    let formats: &[&str] = match flags & 0x1f {
+        2 => &["dddd, MMMM d, yyyy", "MMMM d, yyyy", "dddd, d MMMM, yyyy", "d MMMM, yyyy"],
+        8 => &["MMMM yyyy"],
+        0x10 => &["MMMM d"],
+        _ => &["M/d/yyyy", "M/d/yy", "MM/dd/yy", "MM/dd/yyyy", "yy/MM/dd", "yyyy-MM-dd", "dd-MMM-yy"],
+    };
+    // The program can stop early.
+    let _ = formats.iter().all(|text| f([wide(text), vec![0]].concat().as_ptr(), GREGORIAN, argument) != 0);
+    1
+}
+unsafe extern "win64" fn EnumTimeFormatsEx(
+    f: unsafe extern "win64" fn(*const u16, usize) -> Bool, _locale: usize, flags: u32, argument: usize,
+) -> Bool {
+    const NO_SECONDS: u32 = 2;
+    let formats: &[&str] = match flags & NO_SECONDS {
+        0 => &["h:mm:ss tt", "hh:mm:ss tt", "H:mm:ss", "HH:mm:ss"],
+        _ => &["h:mm tt", "hh:mm tt", "H:mm", "HH:mm"],
+    };
+    let _ = formats.iter().all(|text| f([wide(text), vec![0]].concat().as_ptr(), argument) != 0);
     1
 }
 unsafe extern "win64" fn GetDateFormatEx(

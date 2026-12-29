@@ -18,6 +18,10 @@
 #include <string.h>
 #include <wchar.h>
 
+static BOOL CALLBACK count_formats(LPWSTR format, LPARAM count) {
+    return ++*(int *)count < 2 && wcsstr(format, L"mm:ss");
+}
+
 static int failures;
 #define CHECK(x) ((x) ? (void)0 : (void)(failures++, printf("FAIL line %d: %s (error %lu)\n", __LINE__, #x, GetLastError())))
 
@@ -236,6 +240,13 @@ static void machine(void) {
     CHECK(GetLocaleInfoEx(L"en-US", LOCALE_SDAYNAME7, about, 32) == 7 && !wcscmp(about, L"Sunday"));
     CHECK(GetLocaleInfoEx(L"en-US", LOCALE_SABBREVMONTHNAME12, about, 32) == 4 && !wcscmp(about, L"Dec"));
     CHECK(GetLocaleInfoEx(L"en-US", LOCALE_SPOSITIVESIGN, about, 32) == 1 && !*about);
+    CHECK(GetCalendarInfoEx(L"en-US", CAL_GREGORIAN, NULL, CAL_SMONTHNAME12, about, 32, NULL) == 9 && !wcscmp(about, L"December"));
+    CHECK(GetCalendarInfoEx(L"en-US", CAL_GREGORIAN, NULL, CAL_SSHORTESTDAYNAME7, about, 32, NULL) && !wcscmp(about, L"Su"));
+    DWORD last_year;
+    CHECK(GetCalendarInfoEx(L"en-US", CAL_GREGORIAN, NULL, CAL_ITWODIGITYEARMAX | CAL_RETURN_NUMBER, NULL, 0, &last_year));
+    CHECK(last_year == 2049);
+    int formats = 0;
+    CHECK(EnumTimeFormatsEx(count_formats, L"en-US", 0, (LPARAM)&formats) && formats == 2);
     DWORD digits = 0;
     CHECK(GetLocaleInfoEx(L"en-US", LOCALE_IDIGITS | LOCALE_RETURN_NUMBER, (LPWSTR)&digits, 2) == 2 && digits == 2);
     CHECK(!GetLocaleInfoEx(L"en-US", LOCALE_SCURRENCY | LOCALE_RETURN_NUMBER, (LPWSTR)&digits, 2));

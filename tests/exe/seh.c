@@ -208,6 +208,61 @@ static NOINLINE void empty_stack(void) {
                      "jmp *%%rax" ::: "rax", "memory");
 }
 
+// The way in which Visual C++ runs catch blocks.
+static CONTEXT place;
+static DWORD64 CALLBACK block(EXCEPTION_RECORD *r) {
+    note('c');
+    if (r->ExceptionInformation[1]) raise_code(0xe0000009);
+    return place.Rip;
+}
+static NOINLINE void consolidates(ULONG_PTR throws) {
+    volatile int round = 0;
+    RtlCaptureContext(&place);
+    if (round++) {
+        note('b');
+        return;
+    }
+    EXCEPTION_RECORD r = { .ExceptionCode = 0x80000029, .NumberParameters = 2 };
+    r.ExceptionInformation[0] = (ULONG_PTR)block;
+    r.ExceptionInformation[1] = throws;
+    CONTEXT start = place;
+    start.Rip++; // nothing may continue here
+    RtlRestoreContext(&start, &r);
+}
+static NOINLINE void catch_blocks(void) {
+    trace[0] = 0;
+    consolidates(0);
+    CHECK(!strcmp(trace, "cb"));
+    trace[0] = 0;
+    CATCH(consolidates(1), 0xe0000009);
+    CHECK(!strcmp(trace, "c"));
+}
+
+// .NET keeps compiled code in views of files.
+static NOINLINE void mapped(void) {
+    static const BYTE code[] = {
+        0x48, 0x83, 0xec, 0x28,             // sub rsp, 0x28
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, // mov rax, raise_code
+        0xff, 0xd0,                         // call rax
+        0x48, 0x83, 0xc4, 0x28, 0xc3,       // add rsp, 0x28; ret
+    };
+    static const BYTE unwind[] = { 1, 4, 1, 0, 4, 0x42, 0, 0 };
+    static const RUNTIME_FUNCTION function = { 0, sizeof code, 64 };
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 0x2000, NULL);
+    BYTE *view = MapViewOfFile(section, FILE_MAP_WRITE | FILE_MAP_EXECUTE, 0, 0, 0);
+    CHECK(view);
+    memcpy(view, code, sizeof code);
+    void (*target)(DWORD) = raise_code;
+    memcpy(view + 6, &target, 8);
+    memcpy(view + 64, unwind, sizeof unwind);
+    MEMORY_BASIC_INFORMATION info;
+    CHECK(VirtualQuery(view + 0x1000, &info, sizeof info) && info.AllocationBase == view && info.Type == MEM_MAPPED);
+    CHECK(RtlAddFunctionTable((PRUNTIME_FUNCTION)&function, 1, (DWORD64)view));
+    CATCH(((void (*)(DWORD))view)(0xe0000008), 0xe0000008);
+    CHECK(RtlDeleteFunctionTable((PRUNTIME_FUNCTION)&function));
+    CHECK(UnmapViewOfFile(view) && CloseHandle(section));
+}
+
 static RUNTIME_FUNCTION generated = { 0, 32, 64 };
 static int lookups;
 static PRUNTIME_FUNCTION CALLBACK lookup(DWORD64 pc, PVOID context) {
@@ -239,7 +294,9 @@ int main(int argc, char **argv) {
         continues();
         vectored();
         nested();
+        catch_blocks();
     }
+    mapped();
     threads();
     puts(failures ? "failed" : "done");
     return failures ? 1 : 42;

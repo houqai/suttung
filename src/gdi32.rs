@@ -51,6 +51,8 @@ api! {
     SetViewportExtEx SetWindowExtEx DPtoLP LPtoDP
     CreateRectRgn CreateRoundRectRgn CreateRectRgnIndirect SetRectRgn CombineRgn OffsetRgn EqualRgn GetRgnBox PtInRegion FillRgn
     SelectClipRgn ExtSelectClipRgn IntersectClipRect ExcludeClipRect GetClipBox GetClipRgn PtVisible RectVisible
+    GdiEntry13 GetRandomRgn GetRegionData RectInRegion SetLayout CreateICW
+    CreatePalette SelectPalette RealizePalette GetSystemPaletteEntries
     ChoosePixelFormat SetPixelFormat GetPixelFormat DescribePixelFormat SwapBuffers
 }
 
@@ -503,6 +505,15 @@ unsafe extern "win64" fn CreateDCA(_driver: usize, _device: usize, _port: usize,
 unsafe extern "win64" fn CreateDCW(_driver: usize, _device: usize, _port: usize, _mode: usize) -> Handle {
     screen_dc()
 }
+/// For information only, but the screen is not drawn to in any case.
+unsafe extern "win64" fn CreateICW(_driver: usize, _device: usize, _port: usize, _mode: usize) -> Handle {
+    screen_dc()
+}
+/// Drawing from right to left is not supported. Returns the layout from before.
+unsafe extern "win64" fn SetLayout(dc: Handle, _layout: u32) -> u32 {
+    const GDI_ERROR: u32 = u32::MAX;
+    with(dc, GDI_ERROR, |_| 0)
+}
 unsafe extern "win64" fn DeleteDC(dc: Handle) -> Bool {
     delete_dc(dc) as Bool
 }
@@ -555,6 +566,10 @@ unsafe extern "win64" fn GetDeviceCaps(_dc: Handle, what: i32) -> i32 {
         116 => 60,       // VREFRESH
         _ => 0,
     }
+}
+/// A number that is another one after each change of the screen. WPF calls it without checking that it exists.
+unsafe extern "win64" fn GdiEntry13() -> u32 {
+    1
 }
 unsafe extern "win64" fn GdiFlush() -> Bool {
     user32::present_all();
@@ -1277,6 +1292,11 @@ fn source(dc: Handle, x: i32, y: i32, w: i32, h: i32) -> Option<(Canvas, Rect, u
         Some((c, area, dc.state.background))
     })
 }
+/// Copies from one device context to the top left corner of another.
+pub fn copy_picture(dc: Handle, width: i32, height: i32, from: Handle, x: i32, y: i32) -> bool {
+    const SRCCOPY: u32 = 0xcc_0020;
+    unsafe { BitBlt(dc, 0, 0, width, height, from, x, y, SRCCOPY) != 0 }
+}
 unsafe extern "win64" fn BitBlt(
     dc: Handle, x: i32, y: i32, w: i32, h: i32, from: Handle, from_x: i32, from_y: i32, rop: u32,
 ) -> Bool {
@@ -1752,6 +1772,62 @@ unsafe extern "win64" fn PtVisible(dc: Handle, x: i32, y: i32) -> Bool {
 }
 unsafe extern "win64" fn RectVisible(dc: Handle, r: *const Rect) -> Bool {
     with(dc, 0, |dc| !visible_part(dc).intersect_rect(*r).is_empty() as Bool)
+}
+
+/// Also clipped by other windows of the program, in coordinates of the screen.
+unsafe extern "win64" fn GetRandomRgn(dc: Handle, region: Handle, what: i32) -> i32 {
+    const SYSRGN: i32 = 4;
+    if what != SYSRGN {
+        return fail(ERROR_INVALID_PARAMETER, -1);
+    }
+    let visible = with(dc, None, |dc| {
+        let window = match &dc.target {
+            Target::Window(w) => Some(w.hwnd),
+            _ => None,
+        };
+        let visible = dc.surface(false).map(|(origin, visible, _)| visible.offset(-origin.0, -origin.1));
+        Some((window, visible.unwrap_or_else(|| crate::cocoa::screen().into())))
+    });
+    let Some((window, visible)) = visible else { return -1 };
+    // The lock of the device context must be free here, as user32 has its own.
+    let (x, y) = window.map_or((0, 0), user32::paint::origin_on_screen);
+    if set_region(region, visible.offset(x, y)) == ERROR_REGION { -1 } else { 1 }
+}
+/// RGNDATA: a header with the length of itself, the kind, how many rectangles follow, their size and the bounds.
+unsafe extern "win64" fn GetRegionData(region: Handle, room: u32, out: *mut u8) -> u32 {
+    const HEADER_LENGTH: u32 = 32;
+    const RDH_RECTANGLES: u32 = 1;
+    let Some(r) = region_of(region) else { return 0 };
+    let size = r.rects().len() as u32 * size_of::<Rect>() as u32;
+    if out.is_null() {
+        return HEADER_LENGTH + size;
+    }
+    if room < HEADER_LENGTH + size {
+        return 0;
+    }
+    (out as *mut [u32; 4]).write_unaligned([HEADER_LENGTH, RDH_RECTANGLES, r.rects().len() as u32, size]);
+    (out.add(16) as *mut Rect).write_unaligned(r.bounds());
+    let rects = r.rects();
+    std::ptr::copy_nonoverlapping(rects.as_ptr() as *const u8, out.add(HEADER_LENGTH as usize), size as usize);
+    HEADER_LENGTH + size
+}
+unsafe extern "win64" fn RectInRegion(region: Handle, r: *const Rect) -> Bool {
+    region_of(region).is_some_and(|region| !region.intersect_rect((*r).normalized()).is_empty()) as Bool
+}
+
+// --- Palettes, which screens with all colours do not have ---
+
+unsafe extern "win64" fn CreatePalette(_palette: usize) -> Handle {
+    0
+}
+unsafe extern "win64" fn SelectPalette(_dc: Handle, _palette: Handle, _background: Bool) -> Handle {
+    0
+}
+unsafe extern "win64" fn RealizePalette(_dc: Handle) -> u32 {
+    0
+}
+unsafe extern "win64" fn GetSystemPaletteEntries(_dc: Handle, _start: u32, _count: u32, _out: usize) -> u32 {
+    0
 }
 
 // --- OpenGL, which does not exist here yet ---

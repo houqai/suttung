@@ -196,7 +196,38 @@ static void drawing(void) {
     CHECK(DeleteDC(dc) && DeleteObject(bitmap) && !DeleteObject(bitmap));
 }
 
+static void layered(void) {
+    HWND w = CreateWindowExW(WS_EX_LAYERED, L"STATIC_TEST", L"", WS_POPUP | WS_VISIBLE, 10, 10, 20, 20, NULL, NULL, NULL, NULL);
+    CHECK(w);
+    BYTE alpha = 0;
+    DWORD flags = 0;
+    CHECK(!GetLayeredWindowAttributes(w, NULL, &alpha, &flags));
+    CHECK(SetLayeredWindowAttributes(w, 0, 200, LWA_ALPHA));
+    CHECK(GetLayeredWindowAttributes(w, NULL, &alpha, &flags) && alpha == 200 && flags == LWA_ALPHA);
+    HDC picture = CreateCompatibleDC(NULL);
+    BITMAPINFO info = { { sizeof(BITMAPINFOHEADER), 40, -30, 1, 32 } };
+    DWORD *pixels;
+    HBITMAP bitmap = CreateDIBSection(NULL, &info, DIB_RGB_COLORS, (void **)&pixels, NULL, 0);
+    HGDIOBJ old = SelectObject(picture, bitmap);
+    for (int i = 0; i < 40 * 30; i++) pixels[i] = 0xff102030;
+    POINT place = { 50, 60 }, start = { 0, 0 };
+    SIZE size = { 40, 30 };
+    CHECK(UpdateLayeredWindow(w, NULL, &place, &size, picture, &start, 0, NULL, ULW_OPAQUE));
+    RECT r;
+    CHECK(GetWindowRect(w, &r) && r.left == 50 && r.top == 60 && r.right == 90 && r.bottom == 90);
+    HDC dc = GetDC(w);
+    CHECK(GetPixel(dc, 39, 29) == RGB(0x10, 0x20, 0x30));
+    ReleaseDC(w, dc);
+    SelectObject(picture, old);
+    DeleteObject(bitmap);
+    DeleteDC(picture);
+    DestroyWindow(w);
+}
+
 int main(void) {
+    WNDCLASSW plain = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"STATIC_TEST" };
+    CHECK(RegisterClassW(&plain));
+    layered();
     window_thread = GetCurrentThreadId();
     WNDCLASSEXW c = {sizeof c};
     c.style = CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW;

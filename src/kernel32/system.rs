@@ -26,7 +26,7 @@ api! {
     GetEnvironmentVariableA GetEnvironmentVariableW SetEnvironmentVariableA SetEnvironmentVariableW
     GetSystemInfo GetNativeSystemInfo GlobalMemoryStatus GlobalMemoryStatusEx GetSystemPowerStatus SetThreadExecutionState
     CreateMemoryResourceNotification QueryMemoryResourceNotification
-    GetVersion GetVersionExA GetVersionExW RtlGetVersion VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW
+    GetVersion GetVersionExA GetVersionExW RtlGetVersion RtlVerifyVersionInfo VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW
     GlobalAlloc GlobalReAlloc GlobalLock GlobalUnlock GlobalSize GlobalFree LocalAlloc LocalFree
     FormatMessageA FormatMessageW OutputDebugStringW SetErrorMode TerminateProcess
     GetLocaleInfoA GetLocaleInfoW CompareStringA CompareStringW IsDBCSLeadByte
@@ -436,6 +436,10 @@ unsafe extern "win64" fn VerifyVersionInfoW(wanted: *const u8, kinds: u32, mask:
 unsafe extern "win64" fn VerifyVersionInfoA(wanted: *const u8, kinds: u32, mask: u64) -> Bool {
     verify_version(wanted, 148, kinds, mask)
 }
+unsafe extern "win64" fn RtlVerifyVersionInfo(wanted: *const u8, kinds: u32, mask: u64) -> u32 {
+    const STATUS_REVISION_MISMATCH: u32 = 0xc000_0059;
+    if VerifyVersionInfoW(wanted, kinds, mask) != 0 { 0 } else { STATUS_REVISION_MISMATCH }
+}
 /// `service_pack` is where that number is. A text of either kind is in front of it.
 unsafe fn verify_version(wanted: *const u8, service_pack: usize, kinds: u32, mask: u64) -> Bool {
     const MINOR: u32 = 0;
@@ -563,7 +567,7 @@ unsafe extern "win64" fn TerminateProcess(process: Handle, code: u32) -> Bool {
 
 // --- Languages. The user always has American English. ---
 
-fn locale_info(what: u32) -> Option<&'static str> {
+pub fn locale_info(what: u32) -> Option<&'static str> {
     const NO_USER_OVERRIDE: u32 = 0x8000_0000;
     const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
     const MONTHS: [&str; 12] = [

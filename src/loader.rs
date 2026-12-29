@@ -265,7 +265,8 @@ fn open(name: &str) -> Result<&'static Library, Failure> {
         if let Some(library) = loaded(&|l| l.name == lower) {
             return Ok(library);
         }
-        let beside = program().path.with_file_name(&name);
+        let first = BESIDE.lock().unwrap().as_ref().map(|folder| folder.join(&name)).filter(|p| p.exists());
+        let beside = first.unwrap_or_else(|| program().path.with_file_name(&name));
         let added = unix_path(&directory()).map(|dir| PathBuf::from(dir.to_string_lossy().into_owned()).join(&name));
         match added {
             _ if beside.exists() => beside,
@@ -458,6 +459,8 @@ pub fn resource_in(bytes: &[u8], kind: &ResourceId, name: Option<&ResourceId>) -
 
 // --- For kernel32 ---
 
+/// The folder of the DLL that is being loaded, see `load_library_beside`.
+static BESIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static DIRECTORY: Mutex<String> = Mutex::new(String::new());
 /// The folder that `SetDllDirectory` adds to the search for DLLs, or an empty text.
 pub fn directory() -> String {
@@ -485,6 +488,15 @@ pub fn find(name: Option<&str>) -> Handle {
     }
     let found = all().find(|l| l.name == name && !l.failed.load(SeqCst));
     found.map_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0), |l| l.image.base)
+}
+/// Like `load_library` for a whole path. What the DLL needs is looked for in its folder first.
+pub fn load_library_beside(name: &str) -> Handle {
+    let _locked = LOCK.enter();
+    let folder = unix_path(name).and_then(|p| Some(Path::new(&*p.to_string_lossy()).parent()?.to_path_buf()));
+    let before = std::mem::replace(&mut *BESIDE.lock().unwrap(), folder);
+    let handle = load_library(name);
+    *BESIDE.lock().unwrap() = before;
+    handle
 }
 pub fn load_library(name: &str) -> Handle {
     if let Some(module) = replacement(name) {

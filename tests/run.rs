@@ -183,6 +183,12 @@ fn directwrite() {
 }
 
 #[test]
+fn images() {
+    let exe = build("wic.cpp", &["-static", "-std=c++17", "-lole32", "-lwindowscodecs", "-luuid"]);
+    assert_eq!(run_ok(&exe, 42), "done\n");
+}
+
+#[test]
 fn named_pipes() {
     let exe = build("pipes", &["-static", "-lshell32"]);
     assert_eq!(run_ok(&exe, 42), "");
@@ -194,7 +200,7 @@ fn shell_execute() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("marker"), []).unwrap();
     std::fs::write(dir.join("invalid.exe"), b"not an executable").unwrap();
-    let exe = build("shell", &["-static", "-lshell32"]);
+    let exe = build("shell", &["-static", "-lshell32", "-lgdi32"]);
     assert_eq!(run_ok(&exe, 42), "");
 }
 

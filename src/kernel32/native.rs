@@ -2,6 +2,7 @@
 //! threads and modules, atoms, and what volumes are called.
 use super::native_files::last_status;
 use super::process::{all_processors, GetThreadContext};
+use super::parent;
 use super::system::{copy_or_size, wide};
 use super::{fail, str_a, str_w, Bool, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery};
 use super::{ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, INVALID_HANDLE};
@@ -20,6 +21,7 @@ api! {
     NtProtectVirtualMemory NtQuerySystemInformation NtQueryInformationProcess NtOpenSection NtClose
     NtGetContextThread NtSuspendThread NtResumeThread
     NtRaiseHardError NtSetInformationProcess LdrGetProcedureAddress NtSetInformationThread NtQueryInformationThread
+    RtlInitializeBitMap RtlSetBits RtlClearBits RtlFindClearBitsAndSet DbgPrintEx DbgPrompt
     RtlInitUnicodeString RtlInitString RtlInitAnsiString RtlFreeUnicodeString RtlDosPathNameToNtPathName_U
     RtlFormatCurrentUserKeyPath RtlNtStatusToDosError
     CreateToolhelp32Snapshot Process32First Process32FirstW Process32Next Process32NextW Thread32First Thread32Next
@@ -140,40 +142,51 @@ unsafe fn answer(data: &[u8], out: *mut u8, room: u32, needed: *mut u32) -> u32 
     std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
     STATUS_SUCCESS
 }
-/// SYSTEM_PROCESS_INFORMATION for this process, as it will be at `at`, with its threads and its name.
-/// Like in the other lists, no other process is visible.
+/// SYSTEM_PROCESS_INFORMATION for each visible process, as it will be at `at`, with its threads and its name.
 fn process_list(at: u64) -> Vec<u8> {
     const PROCESS_SIZE: usize = 0x100;
     const THREAD_SIZE: usize = 0x50;
     const NORMAL_PRIORITY: u32 = 8;
     const WAITING: u32 = 5;
-    let threads = thread::all_ids();
-    let path = loader::program().path();
-    let name = wide(&path.file_name().unwrap_or_default().to_string_lossy());
-    let id = std::process::id();
-    let name_at = PROCESS_SIZE + threads.len() * THREAD_SIZE;
-    // The number of processes is found by following offsets, and the first one is 0 at the end.
-    let mut data = vec![0; name_at];
-    let mut put = |at: usize, value: u32| data[at..at + 4].copy_from_slice(&value.to_le_bytes());
-    put(0x04, threads.len() as u32);
-    let name_len = name.len() as u32 * 2;
-    put(0x38, name_len | (name_len + 2) << 16);
-    let text = at + name_at as u64;
-    put(0x40, text as u32);
-    put(0x44, (text >> 32) as u32);
-    put(0x48, NORMAL_PRIORITY);
-    put(0x50, id);
-    put(0x64, 1); // the session of the user, as programs of the system have 0
-    for (i, thread) in threads.iter().enumerate() {
-        let start = PROCESS_SIZE + i * THREAD_SIZE;
-        put(start + 0x28, id);
-        put(start + 0x30, *thread);
-        put(start + 0x38, NORMAL_PRIORITY);
-        put(start + 0x3c, NORMAL_PRIORITY);
-        put(start + 0x44, WAITING);
+    let mut all = Vec::new();
+    let mut last = 0;
+    for process in parent::processes() {
+        let is_own = process.id == std::process::id();
+        // The threads of others are not known, and thread 0 does not exist.
+        let threads = if is_own { thread::all_ids() } else { Vec::new() };
+        let name = wide(&process.name);
+        let name_at = PROCESS_SIZE + threads.len() * THREAD_SIZE;
+        let mut data = vec![0; name_at];
+        let mut put = |at: usize, value: u32| data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        put(0x04, threads.len() as u32);
+        let name_len = name.len() as u32 * 2;
+        put(0x38, name_len | (name_len + 2) << 16);
+        let text = at + (all.len() + name_at) as u64;
+        put(0x40, text as u32);
+        put(0x44, (text >> 32) as u32);
+        put(0x48, NORMAL_PRIORITY);
+        put(0x50, process.id);
+        put(0x58, process.parent);
+        put(0x64, 1); // the session of the user, as programs of the system have 0
+        for (i, thread) in threads.iter().enumerate() {
+            let start = PROCESS_SIZE + i * THREAD_SIZE;
+            put(start + 0x28, process.id);
+            put(start + 0x30, *thread);
+            put(start + 0x38, NORMAL_PRIORITY);
+            put(start + 0x3c, NORMAL_PRIORITY);
+            put(start + 0x44, WAITING);
+        }
+        data.extend(name.iter().chain(&[0]).flat_map(|unit| unit.to_le_bytes()));
+        data.resize(data.len().next_multiple_of(8), 0);
+        // Each entry starts with the distance to the next one, which is 0 at the end.
+        if !all.is_empty() {
+            let distance = (all.len() - last) as u32;
+            all[last..last + 4].copy_from_slice(&distance.to_le_bytes());
+        }
+        last = all.len();
+        all.extend(data);
     }
-    data.extend(name.iter().chain(&[0]).flat_map(|unit| unit.to_le_bytes()));
-    data
+    all
 }
 unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, room: u32, needed: *mut u32) -> u32 {
     const BASIC: u32 = 0;
@@ -396,6 +409,62 @@ unsafe fn describe<T: Copy + Default + PartialEq>(out: *mut NativeText<T>, text:
     let bytes = (count * unit).min(0xffff - unit);
     *out = NativeText { len: bytes as u16, room: if text.is_null() { 0 } else { (bytes + unit) as u16 }, text };
 }
+/// RTL_BITMAP: many bits, whose memory belongs to the program.
+#[repr(C)]
+struct BitMap {
+    size: u32,
+    bits: *mut u32,
+}
+impl BitMap {
+    unsafe fn get(&self, i: u32) -> bool {
+        *self.bits.add(i as usize / 32) >> (i % 32) & 1 != 0
+    }
+    unsafe fn set(&self, start: u32, count: u32, value: bool) {
+        for i in start..start.saturating_add(count).min(self.size) {
+            let word = self.bits.add(i as usize / 32);
+            *word = *word & !(1 << (i % 32)) | (value as u32) << (i % 32);
+        }
+    }
+    /// The first place from `from` on where so many bits are 0.
+    unsafe fn find_clear(&self, count: u32, from: u32) -> Option<u32> {
+        let mut free = 0;
+        for i in from..self.size {
+            free = if self.get(i) { 0 } else { free + 1 };
+            if free >= count {
+                return Some(i + 1 - count);
+            }
+        }
+        None
+    }
+}
+unsafe extern "win64" fn RtlInitializeBitMap(out: *mut BitMap, bits: *mut u32, size: u32) {
+    out.write(BitMap { size, bits });
+}
+unsafe extern "win64" fn RtlSetBits(map: *const BitMap, start: u32, count: u32) {
+    (*map).set(start, count, true);
+}
+unsafe extern "win64" fn RtlClearBits(map: *const BitMap, start: u32, count: u32) {
+    (*map).set(start, count, false);
+}
+/// The search starts at the hint and then once more at the beginning.
+unsafe extern "win64" fn RtlFindClearBitsAndSet(map: *const BitMap, count: u32, hint: u32) -> u32 {
+    const NOT_FOUND: u32 = u32::MAX;
+    if count == 0 {
+        return NOT_FOUND;
+    }
+    let map = &*map;
+    let hint = if hint < map.size { hint } else { 0 };
+    let Some(found) = map.find_clear(count, hint).or_else(|| map.find_clear(count, 0)) else { return NOT_FOUND };
+    map.set(found, count, true);
+    found
+}
+/// Only debuggers show these messages.
+unsafe extern "win64" fn DbgPrintEx(_component: u32, _level: u32, _format: usize) -> u32 {
+    STATUS_SUCCESS
+}
+unsafe extern "win64" fn DbgPrompt(_prompt: usize, _answer: usize, _room: u32) -> u32 {
+    0
+}
 unsafe extern "win64" fn RtlInitUnicodeString(out: *mut NativeText<u16>, text: *const u16) {
     describe(out, text);
 }
@@ -458,7 +527,7 @@ struct Module {
     path: String,
 }
 struct Snapshot {
-    has_process: bool,
+    processes: Vec<parent::Entry>,
     threads: Vec<u32>,
     modules: Vec<Module>,
     /// The next process, thread and module to report.
@@ -476,7 +545,7 @@ unsafe extern "win64" fn CreateToolhelp32Snapshot(what: u32, process: u32) -> Ha
         list.filter_map(|h| Some(Module { base: h, size: loader::size_of_image(h), path: loader::path_of(h)? })).collect()
     };
     let snapshot = Snapshot {
-        has_process: what & PROCESSES != 0,
+        processes: if what & PROCESSES != 0 { parent::processes() } else { Vec::new() },
         threads: if what & THREADS != 0 { thread::all_ids() } else { Vec::new() },
         modules: if what & MODULES != 0 { modules() } else { Vec::new() },
         next: Mutex::new([0; 3]),
@@ -515,15 +584,15 @@ fn file_name(path: &str) -> &str {
 
 unsafe fn next_process(h: Handle, out: *mut u8, first: bool, is_wide: bool) -> Bool {
     let Some(snapshot) = sync::other::<Snapshot>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
-    if advance(&snapshot, 0, first, snapshot.has_process as usize).is_none() {
-        return 0;
-    }
+    let Some(i) = advance(&snapshot, 0, first, snapshot.processes.len()) else { return 0 };
+    let process = &snapshot.processes[i];
+    let threads = if process.id == std::process::id() { thread::all_ids().len() } else { 1 };
     const PRIORITY: i32 = 8;
     put(out, 4, 0u32);
-    put(out, 8, std::process::id());
+    put(out, 8, process.id);
     put(out, 16, [0u64; 1]);
-    put(out, 24, [0, thread::all_ids().len() as u32, std::os::unix::process::parent_id(), PRIORITY as u32, 0]);
-    put_text(out, 44, MAX_PATH, file_name(&loader::path_of(0).unwrap_or_default()), is_wide);
+    put(out, 24, [0, threads as u32, process.parent, PRIORITY as u32, 0]);
+    put_text(out, 44, MAX_PATH, &process.name, is_wide);
     1
 }
 unsafe extern "win64" fn Process32First(h: Handle, out: *mut u8) -> Bool {

@@ -1,4 +1,5 @@
 //! Heaps, the process and its threads, processors, resources, and the console.
+use super::parent;
 use super::system::{copy_or_size, wide};
 use super::{fail, heap, str_a, str_w, to_fd, Bool};
 use super::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
@@ -18,7 +19,7 @@ api! {
     HeapCreate HeapDestroy HeapReAlloc HeapSize HeapValidate HeapCompact HeapSetInformation HeapQueryInformation
     EncodePointer DecodePointer EncodeSystemPointer DecodeSystemPointer ReadProcessMemory
     IsBadReadPtr IsBadWritePtr IsBadCodePtr VirtualLock VirtualUnlock GetLargePageMinimum
-    InitializeSListHead InterlockedPushEntrySList InterlockedPopEntrySList InterlockedFlushSList QueryDepthSList
+    InitializeSListHead InterlockedPushEntrySList InterlockedPopEntrySList InterlockedFlushSList QueryDepthSList RtlInterlockedFlushSList
     FlsAlloc FlsFree FlsGetValue FlsSetValue IsThreadAFiber
     IsProcessorFeaturePresent GetLogicalProcessorInformation GetLogicalProcessorInformationEx
     GetNumaHighestNodeNumber GetActiveProcessorCount GetActiveProcessorGroupCount GetMaximumProcessorCount
@@ -35,7 +36,7 @@ api! {
     EnumProcessModules GetModuleFileNameExA GetModuleFileNameExW GetModuleBaseNameA GetModuleBaseNameW
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
     RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile OpenFileMappingW
-    GetSystemTimes SetThreadStackGuarantee CancelSynchronousIo
+    GetSystemTimes SetThreadStackGuarantee GetEnabledXStateFeatures InitializeContext CancelSynchronousIo
     CreatePipe InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
     SetThreadContext FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
     FindResourceA FindResourceW FindResourceExW LoadResource LockResource SizeofResource FreeResource
@@ -143,7 +144,7 @@ unsafe extern "win64" fn DecodeSystemPointer(p: usize) -> usize {
 }
 
 /// Whether all pages of a range allow the access.
-fn accessible(at: usize, len: usize, protection: i32) -> bool {
+pub fn accessible(at: usize, len: usize, protection: i32) -> bool {
     let end = at.saturating_add(len.max(1));
     let mut next = at;
     while next < end {
@@ -165,6 +166,22 @@ unsafe extern "win64" fn IsBadCodePtr(p: usize) -> Bool {
 }
 pub unsafe extern "win64" fn ReadProcessMemory(process: Handle, at: usize, out: *mut u8, len: usize, done: *mut usize) -> Bool {
     const ERROR_PARTIAL_COPY: u32 = 299;
+    if let Some(parent) = parent::by_handle(process) {
+        let mut data = Vec::new();
+        // A length without sense must not end this program.
+        let is_read = data.try_reserve_exact(len).is_ok() && {
+            data.resize(len, 0);
+            parent.read(at, &mut data)
+        };
+        if !done.is_null() {
+            *done = if is_read { len } else { 0 };
+        }
+        if !is_read {
+            return fail(ERROR_PARTIAL_COPY, 0);
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), out, len);
+        return 1;
+    }
     if !is_own(process) {
         return fail(ERROR_INVALID_HANDLE, 0);
     }
@@ -226,6 +243,9 @@ unsafe extern "win64" fn InterlockedFlushSList(list: *mut ListHead) -> *mut List
     let _lock = LISTS.lock().unwrap();
     (*list).len = 0;
     std::mem::replace(&mut (*list).first, std::ptr::null_mut())
+}
+unsafe extern "win64" fn RtlInterlockedFlushSList(list: *mut ListHead) -> *mut ListEntry {
+    InterlockedFlushSList(list)
 }
 unsafe extern "win64" fn QueryDepthSList(list: *const ListHead) -> u16 {
     let _lock = LISTS.lock().unwrap();
@@ -445,6 +465,9 @@ pub fn is_own(process: Handle) -> bool {
     process == CURRENT_PROCESS || sync::other::<Process>(process).is_some()
 }
 unsafe extern "win64" fn OpenProcess(_access: u32, _inherit: Bool, id: u32) -> Handle {
+    if parent::get().is_some_and(|p| p.id == id) {
+        return parent::open();
+    }
     if id != std::process::id() {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
@@ -462,6 +485,9 @@ unsafe extern "win64" fn GetProcessId(process: Handle) -> u32 {
             return id;
         }
     }
+    if let Some(parent) = parent::by_handle(process) {
+        return parent.id;
+    }
     if is_own(process) { std::process::id() } else { fail(ERROR_INVALID_HANDLE, 0) }
 }
 unsafe extern "win64" fn GetExitCodeProcess(process: Handle, out: *mut u32) -> Bool {
@@ -471,7 +497,7 @@ unsafe extern "win64" fn GetExitCodeProcess(process: Handle, out: *mut u32) -> B
             return 1;
         }
     }
-    if !is_own(process) {
+    if !is_own(process) && parent::by_handle(process).is_none() {
         return fail(ERROR_INVALID_HANDLE, 0);
     }
     *out = STILL_ACTIVE;
@@ -496,14 +522,25 @@ fn usage() -> Usage {
 fn units([seconds, micros]: [i64; 2]) -> u64 {
     (seconds * 10_000_000 + i64::from(micros as i32) * 10) as u64
 }
+/// When this program started, as a FILETIME.
+pub fn start_time() -> u64 {
+    super::file_time(std::time::SystemTime::now()) - super::ticks() * 10_000
+}
 unsafe extern "win64" fn GetProcessTimes(
     process: Handle, created: *mut u64, ended: *mut u64, kernel: *mut u64, user: *mut u64,
 ) -> Bool {
+    if let Some(parent) = parent::by_handle(process) {
+        // How long it has worked is not known.
+        for (out, value) in [(created, parent.started), (ended, 0), (kernel, 0), (user, 0)] {
+            out.write_unaligned(value);
+        }
+        return 1;
+    }
     if !is_own(process) {
         return fail(ERROR_INVALID_HANDLE, 0);
     }
     let usage = usage();
-    let start = super::file_time(std::time::SystemTime::now()) - super::ticks() * 10_000;
+    let start = start_time();
     for (out, value) in [(created, start), (ended, 0), (kernel, units(usage.system)), (user, units(usage.user))] {
         out.write_unaligned(value);
     }
@@ -537,6 +574,24 @@ unsafe extern "win64" fn SetThreadStackGuarantee(size: *mut u32) -> Bool {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     *size = 0;
+    1
+}
+/// The processor state of threads that is kept: the x87 registers and those of SSE.
+unsafe extern "win64" fn GetEnabledXStateFeatures() -> u64 {
+    3
+}
+/// Finds the place for a CONTEXT in a buffer. A buffer that is too small only gives the length.
+unsafe extern "win64" fn InitializeContext(buffer: usize, flags: u32, out: *mut usize, len: *mut u32) -> Bool {
+    const SIZE: usize = 0x4d0;
+    const ALIGNMENT: usize = 16;
+    const FLAGS: usize = 0x30;
+    let needed = (SIZE + ALIGNMENT - 1) as u32;
+    if std::mem::replace(&mut *len, needed) < needed || buffer == 0 {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    let context = buffer.next_multiple_of(ALIGNMENT);
+    ((context + FLAGS) as *mut u32).write(flags);
+    *out = context;
     1
 }
 /// Only apps from the store are ever told to sleep.
@@ -728,17 +783,17 @@ unsafe extern "win64" fn SetThreadPriorityBoost(_thread: Handle, _disable: Bool)
 /// Only this process is visible.
 unsafe extern "win64" fn K32EnumProcesses(out: *mut u32, room: u32, needed: *mut u32) -> Bool {
     *needed = 0;
-    if room >= 4 {
-        *out = std::process::id();
-        *needed = 4;
+    for (i, process) in parent::processes().iter().take(room as usize / 4).enumerate() {
+        *out.add(i) = process.id;
+        *needed += 4;
     }
     1
 }
 unsafe extern "win64" fn EnumProcesses(out: *mut u32, room: u32, needed: *mut u32) -> Bool {
     K32EnumProcesses(out, room, needed)
 }
-unsafe extern "win64" fn K32EnumProcessModules(_process: Handle, out: *mut Handle, room: u32, needed: *mut u32) -> Bool {
-    let all = loader::handles();
+unsafe extern "win64" fn K32EnumProcessModules(process: Handle, out: *mut Handle, room: u32, needed: *mut u32) -> Bool {
+    let all = parent::by_handle(process).map_or_else(loader::handles, |p| vec![p.module[0]]);
     let n = all.len().min(room as usize / size_of::<Handle>());
     std::ptr::copy_nonoverlapping(all.as_ptr(), out, n);
     *needed = (all.len() * size_of::<Handle>()) as u32;
@@ -752,10 +807,16 @@ unsafe extern "win64" fn K32EnumProcessModulesEx(
 unsafe extern "win64" fn EnumProcessModules(process: Handle, out: *mut Handle, room: u32, needed: *mut u32) -> Bool {
     K32EnumProcessModules(process, out, room, needed)
 }
-unsafe extern "win64" fn K32GetModuleFileNameExA(_process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
+unsafe extern "win64" fn K32GetModuleFileNameExA(process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
+    if let Some(parent) = parent::by_handle(process) {
+        return super::copy_cut(parent.path.as_bytes(), out, room);
+    }
     super::GetModuleFileNameA(module, out, room)
 }
-unsafe extern "win64" fn K32GetModuleFileNameExW(_process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
+unsafe extern "win64" fn K32GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
+    if let Some(parent) = parent::by_handle(process) {
+        return super::copy_cut(&wide(&parent.path), out, room);
+    }
     super::GetModuleFileNameW(module, out, room)
 }
 unsafe extern "win64" fn GetModuleFileNameExA(process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
@@ -764,14 +825,17 @@ unsafe extern "win64" fn GetModuleFileNameExA(process: Handle, module: Handle, o
 unsafe extern "win64" fn GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
     K32GetModuleFileNameExW(process, module, out, room)
 }
-fn base_name(module: Handle) -> Option<String> {
+fn base_name(process: Handle, module: Handle) -> Option<String> {
+    if let Some(parent) = parent::by_handle(process) {
+        return Some(parent.name().to_owned());
+    }
     loader::path_of(module).map(|path| path.rsplit('\\').next().unwrap_or("").to_owned())
 }
-unsafe extern "win64" fn K32GetModuleBaseNameA(_process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
-    base_name(module).map_or(0, |name| super::copy_cut(name.as_bytes(), out, room))
+unsafe extern "win64" fn K32GetModuleBaseNameA(process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
+    base_name(process, module).map_or(0, |name| super::copy_cut(name.as_bytes(), out, room))
 }
-unsafe extern "win64" fn K32GetModuleBaseNameW(_process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
-    base_name(module).map_or(0, |name| super::copy_cut(&wide(&name), out, room))
+unsafe extern "win64" fn K32GetModuleBaseNameW(process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
+    base_name(process, module).map_or(0, |name| super::copy_cut(&wide(&name), out, room))
 }
 unsafe extern "win64" fn GetModuleBaseNameA(process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
     K32GetModuleBaseNameA(process, module, out, room)
@@ -780,7 +844,11 @@ unsafe extern "win64" fn GetModuleBaseNameW(process: Handle, module: Handle, out
     K32GetModuleBaseNameW(process, module, out, room)
 }
 /// The start, the size and the entry point.
-unsafe extern "win64" fn K32GetModuleInformation(_process: Handle, module: Handle, out: *mut [usize; 3], _len: u32) -> Bool {
+unsafe extern "win64" fn K32GetModuleInformation(process: Handle, module: Handle, out: *mut [usize; 3], _len: u32) -> Bool {
+    if let Some(parent) = parent::by_handle(process) {
+        *out = parent.module;
+        return 1;
+    }
     let Some(library) = loader::containing(module) else { return fail(ERROR_INVALID_HANDLE, 0) };
     *out = [library.image.base, library.image.size, library.entry()];
     1
@@ -803,14 +871,14 @@ unsafe extern "win64" fn K32GetProcessMemoryInfo(_process: Handle, out: *mut u64
 unsafe extern "win64" fn GetProcessMemoryInfo(process: Handle, out: *mut u64, len: u32) -> Bool {
     K32GetProcessMemoryInfo(process, out, len)
 }
-unsafe extern "win64" fn QueryFullProcessImageNameA(_process: Handle, _flags: u32, out: *mut u8, len: *mut u32) -> Bool {
-    let done = super::GetModuleFileNameA(0, out, *len);
+unsafe extern "win64" fn QueryFullProcessImageNameA(process: Handle, _flags: u32, out: *mut u8, len: *mut u32) -> Bool {
+    let done = K32GetModuleFileNameExA(process, 0, out, *len);
     let fits = done < *len;
     *len = done;
     fits as Bool
 }
-unsafe extern "win64" fn QueryFullProcessImageNameW(_process: Handle, _flags: u32, out: *mut u16, len: *mut u32) -> Bool {
-    let done = super::GetModuleFileNameW(0, out, *len);
+unsafe extern "win64" fn QueryFullProcessImageNameW(process: Handle, _flags: u32, out: *mut u16, len: *mut u32) -> Bool {
+    let done = K32GetModuleFileNameExW(process, 0, out, *len);
     let fits = done < *len;
     *len = done;
     fits as Bool

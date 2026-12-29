@@ -54,12 +54,14 @@ neither do games that need protection against cheating.
 - Local named byte pipes with one server instance per name, synchronous reads and writes,
   and synchronous or overlapped connections. Message mode and remote pipes are unsupported.
 - DirectWrite with the fonts of macOS: families, metrics of glyphs, and layouts of text that report their size.
+- The Windows Imaging Component: reading images with ImageIO, and converting, scaling, cutting and turning them.
 - Memory pressure notifications, shared executable sections and unwind callbacks for generated code.
   Runtimes can register Windows Error Reporting modules locally. Suttung does not submit reports.
 - `ShellExecuteExW` opens Windows x64 executables through Suttung with arguments and a working directory.
   The caller can wait on the process handle and read the low byte of the exit code. URLs, documents,
-  native applications and elevation are unsupported.
-- C++ exceptions, `__try`/`__except`/`__finally`, processor faults as Windows exceptions.
+  native applications and elevation are unsupported. Such a program can find the one that has started it,
+  and read its memory.
+- C++ exceptions of GCC and Visual C++, `__try`/`__except`/`__finally`, processor faults as Windows exceptions.
   A jump to an invalid address reaches Windows exception handlers even after the program clears its stack.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, message boxes.
@@ -104,7 +106,9 @@ neither do games that need protection against cheating.
   Textures in a heap do not share its memory. The debug layer does not exist.
 - OpenGL, and all other versions of Direct3D.
 - In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
-- Performance counters. Lists of processes only have the program itself.
+- Performance counters, other than the numbers of processes. Lists of processes only have the program
+  itself and the one that has started it. Memory dumps.
+- In the Windows Imaging Component: writing images, palettes and metadata. Transparent parts of windows.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
 - Services, fibers, starting other programs, and the keys that Windows itself has in the registry.
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
@@ -166,6 +170,7 @@ are drawn in every frame may be missing from a few frames.
 | `src/winmm.rs`, `src/wasapi.rs` | Sound |
 | `src/graphics.rs` | The connection to Gunnlod |
 | `src/dwrite.rs`, `src/dwrite/` | DirectWrite on Core Text |
+| `src/wic.rs`, `src/wic/` | The Windows Imaging Component on ImageIO |
 | `src/ole32.rs`, `src/shell.rs`, `src/small.rs` | COM basics, and small parts of other system DLLs |
 | `src/media.rs` | Movies: Media Foundation on top of AVFoundation |
 | `src/about.rs`, `src/bundle.rs` | The name and the icon of the program, and an application of macOS that shows them |

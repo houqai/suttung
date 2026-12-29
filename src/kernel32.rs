@@ -8,6 +8,7 @@ mod locale;
 mod native;
 mod native_files;
 mod native_memory;
+pub mod parent;
 mod pipes;
 pub mod pool;
 pub mod process;
@@ -88,6 +89,7 @@ static REGIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
 pub fn init(args: &[String]) {
     // The first use of a lock allocates memory, which `is_program_code` must not do in a signal handler.
     drop(REGIONS.lock());
+    files::prepare_views();
     let line = args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(" ");
     let _ = PROCESS.set(Process {
         command_line_w: line.encode_utf16().chain([0]).collect(),
@@ -96,20 +98,23 @@ pub fn init(args: &[String]) {
     });
 }
 
-/// Whether an address belongs to the program: an image, or memory it has allocated for code.
+/// Whether an address belongs to the program: an image, or memory it has allocated or mapped for code.
 /// Safe to call from a signal handler.
 pub fn is_program_code(at: usize) -> bool {
     if loader::containing(at).is_some() {
         return true;
     }
     // If this thread was interrupted while it held the lock, it was in our code. So give up after a while.
-    for _ in 0..1000 {
-        if let Ok(regions) = REGIONS.try_lock() {
-            return regions.range(..=at).next_back().is_some_and(|(base, size)| at - base < *size);
+    let within = |list: &Mutex<BTreeMap<usize, usize>>| {
+        for _ in 0..1000 {
+            if let Ok(list) = list.try_lock() {
+                return list.range(..=at).next_back().is_some_and(|(base, size)| at - base < *size);
+            }
+            std::thread::yield_now();
         }
-        std::thread::yield_now();
-    }
-    false
+        false
+    };
+    within(&REGIONS) || within(&files::VIEWS)
 }
 
 fn process() -> &'static Process {
@@ -570,6 +575,7 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
     const MEM_FREE: u32 = 0x1_0000;
     const MEM_RESERVE: u32 = 0x2000;
     const MEM_PRIVATE: u32 = 0x2_0000;
+    const MEM_MAPPED: u32 = 0x4_0000;
     const MEM_IMAGE: u32 = 0x100_0000;
     const PAGE_NOACCESS: u32 = 0x01;
     let n = size_of::<MemoryBasicInformation>();
@@ -592,15 +598,20 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
         let protect = windows_protection(region.prot);
         let image = loader::containing(base).map(|l| l.image.base).or_else(|| Module::containing(base));
         let known = REGIONS.lock().unwrap().range(..=base).next_back().map(|(b, n)| (*b, *n));
+        let view = files::view_containing(base);
         info.allocation_base = match known {
             Some((b, n)) if base < b + n => b,
-            _ => image.unwrap_or(region.start),
+            _ => view.or(image).unwrap_or(region.start),
         };
         info.allocation_protect = protect;
         info.size = region.start + region.size - base;
         info.state = MEM_COMMIT;
         info.protect = protect;
-        info.kind = if image.is_some() { MEM_IMAGE } else { MEM_PRIVATE };
+        info.kind = match (view, image) {
+            (Some(_), _) => MEM_MAPPED,
+            (_, Some(_)) => MEM_IMAGE,
+            _ => MEM_PRIVATE,
+        };
         if region.prot == sys::PROT_NONE {
             (info.state, info.protect) = (MEM_RESERVE, 0);
         }
@@ -640,11 +651,21 @@ unsafe extern "win64" fn LoadLibraryW(name: *const u16) -> Handle {
     loader::load_library(&str_w(name))
 }
 // The flags choose other search paths, or loading only for the resources. Both are ignored.
-unsafe extern "win64" fn LoadLibraryExA(name: *const i8, _file: Handle, _flags: u32) -> Handle {
-    loader::load_library(&str_a(name))
+fn load_library_ex(name: &str, flags: u32) -> Handle {
+    const WITH_ALTERED_SEARCH_PATH: u32 = 8;
+    const SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    let is_path = name.contains(['\\', '/']);
+    if is_path && flags & (WITH_ALTERED_SEARCH_PATH | SEARCH_DLL_LOAD_DIR) != 0 {
+        loader::load_library_beside(name)
+    } else {
+        loader::load_library(name)
+    }
 }
-unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: Handle, _flags: u32) -> Handle {
-    loader::load_library(&str_w(name))
+unsafe extern "win64" fn LoadLibraryExA(name: *const i8, _file: Handle, flags: u32) -> Handle {
+    load_library_ex(&str_a(name), flags)
+}
+unsafe extern "win64" fn LoadLibraryExW(name: *const u16, _file: Handle, flags: u32) -> Handle {
+    load_library_ex(&str_w(name), flags)
 }
 /// DLLs stay loaded.
 unsafe extern "win64" fn FreeLibrary(_module: Handle) -> Bool {

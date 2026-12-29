@@ -2,10 +2,18 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <stdio.h>
+#include <tlhelp32.h>
+#include <psapi.h>
+#include <winperf.h>
 
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d, error %lu\n", __LINE__, GetLastError()); return 1; } } while (0)
 
+// What the child reads in its parent.
+static volatile ULONGLONG secret;
+static BYTE pattern[200000];
+
 int main(int argc, char **argv) {
+    if (argc == 2) return 0;
     if (argc > 1) {
         CHECK(argc == 4 && !strcmp(argv[1], "two words") && !*argv[2] && !strcmp(argv[3], "a&b"));
         CHECK(GetFileAttributesW(L"marker") != INVALID_FILE_ATTRIBUTES);
@@ -13,8 +21,60 @@ int main(int argc, char **argv) {
         CHECK(IsProcessInJob(GetCurrentProcess(), NULL, &in_job) && !in_job);
         JOBOBJECT_BASIC_LIMIT_INFORMATION limits;
         CHECK(!QueryInformationJobObject(NULL, JobObjectBasicLimitInformation, &limits, sizeof(limits), NULL));
+        // The parent waits meanwhile. It can be found and read.
+        WCHAR own_path[MAX_PATH], name[MAX_PATH];
+        GetModuleFileNameW(NULL, own_path, MAX_PATH);
+        WCHAR *own_name = wcsrchr(own_path, L'\\') + 1;
+        PROCESSENTRY32W entry = { sizeof entry };
+        HANDLE list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        CHECK(Process32FirstW(list, &entry) && entry.th32ProcessID == GetCurrentProcessId());
+        DWORD parent_id = entry.th32ParentProcessID;
+        CHECK(Process32NextW(list, &entry) && entry.th32ProcessID == parent_id && !wcscmp(entry.szExeFile, own_name));
+        CHECK(!Process32NextW(list, &entry));
+        HANDLE parent = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, parent_id);
+        CHECK(parent && GetProcessId(parent) == parent_id);
+        DWORD name_len = MAX_PATH;
+        CHECK(QueryFullProcessImageNameW(parent, 0, name, &name_len) && !_wcsicmp(wcsrchr(name, L'\\') + 1, own_name));
+        // Without relocations it would be the same address. So take the one that the parent reports.
+        HMODULE module;
+        DWORD needed;
+        CHECK(K32EnumProcessModules(parent, &module, sizeof module, &needed) && needed == sizeof module);
+        static BYTE own[200000], theirs[200000];
+        SIZE_T done;
+        CHECK(ReadProcessMemory(parent, (BYTE *)module + ((BYTE *)&secret - (BYTE *)GetModuleHandleW(NULL)), theirs, 8, &done));
+        CHECK(done == 8 && *(ULONGLONG *)theirs == 0x1234567890);
+        CHECK(ReadProcessMemory(parent, module, theirs, 0x400, &done) && done == 0x400 && !memcmp(theirs, "MZ", 2));
+        CHECK(!ReadProcessMemory(parent, (void *)16, theirs, 8, &done) && GetLastError() == ERROR_PARTIAL_COPY && !done);
+        // A long read goes in parts. It is still possible after one that failed.
+        BYTE *big = (BYTE *)module + ((BYTE *)&pattern - (BYTE *)GetModuleHandleW(NULL));
+        for (int i = 0; i < (int)sizeof own; i++) own[i] = (BYTE)(i * 7 / 5);
+        CHECK(ReadProcessMemory(parent, big, theirs, sizeof theirs, &done) && !memcmp(own, theirs, sizeof own));
+        CHECK(CloseHandle(parent));
+        // The same as performance counters: a header, one object with two counters, and two processes.
+        static BYTE counters[8192];
+        DWORD size = 16, kind;
+        CHECK(RegQueryValueExW(HKEY_PERFORMANCE_DATA, L"230", NULL, &kind, counters, &size) == ERROR_MORE_DATA);
+        size = sizeof counters;
+        CHECK(!RegQueryValueExW(HKEY_PERFORMANCE_DATA, L"230", NULL, &kind, counters, &size) && kind == REG_BINARY);
+        PERF_DATA_BLOCK *block = (void *)counters;
+        CHECK(!memcmp(block->Signature, L"PERF", 8) && block->TotalByteLength == size && block->NumObjectTypes == 1);
+        PERF_OBJECT_TYPE *object = (void *)(counters + block->HeaderLength);
+        CHECK(object->ObjectNameTitleIndex == 230 && object->NumInstances == 2 && object->NumCounters == 2);
+        PERF_COUNTER_DEFINITION *id = (void *)((BYTE *)object + object->HeaderLength);
+        PERF_COUNTER_DEFINITION *creator = (void *)((BYTE *)id + id->ByteLength);
+        PERF_INSTANCE_DEFINITION *instance = (void *)((BYTE *)object + object->DefinitionLength);
+        BYTE *values = (BYTE *)instance + instance->ByteLength;
+        CHECK(!wcsncmp((WCHAR *)((BYTE *)instance + instance->NameOffset), own_name, 5));
+        CHECK(*(DWORD *)(values + id->CounterOffset) == GetCurrentProcessId());
+        CHECK(*(DWORD *)(values + creator->CounterOffset) == parent_id);
+        size = sizeof counters;
+        CHECK(!RegQueryValueExW(HKEY_PERFORMANCE_DATA, L"Counter 009", NULL, &kind, counters, &size) && kind == REG_MULTI_SZ);
+        CHECK(!wcscmp((WCHAR *)counters, L"230") && !wcscmp((WCHAR *)counters + 4, L"Process"));
         return 73;
     }
+    secret = 0x1234567890;
+    for (int i = 0; i < (int)sizeof pattern; i++) pattern[i] = (BYTE)(i * 7 / 5);
+    CHECK(!OpenProcess(PROCESS_VM_READ, FALSE, 1)); // no program of Windows has started this one
     WCHAR path[MAX_PATH];
     HMODULE version = LoadLibraryW(L"version.dll");
     DWORD (WINAPI *size_ex)(DWORD, LPCWSTR, DWORD *) = (void *)GetProcAddress(version, "GetFileVersionInfoSizeExW");
@@ -51,6 +111,39 @@ int main(int argc, char **argv) {
     CHECK(x == GetDpiForSystem() && y == x && FAILED(monitor_dpi(NULL, 0, &x, &y)));
     BOOL (WINAPI *themed)(void) = (void *)GetProcAddress(LoadLibraryW(L"uxtheme.dll"), "IsThemeActive");
     CHECK(themed && !themed());
+    // Regions as WPF asks for them.
+    HRGN region = CreateRectRgn(1, 2, 30, 40), whole = CreateRectRgn(0, 0, 0, 0);
+    RECT outside = { 30, 0, 50, 50 }, inside_part = { 29, 39, 50, 50 };
+    CHECK(!RectInRegion(region, &outside) && RectInRegion(region, &inside_part));
+    union { RGNDATA data; BYTE bytes[64]; } parts;
+    CHECK(GetRegionData(region, 0, NULL) == 48 && !GetRegionData(region, 47, &parts.data));
+    CHECK(GetRegionData(region, sizeof parts, &parts.data) == 48 && parts.data.rdh.nCount == 1);
+    CHECK(parts.data.rdh.rcBound.right == 30 && ((RECT *)parts.data.Buffer)->bottom == 40);
+    WNDCLASSW class = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"plain" };
+    CHECK(RegisterClassW(&class));
+    HWND window = CreateWindowW(L"plain", L"", WS_POPUP | WS_VISIBLE, 50, 60, 100, 80, NULL, NULL, NULL, NULL);
+    HDC dc = GetDC(window);
+    RECT where;
+    CHECK(window && GetRandomRgn(dc, whole, SYSRGN) == 1 && GetRgnBox(whole, &where) == SIMPLEREGION);
+    CHECK(where.left == 50 && where.top == 60 && where.right == 150 && where.bottom == 140);
+    CHECK(ReleaseDC(window, dc) && DestroyWindow(window) && DeleteObject(region) && DeleteObject(whole));
+    // Bits of ntdll: the search starts again at the beginning.
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    struct { ULONG size, *bits; } map;
+    ULONG words[2] = { 0x0000000f, 0xffffffff };
+    void (WINAPI *start)(void *, ULONG *, ULONG) = (void *)GetProcAddress(ntdll, "RtlInitializeBitMap");
+    void (WINAPI *clear)(void *, ULONG, ULONG) = (void *)GetProcAddress(ntdll, "RtlClearBits");
+    ULONG (WINAPI *take)(void *, ULONG, ULONG) = (void *)GetProcAddress(ntdll, "RtlFindClearBitsAndSet");
+    start(&map, words, 64);
+    CHECK(take(&map, 3, 40) == 4 && words[0] == 0x7f);
+    clear(&map, 30, 4);
+    CHECK(words[1] == 0xfffffffc && take(&map, 28, 0) == ~0u && take(&map, 27, 0) == 7 && words[1] == 0xffffffff);
+    LONG (WINAPI *verify)(OSVERSIONINFOEXW *, ULONG, ULONGLONG) = (void *)GetProcAddress(ntdll, "RtlVerifyVersionInfo");
+    OSVERSIONINFOEXW least = { sizeof least, 10 };
+    ULONGLONG at_least = VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL);
+    CHECK(!verify(&least, VER_MAJORVERSION, at_least));
+    least.dwMajorVersion = 11;
+    CHECK(verify(&least, VER_MAJORVERSION, at_least) == (LONG)0xc0000059);
     HMODULE wer = LoadLibraryW(L"api-ms-win-core-windowserrorreporting-l1-1-0.dll");
     typedef HRESULT (WINAPI *Registration)(PCWSTR, void *);
     Registration add = (void *)GetProcAddress(wer, "WerRegisterRuntimeExceptionModule");
@@ -89,6 +182,7 @@ int main(int argc, char **argv) {
     CHECK(CloseHandle(info.hProcess));
     info.fMask = SEE_MASK_FLAG_NO_UI;
     info.lpVerb = NULL;
+    info.lpParameters = L"alone"; // the parent does not wait for this one, so it must not look for it
     CHECK(ShellExecuteExW(&info) && !info.hProcess);
     return 42;
 }

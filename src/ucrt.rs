@@ -73,7 +73,8 @@ api! { lookup_here:
     qsort bsearch rand rand_s srand abs labs llabs _abs64
 
     sin cos tan asin acos atan sinh cosh tanh exp exp2 log log2 log10 sqrt cbrt floor ceil round trunc fabs
-    sinf cosf tanf asinf acosf atanf sinhf coshf tanhf expf exp2f logf log2f log10f sqrtf cbrtf floorf ceilf
+    sinf cosf tanf asinf acosf atanf sinhf coshf tanhf expf exp2f logf log2f log10f sqrtf cbrtf floorf ceilf nextafterf nextafter
+    asinh acosh atanh asinhf acoshf atanhf ilogb ilogbf fma fmaf
     roundf truncf pow atan2 fmod hypot fmin fmax powf atan2f fmodf fminf fmaxf ldexp frexp modf
 
     _time64 clock _localtime64 _gmtime64 _mktime64 _difftime64 strftime wcsftime
@@ -215,6 +216,18 @@ forward! {
     log10f(x: f32) -> f32;
     sqrtf(x: f32) -> f32;
     cbrtf(x: f32) -> f32;
+    nextafterf(x: f32, towards: f32) -> f32;
+    nextafter(x: f64, towards: f64) -> f64;
+    asinh(x: f64) -> f64;
+    acosh(x: f64) -> f64;
+    atanh(x: f64) -> f64;
+    asinhf(x: f32) -> f32;
+    acoshf(x: f32) -> f32;
+    atanhf(x: f32) -> f32;
+    ilogb(x: f64) -> c_int;
+    ilogbf(x: f32) -> c_int;
+    fma(x: f64, y: f64, z: f64) -> f64;
+    fmaf(x: f32, y: f32, z: f32) -> f32;
     floorf(x: f32) -> f32;
     ceilf(x: f32) -> f32;
     roundf(x: f32) -> f32;

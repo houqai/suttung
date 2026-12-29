@@ -33,6 +33,7 @@ mod ucrt;
 mod user32;
 mod watch;
 mod wasapi;
+mod wic;
 mod winmm;
 
 pub const EXIT_LOADER_ERROR: i32 = 127;
@@ -71,6 +72,7 @@ fn run() -> Result<std::convert::Infallible, String> {
         eprintln!("suttung: no name and icon for the Dock: {e}");
     }
 
+    kernel32::parent::init();
     kernel32::init(&args);
     ucrt::init(&args);
     graphics::init();

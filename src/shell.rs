@@ -16,6 +16,7 @@ const E_FAIL: u32 = 0x8000_4005;
 const E_INVALIDARG: u32 = 0x8007_0057;
 
 api! {
+    ExtractIconExW
     SHGetFolderPathW SHGetFolderPathA ShellExecuteW CommandLineToArgvW DragAcceptFiles DragQueryFileW DragFinish
     GetFileVersionInfoA GetFileVersionInfoW GetFileVersionInfoSizeA GetFileVersionInfoSizeW VerQueryValueA VerQueryValueW
     GetFileVersionInfoSizeExW GetFileVersionInfoExW
@@ -30,7 +31,7 @@ api! {
     GetUserNameA GetUserNameW OpenProcessToken OpenThreadToken LookupPrivilegeValueA LookupPrivilegeValueW
     AdjustTokenPrivileges AllocateLocallyUniqueId RegisterEventSourceW DeregisterEventSource ReportEventW
     RegisterTraceGuidsW RegisterTraceGuidsA UnregisterTraceGuids GetTraceLoggerHandle GetTraceEnableLevel
-    GetTraceEnableFlags TraceMessage EventRegister EventUnregister EventWriteTransfer
+    GetTraceEnableFlags TraceMessage TraceEvent EventRegister EventUnregister EventWriteTransfer
     CryptAcquireContextA CryptAcquireContextW CryptReleaseContext CryptGenRandom CryptCreateHash CryptEnumProvidersW
     CryptGetUserKey SystemFunction036
     OpenSCManagerA OpenSCManagerW OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx
@@ -132,6 +133,16 @@ const ERROR_NO_ASSOCIATION: u32 = 1155;
 const ERROR_DIRECTORY: u32 = 267;
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
 
+/// Files have no icons here. Windows then uses its own.
+unsafe extern "win64" fn ExtractIconExW(_file: *const u16, _index: i32, large: *mut usize, small: *mut usize, count: u32) -> u32 {
+    for list in [large, small] {
+        if !list.is_null() {
+            std::ptr::write_bytes(list, 0, count as usize);
+        }
+    }
+    0
+}
+
 unsafe extern "win64" fn ShellExecuteExW(info: *mut ExecuteInfo) -> Bool {
     const ERROR_INVALID_PARAMETER: u32 = 87;
     if info.is_null() || (*info).size as usize != size_of::<ExecuteInfo>() {
@@ -190,8 +201,11 @@ unsafe fn launch(info: &ExecuteInfo) -> Result<Handle, u32> {
     let own = std::env::current_exe().map_err(|_| ERROR_FILE_NOT_FOUND)?;
     // The first word has special quoting rules. All parameters use the ordinary rules.
     let args = split(&format!("program {}", text(info.parameters)));
-    let mut child = std::process::Command::new(own).arg(file).args(&args[1..]).current_dir(dir)
-        .spawn().map_err(|_| ERROR_ACCESS_DENIED)?;
+    let mut command = std::process::Command::new(own);
+    command.arg(file).args(&args[1..]).current_dir(dir);
+    let link = crate::kernel32::parent::offer(&mut command).map_err(|_| ERROR_ACCESS_DENIED)?;
+    let mut child = command.spawn().map_err(|_| ERROR_ACCESS_DENIED)?;
+    drop(link); // only the child has it from here on
     let object = Object::new(Kind::Child { id: child.id(), exit_code: None });
     let handle = if info.mask & SEE_MASK_NOCLOSEPROCESS != 0 { objects().add(object.clone()) } else { 0 };
     // Reap the child even if the caller closes its handle immediately.
@@ -393,6 +407,9 @@ unsafe extern "win64" fn GetTraceEnableFlags(_session: u64) -> u32 {
     0
 }
 unsafe extern "win64" fn TraceMessage(_session: u64, _flags: u32, _guid: usize, _number: u16) -> u32 {
+    0
+}
+unsafe extern "win64" fn TraceEvent(_session: u64, _event: usize) -> u32 {
     0
 }
 unsafe extern "win64" fn EventSetInformation(_registration: u64, _class: u32, _data: usize, _len: u32) -> u32 {

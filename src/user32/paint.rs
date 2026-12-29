@@ -15,7 +15,7 @@ const WM_ERASEBKGND: u32 = 0x14;
 api! {
     GetDC GetDCEx GetWindowDC ReleaseDC WindowFromDC BeginPaint EndPaint
     InvalidateRect InvalidateRgn ValidateRect ValidateRgn RedrawWindow UpdateWindow GetUpdateRect GetUpdateRgn
-    LockWindowUpdate ScrollWindow ScrollWindowEx PrintWindow
+    LockWindowUpdate ScrollWindow ScrollWindowEx PrintWindow UpdateLayeredWindow
     FillRect FrameRect InvertRect DrawTextA DrawTextW DrawTextExA DrawTextExW DrawFocusRect DrawEdge
 }
 
@@ -73,6 +73,16 @@ pub fn layout(hwnd: Hwnd, flags: u32) -> Option<Layout> {
     }
     let title = if flags & DCX_WINDOW != 0 { w.client().top - w.rect.top } else { 0 };
     Some(Layout { surface, origin: (client.left, client.top - title), visible })
+}
+
+/// Where the client area of a window is on the screen.
+pub fn origin_on_screen(hwnd: Hwnd) -> Point {
+    let state = state();
+    if !state.windows.contains_key(&hwnd) {
+        return (0, 0);
+    }
+    let client = state.client_on_screen(hwnd);
+    (client.left, client.top)
 }
 
 /// Gives a top-level window a surface of the right size.
@@ -367,6 +377,33 @@ unsafe extern "win64" fn PrintWindow(hwnd: Hwnd, dc: Handle, _flags: u32) -> Boo
     const PRF_CLIENT_ERASE_CHILDREN: isize = 4 | 8 | 16;
     send(hwnd, WM_PRINTCLIENT, dc, PRF_CLIENT_ERASE_CHILDREN, true);
     1
+}
+
+/// Moves a window and gives it a new picture. Transparent parts of that are not seen through.
+unsafe extern "win64" fn UpdateLayeredWindow(
+    hwnd: Hwnd, _screen: Handle, place: *const Point, size: *const Point, from: Handle, start: *const Point, _key: u32,
+    _blend: *const u32, _flags: u32,
+) -> Bool {
+    const KEEP: u32 = SWP_NOZORDER | SWP_NOACTIVATE;
+    if state().get(hwnd).is_none() {
+        return 0;
+    }
+    let (x, y) = place.as_ref().copied().unwrap_or_default();
+    let (width, height) = size.as_ref().copied().unwrap_or_default();
+    let flags = if place.is_null() { SWP_NOMOVE } else { 0 } | if size.is_null() { SWP_NOSIZE } else { 0 };
+    if flags != SWP_NOMOVE | SWP_NOSIZE {
+        SetWindowPos(hwnd, 0, x, y, width, height, KEEP | flags);
+    }
+    if from == 0 {
+        return 1; // only the opacity or the place changes
+    }
+    let (left, top) = start.as_ref().copied().unwrap_or_default();
+    let (width, height) = state().get(hwnd).map_or((0, 0), |w| (w.client().width(), w.client().height()));
+    let dc = gdi32::window_dc(hwnd, 0, None);
+    let is_done = gdi32::copy_picture(dc, width, height, from, left, top);
+    gdi32::delete_dc(dc);
+    present(hwnd);
+    is_done as Bool
 }
 
 /// Everything is painted again, instead of moving what is there.

@@ -1,5 +1,5 @@
 //! System DLLs of which only a few functions exist here: d3d9, dwmapi, uxtheme, uiautomationcore,
-//! shlwapi, dsound, dinput8, xinput, hid, secur32, wininet, avrt, propsys and dbghelp.
+//! shlwapi, dsound, dinput8, xinput, hid, secur32, wininet, avrt, propsys, wtsapi32 and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
 use crate::modules::api;
@@ -25,7 +25,8 @@ api! {
     XInputGetStateEx
     InitSecurityInterfaceA InitSecurityInterfaceW InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
-    QISearch DirectInput8Create HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader
+    QISearch DirectInput8Create HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
+    WTSRegisterSessionNotification WTSUnRegisterSessionNotification WTSQuerySessionInformationW WTSFreeMemory
     HidD_FreePreparsedData HidD_GetAttributes HidD_GetFeature HidD_SetFeature HidD_GetInputReport HidD_SetOutputReport
     HidD_GetManufacturerString HidD_GetProductString HidD_GetSerialNumberString HidD_GetPreparsedData
     HidP_GetCaps HidP_GetValueCaps HidP_GetButtonCaps
@@ -322,6 +323,32 @@ unsafe extern "win64" fn ImageDirectoryEntryToData(image: usize, mapped: u8, ind
     *size = len;
     if start == 0 { 0 } else { (image & !3) + start as usize }
 }
+
+/// Programs write their memory to a file when they crash. Reports without it have to do.
+unsafe extern "win64" fn MiniDumpWriteDump(
+    _process: usize, _id: u32, _file: usize, _kind: u32, _exception: usize, _streams: usize, _callback: usize,
+) -> i32 {
+    const NOT_SUPPORTED: u32 = 0x8007_0032;
+    eprintln!("suttung: memory dumps are not supported");
+    crate::kernel32::fail(NOT_SUPPORTED, 0)
+}
+
+// --- wtsapi32: the user is always at this screen, so there is nothing to tell ---
+
+unsafe extern "win64" fn WTSRegisterSessionNotification(_hwnd: usize, _flags: u32) -> i32 {
+    1
+}
+unsafe extern "win64" fn WTSUnRegisterSessionNotification(_hwnd: usize) -> i32 {
+    1
+}
+unsafe extern "win64" fn WTSQuerySessionInformationW(
+    _server: usize, _session: u32, _what: u32, out: *mut usize, size: *mut u32,
+) -> i32 {
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    (*out, *size) = (0, 0);
+    crate::kernel32::fail(ERROR_NOT_SUPPORTED, 0)
+}
+unsafe extern "win64" fn WTSFreeMemory(_memory: usize) {}
 
 // --- dsound: no devices, so that programs use another way ---
 

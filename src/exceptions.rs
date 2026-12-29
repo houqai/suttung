@@ -408,6 +408,9 @@ unsafe extern "win64" fn unwind_to(
         if last {
             record.flags &= !TARGET_UNWIND;
             current.rip = target_ip;
+            if let Some(next) = consolidate(record) {
+                current.rip = next;
+            }
             resume(&current);
         }
         current = caller;
@@ -415,13 +418,31 @@ unsafe extern "win64" fn unwind_to(
         dispatcher.scope_index = done;
     }
 }
+/// Visual C++ runs a `catch` block this way: as a function that is called from the frame with the
+/// block, before that frame continues. Its result says where. A bridge must lead to that frame,
+/// since the block can throw as well.
+unsafe fn consolidate(record: &Record) -> Option<u64> {
+    const STATUS_UNWIND_CONSOLIDATE: u32 = 0x8000_0029;
+    if record.code != STATUS_UNWIND_CONSOLIDATE || record.count == 0 {
+        return None;
+    }
+    let block: unsafe extern "win64" fn(*const Record) -> u64 = std::mem::transmute(record.info[0]);
+    Some(block(record))
+}
 fn broken(target: u64) -> ! {
     eprintln!("suttung: cannot unwind the stack to {target:#x}");
     std::process::exit(crate::EXIT_LOADER_ERROR)
 }
 
-unsafe extern "win64" fn RtlRestoreContext(context: *const Context, _record: *const Record) {
-    resume(&*context)
+unsafe extern "win64" fn RtlRestoreContext(context: *const Context, record: *const Record) {
+    let mut context = *context;
+    if let Some(record) = record.as_ref() {
+        let _bridge = Bridge::new(&context, &0);
+        if let Some(next) = consolidate(record) {
+            context.rip = next;
+        }
+    }
+    resume(&context)
 }
 
 // --- Tables ---

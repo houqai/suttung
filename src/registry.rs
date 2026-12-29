@@ -5,6 +5,7 @@
 //! In the file, a line `[HKCU\Software\...]` starts a key. A line for each value follows, with
 //! its name, the number of its kind and its bytes in hexadecimal digits, separated by tabs.
 #![allow(non_snake_case)]
+mod performance;
 use crate::kernel32::{str_a, str_w};
 use crate::modules::{api, Handle};
 use crate::steam;
@@ -24,6 +25,7 @@ const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
 
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
+const REG_BINARY: u32 = 3;
 const REG_DWORD: u32 = 4;
 const REG_MULTI_SZ: u32 = 7;
 
@@ -37,6 +39,8 @@ api! {
 
 pub const CURRENT_USER: u32 = 0x8000_0001;
 pub const LOCAL_MACHINE: u32 = 0x8000_0002;
+/// Has no keys, only values that are made when they are read, see `performance`.
+const PERFORMANCE_DATA: u32 = 0x8000_0004;
 
 /// Keys that other parts of Suttung offer.
 pub enum Value {
@@ -380,6 +384,9 @@ unsafe extern "win64" fn RegOpenKeyW(key: Handle, path: *const u16, out: *mut Ha
 unsafe extern "win64" fn RegCloseKey(key: Handle) -> u32 {
     let mut registry = registry();
     let registry = registry.as_mut().unwrap();
+    if key as u32 == PERFORMANCE_DATA {
+        return ERROR_SUCCESS;
+    }
     if registry.handles.remove(&key).is_none() && root(key).is_none() {
         return ERROR_INVALID_HANDLE;
     }
@@ -470,6 +477,13 @@ unsafe extern "win64" fn SHDeleteKeyW(key: Handle, path: *const u16) -> u32 {
 // --- Values ---
 
 fn value(key: Handle, path: &str, name: &str) -> Result<Data, u32> {
+    if key as u32 == PERFORMANCE_DATA && path.is_empty() {
+        let (kind, bytes) = match performance::value(name).ok_or(ERROR_FILE_NOT_FOUND)? {
+            performance::Answer::Texts(texts) => (REG_MULTI_SZ, wide(&texts)),
+            performance::Answer::Binary(bytes) => (REG_BINARY, bytes),
+        };
+        return Ok(Data { name: name.into(), kind, bytes });
+    }
     with(key, |registry, parent| {
         let path = join(&parent, path)?.to_lowercase();
         let is_deleted = path == parent && !registry.nodes.contains_key(&path);

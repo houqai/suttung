@@ -124,6 +124,17 @@ pub unsafe fn view(source: usize, size: usize, mut base: usize, copy: bool, prot
     Some(base)
 }
 
+/// Copies memory of this process, or fails if it is not there.
+pub fn read_memory(at: usize, out: &mut [u8]) -> bool {
+    extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_read_overwrite(task: u32, at: usize, size: usize, out: *mut u8, done: *mut usize) -> c_int;
+    }
+    let mut done = 0;
+    let result = unsafe { mach_vm_read_overwrite(mach_task_self_, at, out.len(), out.as_mut_ptr(), &mut done) };
+    result == 0 && done == out.len()
+}
+
 /// The mapped region that contains `addr`, or the next one after it.
 pub fn region(addr: usize) -> Option<Region> {
     extern "C" {

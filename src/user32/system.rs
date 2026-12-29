@@ -10,8 +10,10 @@ api! {
     ChangeDisplaySettingsA ChangeDisplaySettingsW ChangeDisplaySettingsExA ChangeDisplaySettingsExW
     EnumDisplayDevicesA EnumDisplayDevicesW GetDisplayConfigBufferSizes QueryDisplayConfig DisplayConfigGetDeviceInfo
     SetProcessDPIAware IsProcessDPIAware SetProcessDpiAwarenessContext SetThreadDpiAwarenessContext
-    GetThreadDpiAwarenessContext AreDpiAwarenessContextsEqual IsValidDpiAwarenessContext
-    GetDpiForWindow GetDpiForSystem EnableNonClientDpiScaling
+    GetThreadDpiAwarenessContext GetWindowDpiAwarenessContext AreDpiAwarenessContextsEqual IsValidDpiAwarenessContext
+    GetDpiForWindow GetDpiForSystem EnableNonClientDpiScaling GetGuiResources
+    RegisterPowerSettingNotification UnregisterPowerSettingNotification
+    ChangeWindowMessageFilter ChangeWindowMessageFilterEx
     MessageBoxA MessageBoxW MessageBoxExA MessageBoxExW MessageBeep
     LoadIconA LoadIconW LoadImageA LoadImageW DestroyIcon CreateIconIndirect CreateIconFromResourceEx CopyIcon
     DrawIcon DrawIconEx
@@ -317,6 +319,9 @@ unsafe extern "win64" fn SetThreadDpiAwarenessContext(_context: isize) -> isize 
 unsafe extern "win64" fn GetThreadDpiAwarenessContext() -> isize {
     SYSTEM_AWARE
 }
+unsafe extern "win64" fn GetWindowDpiAwarenessContext(_hwnd: Hwnd) -> isize {
+    SYSTEM_AWARE
+}
 unsafe extern "win64" fn AreDpiAwarenessContextsEqual(a: isize, b: isize) -> Bool {
     (a == b) as Bool
 }
@@ -353,6 +358,27 @@ unsafe extern "win64" fn GetScaleFactorForMonitor(monitor: Handle, percent: *mut
     }
     *percent = 100;
     0
+}
+/// Messages of other programs are never held back.
+unsafe extern "win64" fn ChangeWindowMessageFilter(_message: u32, _action: u32) -> Bool {
+    1
+}
+unsafe extern "win64" fn ChangeWindowMessageFilterEx(_hwnd: Hwnd, _message: u32, _action: u32, status: *mut [u32; 2]) -> Bool {
+    if let Some(status) = status.as_mut() {
+        status[1] = 0;
+    }
+    1
+}
+/// Nothing about power ever changes here, so any number serves as the handle.
+unsafe extern "win64" fn RegisterPowerSettingNotification(_receiver: Handle, _setting: usize, _flags: u32) -> usize {
+    1
+}
+unsafe extern "win64" fn UnregisterPowerSettingNotification(_handle: usize) -> Bool {
+    1
+}
+/// How many handles are in use, which nobody counts here.
+unsafe extern "win64" fn GetGuiResources(_process: Handle, _kind: u32) -> u32 {
+    1
 }
 unsafe extern "win64" fn EnableNonClientDpiScaling(_hwnd: Hwnd) -> Bool {
     1
