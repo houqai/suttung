@@ -141,8 +141,8 @@ fn quote(arg: &str) -> String {
     out
 }
 
-/// `Z:\` is the macOS root, as in Wine. On drive C there are only the DLLs that we replace, and
-/// perhaps files of Steam.
+/// `Z:\` is the macOS root, as in Wine. Drive C is a folder of the program, see `drive`. The DLLs
+/// that we replace and perhaps files of Steam seem to be on it too.
 /// Other drives, devices and servers do not exist.
 pub fn unix_path(path: &str) -> Option<CString> {
     const SYSTEM: &str = "c:/windows/system32/";
@@ -168,6 +168,9 @@ pub fn unix_path(path: &str) -> Option<CString> {
     }
     let path = match path.as_bytes() {
         [b'z' | b'Z', b':', rest @ ..] if rest.first() == Some(&b'/') => &path[2..],
+        [b'c' | b'C', b':', rest @ ..] if rest.is_empty() || rest[0] == b'/' => {
+            return CString::new(crate::drive::file(&path[2..])?.to_str()?).ok();
+        }
         [_, b':', ..] => return None,
         _ => &path[..],
     };
@@ -180,6 +183,9 @@ pub fn windows_path(path: &std::path::Path) -> String {
     }
     if let Some(name) = redist::folder().and_then(|folder| path.strip_prefix(folder).ok()) {
         return format!("C:\\Windows\\System32\\{}", name.to_string_lossy().replace('/', "\\"));
+    }
+    if let Some(name) = crate::drive::place().and_then(|root| path.strip_prefix(root).ok()) {
+        return format!("C:\\{}", name.to_string_lossy().replace('/', "\\"));
     }
     format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
 }
@@ -859,6 +865,6 @@ mod tests {
         let p = |s| unix_path(s).map(|c| c.into_string().unwrap());
         assert_eq!(p(r"dir\file.txt").as_deref(), Some("dir/file.txt"));
         assert_eq!(p(r"Z:\tmp\x").as_deref(), Some("/tmp/x"));
-        assert_eq!(p(r"C:\Windows"), None);
+        assert_eq!(p(r"C:\Windows"), None); // no drive was chosen
     }
 }

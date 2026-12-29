@@ -5,6 +5,7 @@ mod about;
 mod bundle;
 mod cocoa;
 mod crypt32;
+mod drive;
 mod dwrite;
 mod exceptions;
 mod facade;
@@ -70,6 +71,7 @@ fn run() -> Result<std::convert::Infallible, String> {
         _ => {}
     }
     let path = args.first().ok_or(USAGE)?;
+    drive::choose(std::path::Path::new(path));
     if let Err(e) = bundle::enter(path) {
         eprintln!("suttung: no name and icon for the Dock: {e}");
     }

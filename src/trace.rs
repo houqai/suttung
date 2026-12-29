@@ -220,8 +220,10 @@ unsafe extern "win64" fn print(name: &String, saved: *const [usize; 6]) {
     // The texts that tell the most.
     let text = match name.as_str() {
         "GetProcAddress" if b >= 0x1_0000 => str_a(b as *const i8),
-        "GetModuleHandleA" | "LoadLibraryA" | "LoadLibraryExA" | "CreateFileA" if a != 0 => str_a(a as *const i8),
-        "GetModuleHandleW" | "LoadLibraryW" | "LoadLibraryExW" | "CreateFileW" if a != 0 => str_w(a as *const u16),
+        "GetModuleHandleA" | "LoadLibraryA" | "LoadLibraryExA" | "CreateFileA" | "OutputDebugStringA" if a != 0 => str_a(a as *const i8),
+        "GetModuleHandleW" | "LoadLibraryW" | "LoadLibraryExW" | "CreateFileW"
+        | "CreateDirectoryW" | "DeleteFileW" | "GetFileAttributesW" | "GetFileAttributesExW" | "FindFirstFileW" | "FindFirstFileExW"
+        | "MoveFileW" | "MoveFileExW" | "OutputDebugStringW" if a != 0 => str_w(a as *const u16),
         _ if name.ends_with("::QueryInterface") && b != 0 => {
             // The way in which headers and registries write it.
             let id = *(b as *const [u8; 16]);

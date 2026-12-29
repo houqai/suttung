@@ -68,7 +68,11 @@ neither do games that need protection against cheating.
 - C++ exceptions of GCC and Visual C++, `__try`/`__except`/`__finally`, processor faults as Windows exceptions.
   A jump to an invalid address reaches Windows exception handlers even after the program clears its stack.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
-- Windows and child windows, messages, timers, keyboard, mouse, raw input, message boxes.
+- A drive C for each program, for its saved games and settings: in the folder that Steam makes for
+  the game (`steamapps/compatdata/<number>/pfx/drive_c`, as with Proton), or in
+  `~/Library/Application Support/Suttung/games/<program>/drive_c`. If macOS has a folder of the same
+  studio in `~/Library/Application Support`, the game uses that one, so Steam Cloud finds it.
+- Windows and child windows, messages, timers, keyboard, mouse, raw input, DirectInput, message boxes.
 - Drawing with GDI: shapes, bitmaps, text, regions.
 - Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.
@@ -136,7 +140,7 @@ The tests build real Windows programs from `tests/exe` and run them. They set `S
 which keeps all windows off the screen, mutes the sound and leaves the clipboard alone.
 
 SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.32.10, 297 pass, 8
-are disabled by SDL, and 3 fail: they need DirectSound or DirectInput.
+are disabled by SDL, and 3 fail: they need DirectSound, or DirectInput for game controllers.
 
 Option+Command+1 shows numbers about the running program over its picture, and takes them away
 again: frames per second, the same for the slowest 1% and 0.1% of the last 4000 frames, the time

@@ -1020,7 +1020,9 @@ unsafe extern "win64" fn ExpandEnvironmentStringsW(text: *const u16, out: *mut u
     write_expanded(&wide(&expand(&str_w(text))), out, room)
 }
 pub fn environment() -> String {
-    std::env::vars().map(|(k, v)| format!("{k}={v}\0")).collect::<String>() + "\0"
+    let own = std::env::vars().map(|(k, v)| format!("{k}={v}\0"));
+    let usual = super::system::missing_variables().into_iter().map(|(k, v)| format!("{k}={v}\0"));
+    own.chain(usual).collect::<String>() + "\0"
 }
 unsafe fn leak<T: Copy>(text: &[T]) -> *mut T {
     let p = sys::malloc(size_of_val(text)) as *mut T;

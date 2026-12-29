@@ -463,9 +463,9 @@ unsafe extern "win64" fn GetDriveTypeA(path: *const i8) -> u32 {
 unsafe extern "win64" fn GetDriveTypeW(path: *const u16) -> u32 {
     if path.is_null() || unix_path(&str_w(path)).is_some() { DRIVE_FIXED } else { DRIVE_NO_ROOT_DIR }
 }
-/// Only drive Z.
+/// Drives C and Z.
 unsafe extern "win64" fn GetLogicalDrives() -> u32 {
-    1 << 25
+    1 << 2 | 1 << 25
 }
 
 // --- Open files ---

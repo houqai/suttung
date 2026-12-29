@@ -234,24 +234,47 @@ pub fn variable(name: &str) -> Option<(String, String)> {
         .or_else(|| Some((name.to_owned(), usual_variable(name)?)))
         .or_else(|| fail(ERROR_ENVVAR_NOT_FOUND, None))
 }
-/// Variables that every Windows has.
+/// Variables that every Windows has, besides those with the folders of `drive`.
+const USUAL: [&str; 6] = ["TEMP", "TMP", "SystemRoot", "windir", "OS", "PROCESSOR_ARCHITECTURE"];
+const FOLDERS: [(&str, &str); 17] = [
+    ("SystemDrive", "C:"),
+    ("HOMEDRIVE", "C:"),
+    ("HOMEPATH", "\\users\\steamuser"),
+    ("USERPROFILE", "C:\\users\\steamuser"),
+    ("APPDATA", "C:\\users\\steamuser\\AppData\\Roaming"),
+    ("LOCALAPPDATA", "C:\\users\\steamuser\\AppData\\Local"),
+    ("PUBLIC", "C:\\users\\Public"),
+    ("ProgramData", "C:\\ProgramData"),
+    ("ALLUSERSPROFILE", "C:\\ProgramData"),
+    ("ProgramFiles", "C:\\Program Files"),
+    ("ProgramW6432", "C:\\Program Files"),
+    ("ProgramFiles(x86)", "C:\\Program Files (x86)"),
+    ("CommonProgramFiles", "C:\\Program Files\\Common Files"),
+    ("CommonProgramW6432", "C:\\Program Files\\Common Files"),
+    ("CommonProgramFiles(x86)", "C:\\Program Files (x86)\\Common Files"),
+    ("ComSpec", "C:\\Windows\\System32\\cmd.exe"),
+    ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+];
 fn usual_variable(name: &str) -> Option<String> {
-    let home = |rest: &str| {
-        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
-        Some(super::windows_path(&home.join(rest)).trim_end_matches('\\').to_owned())
-    };
+    if let Some((_, value)) = FOLDERS.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)) {
+        return Some((*value).to_owned());
+    }
     Some(match name.to_ascii_uppercase().as_str() {
         "TEMP" | "TMP" => super::files::temporary_folder().trim_end_matches('\\').to_owned(),
-        "USERPROFILE" => return home(""),
-        "APPDATA" | "LOCALAPPDATA" => return home("Library/Application Support"),
-        "PROGRAMDATA" | "ALLUSERSPROFILE" => "Z:\\Users\\Shared".into(),
         "SYSTEMROOT" | "WINDIR" => "C:\\Windows".into(),
-        "SYSTEMDRIVE" => "C:".into(),
         "OS" => "Windows_NT".into(),
         "PROCESSOR_ARCHITECTURE" => "AMD64".into(),
         "NUMBER_OF_PROCESSORS" => std::thread::available_parallelism().map_or(1, |n| n.get()).to_string(),
         _ => return None,
     })
+}
+/// The usual variables that the environment of macOS does not have. Programs with a C library of
+/// their own read the whole environment, and find these only there.
+pub fn missing_variables() -> Vec<(&'static str, String)> {
+    let known: Vec<String> = std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()).collect();
+    let is_missing = |name: &&str| !known.iter().any(|k| k.eq_ignore_ascii_case(name));
+    let names = FOLDERS.iter().map(|(name, _)| *name).chain(USUAL).filter(is_missing);
+    names.filter_map(|name| Some((name, usual_variable(name)?))).collect()
 }
 /// An empty value is a success with the length 0, so the last error is cleared.
 unsafe extern "win64" fn GetEnvironmentVariableA(name: *const i8, out: *mut u8, room: u32) -> u32 {

@@ -749,13 +749,14 @@ unsafe extern "win64" fn GetVolumeInformationW(
     (system.is_null() || copy_or_size(&wide("NTFS"), system, system_room) == 4) as Bool
 }
 unsafe extern "win64" fn GetLogicalDriveStringsA(room: u32, out: *mut u8) -> u32 {
-    copy_or_size(b"Z:\\\0", out, room)
+    copy_or_size(b"C:\\\0Z:\\\0", out, room)
 }
 unsafe extern "win64" fn GetLogicalDriveStringsW(room: u32, out: *mut u16) -> u32 {
-    copy_or_size(&wide("Z:\\\0"), out, room)
+    copy_or_size(&wide("C:\\\0Z:\\\0"), out, room)
 }
-unsafe extern "win64" fn GetVolumePathNameW(_path: *const u16, out: *mut u16, room: u32) -> Bool {
-    (copy_or_size(&wide("Z:\\"), out, room) == 3) as Bool
+unsafe extern "win64" fn GetVolumePathNameW(path: *const u16, out: *mut u16, room: u32) -> Bool {
+    let is_on_c = super::files::full_path(&str_w(path)).to_ascii_lowercase().starts_with("c:");
+    (copy_or_size(&wide(if is_on_c { "C:\\" } else { "Z:\\" }), out, room) == 3) as Bool
 }
 unsafe extern "win64" fn GetVolumeNameForVolumeMountPointW(_path: *const u16, out: *mut u16, room: u32) -> Bool {
     let name = wide(&format!("\\\\?\\Volume{{{:08x}-0000-0000-0000-100000000000}}\\", serial_number()));

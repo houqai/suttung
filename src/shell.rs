@@ -47,21 +47,40 @@ pub const COMCTL32_ORDINALS: &[(u16, &str)] = &[(345, "TaskDialogIndirect")];
 
 // --- shell32 ---
 
-/// The macOS folder for a CSIDL number.
+/// Numbers of our own for folders that have only a GUID.
+const LOCAL_LOW: u32 = 0x80;
+const SAVED_GAMES: u32 = 0x81;
+const DOWNLOADS: u32 = 0x82;
+
+/// The macOS folder for a CSIDL number. All of them are on drive C of the program.
 fn folder(id: u32) -> Option<PathBuf> {
     const CREATE_AND_OTHER_FLAGS: u32 = 0xff00;
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    Some(match id & !CREATE_AND_OTHER_FLAGS {
-        0x00 | 0x10 => home.join("Desktop"),
-        0x05 => home.join("Documents"),
-        0x0d => home.join("Music"),
-        0x0e => home.join("Movies"),
-        0x27 => home.join("Pictures"),
-        0x28 => home,
-        0x1a | 0x1c => home.join("Library/Application Support"), // roaming and local
-        0x23 => PathBuf::from("/Users/Shared"),
-        _ => return None,
-    })
+    let of_user = match id & !CREATE_AND_OTHER_FLAGS {
+        0x00 | 0x10 => "Desktop",
+        0x05 => "Documents",
+        0x0d => "Music",
+        0x0e => "Videos",
+        0x27 => "Pictures",
+        0x28 => "",
+        0x1a => "AppData/Roaming",
+        0x1c => "AppData/Local",
+        LOCAL_LOW => "AppData/LocalLow",
+        SAVED_GAMES => "Saved Games",
+        DOWNLOADS => "Downloads",
+        other => {
+            let shared = match other {
+                0x23 => "ProgramData",
+                0x26 => "Program Files",
+                0x2a => "Program Files (x86)",
+                0x2b => "Program Files/Common Files",
+                0x2c => "Program Files (x86)/Common Files",
+                0x2e => "users/Public/Documents",
+                _ => return None,
+            };
+            return Some(crate::drive::root()?.join(shared));
+        }
+    };
+    crate::drive::of_user(of_user)
 }
 unsafe extern "win64" fn SHGetFolderPathW(_owner: usize, id: u32, _token: Handle, _flags: u32, out: *mut u16) -> u32 {
     const MAX_PATH: usize = 260;
@@ -99,8 +118,14 @@ unsafe extern "win64" fn SHGetKnownFolderPath(id: *const [u8; 16], _flags: u32, 
         "{5E6C858F-0E22-4760-9AFE-EA3317B67173}" => 0x28, // the home folder
         "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}" => 0x23, // for all users
         "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}" => 0x1a, // settings, in three kinds
-        "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}" | "{A520A1A4-1780-4FF6-BD18-167343C5AF16}" => 0x1c,
-        "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}" => 0x05, // saved games
+        "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}" => 0x1c,
+        "{A520A1A4-1780-4FF6-BD18-167343C5AF16}" => LOCAL_LOW,
+        "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}" => SAVED_GAMES,
+        "{374DE290-123F-4565-9164-39C4925E467B}" => DOWNLOADS,
+        "{905E63B6-C1BF-494E-B29C-65B732D3D21A}" | "{6D809377-6AF0-444B-8957-A3773F02200E}" => 0x26, // programs
+        "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}" => 0x2a,
+        "{F7F1ED05-9F6D-47A2-AAAE-29D317C6F066}" => 0x2b,
+        "{ED4824AF-DCE4-45A8-81E2-FC7965083634}" => 0x2e, // documents of all users
         _ => return ERROR_FILE_NOT_FOUND,
     };
     let Some(path) = folder(id) else { return ERROR_FILE_NOT_FOUND };

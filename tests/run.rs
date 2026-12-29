@@ -53,6 +53,7 @@ fn suttung(args: &[&str]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_suttung"))
         .args(args)
         .env("SUTTUNG_REGISTRY", dir.join("registry"))
+        .env("SUTTUNG_DRIVE", dir.join("drive_c"))
         .current_dir(dir)
         .env("SUTTUNG_TEST", "yes")
         .env("SUTTUNG_HIDDEN", "yes")
@@ -233,6 +234,38 @@ fn steam_dependencies() {
         assert_eq!(out.status.code(), Some(42), "{out:?}");
         assert_eq!(out.stdout, b"first detached\n");
     }
+}
+
+/// Each program has a drive C of its own for its files. Folders of a studio that macOS knows are used further.
+#[test]
+fn files_of_games() {
+    let exe = build("saves", &["-static", "-lshell32", "-lole32", "-luuid"]);
+    let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("files_of_games_home");
+    let _ = std::fs::remove_dir_all(&home);
+    let support = home.join("Library/Application Support");
+    std::fs::create_dir_all(support.join("Old Studio")).unwrap();
+    std::fs::write(support.join("Old Studio/save.txt"), "old").unwrap();
+    let run = |exe: &Path, steam: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_suttung"));
+        command.arg(exe).env("HOME", &home).env("SUTTUNG_HIDDEN", "yes").env_remove("SUTTUNG_DRIVE");
+        command.env_remove("STEAM_COMPAT_DATA_PATH").envs(steam.map(|folder| ("STEAM_COMPAT_DATA_PATH", folder)));
+        let out = command.output().unwrap();
+        assert_eq!(out.status.code(), Some(42), "{out:?}");
+    };
+    let second = home.join("second.exe");
+    std::fs::copy(&exe, &second).unwrap();
+    run(&exe, None);
+    run(&second, None);
+    run(&exe, Some(&home.join("4711")));
+    let first = support.join("Suttung/games").join(exe.file_stem().unwrap()).join("drive_c");
+    for drive in [first, support.join("Suttung/games/second/drive_c"), home.join("4711/pfx/drive_c")] {
+        for file in ["users/steamuser/AppData/LocalLow/New Studio/save.txt", "users/steamuser/Documents/My Games/save.txt",
+            "users/steamuser/Saved Games/save.txt", "ProgramData/save.txt", "Any Folder/save.txt"] {
+            assert_eq!(std::fs::read(drive.join(file)).unwrap(), b"new", "{file}");
+        }
+    }
+    assert_eq!(std::fs::read(support.join("Old Studio/save.txt")).unwrap(), b"old and new");
+    assert!(!support.join("New Studio").exists());
 }
 
 /// The compiler's own DLLs, with exceptions that cross from one to another.
