@@ -1,16 +1,16 @@
 //! crypt32: reads signed messages and the certificates in them.
 //!
-//! It only takes them apart, whether a signature is good is decided in `wintrust`. The lists of
-//! certificates that belong to Windows itself are empty.
+//! It only takes them apart, whether a signature is good is decided in `wintrust`. The list of
+//! authorities is that of macOS, the other lists that belong to Windows itself are empty.
 #![allow(non_snake_case)]
-use crate::kernel32::{fail, str_w, unix_path, Bool, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE};
+use crate::kernel32::{fail, str_a, str_w, unix_path, Bool, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE};
 use crate::modules::{api, Handle};
 use crate::sync;
 use crate::wintrust::{fields, item, items, seconds, Image, Item, Signed};
 use std::ffi::{c_char, OsStr};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 api! {
     CertOpenStore CertOpenSystemStoreW CertOpenSystemStoreA CertCloseStore CertEnumCertificatesInStore
@@ -193,14 +193,28 @@ struct Store {
 unsafe extern "win64" fn CertOpenStore(provider: usize, _encoding: u32, _key: usize, _flags: u32, parameter: usize) -> Handle {
     const OF_MESSAGE: usize = 1;
     const OF_PKCS7: usize = 5;
+    const SYSTEM_A: usize = 9;
+    const SYSTEM_W: usize = 10;
+    const SYSTEM_REGISTRY_W: usize = 13;
     match provider {
         OF_MESSAGE => match sync::other::<Message>(parameter) {
             Some(message) => store_of(&message.0.lock().unwrap()),
             None => fail(ERROR_INVALID_HANDLE, 0),
         },
         OF_PKCS7 if parameter != 0 => store_of((*(parameter as *const Blob)).get()),
+        SYSTEM_A if parameter != 0 => system_store(&str_a(parameter as *const i8)),
+        SYSTEM_W | SYSTEM_REGISTRY_W if parameter != 0 => system_store(&str_w(parameter as *const u16)),
         _ => empty_store(),
     }
+}
+/// Programs that check certificates themselves take those of the authorities from the store "ROOT".
+fn system_store(name: &str) -> Handle {
+    static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    if !name.eq_ignore_ascii_case("root") {
+        return empty_store();
+    }
+    let certificates = ROOTS.get_or_init(crate::wintrust::authorities).clone();
+    sync::create(None, sync::Kind::Other(Arc::new(Store { certificates })))
 }
 fn store_of(message: &[u8]) -> Handle {
     let Some(signed) = Signed::new(message) else { return fail(CRYPT_E_BAD_ENCODE, 0) };
@@ -210,11 +224,11 @@ fn store_of(message: &[u8]) -> Handle {
 fn empty_store() -> Handle {
     sync::create(None, sync::Kind::Other(Arc::new(Store { certificates: Vec::new() })))
 }
-unsafe extern "win64" fn CertOpenSystemStoreW(_provider: usize, _name: usize) -> Handle {
-    empty_store()
+unsafe extern "win64" fn CertOpenSystemStoreW(_provider: usize, name: *const u16) -> Handle {
+    system_store(&str_w(name))
 }
-unsafe extern "win64" fn CertOpenSystemStoreA(_provider: usize, _name: usize) -> Handle {
-    empty_store()
+unsafe extern "win64" fn CertOpenSystemStoreA(_provider: usize, name: *const i8) -> Handle {
+    system_store(&str_a(name))
 }
 unsafe extern "win64" fn CertCloseStore(store: Handle, _flags: u32) -> Bool {
     if store == 0 || sync::close(store) { 1 } else { fail(ERROR_INVALID_HANDLE, 0) }

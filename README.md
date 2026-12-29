@@ -81,6 +81,10 @@ neither do games that need protection against cheating.
 - Visual C++ runtime DLLs that a program brings along. If it does not, they come from the installer
   of Microsoft that Steam downloads with many games. It is unpacked once, into
   `~/Library/Application Support/Suttung/visual-c++`, and never runs.
+- The network: TCP and UDP sockets for IPv4 and IPv6 that wait, do not wait, report events, or work in the
+  background with events, completion ports and `AcceptEx`/`ConnectEx`; names, network adapters, and WinHTTP.
+  macOS checks the certificates for HTTPS, and programs that check them on their own find the authorities of
+  macOS in the store `ROOT`.
 - A registry that all programs share, in `~/Library/Application Support/Suttung/registry`.
 - What Mono needs, and so games made with Unity: thread-local values in the TEB, the registers of
   suspended threads, and heaps with code.
@@ -100,7 +104,8 @@ neither do games that need protection against cheating.
 ## What is missing
 
 - Our own Visual C++ runtime, for programs that find none in the ways above.
-- Programs can watch for changes to local IPv4 addresses. Network connections are still unavailable.
+- In the network: proxies, web sockets, cookies and passwords in WinHTTP, WinINet, Schannel, and data that
+  goes with messages (`WSARecvMsg` gives none).
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
   to textures, recording, and cameras.
 - In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output, deferred contexts, atomic
@@ -186,7 +191,7 @@ are drawn in every frame may be missing from a few frames.
 | `src/ole32.rs`, `src/shell.rs`, `src/small.rs` | COM basics, and small parts of other system DLLs |
 | `src/media.rs` | Movies: Media Foundation on top of AVFoundation |
 | `src/about.rs`, `src/bundle.rs` | The name and the icon of the program, and an application of macOS that shows them |
-| `src/net.rs` | Network functions, which all fail |
+| `src/net.rs`, `src/net/` | Sockets, names and network adapters on those of macOS, and WinHTTP on CFNetwork |
 | `src/cocoa.rs` | The connection to the windows and the clipboard of macOS |
 | `gunnlod/src/com.rs` | COM objects written in Rust |
 | `gunnlod/src/dxbc.rs`, `gunnlod/src/msl.rs` | Reading shaders, and translating them for Metal |

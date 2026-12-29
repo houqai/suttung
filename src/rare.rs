@@ -134,12 +134,13 @@ unsafe extern "win64" fn RpcStringFreeA(text: *mut *mut c_void) -> u32 {
 // --- sensapi, sfc, tbs and wevtapi ---
 
 api! { lookup_system: IsNetworkAlive SfcIsFileProtected Tbsi_Context_Create Tbsip_Context_Close Tbsip_Submit_Command EvtClose }
-/// Programs cannot use the network yet.
 unsafe extern "win64" fn IsNetworkAlive(kind: *mut u32) -> Bool {
+    const LAN: u32 = 1;
+    let is_online = crate::net::names::is_online();
     if !kind.is_null() {
-        *kind = 0;
+        *kind = if is_online != 0 { LAN } else { 0 };
     }
-    fail(0, 0)
+    fail(0, is_online)
 }
 /// Windows protects its own files. There are none.
 unsafe extern "win64" fn SfcIsFileProtected(_rpc: Handle, _path: *const u16) -> Bool {

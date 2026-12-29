@@ -387,10 +387,13 @@ unsafe extern "win64" fn InitSecurityInterfaceA() -> *const SecurityTable {
     InitSecurityInterfaceW()
 }
 unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, _reserved: u32) -> Bool {
+    const LAN: u32 = 2;
+    const OFFLINE: u32 = 0x20;
+    let is_online = crate::net::names::is_online();
     if !flags.is_null() {
-        *flags = 0x20; // INTERNET_CONNECTION_OFFLINE
+        *flags = if is_online != 0 { LAN } else { OFFLINE };
     }
-    0
+    is_online
 }
 
 // --- avrt: threads for sound. Every thread may ask for a higher priority. ---

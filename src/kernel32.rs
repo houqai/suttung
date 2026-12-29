@@ -332,6 +332,9 @@ unsafe extern "win64" fn ReadFile(h: Handle, buf: *mut c_void, n: u32, done: *mu
     if let Some(pipe) = sync::other::<pipes::Pipe>(h) {
         return pipes::transfer(pipe, buf.cast(), n, done, overlapped, false);
     }
+    if crate::net::socket::get(h).is_ok() {
+        return crate::net::winsock::transfer(h, buf.cast(), n, done, overlapped, false);
+    }
     if !done.is_null() {
         *done = 0;
     }
@@ -372,6 +375,9 @@ unsafe extern "win64" fn WriteFile(h: Handle, buf: *const u8, n: u32, done: *mut
     if let Some(pipe) = sync::other::<pipes::Pipe>(h) {
         return pipes::transfer(pipe, buf.cast_mut(), n, done, overlapped, true);
     }
+    if crate::net::socket::get(h).is_ok() {
+        return crate::net::winsock::transfer(h, buf as *mut u8, n, done, overlapped, true);
+    }
     if !overlapped.is_null() {
         return files::overlapped(h, buf as *mut c_void, n, done, overlapped, true);
     }
@@ -389,6 +395,10 @@ unsafe extern "win64" fn WriteConsoleW(h: Handle, buf: *const u16, n: u32, done:
 }
 
 pub unsafe extern "win64" fn CloseHandle(h: Handle) -> Bool {
+    if let Ok(socket) = crate::net::socket::get(h) {
+        socket.close();
+        pool::file_closed(h);
+    }
     if sync::close(h) {
         return 1;
     }

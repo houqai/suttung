@@ -71,7 +71,7 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| rare::lookup_kernel(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 51] = [
+static BUILTINS: [Builtin; 52] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
@@ -91,8 +91,9 @@ static BUILTINS: [Builtin; 51] = [
     Builtin { names: &["d3d12"], lookup: graphics::lookup_d3d12, ordinals: graphics::D3D12_ORDINALS },
     dll(&["dxgi"], graphics::lookup_dxgi),
     Builtin { names: &["ws2_32", "wsock32"], lookup: net::lookup, ordinals: net::ORDINALS },
-    dll(&["winhttp"], net::lookup),
-    dll(&["iphlpapi"], net::lookup),
+    dll(&["mswsock"], net::lookup),
+    dll(&["winhttp"], net::http::lookup),
+    dll(&["iphlpapi"], net::lookup_adapters),
     dll(&["crypt32"], |name| crate::crypt32::lookup(name).or_else(|| rare::lookup_certificates(name))),
     dll(&["bcrypt"], hashes::lookup),
     dll(&["d3d9"], small::lookup),

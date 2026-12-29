@@ -184,12 +184,19 @@ unsafe extern "win64" fn GetCurrentDirectoryW(room: u32, out: *mut u16) -> u32 {
 }
 
 // Overlapped operations are always done at once. Devices do not exist here.
-unsafe extern "win64" fn CancelIo(_h: Handle) -> Bool {
+unsafe extern "win64" fn CancelIo(h: Handle) -> Bool {
+    if let Ok(socket) = crate::net::socket::get(h) {
+        socket.cancel(None);
+    }
     1
 }
 unsafe extern "win64" fn CancelIoEx(h: Handle, overlapped: usize) -> Bool {
     const ERROR_NOT_FOUND: u32 = 1168;
     if super::pipes::cancel(h, overlapped) { return 1 }
+    let which = (overlapped != 0).then_some(overlapped);
+    if crate::net::socket::get(h).is_ok_and(|socket| socket.cancel(which)) {
+        return 1;
+    }
     fail(ERROR_NOT_FOUND, 0)
 }
 unsafe extern "win64" fn GetOverlappedResult(h: Handle, overlapped: *const Overlapped, done: *mut u32, wait: Bool) -> Bool {
@@ -200,6 +207,15 @@ unsafe extern "win64" fn GetOverlappedResultEx(
 ) -> Bool {
     if let Some(pipe) = crate::sync::other::<super::pipes::Pipe>(h) {
         return super::pipes::result(pipe, overlapped, done, ms);
+    }
+    if crate::net::socket::get(h).is_ok() {
+        return match crate::net::socket::result(overlapped, ms) {
+            Ok(count) => {
+                *done = count as u32;
+                1
+            }
+            Err(code) => fail(crate::net::socket::system_error(code), 0),
+        };
     }
     if crate::net::changes::owns(h) {
         return crate::net::changes::result(overlapped, done, ms);

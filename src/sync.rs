@@ -382,7 +382,7 @@ pub fn set_event(handle: Handle, value: bool) -> Bool {
 unsafe extern "win64" fn SetEvent(handle: Handle) -> Bool {
     set_event(handle, true)
 }
-pub unsafe extern "win64" fn ResetEvent(handle: Handle) -> Bool {
+unsafe extern "win64" fn ResetEvent(handle: Handle) -> Bool {
     set_event(handle, false)
 }
 
@@ -513,7 +513,7 @@ unsafe extern "win64" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u
 unsafe extern "win64" fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32) -> u32 {
     WaitForMultipleObjectsEx(n, handles, all, ms, 0)
 }
-unsafe extern "win64" fn WaitForMultipleObjectsEx(
+pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
     n: u32, handles: *const Handle, all: Bool, ms: u32, alertable: Bool,
 ) -> u32 {
     const MAXIMUM_WAIT_OBJECTS: u32 = 64;

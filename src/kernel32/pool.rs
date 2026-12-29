@@ -36,8 +36,8 @@ pub fn in_thread(f: impl FnOnce() + 'static) -> bool {
 
 // --- Completion ports ---
 
-/// The number of bytes, the key, and the address of the OVERLAPPED.
-type Packet = (u32, usize, usize);
+/// The number of bytes, the key, the address of the OVERLAPPED, and an error with its status.
+type Packet = (u32, usize, usize, (u32, usize));
 #[derive(Default)]
 struct Port {
     packets: Mutex<VecDeque<Packet>>,
@@ -76,8 +76,14 @@ static FILES: Mutex<Option<HashMap<Handle, (Arc<Port>, usize)>>> = Mutex::new(No
 pub fn completed(file: Handle, count: u32, overlapped: usize) -> bool {
     let files = FILES.lock().unwrap();
     let Some((port, key)) = files.as_ref().and_then(|all| all.get(&file)) else { return false };
-    port.post((count, *key, overlapped));
+    port.post((count, *key, overlapped, (0, 0)));
     true
+}
+/// The same for a socket, whose operations can also fail in the background.
+pub fn socket_completed(socket: Handle, count: u32, overlapped: usize, error: u32, status: usize) {
+    if let Some((port, key)) = FILES.lock().unwrap().as_ref().and_then(|all| all.get(&socket)) {
+        port.post((count, *key, overlapped, (error, status)));
+    }
 }
 pub fn file_closed(file: Handle) {
     if let Some(all) = FILES.lock().unwrap().as_mut() {
@@ -100,7 +106,7 @@ unsafe extern "win64" fn CreateIoCompletionPort(file: Handle, existing: Handle, 
 }
 unsafe extern "win64" fn PostQueuedCompletionStatus(port: Handle, count: u32, key: usize, overlapped: usize) -> Bool {
     let Some(port) = sync::other::<Port>(port) else { return fail(ERROR_INVALID_HANDLE, 0) };
-    port.post((count, key, overlapped));
+    port.post((count, key, overlapped, (0, 0)));
     1
 }
 unsafe extern "win64" fn GetQueuedCompletionStatus(
@@ -109,8 +115,9 @@ unsafe extern "win64" fn GetQueuedCompletionStatus(
     *overlapped = 0;
     let Some(port) = sync::other::<Port>(port) else { return fail(ERROR_INVALID_HANDLE, 0) };
     let Some(packet) = port.take(1, ms).pop() else { return fail(WAIT_TIMEOUT, 0) };
-    (*count, *key, *overlapped) = packet;
-    1
+    let error;
+    (*count, *key, *overlapped, (error, _)) = packet;
+    if error == 0 { 1 } else { fail(error, 0) }
 }
 unsafe extern "win64" fn GetQueuedCompletionStatusEx(
     port: Handle, out: *mut [usize; 4], room: u32, taken: *mut u32, ms: u32, _alertable: Bool,
@@ -121,14 +128,18 @@ unsafe extern "win64" fn GetQueuedCompletionStatusEx(
     if packets.is_empty() {
         return fail(WAIT_TIMEOUT, 0);
     }
-    for (i, (count, key, overlapped)) in packets.iter().enumerate() {
-        *out.add(i) = [*key, *overlapped, 0, *count as usize];
+    for (i, (count, key, overlapped, (_, status))) in packets.iter().enumerate() {
+        *out.add(i) = [*key, *overlapped, *status, *count as usize];
     }
     *taken = packets.len() as u32;
     1
 }
-/// The modes only concern reads that succeed at once. With a port there are none.
-unsafe extern "win64" fn SetFileCompletionNotificationModes(_file: Handle, _modes: u8) -> Bool {
+/// The modes concern operations that succeed at once. Files with a port have none.
+unsafe extern "win64" fn SetFileCompletionNotificationModes(file: Handle, modes: u8) -> Bool {
+    const SKIP_PORT_ON_SUCCESS: u8 = 1;
+    if let Ok(socket) = crate::net::socket::get(file) {
+        socket.state().skips_port |= modes & SKIP_PORT_ON_SUCCESS != 0;
+    }
     1
 }
 

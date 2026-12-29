@@ -485,6 +485,25 @@ unsafe fn certificate(from: &[u8]) -> Option<Owned> {
     Owned::new(SecCertificateCreateWithData(std::ptr::null(), bytes(from).0))
 }
 
+/// The certificates that macOS trusts from the start.
+pub fn authorities() -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    unsafe {
+        let mut list = std::ptr::null();
+        if SecTrustCopyAnchorCertificates(&mut list) != 0 {
+            return all;
+        }
+        let list = Owned(list);
+        for i in 0..CFArrayGetCount(list.0) {
+            if let Some(data) = Owned::new(SecCertificateCopyData(CFArrayGetValueAtIndex(list.0, i))) {
+                let len = CFDataGetLength(data.0) as usize;
+                all.push(std::slice::from_raw_parts(CFDataGetBytePtr(data.0), len).to_vec());
+            }
+        }
+    }
+    all
+}
+
 extern "C" {
     fn CC_SHA1_Init(state: *mut c_void) -> i32;
     fn CC_SHA1_Update(state: *mut c_void, data: *const u8, len: u32) -> i32;
@@ -505,6 +524,10 @@ extern "C" {
     fn CFRelease(object: Ref);
     fn CFDataCreate(allocator: Ref, bytes: *const u8, len: isize) -> Ref;
     fn CFArrayCreate(allocator: Ref, values: *const Ref, count: isize, calls: *const c_void) -> Ref;
+    fn CFArrayGetCount(array: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(array: Ref, i: isize) -> Ref;
+    fn CFDataGetLength(data: Ref) -> isize;
+    fn CFDataGetBytePtr(data: Ref) -> *const u8;
     fn CFDateCreate(allocator: Ref, seconds: f64) -> Ref;
 }
 #[link(name = "Security", kind = "framework")]
@@ -517,6 +540,8 @@ extern "C" {
     static kSecKeyAlgorithmECDSASignatureMessageX962SHA384: Ref;
     static kSecKeyAlgorithmECDSASignatureMessageX962SHA512: Ref;
     fn SecCertificateCreateWithData(allocator: Ref, data: Ref) -> Ref;
+    fn SecCertificateCopyData(certificate: Ref) -> Ref;
+    fn SecTrustCopyAnchorCertificates(out: *mut Ref) -> i32;
     fn SecCertificateCopyKey(certificate: Ref) -> Ref;
     fn SecKeyVerifySignature(key: Ref, algorithm: Ref, data: Ref, signature: Ref, error: *mut Ref) -> u8;
     fn SecPolicyCreateBasicX509() -> Ref;

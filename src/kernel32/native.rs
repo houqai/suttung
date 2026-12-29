@@ -392,6 +392,9 @@ pub unsafe extern "win64" fn RtlNtStatusToDosError(status: u32) -> u32 {
         0xc000_0035 => 183, // already exists
         0xc000_0101 => 145, // the folder is not empty
         0xc000_0103 => 267, // not a folder
+        0xc000_0120 => 995, // cancelled
+        // Made from an error number.
+        0xc007_0000..=0xc007_ffff => status & 0xffff,
         _ => ERROR_MR_MID_NOT_FOUND,
     }
 }

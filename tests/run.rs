@@ -214,6 +214,18 @@ fn signatures() {
 }
 
 #[test]
+fn sockets() {
+    let exe = build("sockets", &["-static", "-lws2_32", "-lmswsock", "-liphlpapi", "-luser32"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
+fn http() {
+    let exe = build("http", &["-static", "-lwinhttp", "-lws2_32", "-lcrypt32"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
 fn network_address_changes() {
     let exe = build("network", &["-static", "-lws2_32", "-liphlpapi"]);
     assert_eq!(run_ok(&exe, 42), "");

@@ -1,5 +1,6 @@
 //! One-shot notifications of changes to the IPv4 addresses of the Mac.
-use super::{fail, Bool, Handle};
+use crate::kernel32::{fail, Bool};
+use crate::modules::Handle;
 use crate::kernel32::files::Overlapped;
 use crate::sync;
 use std::ffi::{c_char, c_void, CStr};
@@ -13,41 +14,48 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_IO_PENDING: u32 = 997;
 
 #[repr(C)]
-struct Interface {
+pub struct Interface {
     next: *const Interface,
-    name: *const c_char,
-    flags: u32,
-    address: *const u8,
-    mask: *const u8,
+    pub name: *const c_char,
+    pub flags: u32,
+    pub address: *const u8,
+    pub mask: *const u8,
     destination: *const u8,
     data: *const c_void,
 }
 type Addresses = Vec<(Vec<u8>, [u8; 4])>;
 
-fn addresses() -> Option<Addresses> {
+/// Calls a function for each address of each network interface. Returns false if they are not known.
+pub fn interfaces(mut f: impl FnMut(&Interface)) -> bool {
     extern "C" {
         fn getifaddrs(first: *mut *const Interface) -> i32;
         fn freeifaddrs(first: *const Interface);
     }
-    let mut list = Vec::new();
     unsafe {
         let mut first = std::ptr::null();
         if getifaddrs(&mut first) != 0 {
-            return None;
+            return false;
         }
         let mut next = first;
         while let Some(item) = next.as_ref() {
             next = item.next;
-            // A macOS sockaddr starts with its length and family, followed by the port for IPv4.
-            let p = item.address;
-            if !p.is_null() && *p >= 8 && *p.add(1) == 2 {
-                list.push((CStr::from_ptr(item.name).to_bytes().to_vec(), *p.add(4).cast::<[u8; 4]>()));
-            }
+            f(item);
         }
         freeifaddrs(first);
     }
+    true
+}
+fn addresses() -> Option<Addresses> {
+    let mut list = Vec::new();
+    let is_known = interfaces(|item| unsafe {
+        // A macOS sockaddr starts with its length and family, followed by the port for IPv4.
+        let p = item.address;
+        if !p.is_null() && *p >= 8 && *p.add(1) == 2 {
+            list.push((CStr::from_ptr(item.name).to_bytes().to_vec(), *p.add(4).cast::<[u8; 4]>()));
+        }
+    });
     list.sort_unstable();
-    Some(list)
+    is_known.then_some(list)
 }
 
 // The caller must not close this handle. Use the same one for all requests.
