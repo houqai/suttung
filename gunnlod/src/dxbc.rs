@@ -330,15 +330,12 @@ pub fn hull_phases(shader: &Shader) -> Result<Vec<Shader>> {
     }
     let mut result = Vec::new();
     for (kind, phase) in phases {
-        if matches!(kind, HullPhase::Join(_)) {
-            return Err("hull shaders with a join phase are not supported".into());
-        }
         let mut code = preamble.clone();
         code.extend(phase);
         let mut split = shader.clone();
         split.code = code;
         split.hull_phase = Some(kind);
-        if matches!(kind, HullPhase::Fork(_)) {
+        if matches!(kind, HullPhase::Fork(_) | HullPhase::Join(_)) {
             split.outputs = shader.patch.clone();
         }
         result.push(split);

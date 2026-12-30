@@ -157,7 +157,7 @@ mod tests {
                 vec![shader.clone()]
             };
             for phase in &phases {
-                let role = if matches!(phase.hull_phase, Some(crate::dxbc::HullPhase::Fork(_))) {
+                let role = if matches!(phase.hull_phase, Some(crate::dxbc::HullPhase::Fork(_) | crate::dxbc::HullPhase::Join(_))) {
                     crate::msl::Role::Patch
                 } else {
                     crate::msl::Role::Usual

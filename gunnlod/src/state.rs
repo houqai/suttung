@@ -64,6 +64,8 @@ pub struct Shader {
 pub struct Hull {
     /// Each fork phase and how many threads within a patch it needs.
     pub forks: Vec<(Arc<Code>, u32)>,
+    /// Each join phase and how many threads within a patch it needs.
+    pub joins: Vec<(Arc<Code>, u32)>,
     pub tess: dxbc::Tess,
 }
 #[derive(Clone, Debug)]
@@ -285,18 +287,20 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
                     let tess = shader.tess.unwrap_or_default();
                     let mut control = None;
                     let mut forks = Vec::new();
+                    let mut joins = Vec::new();
                     for phase in phases {
                         let kind = phase.hull_phase;
                         let code = Arc::new(Code::new(Stage::Hull, Some(Program::Tokens(phase))));
                         match kind {
                             Some(dxbc::HullPhase::Control) => control = Some(code),
                             Some(dxbc::HullPhase::Fork(instances)) => forks.push((code, instances)),
+                            Some(dxbc::HullPhase::Join(instances)) => joins.push((code, instances)),
                             _ => {}
                         }
                     }
                     if let Some(control) = control {
                         code_object = Some(control);
-                        hull = Some(Arc::new(Hull { forks, tess }));
+                        hull = Some(Arc::new(Hull { forks, joins, tess }));
                     } else {
                         once("a hull shader has no control point phase".into());
                     }

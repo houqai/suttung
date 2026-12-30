@@ -2113,7 +2113,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let compiled = phase.compiled(Role::Patch)?;
             forks.push((phase.clone(), *instances, compiled.pipeline.as_ref()?.0, compiled.stride));
         }
-        let patch_stride = forks.iter().map(|(_, _, _, stride)| *stride).max().unwrap_or(0);
+        let mut joins = Vec::new();
+        for (phase, instances) in &hull.joins {
+            let compiled = phase.compiled(Role::Patch)?;
+            joins.push((phase.clone(), *instances, compiled.pipeline.as_ref()?.0, compiled.stride));
+        }
+        let patch_stride = forks.iter().chain(joins.iter()).map(|(_, _, _, stride)| *stride).max().unwrap_or(0);
         let points_size = total_patches as usize * output_count as usize * control_stride as usize * 4;
         let patches_size = total_patches as usize * patch_stride as usize * 4;
         let factors_size = total_patches as usize * factor_count as usize * 2;
@@ -2136,13 +2141,14 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let group = Size { width: (output_count as usize).clamp(1, 32), height: 1, depth: 1 };
             msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
         }
-        for (phase, count_per_patch, pipeline, _) in forks {
+        for (phase, count_per_patch, pipeline, _) in forks.into_iter().chain(joins) {
             let e = self.compute();
             self.told = Told::default();
             msg!(e, "setComputePipelineState:", pipeline => Id; ());
             self.bind_code(e, HULL, COMPUTE, &phase, Role::Patch);
-            let threads = Size { width: count_per_patch.max(1) as usize, height: total_patches as usize, depth: 1 };
-            let group = Size { width: count_per_patch.max(1) as usize, height: 1, depth: 1 };
+            let width = count_per_patch.max(1) as usize;
+            let threads = Size { width, height: total_patches as usize, depth: 1 };
+            let group = Size { width: width.min(32), height: 1, depth: 1 };
             msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
         }
         let (e, _) = self.prepare()?;

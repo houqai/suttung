@@ -235,7 +235,27 @@ impl Writer {
                     "((const device uint4*)vertices)[((first_vertex + ({cp})) * info[0] + ({register}) * 4u) / 4u]"
                 )
             }
-            File::Other(22) | File::Other(23) if self.stage == Stage::Hull => "uint4(in_grid.x)".into(),
+            File::Other(22) | File::Other(23) | File::Other(24) if self.stage == Stage::Hull => {
+                "uint4(in_grid.x)".into()
+            }
+            File::Other(25) if self.stage == Stage::Hull => {
+                let cp = self.index(o, 0)?;
+                let register = self.index(o, 1)?;
+                format!(
+                    "((const device uint4*)vertices)[((first_vertex + ({cp})) * info[0] + ({register}) * 4u) / 4u]"
+                )
+            }
+            File::Other(26) if self.stage == Stage::Hull => {
+                let cp = self.index(o, 0)?;
+                let register = self.index(o, 1)?;
+                format!(
+                    "((const device uint4*)points)[((in_grid.y * info[5] + ({cp})) * info[6] + ({register}) * 4u) / 4u]"
+                )
+            }
+            File::Other(27) if self.stage == Stage::Hull => {
+                let register = self.index(o, 0)?;
+                format!("((const device uint4*)patches)[(in_grid.y * info[7] + ({register}) * 4u) / 4u]")
+            }
             File::Other(25) if self.stage == Stage::Domain => {
                 let cp = self.index(o, 0)?;
                 let register = self.index(o, 1)?;
@@ -1277,6 +1297,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         &[
             (Memory::Info, "constant uint* info"),
             (Memory::Vertices, "const device uint* vertices"),
+            (Memory::Points, "const device uint* points"),
             (Memory::Patches, "device uint* patches"),
             (Memory::Factors, "device half* factors"),
         ]

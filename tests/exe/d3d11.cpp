@@ -1619,6 +1619,31 @@ static void tessellation() {
     context->Draw(6, 0);
     auto flat = read(target);
     CHECK(color(flat[6 * 8 + 1], 64, 64) && color(flat[2 * 8 + 5], 64, 128));
+
+    // A hull shader whose patch constant function reads its own outputs. Compiled from:
+    //
+    //     Patch constants(InputPatch<VSOut, 3> p, OutputPatch<VSOut, 3> q, uint id : SV_PrimitiveID) {
+    //         Patch o;
+    //         for (uint i = 0; i < 3; i++) o.edges[i] = 1.0 + 4.0 * (p[i].place.x + q[i].place.y);
+    //         o.inside = min(min(o.edges[0], o.edges[1]), o.edges[2]);
+    //         o.center = q[1].place * (o.edges[0] * 0.25);
+    //         return o;
+    //     }
+    //
+    // The edges need a fork phase, and the inside factor and center need join phases. The domain
+    // shader writes the center as the color.
+    std::string join_hs_code = file("tess_join_hs.dxbc"), join_ds_code = file("tess_join_ds.dxbc");
+    Ptr<ID3D11HullShader> join_hs;
+    Ptr<ID3D11DomainShader> join_ds;
+    CHECK(device->CreateHullShader(join_hs_code.data(), join_hs_code.size(), nullptr, &join_hs) == S_OK);
+    CHECK(device->CreateDomainShader(join_ds_code.data(), join_ds_code.size(), nullptr, &join_ds) == S_OK);
+    context->HSSetShader(join_hs, nullptr, 0);
+    context->DSSetShader(join_ds, nullptr, 0);
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawInstanced(6, 2, 0, 0);
+    auto joined = read(target);
+    CHECK(color(joined[6 * 8 + 1], 128, 64) && color(joined[2 * 8 + 5], 128, 64));
+    CHECK(joined[1 * 8 + 1] == 0);
     context->ClearState();
 }
 
