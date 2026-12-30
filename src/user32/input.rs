@@ -1105,10 +1105,15 @@ fn pointer_uses_retina_pixels_and_stops_at_the_edges() {
     assert_eq!(movement((100, 50), (-80.0, 900.0)), (0, 1625));
     assert_eq!(movement((0, 1625), (1.0, -1.0)), (2, 1623));
 }
+#[test]
+fn software_cursor_needs_no_game_profile() {
+    // No Windows executable is loaded in this test.
+    let disabled = std::env::var_os("SUTTUNG_SOFTWARE_CURSOR").is_some_and(|value| value == "0");
+    assert_eq!(software_cursor_enabled(), !disabled);
+}
 fn software_cursor_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("SUTTUNG_SOFTWARE_CURSOR")
-        .map_or_else(|_| crate::loader::program().name == "hades.exe", |v| v == "1"))
+    *ENABLED.get_or_init(|| std::env::var_os("SUTTUNG_SOFTWARE_CURSOR").is_none_or(|value| value != "0"))
 }
 pub fn release_cursor(layer: usize) {
     if software_cursor_enabled() {
