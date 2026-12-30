@@ -139,6 +139,11 @@ static NOINLINE void continues(void) {
 
 static LONG CALLBACK first_of_all(EXCEPTION_POINTERS *p) {
     note('v');
+    if (p->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT) {
+        BYTE *at = p->ExceptionRecord->ExceptionAddress;
+        CHECK((DWORD64)at == p->ContextRecord->Rip && *at == 0xcc);
+        CHECK(p->ExceptionRecord->ExceptionFlags == 0);
+    }
     return p->ExceptionRecord->ExceptionCode == 0xe0000004 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 static NOINLINE void vectored(void) {
@@ -147,9 +152,12 @@ static NOINLINE void vectored(void) {
     raise_code(0xe0000004);
     CATCH(raise_code(0xe0000005), 0xe0000005);
     CHECK(!strcmp(trace, "vrv"));
+    // A vectored handler that declines a breakpoint must leave it for the frame handler.
+    CATCH(breakpoint(), EXCEPTION_BREAKPOINT);
+    CHECK(!strcmp(trace, "vrvv") && *(BYTE *)seen.ExceptionAddress == 0xcc);
     CHECK(RemoveVectoredExceptionHandler(h) && !RemoveVectoredExceptionHandler(h));
     CATCH(raise_code(0xe0000005), 0xe0000005);
-    CHECK(!strcmp(trace, "vrv"));
+    CHECK(!strcmp(trace, "vrvv"));
 }
 
 static int filter_faults(void) {
@@ -278,15 +286,31 @@ int main(int argc, char **argv) {
             empty_stack();
         }
         if (!strcmp(argv[1], "overflow")) return recurse(NULL);
+        if (!strcmp(argv[1], "breakpoint")) {
+            SetUnhandledExceptionFilter(last_resort);
+            breakpoint();
+            return 0;
+        }
         if (!strcmp(argv[1], "filter")) SetUnhandledExceptionFilter(last_resort);
         load((int *)0x10);
         return 0;
     }
     DWORD64 base;
+    PVOID (WINAPI *entry)(HANDLE, DWORD64) =
+        (void *)GetProcAddress(LoadLibraryW(L"dbghelp.dll"), "SymFunctionTableAccess64");
+    CHECK(entry);
+    if (entry) {
+        DWORD64 pc = (DWORD64)main;
+        PRUNTIME_FUNCTION known = RtlLookupFunctionEntry(pc, &base, NULL);
+        CHECK(known && entry(GetCurrentProcess(), pc) == known);
+        CHECK(!entry(NULL, pc) && GetLastError() == ERROR_INVALID_HANDLE);
+    }
     CHECK(RtlInstallFunctionTableCallback(0x12340003, 0x12340000, 32, lookup, &generated, NULL));
     CHECK(RtlLookupFunctionEntry(0x12340008, &base, NULL) == &generated && base == 0x12340000);
     CHECK(!RtlLookupFunctionEntry(0x12340020, &base, NULL) && lookups == 1);
+    if (entry) CHECK(entry(GetCurrentProcess(), 0x12340008) == &generated);
     CHECK(RtlDeleteFunctionTable((PRUNTIME_FUNCTION)0x12340003));
+    if (entry) CHECK(!entry(GetCurrentProcess(), 0x12340008));
     CHECK(!RtlLookupFunctionEntry(0x12340008, &base, NULL));
     for (int i = 0; i < 100; i++) {
         faults();

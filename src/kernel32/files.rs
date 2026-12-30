@@ -5,10 +5,10 @@ use super::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_ADDRESS, ERROR_INVALID_HANDLE, E
 use crate::modules::{api, Handle};
 use crate::sync::{self, Kind};
 use crate::{loader, sys};
-use std::collections::HashSet;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::Metadata;
+use std::os::unix::fs::{DirEntryExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -20,6 +20,7 @@ const MAX_PATH: usize = 260;
 
 api! {
     FindFirstFileA FindFirstFileW FindFirstFileExA FindFirstFileExW FindNextFileA FindNextFileW FindClose
+    FindFirstFileNameW FindNextFileNameW FindFirstStreamW FindNextStreamW
     GetFileAttributesExA GetFileAttributesExW SetFileAttributesA SetFileAttributesW SetFileTime
     GetFullPathNameA GetFullPathNameW GetLongPathNameW GetShortPathNameW GetTempPathA GetTempPathW GetTempPath2W
     GetSystemDirectoryA GetSystemDirectoryW GetWindowsDirectoryA GetWindowsDirectoryW GetSystemWindowsDirectoryW
@@ -170,7 +171,6 @@ struct FileInformation {
     index: [u32; 2],
 }
 unsafe extern "win64" fn GetFileInformationByHandle(h: Handle, out: *mut FileInformation) -> Bool {
-    use std::os::unix::fs::MetadataExt;
     let Some(data) = super::system::metadata(h) else { return 0 };
     let p = properties(&data);
     out.write(FileInformation {
@@ -209,7 +209,7 @@ pub fn search(path: &str) -> Option<Search> {
     let dir = std_path(&if dir.ends_with(':') { format!("{dir}/") } else { dir.to_owned() })?;
     let found = |name: &str, path: &Path| {
         let data = std::fs::metadata(path).ok()?;
-        let id = std::os::unix::fs::MetadataExt::ino(&data);
+        let id = data.ino();
         Some(Found { name: name.to_owned(), properties: properties(&data), id })
     };
     let mut all = Vec::new();
@@ -246,16 +246,26 @@ unsafe fn write_found_w(found: &Found, out: *mut u8) {
 unsafe fn write_found_a(found: &Found, out: *mut u8) {
     write_found(found, found.name.as_bytes(), out)
 }
+// All three searches end with FindClose. A stale handle or a call to the wrong
+// FindNext function must never be interpreted as a pointer to a different list.
+enum Listing {
+    Files(Search),
+    Links(Vec<String>),
+    Streams,
+}
+fn listing(list: Listing) -> Handle {
+    sync::create(None, Kind::Other(Arc::new(Mutex::new(list))))
+}
 unsafe fn find_first(path: &str, out: *mut u8, write: unsafe fn(&Found, *mut u8)) -> Handle {
     let Some(mut search) = search(path) else { return INVALID_HANDLE };
     write(&search.pop().expect("a search is never empty"), out);
-    Box::into_raw(Box::new(search)) as Handle
+    listing(Listing::Files(search))
 }
 unsafe fn find_next(h: Handle, out: *mut u8, write: unsafe fn(&Found, *mut u8)) -> Bool {
-    if h == 0 || h == INVALID_HANDLE {
-        return fail(ERROR_INVALID_HANDLE, 0);
-    }
-    let Some(found) = (*(h as *mut Search)).pop() else { return fail(ERROR_NO_MORE_FILES, 0) };
+    let Some(list) = sync::other::<Mutex<Listing>>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let mut list = list.lock().unwrap();
+    let Listing::Files(files) = &mut *list else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let Some(found) = files.pop() else { return fail(ERROR_NO_MORE_FILES, 0) };
     write(&found, out);
     1
 }
@@ -282,11 +292,98 @@ unsafe extern "win64" fn FindNextFileW(h: Handle, out: *mut u8) -> Bool {
     find_next(h, out, write_found_w)
 }
 unsafe extern "win64" fn FindClose(h: Handle) -> Bool {
-    if h == 0 || h == INVALID_HANDLE {
+    if sync::other::<Mutex<Listing>>(h).is_none() || !sync::close(h) {
         return fail(ERROR_INVALID_HANDLE, 0);
     }
-    drop(Box::from_raw(h as *mut Search));
     1
+}
+
+// macOS has no directory of all names for an inode. Remember the folders where
+// the program made links so we need not walk the whole host disk for a search.
+type FileId = (u64, u64);
+static LINK_FOLDERS: Mutex<BTreeMap<FileId, HashSet<PathBuf>>> = Mutex::new(BTreeMap::new());
+
+fn link_names(path: &Path, data: &Metadata) -> Vec<String> {
+    let id = (data.dev(), data.ino());
+    let mut names = Vec::new();
+    if data.nlink() > 1 {
+        let mut folders = LINK_FOLDERS.lock().unwrap().get(&id).cloned().unwrap_or_default();
+        if let Some(parent) = path.parent() {
+            folders.insert(parent.to_owned());
+        }
+        for folder in folders {
+            let Ok(entries) = std::fs::read_dir(folder) else { continue };
+            for entry in entries.flatten().filter(|e| e.ino() == data.ino()) {
+                // A name may have been removed or replaced since the link was made.
+                if entry.metadata().is_ok_and(|m| (m.dev(), m.ino()) == id) {
+                    names.push(windows_path(&entry.path()));
+                }
+            }
+        }
+    }
+    let first = windows_path(path);
+    names.retain(|n| n[..2] == first[..2] && n != &first);
+    names.sort();
+    names.dedup();
+    names.push(first);
+    names
+}
+
+unsafe fn next_link(names: &mut Vec<String>, room: *mut u32, out: *mut u16) -> Bool {
+    const ERROR_MORE_DATA: u32 = 234;
+    let Some(name) = names.last() else { return fail(ERROR_HANDLE_EOF, 0) };
+    // Link names start at the volume root. A short buffer must not consume the name.
+    let text = wide(&name[2..]);
+    if *room as usize <= text.len() {
+        *room = text.len() as u32 + 1;
+        return fail(ERROR_MORE_DATA, 0);
+    }
+    copy_or_size(&text, out, *room);
+    names.pop();
+    1
+}
+unsafe extern "win64" fn FindFirstFileNameW(path: *const u16, flags: u32, room: *mut u32, out: *mut u16) -> Handle {
+    if path.is_null() || flags != 0 || room.is_null() || (out.is_null() && *room != 0) {
+        return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    let Some(path) = std_path(&str_w(path)) else { return INVALID_HANDLE };
+    let Ok(path) = path.canonicalize() else { return fail_errno(INVALID_HANDLE) };
+    let Ok(data) = path.metadata() else { return fail_errno(INVALID_HANDLE) };
+    if !data.is_file() { return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE) }
+    let mut names = link_names(&path, &data);
+    if next_link(&mut names, room, out) == 0 { return INVALID_HANDLE }
+    listing(Listing::Links(names))
+}
+unsafe extern "win64" fn FindNextFileNameW(h: Handle, room: *mut u32, out: *mut u16) -> Bool {
+    let Some(list) = sync::other::<Mutex<Listing>>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let mut list = list.lock().unwrap();
+    let Listing::Links(names) = &mut *list else { return fail(ERROR_INVALID_HANDLE, 0) };
+    if room.is_null() || (out.is_null() && *room != 0) { return fail(ERROR_INVALID_PARAMETER, 0) }
+    next_link(names, room, out)
+}
+
+// Files have one unnamed data stream. macOS extended attributes are not Windows streams.
+#[repr(C)]
+struct StreamData {
+    size: i64,
+    name: [u16; MAX_PATH + 36],
+}
+unsafe extern "win64" fn FindFirstStreamW(path: *const u16, level: u32, out: *mut StreamData, flags: u32) -> Handle {
+    if path.is_null() || level != 0 || out.is_null() || flags != 0 {
+        return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE);
+    }
+    let Some(path) = std_path(&str_w(path)) else { return INVALID_HANDLE };
+    let Ok(data) = path.metadata() else { return fail_errno(INVALID_HANDLE) };
+    if !data.is_file() { return fail(ERROR_HANDLE_EOF, INVALID_HANDLE) }
+    let mut stream = StreamData { size: data.len() as i64, name: [0; MAX_PATH + 36] };
+    stream.name[..7].copy_from_slice(&wide("::$DATA"));
+    out.write_unaligned(stream);
+    listing(Listing::Streams)
+}
+unsafe extern "win64" fn FindNextStreamW(h: Handle, _out: *mut StreamData) -> Bool {
+    let Some(list) = sync::other::<Mutex<Listing>>(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    if !matches!(*list.lock().unwrap(), Listing::Streams) { return fail(ERROR_INVALID_HANDLE, 0) }
+    fail(ERROR_HANDLE_EOF, 0)
 }
 
 // --- Paths ---
@@ -524,7 +621,6 @@ unsafe extern "win64" fn ReOpenFile(h: Handle, access: u32, _share: u32, flags: 
 const FILE_BASIC_INFO: u32 = 0;
 
 pub unsafe extern "win64" fn GetFileInformationByHandleEx(h: Handle, class: u32, out: *mut u8, room: u32) -> Bool {
-    use std::os::unix::fs::MetadataExt;
     const STANDARD: u32 = 1;
     const NAME: u32 = 2;
     const ATTRIBUTE_TAG: u32 = 9;
@@ -604,7 +700,16 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(h: Handle, class: u32, d
 }
 unsafe extern "win64" fn CreateHardLinkW(new: *const u16, existing: *const u16, _security: usize) -> Bool {
     let (Some(new), Some(existing)) = (std_path(&str_w(new)), std_path(&str_w(existing))) else { return 0 };
-    done(std::fs::hard_link(existing, new))
+    if std::fs::hard_link(&existing, &new).is_err() { return fail_errno(0) }
+    if let Ok(data) = new.symlink_metadata() {
+        let folders = [existing, new].map(|p| {
+            let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            dir.canonicalize().ok()
+        });
+        let mut known = LINK_FOLDERS.lock().unwrap();
+        known.entry((data.dev(), data.ino())).or_default().extend(folders.into_iter().flatten());
+    }
+    1
 }
 /// Windows only allows this to administrators.
 unsafe extern "win64" fn CreateSymbolicLinkW(_new: *const u16, _target: *const u16, _flags: u32) -> u8 {

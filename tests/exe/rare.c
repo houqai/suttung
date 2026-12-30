@@ -13,6 +13,50 @@ static BOOL CALLBACK on_locale(LPWSTR name, DWORD flags, LPARAM count) {
     return TRUE;
 }
 
+static void file_names(void) {
+    HANDLE (WINAPI *first)(LPCWSTR, DWORD, DWORD *, WCHAR *) =
+        (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "FindFirstFileNameW");
+    BOOL (WINAPI *next)(HANDLE, DWORD *, WCHAR *) =
+        (void *)GetProcAddress(LoadLibraryW(L"kernelbase.dll"), "FindNextFileNameW");
+    CHECK(first && next);
+    if (!first || !next) return;
+    WCHAR name[1024], path[1024], other[1024];
+    DWORD room = 1024;
+    CHECK(GetFullPathNameW(L"dots\\a", 1024, path, NULL));
+    CHECK(GetFullPathNameW(L"other-\x03b1", 1024, other, NULL));
+    CHECK(first(L"dots\\absent", 0, &room, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(first(path, 1, &room, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    DeleteFileW(other);
+    CHECK(CreateHardLinkW(L"other-\x03b1", path, NULL));
+    name[0] = 'X';
+    room = 1;
+    CHECK(first(path, 0, &room, name) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_MORE_DATA);
+    CHECK(name[0] == 'X' && room == wcslen(path + 2) + 1);
+    HANDLE h = first(path, 0, &room, name);
+    CHECK(h != INVALID_HANDLE_VALUE && !wcscmp(name, path + 2));
+    room = 1;
+    CHECK(!next(h, &room, name) && GetLastError() == ERROR_MORE_DATA && room == wcslen(other + 2) + 1);
+    CHECK(next(h, &room, name) && !wcscmp(name, other + 2));
+    CHECK(!next(h, &room, name) && GetLastError() == ERROR_HANDLE_EOF);
+    CHECK(FindClose(h) && !FindClose(h) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!next(h, &room, name) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(DeleteFileW(other));
+    room = 1024;
+    h = first(path, 0, &room, name);
+    CHECK(h != INVALID_HANDLE_VALUE && !next(h, &room, name) && GetLastError() == ERROR_HANDLE_EOF);
+    CHECK(FindClose(h));
+    WIN32_FIND_STREAM_DATA stream;
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    DWORD bytes;
+    CHECK(file != INVALID_HANDLE_VALUE && WriteFile(file, "test", 4, &bytes, NULL) && CloseHandle(file));
+    h = FindFirstStreamW(path, FindStreamInfoStandard, &stream, 0);
+    CHECK(h != INVALID_HANDLE_VALUE && stream.StreamSize.QuadPart == 4 && !wcscmp(stream.cStreamName, L"::$DATA"));
+    CHECK(!next(h, &room, name) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!FindNextStreamW(h, &stream) && GetLastError() == ERROR_HANDLE_EOF && FindClose(h));
+    CHECK(FindFirstStreamW(L"dots", FindStreamInfoStandard, &stream, 0) == INVALID_HANDLE_VALUE);
+    CHECK(GetLastError() == ERROR_HANDLE_EOF);
+}
+
 int main(void) {
     WCHAR wide[1024];
     CHECK(wsprintfW(wide, L"%s %d %u %c %04x", L"text", -5, 7u, L'z', 0x1f) == 16 && !wcscmp(wide, L"text -5 7 z 001f"));
@@ -79,6 +123,7 @@ int main(void) {
     do count++; while (FindNextFileA(search, &data));
     FindClose(search);
     CHECK(count == 1);
+    file_names();
     search = FindFirstFileA("dots\\._*", &data);
     CHECK(search != INVALID_HANDLE_VALUE && !strcmp(data.cFileName, "._b") && !FindNextFileA(search, &data));
     FindClose(search);

@@ -146,6 +146,8 @@ fn structured_exceptions() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("access violation"), "{out:?}");
     let out = suttung(&[exe_name, "filter"]);
     assert_eq!((out.status.code(), &out.stdout[..]), (Some(5), &b"filter c0000005\n"[..]));
+    let out = suttung(&[exe_name, "breakpoint"]);
+    assert_eq!((out.status.code(), &out.stdout[..]), (Some(3), &b"filter 80000003\n"[..]));
     let out = suttung(&[exe_name, "overflow"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("stack overflow"), "{out:?}");
     let out = suttung(&[exe_name, "empty"]);

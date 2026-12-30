@@ -54,6 +54,9 @@ neither do games that need protection against cheating.
 ## What works
 
 - Loading PE32+ programs: relocations, imports, thread-local storage.
+- File searches include the unnamed data stream and hard links in the same folder or in folders
+  where the process created links. Searches do not scan the entire Mac for other link names.
+  Named Windows data streams are unsupported.
 - Checking the signatures of files, with the certificates that macOS trusts. Those of Microsoft are not
   among them.
 - The C runtime (UCRT): files, printf, scanf, strings, math, time.

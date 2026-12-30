@@ -444,18 +444,33 @@ static void pool(void) {
 }
 
 // Programs also look at the DLLs of the system without calling functions for that.
-static void images(void) {
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    BYTE *base = (BYTE *)ntdll;
+static void *exported(HMODULE module, const char *name) {
+    BYTE *base = (BYTE *)module;
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
     CHECK(nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.ImageBase == (ULONG_PTR)base);
     IMAGE_EXPORT_DIRECTORY *exports = (void *)(base + nt->OptionalHeader.DataDirectory[0].VirtualAddress);
     DWORD *names = (DWORD *)(base + exports->AddressOfNames), *functions = (DWORD *)(base + exports->AddressOfFunctions);
     WORD *ordinals = (WORD *)(base + exports->AddressOfNameOrdinals);
-    void *close = NULL;
+    void *address = NULL;
     for (DWORD i = 0; i < exports->NumberOfNames; i++)
-        if (!strcmp((char *)base + names[i], "NtClose")) close = base + functions[ordinals[i]];
-    CHECK(close && close == (void *)GetProcAddress(ntdll, "NtClose"));
+        if (!strcmp((char *)base + names[i], name)) address = base + functions[ordinals[i]];
+    CHECK(address && address == (void *)GetProcAddress(module, name));
+    return address;
+}
+static void images(void) {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    BYTE *base = (BYTE *)ntdll;
+    HMODULE libraries[] = {GetModuleHandleW(L"kernel32.dll"), LoadLibraryW(L"kernelbase.dll")};
+    for (int i = 0; i < 2; i++) {
+        CHECK(libraries[i]);
+        if (!libraries[i]) continue;
+        exported(libraries[i], "FindFirstFileNameW");
+        exported(libraries[i], "FindNextFileNameW");
+        exported(libraries[i], "FindFirstStreamW");
+        exported(libraries[i], "FindNextStreamW");
+        exported(libraries[i], "FindClose");
+    }
+    void *close = exported(ntdll, "NtClose");
     CHECK(((NTSTATUS(WINAPI *)(HANDLE))close)(CreateEventW(NULL, FALSE, FALSE, NULL)) == 0);
 
     // The list of processes, which has this one with its name and its threads.

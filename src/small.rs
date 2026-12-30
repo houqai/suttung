@@ -26,7 +26,7 @@ api! {
     InitSecurityInterfaceA InitSecurityInterfaceW InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
     QISearch HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
-    EnumerateLoadedModules64 EnumerateLoadedModulesW64 StackWalk64
+    EnumerateLoadedModules64 EnumerateLoadedModulesW64 SymFunctionTableAccess64 StackWalk64
     WTSRegisterSessionNotification WTSUnRegisterSessionNotification WTSQuerySessionInformationW WTSFreeMemory
     HidD_FreePreparsedData HidD_GetAttributes HidD_GetFeature HidD_SetFeature HidD_GetInputReport HidD_SetOutputReport
     HidD_GetManufacturerString HidD_GetProductString HidD_GetSerialNumberString HidD_GetPreparsedData
@@ -305,6 +305,18 @@ unsafe extern "win64" fn EnumerateLoadedModulesW64(
         let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
         f(path.as_ptr(), base, size, argument)
     })
+}
+
+/// For this process the exception dispatcher already knows both static and registered tables.
+unsafe extern "win64" fn SymFunctionTableAccess64(process: usize, pc: usize) -> usize {
+    const ERROR_NOT_FOUND: u32 = 1168;
+    if !crate::kernel32::process::is_own(process) {
+        return crate::kernel32::fail(crate::kernel32::ERROR_INVALID_HANDLE, 0);
+    }
+    match crate::exceptions::find_function(pc) {
+        Some(entry) => entry as *const _ as usize,
+        None => crate::kernel32::fail(ERROR_NOT_FOUND, 0),
+    }
 }
 
 /// Says at once that the stack has ended, so reports of crashes only have the first place.

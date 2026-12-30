@@ -25,7 +25,8 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use unwind::{RtlAddFunctionTable, RtlAddGrowableFunctionTable, RtlDeleteFunctionTable, RtlDeleteGrowableFunctionTable, RtlGrowFunctionTable};
-use unwind::{find_function, image_base, unwind_frame, Pointers, RuntimeFunction, HAS_EXCEPTION_HANDLER, HAS_UNWIND_HANDLER};
+pub use unwind::find_function;
+use unwind::{image_base, unwind_frame, Pointers, RuntimeFunction, HAS_EXCEPTION_HANDLER, HAS_UNWIND_HANDLER};
 
 api! { raw:
     RaiseException RtlCaptureContext RtlLookupFunctionEntry RtlVirtualUnwind RtlUnwindEx RtlUnwind
