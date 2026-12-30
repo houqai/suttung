@@ -505,6 +505,21 @@ static void stream_output() {
         CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
         CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
     }
+    uint32_t indirect_arguments[4] = {4, 1, 0, 0};
+    Buffer indirect = buffer(16, 0, indirect_arguments, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS);
+    Buffer indirect_colors = buffer(6 * 16, D3D11_BIND_STREAM_OUTPUT);
+    Buffer indirect_heights = buffer(6 * 4, D3D11_BIND_STREAM_OUTPUT);
+    ID3D11Buffer *indirect_targets[] = {indirect_colors, indirect_heights};
+    UINT indirect_offsets[] = {0, 0};
+    context->SOSetTargets(2, indirect_targets, indirect_offsets);
+    context->DrawInstancedIndirect(indirect, 0);
+    out = read(indirect_colors);
+    height = read(indirect_heights);
+    for (int i = 0; i < 6; i++) {
+        const float *p = places[order[i]];
+        CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
+        CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
+    }
 
     // DrawAuto takes the count from the buffer bound to the input assembler.
     context->SOSetTargets(0, nullptr, nullptr);
@@ -1727,6 +1742,13 @@ static void tessellation() {
     auto joined = read(target);
     CHECK(color(joined[6 * 8 + 1], 128, 64) && color(joined[2 * 8 + 5], 128, 64));
     CHECK(joined[1 * 8 + 1] == 0);
+    uint32_t indirect_arguments[4] = {6, 2, 0, 0};
+    Buffer indirect = buffer(16, 0, indirect_arguments, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS);
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawInstancedIndirect(indirect, 0);
+    auto indirect_out = read(target);
+    CHECK(color(indirect_out[6 * 8 + 1], 128, 64) && color(indirect_out[2 * 8 + 5], 128, 64));
+    CHECK(indirect_out[1 * 8 + 1] == 0);
     context->ClearState();
 }
 
@@ -1799,6 +1821,18 @@ static void geometry_shaders() {
         lit += out[i] != 0;
     }
     CHECK(lit == 4);
+    uint32_t arguments[4] = {2, 1, 0, 0};
+    Buffer indirect = buffer(16, 0, arguments, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawInstancedIndirect(indirect, 0);
+    out = read(target);
+    CHECK(color(out[5 * 8 + 1], 64, 96) && color(out[1 * 8 + 5], 191, 159));
+    lit = 0;
+    for (int i = 0; i < 64; i++) {
+        lit += out[i] != 0;
+    }
+    CHECK(lit == 8);
     context->ClearState();
 }
 
@@ -2187,6 +2221,15 @@ static void adjacency_without_geometry_shader() {
     draw(false, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ, 8);
     draw(true, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ, 12);
     draw(true, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ, 8);
+    uint32_t indirect_arguments[4] = {12, 2, 0, 0};
+    Buffer indirect = buffer(16, 0, indirect_arguments, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS);
+    context->ClearRenderTargetView(rtv, zero);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ);
+    context->DrawInstancedIndirect(indirect, 0);
+    auto indirect_out = read(target);
+    for (int i = 0; i < 64; i++) {
+        CHECK(indirect_out[i] == 0xff00ff00);
+    }
     const float lines[] = {-0.75f, 0.625f, 0, -0.75f, -0.625f, 0, 0, -0.625f, 0, 0.75f, -0.625f, 0, 0.75f, 0.625f, 0};
     Buffer line_vertices = buffer(sizeof lines, D3D11_BIND_VERTEX_BUFFER, lines);
     ID3D11Buffer *line_buffers[] = {line_vertices};

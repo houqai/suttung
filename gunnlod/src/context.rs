@@ -2652,11 +2652,22 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if !self.allowed() {
             return;
         }
-        if self.bound.stages[2].shader.as_ref().is_some_and(|s| s.streams.is_some()) {
-            return once("stream output with indirect drawing is not supported".into());
-        }
-        if self.bound.topology > 32 {
-            once("tessellation with indirect drawing is not supported".into());
+        let geometry = self.bound.stages[GEOMETRY].shader.clone();
+        let resolved = self.bound.topology > 32
+            || matches!(self.bound.topology, 10..=13)
+            || geometry.as_ref().is_some_and(|s| s.code.geometry().is_some() || s.streams.is_some());
+        if resolved {
+            let Some(source) = arguments.memory() else { return };
+            let serial = self.gpu.open.load(SeqCst);
+            self.commit();
+            self.gpu.wait(serial);
+            let base = unsafe { source.contents().add(at as usize) as *const u32 };
+            let argument = |n: usize| unsafe { base.add(n).read_volatile() };
+            if indexed {
+                self.draw_indexed(argument(0), argument(2), argument(3) as i32, argument(1), argument(4));
+            } else {
+                self.draw(argument(0), argument(2), argument(1), argument(3));
+            }
             return;
         }
         self.tess = None;

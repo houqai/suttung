@@ -139,10 +139,9 @@ neither do games that need protection against cheating.
   goes with messages (`WSARecvMsg` gives none).
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
   to textures, recording, and cameras.
-- In Direct3D 11: geometry shaders with stream output to more than one stream, tessellation, or
-  indirect drawing; adjacency topologies with indirect drawing; tessellation into lines or points,
-  and tessellation with indirect drawing. What needs one of these is not drawn, and Gunnlod says
-  so once.
+- In Direct3D 11: geometry shaders with stream output to more than one stream or tessellation;
+  tessellation into lines or points. What needs one of these is not drawn, and Gunnlod says so
+  once.
 - In shaders of model 6: numbers of type `double`, geometry shaders, and atomic functions with 64 bits, except
   for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
 - In ray tracing: storing acceleration structures in files, root signatures and other descriptions
