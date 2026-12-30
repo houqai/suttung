@@ -352,11 +352,13 @@ impl Writer {
     /// Writes the current output registers and an index for the vertex, or ends a strip.
     fn geometry_emit(&mut self, i: &Instruction) -> Result {
         let geometry = self.geometry.ok_or("a geometry shader has no output description")?;
-        if i.operands.iter().any(|operand| operand.file == File::Other(16) && operand.register() != 0) {
-            return Ok(());
-        }
+        let stream = i.operands.iter().find(|operand| operand.file == File::Other(16)).map_or(0, Operand::register);
+        self.line(&format!("if (gs_stream == {stream}u) {{"));
+        self.indent += 1;
         if i.op == CUT || i.op == CUT_STREAM {
             self.line("gs_strip = 0u;");
+            self.indent -= 1;
+            self.line("}");
             return Ok(());
         }
         self.line("gs_slot = gs_base + gs_emitted;");
@@ -430,6 +432,8 @@ impl Writer {
         if i.op == EMITTHENCUT || i.op == EMITTHENCUT_STREAM {
             self.line("gs_strip = 0u;");
         }
+        self.indent -= 1;
+        self.line("}");
         Ok(())
     }
     /// Stores the result of an arithmetic instruction, which may ask for the range from 0 to 1.
@@ -1631,6 +1635,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         parameters.push("uint3 in_grid [[thread_position_in_grid]]".into());
         let _ = writeln!(start, "    uint gs_invocation = (in_grid.y * info[2] + in_grid.x) * {}u + in_grid.z;",
             gs.instances);
+        let _ = writeln!(start, "    uint gs_stream = info[{}u];", 4 + input_registers * 4);
         let _ = writeln!(start, "    uint gs_first = in_grid.x * info[3];");
         let _ = writeln!(start, "    uint gs_captured = in_grid.y * info[1] + gs_first;");
         let _ = writeln!(start, "    uint gs_at = gs_captured * info[0];");

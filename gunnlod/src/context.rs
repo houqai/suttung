@@ -1875,17 +1875,23 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         Some((vertices, stride))
     }
     /// Which place in a captured vertex each number of a stream output buffer reads.
-    fn stream_words(&self, streams: &StreamOutput, vertex: &Ref<Shader>) -> Result<[Vec<u32>; 4], String> {
+    fn stream_words(&self, streams: &StreamOutput, vertex: &Ref<Shader>, stream: u32) -> Result<[Vec<u32>; 4], String> {
         for stride in streams.strides {
             if stride % 4 != 0 {
                 return Err("a stream output buffer stride is not a multiple of 4".into());
             }
         }
-        let mut words: [Vec<u32>; 4] = std::array::from_fn(|i| vec![u32::MAX; streams.strides[i] as usize / 4]);
+        let mut words: [Vec<u32>; 4] = std::array::from_fn(|i| {
+            let used = streams.entries.iter().any(|entry| entry.stream == stream && entry.buffer as usize == i);
+            if used { vec![u32::MAX; streams.strides[i] as usize / 4] } else { Vec::new() }
+        });
         let mut places = [0usize; 4];
         for entry in &streams.entries {
+            if entry.stream != stream {
+                continue;
+            }
             let output = vertex.code.outputs.iter()
-                .filter(|o| vertex.stage != Stage::Geometry || o.stream == 0)
+                .filter(|o| vertex.stage != Stage::Geometry || o.stream == stream)
                 .find(|o| o.name.eq_ignore_ascii_case(&entry.name) && o.index == entry.index)
                 .ok_or_else(|| format!("the vertex shader has no output {}", entry.name))?;
             if output.register == u32::MAX {
@@ -1908,11 +1914,17 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         }
         Ok(words)
     }
-    fn count_stream_queries(&self, written: u32, needed: u32, is_overflow: bool) {
+    fn count_stream_queries(&self, written: u32, needed: u32, is_overflow: bool, stream: u32) {
         for query in &self.stream_queries {
-            if matches!(query.kind, query_kind::SO_STATISTICS | query_kind::SO_OVERFLOW_PREDICATE
-                | query_kind::SO_STATISTICS_STREAM0 | query_kind::SO_OVERFLOW_PREDICATE_STREAM0)
-            {
+            let receives = match query.kind {
+                query_kind::SO_STATISTICS | query_kind::SO_OVERFLOW_PREDICATE => true,
+                query_kind::SO_STATISTICS_STREAM0 | query_kind::SO_OVERFLOW_PREDICATE_STREAM0 => stream == 0,
+                10 | 11 => stream == 1,
+                12 | 13 => stream == 2,
+                14 | 15 => stream == 3,
+                _ => false,
+            };
+            if receives {
                 let mut answer = query.answer.lock().unwrap();
                 answer.so_written += u64::from(written);
                 answer.so_needed += u64::from(needed);
@@ -1953,7 +1965,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             Some(source) => (source.len() as u32).saturating_mul(instances),
             None => primitives.saturating_mul(instances).saturating_mul(corners),
         };
-        let words = match self.stream_words(&streams, &vertex) {
+        let words = match self.stream_words(&streams, &vertex, 0) {
             Ok(words) => words,
             Err(problem) => {
                 once(format!("stream output is not written: {problem}"));
@@ -1981,7 +1993,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let needed = desired / corners;
         let is_overflow = limit < desired;
         if limit == 0 {
-            self.count_stream_queries(0, needed, is_overflow);
+            self.count_stream_queries(0, needed, is_overflow, 0);
             self.bound.stream_vertices = 0;
             return Some(streams.draws);
         }
@@ -2040,7 +2052,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 }
             }
         }
-        self.count_stream_queries(written, needed, is_overflow);
+        self.count_stream_queries(written, needed, is_overflow, 0);
         self.bound.stream_vertices = limit;
         Some(streams.draws)
     }
@@ -2272,6 +2284,43 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             std::ptr::null_mut() => Id, 0 => usize, 1 => usize, 0 => usize; ());
         Some(())
     }
+    /// Allocates the shared output buffers of one geometry shader pass.
+    fn allocate_geometry_output(
+        &self, total: u32, most: u32, stride: usize, region: u32, position: u32,
+    ) -> Option<(Memory, Memory, Memory)> {
+        let slots = total.checked_mul(most)?.checked_add(1)? as usize;
+        let vertices_size = slots.checked_mul(stride)?;
+        let index_count = total.checked_mul(region)? as usize;
+        let indices_size = index_count.checked_mul(4)?;
+        let vertices = self.gpu.allocate_short(vertices_size.max(4))?;
+        let indices = self.gpu.allocate_short(indices_size.max(4))?;
+        let counts = self.gpu.allocate_short(total as usize * 4)?;
+        unsafe {
+            // The first vertex is never emitted. It is where unused indices point. Its position
+            // is outside the clip volume, so a point drawn there disappears.
+            vertices.contents().write_bytes(0, stride);
+            let at = vertices.contents().add(position as usize * 16);
+            let far = [10.0f32, 10.0, 10.0, 1.0];
+            std::ptr::copy_nonoverlapping(far.as_ptr() as *const u8, at, 16);
+            indices.contents().write_bytes(0, indices_size);
+            counts.contents().write_bytes(0, total as usize * 4);
+        }
+        Some((vertices, indices, counts))
+    }
+    /// Runs one pass of a geometry shader as a compute kernel.
+    fn dispatch_geometry(
+        &mut self, geometry_shader: &Ref<Shader>, pipeline: Id, primitives: u32, instances: u32,
+        gs_instances: u32,
+    ) {
+        let e = self.compute();
+        self.told = Told::default();
+        msg!(e, "setComputePipelineState:", pipeline => Id; ());
+        self.bind_code(e, GEOMETRY, COMPUTE, &geometry_shader.code, Role::Usual);
+        let width = primitives as usize;
+        let threads = Size { width, height: instances as usize, depth: gs_instances as usize };
+        let group = Size { width: width.clamp(1, 32), height: 1, depth: 1 };
+        msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+    }
     /// Runs a geometry shader as a compute kernel and draws the vertices that it wrote.
     fn draw_geometry(
         &mut self, geometry_shader: &Ref<Shader>, count: u32, first: u32, base: i32, instances: u32,
@@ -2336,40 +2385,42 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 mapping[input.register as usize * 4 + c as usize] = output.register * 4 + c;
             }
         }
-        let slots = total.checked_mul(gs.most)?.checked_add(1)? as usize;
         let stride = registers as usize * 16;
-        let vertices_size = slots.checked_mul(stride)?;
         let index_count = total.checked_mul(region)? as usize;
-        let indices_size = index_count.checked_mul(4)?;
-        let vertices = self.gpu.allocate_short(vertices_size.max(4))?;
-        let indices = self.gpu.allocate_short(indices_size.max(4))?;
-        let counts = self.gpu.allocate_short(total as usize * 4)?;
-        unsafe {
-            // The first vertex is never emitted. It is where unused indices point. Its position
-            // is outside the clip volume, so a point drawn there disappears.
-            vertices.contents().write_bytes(0, stride);
-            let at = vertices.contents().add(position.register as usize * 16);
-            let far = [10.0f32, 10.0, 10.0, 1.0];
-            std::ptr::copy_nonoverlapping(far.as_ptr() as *const u8, at, 16);
-            indices.contents().write_bytes(0, indices_size);
-            counts.contents().write_bytes(0, total as usize * 4);
-        }
+        let (vertices, indices, counts) =
+            self.allocate_geometry_output(total, gs.most, stride, region, position.register)?;
         let mut info = vec![capture_stride, count, primitives, step];
         info.extend_from_slice(&mapping);
+        info.push(0);
         self.tess = None;
         self.gs = Some(GsState { info, capture, vertices, indices, counts, output: gs, from_vertex: None });
-        {
-            let e = self.compute();
-            self.told = Told::default();
-            msg!(e, "setComputePipelineState:", pipeline => Id; ());
-            self.bind_code(e, GEOMETRY, COMPUTE, &geometry_shader.code, Role::Usual);
-            let width = primitives as usize;
-            let threads = Size { width, height: instances as usize, depth: gs.instances as usize };
-            let group = Size { width: width.clamp(1, 32), height: 1, depth: 1 };
-            msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
-        }
+        self.dispatch_geometry(geometry_shader, pipeline, primitives, instances, gs.instances);
         if let Some(streams) = geometry_shader.streams.as_ref() {
-            self.write_geometry_streams(geometry_shader, total, region, registers)?;
+            let stream0 = self.gs.clone()?;
+            self.write_geometry_streams(geometry_shader, total, region, registers, 0)?;
+            for stream in 1..=3u32 {
+                if !streams.entries.iter().any(|entry| entry.stream == stream) {
+                    continue;
+                }
+                let (vertices, indices, counts) =
+                    self.allocate_geometry_output(total, gs.most, stride, region, position.register)?;
+                let mut info = stream0.info.clone();
+                if let Some(last) = info.last_mut() {
+                    *last = stream;
+                }
+                self.gs = Some(GsState {
+                    info,
+                    capture: stream0.capture.clone(),
+                    vertices,
+                    indices,
+                    counts,
+                    output: gs,
+                    from_vertex: None,
+                });
+                self.dispatch_geometry(geometry_shader, pipeline, primitives, instances, gs.instances);
+                self.write_geometry_streams(geometry_shader, total, region, registers, stream)?;
+            }
+            self.gs = Some(stream0);
             if !streams.draws {
                 return Some(());
             }
@@ -2387,10 +2438,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
     }
     /// Writes the complete primitives of a geometry shader to its stream output buffers.
     fn write_geometry_streams(
-        &mut self, geometry_shader: &Ref<Shader>, invocations: u32, region: u32, registers: u32,
+        &mut self, geometry_shader: &Ref<Shader>, invocations: u32, region: u32, registers: u32, stream: u32,
     ) -> Option<()> {
         let Some(streams) = geometry_shader.streams.clone() else { return Some(()) };
-        let words = match self.stream_words(&streams, geometry_shader) {
+        let words = match self.stream_words(&streams, geometry_shader, stream) {
             Ok(words) => words,
             Err(problem) => {
                 once(format!("stream output is not written: {problem}"));
@@ -2436,13 +2487,17 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let needed = total / corners;
         let is_overflow = limit < total;
         if total == 0 {
-            self.count_stream_queries(0, 0, false);
-            self.bound.stream_vertices = 0;
+            self.count_stream_queries(0, 0, false, stream);
+            if stream == 0 {
+                self.bound.stream_vertices = 0;
+            }
             return Some(());
         }
         if limit == 0 {
-            self.count_stream_queries(0, needed, is_overflow);
-            self.bound.stream_vertices = 0;
+            self.count_stream_queries(0, needed, is_overflow, stream);
+            if stream == 0 {
+                self.bound.stream_vertices = 0;
+            }
             return Some(());
         }
         let Some(offsets_memory) = self.gpu.allocate_short(offsets.len() * 4) else { return Some(()) };
@@ -2492,8 +2547,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 }
             }
         }
-        self.count_stream_queries(written, needed, is_overflow);
-        self.bound.stream_vertices = limit;
+        self.count_stream_queries(written, needed, is_overflow, stream);
+        if stream == 0 {
+            self.bound.stream_vertices = limit;
+        }
         Some(())
     }
     /// Draws adjacency primitives without a geometry shader by removing the adjacent vertices.

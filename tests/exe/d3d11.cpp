@@ -2156,6 +2156,97 @@ static void geometry_stream_output() {
     context->ClearState();
 }
 
+/// A geometry shader writes two output streams with different signatures. Each stream reaches only
+/// the buffers named by its own declarations.
+static void geometry_stream_output_streams() {
+    Shader v{VERTEX, {}, {{"TEXCOORD", 0, 0, 3, 0, 3}, {"SV_Position", 0, 1, 3, 1, 15}}};
+    v.op(103, {to(OUTPUT, 1)}, {1}).op(101, {to(OUTPUT, 0, "xy")}).temps(1);
+    v.op(MOV, {to(OUTPUT, 1), flt(0.375f, 0.375f, 0, 1)});
+    v.op(MOV, {to(OUTPUT, 0, "xy"), flt(0.25f, 0.5f, 0, 0)}).op(RET);
+    auto vs = vertex_shader(v);
+    std::string code = file("gs_streams.dxbc");
+    Buffer uv = buffer(8, D3D11_BIND_STREAM_OUTPUT);
+    Buffer place = buffer(8, D3D11_BIND_STREAM_OUTPUT);
+    Buffer color0 = buffer(16, D3D11_BIND_STREAM_OUTPUT);
+    Buffer color1 = buffer(16, D3D11_BIND_STREAM_OUTPUT);
+    D3D11_SO_DECLARATION_ENTRY declarations[] = {
+        {0, "TEXCOORD", 0, 0, 2, 0},
+        {0, "SV_Position", 0, 0, 2, 1},
+        {1, "COLOR", 0, 0, 4, 2},
+        {1, "COLOR", 1, 0, 4, 3},
+    };
+    UINT strides[4] = {8, 8, 16, 16};
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateGeometryShaderWithStreamOutput(code.data(), code.size(), declarations, 4, strides, 4,
+                                                      0xffffffffu, nullptr, &gs) == S_OK);
+    D3D11_QUERY_DESC stats_desc = {D3D11_QUERY_SO_STATISTICS, 0};
+    D3D11_QUERY_DESC stream0_desc = {D3D11_QUERY_SO_STATISTICS_STREAM0, 0};
+    D3D11_QUERY_DESC stream1_desc = {D3D11_QUERY_SO_STATISTICS_STREAM1, 0};
+    Ptr<ID3D11Query> stats, stream0, stream1;
+    CHECK(device->CreateQuery(&stats_desc, &stats) == S_OK);
+    CHECK(device->CreateQuery(&stream0_desc, &stream0) == S_OK);
+    CHECK(device->CreateQuery(&stream1_desc, &stream1) == S_OK);
+    ID3D11Buffer *targets[] = {uv, place, color0, color1};
+    UINT offsets[] = {0, 0, 0, 0};
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    context->VSSetShader(vs, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->SOSetTargets(4, targets, offsets);
+    context->Begin(stats);
+    context->Begin(stream0);
+    context->Begin(stream1);
+    context->Draw(1, 0);
+    context->End(stats);
+    context->End(stream0);
+    context->End(stream1);
+    auto wait = [&](ID3D11Query *query) {
+        D3D11_QUERY_DATA_SO_STATISTICS answer = {};
+        HRESULT result;
+        while ((result = context->GetData(query, &answer, sizeof answer, 0)) == S_FALSE) Sleep(0);
+        CHECK(result == S_OK);
+        return answer;
+    };
+    auto all = wait(stats), first = wait(stream0), one = wait(stream1);
+    CHECK(all.NumPrimitivesWritten == 2 && all.PrimitivesStorageNeeded == 2);
+    CHECK(first.NumPrimitivesWritten == 1 && first.PrimitivesStorageNeeded == 1);
+    CHECK(one.NumPrimitivesWritten == 1 && one.PrimitivesStorageNeeded == 1);
+    auto uv_out = read(uv), place_out = read(place), color0_out = read(color0), color1_out = read(color1);
+    CHECK(uv_out[0] == bits(0.25f) && uv_out[1] == bits(0.5f));
+    CHECK(place_out[0] == bits(0.375f) && place_out[1] == bits(0.375f));
+    CHECK(color0_out[0] == bits(1.0f) && color0_out[1] == bits(0.0f) && color0_out[2] == bits(0.0f) &&
+          color0_out[3] == bits(1.0f));
+    CHECK(color1_out[0] == bits(0.0f) && color1_out[1] == bits(1.0f) && color1_out[2] == bits(0.0f) &&
+          color1_out[3] == bits(1.0f));
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 3}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xy"), from(INPUTS, 0, "xy")}).op(MOV, {to(OUTPUT, 0, "z"), flt(0)})
+        .op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto ps = pixel_shader(p);
+    Ptr<ID3D11GeometryShader> draws;
+    CHECK(device->CreateGeometryShaderWithStreamOutput(code.data(), code.size(), declarations, 4, strides, 4, 0,
+                                                      nullptr, &draws) == S_OK);
+    context->PSSetShader(ps, nullptr, 0);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    context->GSSetShader(draws, nullptr, 0);
+    context->SOSetTargets(4, targets, offsets);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(1, 0);
+    auto out = read(target);
+    int lit = 0;
+    for (int i = 0; i < 64; i++) {
+        lit += out[i] != 0;
+    }
+    uint32_t pixel = out[2 * 8 + 5];
+    CHECK(lit == 1 && abs((int)(pixel & 0xff) - 64) <= 2 && abs((int)(pixel >> 8 & 0xff) - 128) <= 2 &&
+          (pixel >> 16 & 0xff) == 0 && (pixel >> 24) == 255);
+    context->ClearState();
+}
+
 /// Draws adjacency topologies without a geometry shader. The instance at index 0 is moved beyond
 /// the viewport, so only the instance at index 1 may cover the target.
 static void adjacency_without_geometry_shader() {
@@ -2280,6 +2371,7 @@ int main(int argc, char **argv) {
     geometry_instances();
     geometry_streams();
     geometry_stream_output();
+    geometry_stream_output_streams();
     adjacency_without_geometry_shader();
     depth_and_stencil();
     depth_stencil_readback();

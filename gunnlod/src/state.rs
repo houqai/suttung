@@ -72,6 +72,7 @@ pub struct Hull {
 pub struct StreamEntry {
     pub name: String,
     pub index: u32,
+    pub stream: u32,
     pub start: u32,
     pub count: u32,
     pub buffer: u32,
@@ -416,14 +417,14 @@ pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
     for i in 0..count as usize {
         let e = &*decl.add(i);
         let (start, count, buffer) = (e.start as u32, e.count as u32, e.buffer as u32);
-        if e.name.is_null() || e.stream != 0 || buffer >= 4 || buffer >= stride_count
+        if e.name.is_null() || e.stream >= 4 || buffer >= 4 || buffer >= stride_count
             || start + count > 4 || count == 0
         {
             return E_INVALIDARG;
         }
         let name = CStr::from_ptr(e.name).to_string_lossy().into_owned();
         entries.push(StreamEntry {
-            name, index: e.index, start, count, buffer,
+            name, index: e.index, stream: e.stream, start, count, buffer,
         });
     }
     let mut all_strides = [0; 4];
@@ -946,7 +947,7 @@ pub mod query_kind {
         (SO_STATISTICS..=15).contains(&kind)
     }
     pub fn is_stream_statistics(kind: u32) -> bool {
-        matches!(kind, SO_STATISTICS | SO_STATISTICS_STREAM0 | 10 | 12)
+        matches!(kind, SO_STATISTICS | SO_STATISTICS_STREAM0 | 10 | 12 | 14)
     }
     pub fn is_stream_overflow(kind: u32) -> bool {
         matches!(kind, SO_OVERFLOW_PREDICATE | SO_OVERFLOW_PREDICATE_STREAM0 | 11 | 13 | 15)
