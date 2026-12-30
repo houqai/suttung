@@ -363,6 +363,8 @@ pub struct State {
     zeros: Memory,
     /// Queries that count samples, and where the current command buffer writes the numbers.
     counting: Vec<Ref<Query>>,
+    /// Queries that follow stream output.
+    stream_queries: Vec<Ref<Query>>,
     counts: Option<(Memory, usize)>,
     pass_counts: bool,
     clear_shaders: HashMap<(usize, u8), Option<Obj>>,
@@ -459,6 +461,7 @@ impl Context {
             default_sampler: SamplerDesc::DEFAULT.object(gpu.device)?,
             zeros,
             counting: Vec::new(),
+            stream_queries: Vec::new(),
             counts: None,
             pass_counts: false,
             clear_shaders: HashMap::new(),
@@ -702,22 +705,30 @@ impl Context {
             state.counting.retain(|c| c != q);
             state.count_samples();
         }
+        if q.tracks_stream() {
+            state.stream_queries.retain(|c| c != q);
+        }
         let commands = (q.kind == query_kind::TIMESTAMP).then(|| Obj::retain(state.commands())).flatten();
         let mut answer = q.answer.lock().unwrap();
         answer.serial = self.gpu.open.load(SeqCst);
         answer.commands = commands;
     }
     pub fn begin_query(&self, q: &Ref<Query>) {
-        if !q.counts_samples() {
+        if !q.counts_samples() && !q.tracks_stream() {
             return;
         }
         let _pool = Pool::new();
         let mut state = self.lock();
         *q.answer.lock().unwrap() = Answer::default();
-        if !state.counting.contains(q) {
-            state.counting.push(q.clone());
+        if q.counts_samples() {
+            if !state.counting.contains(q) {
+                state.counting.push(q.clone());
+            }
+            state.count_samples();
         }
-        state.count_samples();
+        if q.tracks_stream() && !state.stream_queries.contains(q) {
+            state.stream_queries.push(q.clone());
+        }
     }
     /// The bytes of the answer, or None if the graphics card is not done.
     pub fn answer(&self, q: &Ref<Query>, flush: bool) -> Option<[u64; 11]> {
@@ -747,6 +758,11 @@ impl Context {
                 }
             }
             query_kind::TIMESTAMP_DISJOINT => out[0] = 1_000_000_000,
+            kind if query_kind::is_stream_statistics(kind) => {
+                out[0] = answer.so_written;
+                out[1] = answer.so_needed;
+            }
+            kind if query_kind::is_stream_overflow(kind) => out[0] = answer.so_overflow as u64,
             _ => once("the statistics of the pipeline are always zero".into()),
         }
         Some(out)
@@ -828,6 +844,7 @@ impl State {
         let data = match query.kind {
             query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE => self.query_has_samples(&query),
             query_kind::EVENT => true,
+            kind if query_kind::is_stream_overflow(kind) => query.answer.lock().unwrap().so_overflow,
             _ => false,
         };
         data != asked
@@ -1774,6 +1791,18 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         }
         Ok(words)
     }
+    fn count_stream_queries(&self, written: u32, needed: u32, is_overflow: bool) {
+        for query in &self.stream_queries {
+            if matches!(query.kind, query_kind::SO_STATISTICS | query_kind::SO_OVERFLOW_PREDICATE
+                | query_kind::SO_STATISTICS_STREAM0 | query_kind::SO_OVERFLOW_PREDICATE_STREAM0)
+            {
+                let mut answer = query.answer.lock().unwrap();
+                answer.so_written += u64::from(written);
+                answer.so_needed += u64::from(needed);
+                answer.so_overflow |= is_overflow;
+            }
+        }
+    }
     /// Writes the vertices of one draw. Returns whether the vertices also go to the rasterizer.
     fn write_streams(
         &mut self, count: u32, first: u32, base: i32, instances: u32, first_instance: u32, indexed: bool,
@@ -1818,7 +1847,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return Some(streams.draws);
         }
         limit -= limit % corners.max(1);
+        let written = limit / corners;
+        let needed = desired / corners;
+        let is_overflow = limit < desired;
         if limit == 0 {
+            self.count_stream_queries(0, needed, is_overflow);
             self.bound.stream_vertices = 0;
             return Some(streams.draws);
         }
@@ -1862,6 +1895,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 }
             }
         }
+        self.count_stream_queries(written, needed, is_overflow);
         self.bound.stream_vertices = limit;
         Some(streams.draws)
     }

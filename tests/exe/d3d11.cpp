@@ -477,7 +477,26 @@ static void stream_output() {
     ID3D11Buffer *source[] = {vertices};
     UINT source_stride[] = {12}, source_offset[] = {0};
     context->IASetVertexBuffers(0, 1, source, source_stride, source_offset);
+    D3D11_QUERY_DESC stats_desc = {D3D11_QUERY_SO_STATISTICS, 0};
+    D3D11_QUERY_DESC overflow_desc = {D3D11_QUERY_SO_OVERFLOW_PREDICATE, 0};
+    Ptr<ID3D11Query> stats, overflow;
+    CHECK(device->CreateQuery(&stats_desc, &stats) == S_OK);
+    CHECK(device->CreateQuery(&overflow_desc, &overflow) == S_OK);
+    context->Begin(stats);
+    context->Begin(overflow);
     context->Draw(4, 0);
+    context->End(stats);
+    context->End(overflow);
+    D3D11_QUERY_DATA_SO_STATISTICS statistics = {};
+    BOOL spilled = TRUE;
+    auto wait_data = [&](ID3D11Query *query, void *data, UINT size) {
+        HRESULT result;
+        while ((result = context->GetData(query, data, size, 0)) == S_FALSE) Sleep(0);
+        CHECK(result == S_OK);
+    };
+    wait_data(stats, &statistics, sizeof statistics);
+    wait_data(overflow, &spilled, sizeof spilled);
+    CHECK(statistics.NumPrimitivesWritten == 2 && statistics.PrimitivesStorageNeeded == 2 && !spilled);
     auto out = read(colors);
     auto height = read(heights);
     const int order[] = {0, 1, 2, 1, 3, 2};
@@ -534,6 +553,23 @@ static void stream_output() {
         CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
         CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
     }
+
+    // A buffer that is too small reports an overflow and writes only whole primitives.
+    Buffer small_colors = buffer(4 * 16, D3D11_BIND_STREAM_OUTPUT);
+    Buffer small_heights = buffer(4 * 4, D3D11_BIND_STREAM_OUTPUT);
+    ID3D11Buffer *small_targets[] = {small_colors, small_heights};
+    context->Begin(stats);
+    context->Begin(overflow);
+    context->SOSetTargets(2, small_targets, offsets);
+    context->IASetVertexBuffers(0, 1, source, source_stride, source_offset);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    context->Draw(4, 0);
+    context->End(stats);
+    context->End(overflow);
+    spilled = FALSE;
+    wait_data(stats, &statistics, sizeof statistics);
+    wait_data(overflow, &spilled, sizeof spilled);
+    CHECK(statistics.NumPrimitivesWritten == 1 && statistics.PrimitivesStorageNeeded == 2 && spilled);
     context->ClearState();
 }
 

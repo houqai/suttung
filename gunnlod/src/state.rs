@@ -876,6 +876,20 @@ pub mod query_kind {
     pub const TIMESTAMP: u32 = 2;
     pub const TIMESTAMP_DISJOINT: u32 = 3;
     pub const OCCLUSION_PREDICATE: u32 = 5;
+    pub const SO_STATISTICS: u32 = 6;
+    pub const SO_OVERFLOW_PREDICATE: u32 = 7;
+    pub const SO_STATISTICS_STREAM0: u32 = 8;
+    pub const SO_OVERFLOW_PREDICATE_STREAM0: u32 = 9;
+    /// The queries of streams 1 to 3, which this implementation does not have.
+    pub fn is_stream(kind: u32) -> bool {
+        (SO_STATISTICS..=15).contains(&kind)
+    }
+    pub fn is_stream_statistics(kind: u32) -> bool {
+        matches!(kind, SO_STATISTICS | SO_STATISTICS_STREAM0 | 10 | 12)
+    }
+    pub fn is_stream_overflow(kind: u32) -> bool {
+        matches!(kind, SO_OVERFLOW_PREDICATE | SO_OVERFLOW_PREDICATE_STREAM0 | 11 | 13 | 15)
+    }
 }
 #[derive(Default)]
 pub struct Answer {
@@ -885,6 +899,10 @@ pub struct Answer {
     pub counts: Vec<Memory>,
     /// The command buffer, for its time.
     pub commands: Option<Obj>,
+    /// Primitives that stream output wrote, and primitives it was asked to write.
+    pub so_written: u64,
+    pub so_needed: u64,
+    pub so_overflow: bool,
 }
 pub struct Query {
     owner: Owner,
@@ -910,11 +928,16 @@ impl Query {
             EVENT | OCCLUSION_PREDICATE => 4,
             OCCLUSION | TIMESTAMP => 8,
             TIMESTAMP_DISJOINT => 16,
+            6 | 8 | 10 | 12 => 16,
+            7 | 9 | 11 | 13 | 15 => 4,
             _ => 88,
         }
     }
     pub fn counts_samples(&self) -> bool {
         matches!(self.kind, query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE)
+    }
+    pub fn tracks_stream(&self) -> bool {
+        query_kind::is_stream(self.kind)
     }
 }
 unsafe extern "win64" fn GetDataSize(this: This<Query>) -> u32 {
@@ -928,7 +951,7 @@ pub unsafe extern "win64" fn CreateQuery(this: This<Device>, desc: *const [u32; 
         return E_INVALIDARG;
     }
     let [kind, flags] = *desc;
-    if kind > query_kind::OCCLUSION_PREDICATE {
+    if kind > 5 && !query_kind::is_stream(kind) || kind == 4 {
         once(format!("queries of the kind {kind} are not supported"));
         return if kind > 15 { E_INVALIDARG } else { E_NOTIMPL };
     }
