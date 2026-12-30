@@ -669,6 +669,40 @@ static void depth_and_stencil() {
     context->ClearState();
 }
 
+/// Reads depth and stencil from the combined formats through a staging texture.
+static void depth_stencil_readback() {
+    const DXGI_FORMAT formats[] = {DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT};
+    const bool is_24[] = {true, false};
+    for (int i = 0; i < 2; i++) {
+        D3D11_TEXTURE2D_DESC d = {4, 4, 1, 1, formats[i], {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_DEPTH_STENCIL};
+        Texture depth, staging;
+        CHECK(device->CreateTexture2D(&d, nullptr, &depth) == S_OK);
+        Ptr<ID3D11DepthStencilView> dsv;
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd = {formats[i], D3D11_DSV_DIMENSION_TEXTURE2D};
+        CHECK(device->CreateDepthStencilView(depth, &vd, &dsv) == S_OK);
+        context->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.5f, 0xa5);
+        d.Usage = D3D11_USAGE_STAGING;
+        d.BindFlags = 0;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        CHECK(device->CreateTexture2D(&d, nullptr, &staging) == S_OK);
+        context->CopyResource(staging, depth);
+        D3D11_MAPPED_SUBRESOURCE m;
+        CHECK(context->Map(staging, 0, D3D11_MAP_READ, 0, &m) == S_OK);
+        auto *row = (uint8_t *)m.pData;
+        auto *second = row + m.RowPitch;
+        if (is_24[i]) {
+            CHECK(*(uint32_t *)row == 0xa5800000u);
+            CHECK(*(uint32_t *)(row + 4) == 0xa5800000u);
+            CHECK(*(uint32_t *)second == 0xa5800000u);
+        } else {
+            CHECK(*(uint32_t *)row == bits(0.5f));
+            CHECK(row[4] == 0xa5 && row[5] == 0 && second[4] == 0xa5);
+        }
+        context->Unmap(staging, 0);
+        context->ClearState();
+    }
+}
+
 static void blending_and_samples() {
     auto vs = vertex_shader(cover());
     auto ps = pixel_shader(plain());
@@ -1266,6 +1300,7 @@ int main() {
     discard_does_not_pin_chunks();
     layers();
     depth_and_stencil();
+    depth_stencil_readback();
     blending_and_samples();
     levels_and_slices();
     order_of_commands();

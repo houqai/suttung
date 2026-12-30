@@ -151,6 +151,14 @@ pub fn is_depth(pixel: u32) -> bool {
 pub fn has_stencil(pixel: u32) -> bool {
     pixel == DEPTH32_STENCIL8
 }
+/// The bytes of one texel of a depth-stencil format, as Direct3D lays it out in memory.
+pub fn depth_stencil_bytes(dxgi: u32) -> Option<u32> {
+    match dxgi {
+        19..=21 => Some(8),
+        44..=46 => Some(4),
+        _ => None,
+    }
+}
 pub fn is_srgb(pixel: u32) -> bool {
     matches!(pixel, 71 | 81 | 131 | 133 | 135 | 153)
 }

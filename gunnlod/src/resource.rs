@@ -86,7 +86,12 @@ impl Desc {
     /// The format of a plane.
     pub fn plane_format(&self, plane: usize) -> Format {
         let dxgi = if plane == 1 { format::R8G8_UNORM } else { self.format };
-        format(dxgi).unwrap()
+        let f = format(dxgi).unwrap();
+        // Metal keeps both depth-stencil families in 8 bytes, but Direct3D keeps D24S8 in 4.
+        match (plane, format::depth_stencil_bytes(self.format)) {
+            (0, Some(bytes)) => Format { bytes, ..f },
+            _ => f,
+        }
     }
     /// The place of a subresource, after those before it.
     pub fn place(&self, subresource: u32, plane: usize) -> Place {

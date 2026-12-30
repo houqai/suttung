@@ -988,7 +988,7 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
     fn download(&mut self, r: &Ref<Resource>, sub: u32, plane: usize, memory: &Memory, place: &Place, region: &Region) {
         let Some(texture) = r.texture(plane) else { return };
         if format::has_stencil(msg!(texture, "pixelFormat"; usize) as u32) {
-            return once("reading a depth buffer with a stencil is not supported".into());
+            return self.download_depth_stencil(r, sub, texture, memory, place, region);
         }
         let blit = self.blit();
         msg!(blit,
@@ -996,6 +996,81 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
             texture => Id, (sub / r.desc.mips) as usize => usize, (sub % r.desc.mips) as usize => usize,
             region.origin() => Origin, region.size() => Size, memory.buffer() => Id, memory.offset + place.offset => usize,
             place.row => usize, place.slice => usize; ());
+        r.note_use(self.gpu.open.load(SeqCst), false);
+    }
+    /// Metal blits depth and stencil of a combined texture separately, so pack them as Direct3D
+    /// lays them out in memory.
+    fn download_depth_stencil(
+        &mut self, r: &Ref<Resource>, sub: u32, texture: Id, memory: &Memory, place: &Place, region: &Region,
+    ) {
+        let Some(bytes) = format::depth_stencil_bytes(r.desc.format) else {
+            return once("reading this depth-stencil format is not supported".into());
+        };
+        let size = region.size();
+        let depth_row = size.width * 4;
+        let stencil_row = size.width.next_multiple_of(4);
+        let Some(depth) = self.gpu.allocate_short(depth_row * size.height) else { return };
+        let Some(stencil) = self.gpu.allocate_short(stencil_row * size.height) else { return };
+        const DEPTH_FROM_DEPTH_STENCIL: usize = 1;
+        const STENCIL_FROM_DEPTH_STENCIL: usize = 2;
+        let (slice, level) = ((sub / r.desc.mips) as usize, (sub % r.desc.mips) as usize);
+        let blit = self.blit();
+        msg!(blit,
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:\
+             destinationBytesPerRow:destinationBytesPerImage:options:",
+            texture => Id, slice => usize, level => usize, region.origin() => Origin, size => Size,
+            depth.buffer() => Id, depth.offset => usize, depth_row => usize, depth_row * size.height => usize,
+            DEPTH_FROM_DEPTH_STENCIL => usize; ());
+        msg!(blit,
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:\
+             destinationBytesPerRow:destinationBytesPerImage:options:",
+            texture => Id, slice => usize, level => usize, region.origin() => Origin, size => Size,
+            stencil.buffer() => Id, stencil.offset => usize, stencil_row => usize, stencil_row * size.height => usize,
+            STENCIL_FROM_DEPTH_STENCIL => usize; ());
+
+        const PACK_24: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buffer(1)]],
+                 const device uchar* stencil [[buffer(2)]], constant uint4& layout [[buffer(3)]],
+                 uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= layout.x || at.y >= layout.y) return;
+    uint index = at.y * layout.x + at.x;
+    uint d = uint(rint(clamp(depth[index], 0.0f, 1.0f) * 16777215.0f));
+    out[at.y * layout.z + at.x] = d | (uint(stencil[index]) << 24);
+}";
+        const PACK_32: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buffer(1)]],
+                 const device uchar* stencil [[buffer(2)]], constant uint4& layout [[buffer(3)]],
+                 uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= layout.x || at.y >= layout.y) return;
+    uint index = at.y * layout.x + at.x;
+    uint word = at.y * layout.z + at.x * 2;
+    out[word] = as_type<uint>(depth[index]);
+    out[word + 1] = uint(stencil[index]);
+    out[word + 2] = 0;
+    out[word + 3] = 0;
+}";
+        let pipeline = if bytes == 4 {
+            static PACK: std::sync::OnceLock<Option<Obj>> = std::sync::OnceLock::new();
+            PACK.get_or_init(|| compute_pipeline(PACK_24, "pack"))
+        } else {
+            static PACK: std::sync::OnceLock<Option<Obj>> = std::sync::OnceLock::new();
+            PACK.get_or_init(|| compute_pipeline(PACK_32, "pack"))
+        };
+        let Some(pipeline) = pipeline else { return };
+        let e = self.compute();
+        msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
+        msg!(e, "setBuffer:offset:atIndex:", memory.buffer() => Id,
+            memory.offset + place.offset => usize, 0 => usize; ());
+        msg!(e, "setBuffer:offset:atIndex:", depth.buffer() => Id, depth.offset => usize, 1 => usize; ());
+        msg!(e, "setBuffer:offset:atIndex:", stencil.buffer() => Id, stencil.offset => usize, 2 => usize; ());
+        let layout = [size.width as u32, size.height as u32, (place.row / 4) as u32, 0];
+        msg!(e, "setBytes:length:atIndex:", layout.as_ptr() => *const u32, 16 => usize, 3 => usize; ());
+        msg!(e, "dispatchThreads:threadsPerThreadgroup:", size => Size,
+            Size { width: 8, height: 8, depth: 1 } => Size; ());
         r.note_use(self.gpu.open.load(SeqCst), false);
     }
 
