@@ -156,12 +156,14 @@ which keeps all windows off the screen, mutes the sound and leaves the clipboard
 SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.32.10, 297 pass, 8
 are disabled by SDL, and 3 fail: they need DirectSound, or DirectInput for game controllers.
 
-Option+Command+1 shows numbers about the running program over its picture, and takes them away
-again: the size of the window and the one that most is drawn in, frames per second that get to the
-screen, the same for the slowest 1% and 0.1% of the last 4000 frames, how many are drawn, the time
-and the load of the graphics card, the load of the processor, memory, draw commands per frame,
-compiled shaders, and a diagram of the last 120 frames. Pauses of more than a second do not count
-as frames. `GUNNLOD_HUD=1` shows them from the start.
+Option+Command+1 toggles the performance overlay. `FPS` counts frames the game submits with
+`Present`. `Shown` counts frames per second that Metal reports as displayed. With VSync off,
+the game can submit frames faster than macOS displays them. The average, the slowest 1% and
+0.1% of the last 4000 frames and the graph of the last 120 frames use the game's frame times.
+Pauses of a second or more do not count as frames.
+
+The overlay also shows the window and rendering sizes, GPU time and load, CPU load, memory,
+draw commands per frame and compiled shaders. `GUNNLOD_HUD=1` shows it from the start.
 
 `GUNNLOD_RAYS=0` hides ray tracing from programs.
 

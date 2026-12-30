@@ -12,7 +12,9 @@ pub struct Screen {
 fn take(layer: &Obj) -> Option<Obj> {
     let _pool = Pool::new();
     let picture = Obj::retain(msg!(layer.0, "nextDrawable"; Id))?;
-    tell_when_shown(&picture);
+    if crate::hud::is_on() || crate::reports_times() {
+        tell_when_shown(&picture);
+    }
     Some(picture)
 }
 /// Lets the numbers know when a picture gets to the screen.
@@ -33,7 +35,7 @@ fn tell_when_shown(picture: &Obj) {
         // It is 0 if the screen has left it out.
         let time = msg!(picture, "presentedTime"; f64);
         if time > 0.0 {
-            crate::hud::shown(time);
+            crate::hud::shown();
         }
     }
     static DESCRIPTION: [usize; 2] = [0, size_of::<Block>()];

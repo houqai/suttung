@@ -620,6 +620,10 @@ impl Context {
     pub fn present(&self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32) {
         let _pool = Pool::new();
         crate::time_frame("Direct3D 11");
+        // Let the GPU draw the frame while the window server releases a drawable.
+        if interval == 0 && screen.is_some() {
+            self.lock().flush();
+        }
         let picture = screen.and_then(|s| s.next(source.desc.width, source.desc.height, interval));
         let drawable = picture.as_ref().map_or(std::ptr::null_mut(), Obj::id);
         let latency = self.owner.device().latency.load(SeqCst) as usize;

@@ -1,7 +1,7 @@
 //! Numbers about the running program in a corner of its picture: how fast frames come, and what
 //! they cost. Frames are always counted, so that the numbers are there as soon as it is shown.
 //!
-//! What counts is when frames get to the screen. Programs may draw many more, which nobody sees.
+//! FPS and the graph measure the game at Present. Metal reports separately which pictures it showed.
 use crate::metal::{self, Id, Obj};
 use crate::once;
 use std::collections::VecDeque;
@@ -44,9 +44,7 @@ struct State {
     /// When the program drew a frame, and how many milliseconds it took.
     last: Option<Instant>,
     drawn: f32,
-    /// When a frame got to the screen, in seconds.
-    last_shown: Option<f64>,
-    /// Milliseconds between frames on the screen, or between drawn ones if there is no screen.
+    /// Milliseconds between calls to Present, including any waits for a drawable or the GPU.
     times: VecDeque<f32>,
     /// Commands that the graphics card may still be working on.
     watched: VecDeque<Obj>,
@@ -101,14 +99,10 @@ pub fn count_pass(size: Option<(u32, u32)>) {
 fn scene() -> Option<(u32, u32)> {
     std::mem::take(&mut *SIZES.lock().unwrap()).into_iter().max_by_key(|(_, count)| *count).map(|(size, _)| size)
 }
-/// Called when a frame gets to the screen, with the time of the system in seconds.
-pub fn shown(time: f64) {
-    let mut state = state();
-    if let Some(period) = &mut state.period {
+/// Metal can combine several frames into a single update. This must not change the game's frame times.
+pub fn shown() {
+    if let Some(period) = &mut state().period {
         period.shown += 1;
-    }
-    if let Some(last) = state.last_shown.replace(time).filter(|last| time > *last && time - last < PAUSE.as_secs_f64()) {
-        state.note(((time - last) * 1000.0) as f32);
     }
 }
 pub fn count_wait(time: Duration) {
@@ -138,9 +132,7 @@ pub fn frame(api: &'static str) {
     let now = Instant::now();
     if let Some(time) = state.last.replace(now).map(|last| now - last).filter(|t| *t < PAUSE) {
         state.drawn = time.as_secs_f32() * 1000.0;
-        if state.last_shown.is_none() {
-            state.note(time.as_secs_f32() * 1000.0);
-        }
+        state.note(time.as_secs_f32() * 1000.0);
     }
     if let Some(period) = &mut state.period {
         period.frames += 1;
@@ -184,7 +176,7 @@ fn covered(intervals: &mut Vec<(f64, f64)>, until: &mut f64) -> f64 {
 impl State {
     const fn new() -> State {
         State {
-            api: "", last: None, drawn: 0.0, last_shown: None, times: VecDeque::new(), watched: VecDeque::new(), busy: Vec::new(), busy_until: 0.0,
+            api: "", last: None, drawn: 0.0, times: VecDeque::new(), watched: VecDeque::new(), busy: Vec::new(), busy_until: 0.0,
             period: None, lines: Vec::new(), pipeline: None, letters: None,
         }
     }
@@ -206,9 +198,8 @@ impl State {
         });
     }
     /// Writes the text anew if it is time for that.
-    fn update(&mut self, width: usize, height: usize) {
+    fn update(&mut self, width: usize, height: usize, now: Instant) {
         self.look_at_commands();
-        let now = Instant::now();
         if self.period.as_ref().is_some_and(|p| now - p.start < PERIOD) {
             return;
         }
@@ -234,15 +225,12 @@ impl State {
             let seconds = (now - p.start).as_secs_f64();
             (seconds, f64::from(p.frames), p.draws, p.cpu, p.shown)
         });
-        // Without a screen, what is drawn counts.
-        let has_screen = self.last_shown.is_some();
-        let on_screen = period.map(|(seconds, frames, .., shown)| if has_screen { f64::from(shown) } else { frames } / seconds);
-        line("FPS", rate(on_screen.map(|fps| fps as f32)));
+        line("FPS", rate(period.map(|(seconds, frames, ..)| (frames / seconds) as f32)));
         line("Average", rate(average));
         line("1% low", rate(low(&sorted, 100)));
         line("0.1% low", rate(low(&sorted, 1000)));
         let or_none = |text: Option<String>| plain(text.unwrap_or_else(|| "-".into()));
-        line("Drawn", or_none(period.map(|(seconds, frames, ..)| format!("{:.0} per second", frames / seconds))));
+        line("Shown", or_none(period.map(|(seconds, .., shown)| format!("{:.1}", f64::from(shown) / seconds))));
         line("GPU", or_none(period.map(|(seconds, frames, ..)| {
             format!("{:.1} ms {:3.0}%", gpu * 1000.0 / frames, (gpu / seconds * 100.0).min(100.0))
         })));
@@ -272,9 +260,9 @@ impl State {
         let Some(last) = self.period.replace(next).filter(|p| p.frames > 0) else { return };
         let (seconds, frames) = ((now - last.start).as_secs_f64(), f64::from(last.frames));
         eprintln!(
-            "gunnlod: {:.1} fps, {} on the screen, drawn in {:?}; each frame: {:.1} ms, GPU {:.1} ms, waiting {:.1} ms, CPU {:.1} ms, {:.0} draws, {:.1} passes, {:.1} command buffers",
+            "gunnlod: {:.1} fps, {:.1} on the screen, drawn in {:?}; each frame: {:.1} ms, GPU {:.1} ms, waiting {:.1} ms, CPU {:.1} ms, {:.0} draws, {:.1} passes, {:.1} command buffers",
             frames / seconds,
-            last.shown,
+            f64::from(last.shown) / seconds,
             scene().unwrap_or_default(),
             seconds * 1000.0 / frames,
             gpu * 1000.0 / frames,
@@ -318,7 +306,7 @@ impl State {
     }
     fn draw(&mut self, e: Id, width: usize, height: usize) -> Result<(), String> {
         let device = metal::device().ok_or("no graphics card")?;
-        self.update(width, height);
+        self.update(width, height, Instant::now());
         let size = (height as f64 / 1080.0 * 20.0).clamp(12.0, 60.0).round();
         if self.letters.as_ref().is_none_or(|l| l.size != size) {
             self.letters = Some(Letters::new(device, size)?);
@@ -500,6 +488,22 @@ fn memory() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_slow_display_does_not_limit_the_frame_counter() {
+        let _pool = metal::Pool::new();
+        let mut s = State::new();
+        let now = Instant::now();
+        for _ in 0..97 {
+            s.note(1000.0 / 97.0);
+        }
+        s.period = Some(Period { start: now - Duration::from_secs(1), frames: 97, shown: 60, draws: 0, cpu: 0.0 });
+        s.update(2600, 1626, now);
+        let value = |name| s.lines.iter().find(|line| line.label == name).unwrap().value.as_str();
+        assert_eq!(value("FPS"), "97.0");
+        assert_eq!(value("Average"), "97.0");
+        assert_eq!(value("Shown"), "60.0");
+    }
 
     #[test]
     fn slow_frames() {

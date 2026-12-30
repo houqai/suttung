@@ -914,7 +914,11 @@ fn report(view: Id, event: Event) {
     /// Without this limit, a key would seem to be held after a long pause.
     const MOST: Duration = Duration::from_millis(150);
     let Some(hwnd) = owner(view) else { return };
-    let least = gunnlod::frame_time().min(MOST);
+    // Only a release needs the frame time. Mouse motion must not wait for the HUD lock.
+    let least = match event {
+        Event::Key { down: false, .. } | Event::Button { down: false, .. } => gunnlod::frame_time().min(MOST),
+        _ => Duration::ZERO,
+    };
     let (now, later) = PRESSES.lock().unwrap().take(hwnd, event, Instant::now(), least);
     for (hwnd, event) in now {
         deliver(hwnd, event);

@@ -883,6 +883,14 @@ static void swap_chain() {
     Ptr<IDXGISwapChain1> chain;
     CHECK(factory->CreateSwapChainForHwnd(device, window, &d, nullptr, nullptr, &chain) == S_OK);
     CHECK(chain->GetDesc1(&d) == S_OK && d.Width == 320 && d.Height == 200);
+    UINT presents = 0;
+    DXGI_PRESENT_PARAMETERS parameters = {};
+    CHECK(chain->Present(0, DXGI_PRESENT_TEST) == S_OK);
+    CHECK(chain->GetLastPresentCount(&presents) == S_OK && presents == 0);
+    for (UINT frame = 1; frame <= 97; ++frame) {
+        CHECK(chain->Present1(0, 0, &parameters) == S_OK);
+        CHECK(chain->GetLastPresentCount(&presents) == S_OK && presents == frame);
+    }
     resolve_in_frames(chain);
     for (int i = 0; i < 2; i++) {
         Texture back;
