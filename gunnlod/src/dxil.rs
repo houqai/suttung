@@ -185,6 +185,12 @@ pub struct Patch {
     pub primitive: u32,
     pub most: f32,
 }
+impl Patch {
+    /// The description of a patch for a hull shader of Direct3D 11.
+    pub fn new(inputs: u32, outputs: u32, domain: u32, partition: u32, primitive: u32, most: f32) -> Patch {
+        Patch { function: None, inputs, outputs, domain, partition, primitive, most }
+    }
+}
 
 /// The function that metadata names.
 fn function_of(module: &Module, node: Option<usize>) -> Option<usize> {

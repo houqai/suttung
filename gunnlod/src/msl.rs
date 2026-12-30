@@ -60,6 +60,11 @@ pub const CAPTURE_START: &str = "\
     uint at = (in_grid.y * info[1] + in_grid.x) * info[0];
     uint in_vertex = info[2] == 0u ? in_grid.x : info[2] == 1u ? uint(indices[in_grid.x]) : ((const device uint*)indices)[in_grid.x];
 ";
+/// The start of a hull shader phase, which finds its input patch.
+pub const HULL_START: &str = "\
+    uint patch_global = in_grid.y;
+    uint first_vertex = (patch_global / info[3]) * info[1] + (patch_global % info[3]) * info[4];
+";
 /// A resource that the shader uses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Binding {
@@ -170,6 +175,9 @@ enum Resource {
 
 struct Writer {
     stage: Stage,
+    role: Role,
+    /// The tessellation domain: 2 triangles, 3 quads.
+    domain: u32,
     body: String,
     indent: usize,
     next: usize,
@@ -220,6 +228,30 @@ impl Writer {
     fn register(&self, o: &Operand) -> Result<String> {
         Ok(match o.file {
             File::Temp => format!("r{}", o.register()),
+            File::Input if self.stage == Stage::Hull => {
+                let cp = self.index(o, 0)?;
+                let register = self.index(o, 1)?;
+                format!(
+                    "((const device uint4*)vertices)[((first_vertex + ({cp})) * info[0] + ({register}) * 4u) / 4u]"
+                )
+            }
+            File::Other(22) | File::Other(23) if self.stage == Stage::Hull => "uint4(in_grid.x)".into(),
+            File::Other(25) if self.stage == Stage::Domain => {
+                let cp = self.index(o, 0)?;
+                let register = self.index(o, 1)?;
+                format!(
+                    "((const device uint4*)points)[((in_patch * info[5] + ({cp})) * info[6] + ({register}) * 4u) / 4u]"
+                )
+            }
+            File::Other(27) if self.stage == Stage::Domain => {
+                let register = self.index(o, 0)?;
+                format!("((const device uint4*)patches)[(in_patch * info[7] + ({register}) * 4u) / 4u]")
+            }
+            File::Other(28) if self.stage == Stage::Domain => match self.domain {
+                2 => "uint4(as_type<uint3>(in_domain), 0u)".into(),
+                3 => "uint4(as_type<uint2>(in_domain), 0u, 0u)".into(),
+                other => return Err(format!("the tessellation domain {other} is not supported")),
+            },
             File::Input => format!("v[{}]", self.index(o, 0)?),
             File::Output => format!("o[{}]", self.index(o, 0)?),
             File::IndexableTemp => format!("x{}[{}]", o.register(), self.index(o, 1)?),
@@ -228,6 +260,9 @@ impl Writer {
             File::OutputDepth | File::OutputDepthGreaterEqual | File::OutputDepthLessEqual => "o_depth".into(),
             File::OutputCoverage => "o_coverage".into(),
             File::InputCoverage => "v_coverage".into(),
+            // Direct3D resets the primitive number for each instance.
+            File::PrimitiveId if self.stage == Stage::Hull => "uint4(in_grid.y % info[3])".into(),
+            File::PrimitiveId if self.stage == Stage::Domain => "uint4(in_patch % info[3])".into(),
             File::PrimitiveId => "v_primitive".into(),
             File::ThreadId => "v_thread".into(),
             File::ThreadGroupId => "v_group".into(),
@@ -266,6 +301,16 @@ impl Writer {
         let value = if ty == U { value.into() } else { format!("as_type<{}>({value})", U.name(to.len())) };
         let text = format!("{}.{} = {value};", self.register(o)?, letters(&to));
         self.line(&text);
+        if self.stage == Stage::Hull && self.role == Role::Patch && o.file == File::Output {
+            let at = self.index(o, 0)?;
+            let mark = match to.len() {
+                1 => "~0u",
+                2 => "uint2(~0u)",
+                3 => "uint3(~0u)",
+                _ => "uint4(~0u)",
+            };
+            self.line(&format!("ow[{at}].{} = {mark};", letters(&to)));
+        }
         Ok(())
     }
     /// Stores the result of an arithmetic instruction, which may ask for the range from 0 to 1.
@@ -740,7 +785,9 @@ impl Writer {
 
     fn instruction(&mut self, i: &Instruction) -> Result {
         match i.op {
-            NOP | DCL_RESOURCE..=DCL_GLOBAL_FLAGS | DCL_THREAD_GROUP..=DCL_RESOURCE_STRUCTURED | CUSTOM_DATA => Ok(()),
+            NOP | DCL_RESOURCE..=DCL_GLOBAL_FLAGS | DCL_THREAD_GROUP..=DCL_RESOURCE_STRUCTURED | CUSTOM_DATA
+                | HS_DECLS | HS_CONTROL_POINT_PHASE | HS_FORK_PHASE | HS_JOIN_PHASE
+                | DCL_INPUT_CONTROL_POINT_COUNT..=DCL_HS_JOIN_PHASE_INSTANCE_COUNT => Ok(()),
 
             MOV => self.compute(i, F, F, |s, _| s[0].clone()).and(Ok(())),
             MOVC => {
@@ -1039,8 +1086,13 @@ pub fn attribute(register: u32, ty: &str, packed: u32) -> String {
     format!("{ty}4(uint4(in.a{register}.x) >> uint4(0u, 10u, 20u, 30u) & uint4(1023u, 1023u, 1023u, 3u))")
 }
 pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
-    if role == Role::Patch {
-        return Err("tessellation with shaders before model 6 is not supported".into());
+    let hull = shader.stage == Stage::Hull;
+    let domain = shader.stage == Stage::Domain;
+    if hull && shader.tess.is_none() || domain && shader.tess.is_none() {
+        return Err("a tessellation shader has no patch description".into());
+    }
+    if role == Role::Patch && !hull {
+        return Err("only a hull shader has a patch constant phase".into());
     }
     if role == Role::Capture && shader.stage != Stage::Vertex {
         return Err("stream output from this stage is not supported".into());
@@ -1049,6 +1101,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let dual_source = role == Role::DualSource;
     let mut w = Writer {
         stage: shader.stage,
+        role,
+        domain: shader.tess.map_or(0, |t| t.domain),
         body: String::new(),
         indent: 1,
         next: 0,
@@ -1198,7 +1252,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                 w.shared.insert(slot, (bytes / 4, stride));
                 let _ = writeln!(start, "    threadgroup uint g{slot}[{}];", (bytes / 4).max(1));
             }
-            DCL_INPUT..=DCL_INPUT_PS_SIV => {
+            DCL_INPUT..=DCL_INPUT_PS_SIV if !hull && !domain => {
                 let operand = i.operands.first().ok_or("a declaration without an operand")?;
                 declared_inputs.push(Declared { operand, token: i.token, system: i.rest.first().copied().unwrap_or(0) });
             }
@@ -1213,16 +1267,38 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         parameters.push(format!("constant uint* sizes [[buffer({buffers})]]"));
         buffers += 1;
     }
-    if capture {
-        for (memory, text) in [
+    let memory: &[(Memory, &str)] = if capture {
+        &[
             (Memory::Info, "constant uint* info"),
             (Memory::Vertices, "device uint* vertices"),
             (Memory::Indices, "const device ushort* indices"),
-        ] {
-            bindings.push(Binding { kind: Kind::Memory(memory), slot: 0, index: buffers });
-            parameters.push(format!("{text} [[buffer({buffers})]]"));
-            buffers += 1;
-        }
+        ]
+    } else if hull && role == Role::Patch {
+        &[
+            (Memory::Info, "constant uint* info"),
+            (Memory::Vertices, "const device uint* vertices"),
+            (Memory::Patches, "device uint* patches"),
+            (Memory::Factors, "device half* factors"),
+        ]
+    } else if hull {
+        &[
+            (Memory::Info, "constant uint* info"),
+            (Memory::Vertices, "const device uint* vertices"),
+            (Memory::Points, "device uint* points"),
+        ]
+    } else if domain {
+        &[
+            (Memory::Info, "constant uint* info"),
+            (Memory::Points, "const device uint* points"),
+            (Memory::Patches, "const device uint* patches"),
+        ]
+    } else {
+        &[]
+    };
+    for (each, text) in memory {
+        bindings.push(Binding { kind: Kind::Memory(*each), slot: 0, index: buffers });
+        parameters.push(format!("{text} [[buffer({buffers})]]"));
+        buffers += 1;
     }
     const METAL_BUFFERS: u32 = 31;
     if buffers > METAL_BUFFERS || samplers > 16 || textures > 128 {
@@ -1350,6 +1426,11 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let registers = shader.outputs.iter().map(|e| e.register).filter(|r| *r != u32::MAX).chain(written).max().map_or(0, |r| r + 1);
     if registers > 0 {
         let _ = writeln!(start, "    uint4 o[{registers}] = {{}};");
+        if hull && role == Role::Patch {
+            // Instances of a fork phase write different patch constants. Remember what this
+            // instance wrote, since the others are left at zero here.
+            let _ = writeln!(start, "    uint4 ow[{registers}] = {{}};");
+        }
     }
     let mut fields = String::new(); // of the output structure
     let mut finish = String::new();
@@ -1367,8 +1448,65 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             }
         }
         w.epilogue = format!("{{ {stores}return; }}\n");
+    } else if hull {
+        let mut stores = String::new();
+        let tess = shader.tess.unwrap_or_default();
+        if role == Role::Patch {
+            let mut factor_stores = String::new();
+            for i in &shader.code {
+                if i.op != DCL_OUTPUT_SIV {
+                    continue;
+                }
+                let Some(operand) = i.operands.first() else { continue };
+                if operand.file != File::Output {
+                    continue;
+                }
+                let register = operand.register();
+                let code = i.rest.first().copied().unwrap_or(0);
+                let slot = match (tess.domain, code) {
+                    (2, 17) => Some(0),
+                    (2, 18) => Some(1),
+                    (2, 19) => Some(2),
+                    (2, 20) => Some(3),
+                    (3, 11) => Some(0),
+                    (3, 12) => Some(1),
+                    (3, 13) => Some(2),
+                    (3, 14) => Some(3),
+                    (3, 15) => Some(4),
+                    (3, 16) => Some(5),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    let bits = components(operand.mask);
+                    if bits.len() != 1 {
+                        return Err("a tessellation factor is not one component".into());
+                    }
+                    let all = if tess.domain == 2 { 4 } else { 6 };
+                    let _ = writeln!(factor_stores,
+                        "if (ow[{register}].{}) factors[patch_global * {all}u + {slot}u] = half(as_type<float>(o[{register}].{}));",
+                        LETTERS[bits[0]], LETTERS[bits[0]]);
+                }
+            }
+            let _ = writeln!(stores, "uint at = patch_global * info[7];");
+            for register in 0..registers as u32 {
+                for c in 0..4 {
+                    let _ = writeln!(stores, "if (ow[{register}].{} & 0x{:x}u) patches[at + {}u] = o[{register}].{};",
+                        LETTERS[c], 1u32 << c, register * 4 + c as u32, LETTERS[c]);
+                }
+            }
+            stores.push_str(&factor_stores);
+        } else {
+            let _ = writeln!(stores, "uint at = (patch_global * info[5] + in_grid.x) * info[6];");
+            for e in shader.outputs.iter().filter(|e| e.register != u32::MAX) {
+                for c in components(e.mask) {
+                    let _ = writeln!(stores, "points[at + {}u] = o[{}].{};", e.register * 4 + c as u32,
+                        e.register, LETTERS[c]);
+                }
+            }
+        }
+        w.epilogue = format!("{{ {stores}return; }}\n");
     } else {
-        if shader.stage == Stage::Vertex {
+        if matches!(shader.stage, Stage::Vertex | Stage::Domain) {
         let mut clip = Vec::new();
         for e in shader.outputs.iter().filter(|e| e.register != u32::MAX) {
             let register = format!("o[{}]", e.register);
@@ -1444,17 +1582,36 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     if capture {
         start.insert_str(0, CAPTURE_START);
         parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+    } else if hull {
+        start.insert_str(0, HULL_START);
+        parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+    } else if domain {
+        let ty = if w.domain == 3 { "float2" } else { "float3" };
+        parameters.push("uint in_patch [[patch_id]]".into());
+        parameters.push(format!("{ty} in_domain [[position_in_patch]]"));
     }
     for i in &shader.code {
         w.instruction(i)?;
     }
-    let (kind, result) = if capture {
-        ("kernel", "void")
+    let (kind, result) = if capture || hull {
+        ("kernel".to_string(), "void")
     } else {
         match shader.stage {
-            Stage::Vertex => ("vertex", if has_output { "Out" } else { "void" }),
-            Stage::Pixel => ("fragment", if has_output { "Out" } else { "void" }),
-            Stage::Compute => ("kernel", "void"),
+            Stage::Vertex => ("vertex".to_string(), if has_output { "Out" } else { "void" }),
+            Stage::Domain => {
+                let tess = shader.tess.unwrap_or_default();
+                let domain = if tess.domain == 3 { "quad" } else { "triangle" };
+                let inputs = if tess.input_count != 0 {
+                    tess.input_count
+                } else if tess.domain == 3 {
+                    4
+                } else {
+                    3
+                };
+                (format!("[[patch({domain}, {inputs})]] vertex"), if has_output { "Out" } else { "void" })
+            }
+            Stage::Pixel => ("fragment".to_string(), if has_output { "Out" } else { "void" }),
+            Stage::Compute => ("kernel".to_string(), "void"),
             other => return Err(format!("{other:?} shaders are not supported")),
         }
     };
@@ -1462,7 +1619,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let source = format!(
         "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );
-    let stride = if capture {
+    let stride = if capture || hull {
         shader.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| (e.register + 1) * 4).max().unwrap_or(4)
     } else {
         0

@@ -403,7 +403,7 @@ fn clipboard_sound_and_system() {
 #[test]
 fn direct3d_11() {
     let exe = build("d3d11.cpp", &["-static", "-std=c++17", "-ld3d11", "-ldxgi", "-lgdi32", "-luser32", "-luuid"]);
-    let out = suttung(&[exe.to_str().unwrap()]);
+    let out = suttung(&[exe.to_str().unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe")]);
     assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
 }
 

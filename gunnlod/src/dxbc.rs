@@ -56,8 +56,32 @@ pub struct Shader {
     pub stage: Stage,
     pub inputs: Vec<Element>,
     pub outputs: Vec<Element>,
+    /// Patch constants from the PCSG signature.
+    pub patch: Vec<Element>,
+    pub tess: Option<Tess>,
+    /// Which part of a hull shader this is.
+    pub hull_phase: Option<HullPhase>,
     pub code: Vec<Instruction>,
     pub registers: Registers,
+}
+/// The tessellation that a hull or domain shader uses.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tess {
+    /// D3D11_SB_TESSELLATOR_DOMAIN: 1 lines, 2 triangles, 3 quads.
+    pub domain: u32,
+    /// The partition mode, from 1 to 4.
+    pub partition: u32,
+    /// Points, lines, clockwise and counter-clockwise triangles, from 1 to 4.
+    pub primitive: u32,
+    pub input_count: u32,
+    pub output_count: u32,
+    pub most: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HullPhase {
+    Control,
+    Fork(u32),
+    Join(u32),
 }
 
 /// The register and the space of each slot, if they are different from the slot and 0.
@@ -211,12 +235,15 @@ pub fn inputs(data: &[u8]) -> Result<Vec<Element>> {
 
 pub fn parse(data: &[u8]) -> Result<Shader> {
     let mut outputs = Vec::new();
+    let mut patch = Vec::new();
     let mut code = None;
     for (name, body) in parts(data)? {
         match name {
             b"OSGN" => outputs = signature(body, 24, 0)?,
             b"OSG5" => outputs = signature(body, 28, 4)?,
             b"OSG1" => outputs = signature(body, 32, 4)?,
+            b"PCSG" => patch = signature(body, 24, 0)?,
+            b"PCS1" => patch = signature(body, 32, 4)?,
             b"SHDR" | b"SHEX" => code = Some(body),
             b"DXIL" => return Err("shader model 6 is not supported".into()),
             _ => {}
@@ -242,9 +269,81 @@ pub fn parse(data: &[u8]) -> Result<Shader> {
         code.push(instruction);
         at = next;
     }
+    let mut tess = None;
+    if matches!(stage, Stage::Hull | Stage::Domain) {
+        let mut found = Tess { most: 64.0, ..Tess::default() };
+        for i in &code {
+            match i.op {
+                crate::op::DCL_INPUT_CONTROL_POINT_COUNT => found.input_count = i.token >> 11 & 0x3f,
+                crate::op::DCL_OUTPUT_CONTROL_POINT_COUNT => found.output_count = i.token >> 11 & 0x3f,
+                crate::op::DCL_TESS_DOMAIN => found.domain = i.token >> 11 & 3,
+                crate::op::DCL_TESS_PARTITIONING => found.partition = i.token >> 11 & 7,
+                crate::op::DCL_TESS_OUTPUT_PRIMITIVE => found.primitive = i.token >> 11 & 7,
+                crate::op::DCL_HS_MAX_TESSFACTOR if !i.rest.is_empty() => found.most = f32::from_bits(i.rest[0]),
+                _ => {}
+            }
+        }
+        tess = Some(found);
+    }
     const MODEL_5_1: u32 = 0x51;
     let registers = if version & 0xff == MODEL_5_1 { number_resources(&mut code)? } else { Registers::default() };
-    Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, code, registers })
+    Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, patch, tess, hull_phase: None, code, registers })
+}
+/// Splits a hull shader into its control point phase and its patch constant phases.
+pub fn hull_phases(shader: &Shader) -> Result<Vec<Shader>> {
+    use crate::op::*;
+    if shader.stage != Stage::Hull {
+        return Err("only a hull shader has phases".into());
+    }
+    let mut preamble = Vec::new();
+    let mut phases: Vec<(HullPhase, Vec<Instruction>)> = Vec::new();
+    for i in &shader.code {
+        match i.op {
+            HS_DECLS | DCL_INPUT_CONTROL_POINT_COUNT..=DCL_HS_MAX_TESSFACTOR => {}
+            HS_CONTROL_POINT_PHASE => {
+                phases.push((HullPhase::Control, Vec::new()));
+            }
+            HS_FORK_PHASE => {
+                phases.push((HullPhase::Fork(0), Vec::new()));
+            }
+            HS_JOIN_PHASE => {
+                phases.push((HullPhase::Join(0), Vec::new()));
+            }
+            DCL_HS_FORK_PHASE_INSTANCE_COUNT | DCL_HS_JOIN_PHASE_INSTANCE_COUNT => {
+                let count = i.rest.first().copied().unwrap_or(0);
+                if let Some((phase, _)) = phases.last_mut() {
+                    *phase = match *phase {
+                        HullPhase::Fork(_) => HullPhase::Fork(count),
+                        HullPhase::Join(_) => HullPhase::Join(count),
+                        other => other,
+                    };
+                }
+            }
+            _ => match phases.last_mut() {
+                Some((_, code)) => code.push(i.clone()),
+                None => preamble.push(i.clone()),
+            },
+        }
+    }
+    if !phases.iter().any(|(kind, _)| *kind == HullPhase::Control) {
+        return Err("a hull shader has no control point phase".into());
+    }
+    let mut result = Vec::new();
+    for (kind, phase) in phases {
+        if matches!(kind, HullPhase::Join(_)) {
+            return Err("hull shaders with a join phase are not supported".into());
+        }
+        let mut code = preamble.clone();
+        code.extend(phase);
+        let mut split = shader.clone();
+        split.code = code;
+        split.hull_phase = Some(kind);
+        if matches!(kind, HullPhase::Fork(_)) {
+            split.outputs = shader.patch.clone();
+        }
+        result.push(split);
+    }
+    Ok(result)
 }
 
 /// In shader model 5.1 a declaration names a range of registers in a space, and instructions

@@ -58,6 +58,13 @@ pub struct Shader {
     pub code: Arc<Code>,
     /// The buffers that get vertices, when this is a null geometry shader with stream output.
     pub streams: Option<Arc<StreamOutput>>,
+    /// The patch constant phases of a hull shader.
+    pub hull: Option<Arc<Hull>>,
+}
+pub struct Hull {
+    /// Each fork phase and how many threads within a patch it needs.
+    pub forks: Vec<(Arc<Code>, u32)>,
+    pub tess: dxbc::Tess,
 }
 #[derive(Clone, Debug)]
 pub struct StreamEntry {
@@ -269,12 +276,43 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
     if out.is_null() {
         return S_FALSE;
     }
+    let mut code_object = None;
+    let mut hull = None;
+    if stage == Stage::Hull {
+        if let Some(shader) = parsed.as_ref() {
+            match dxbc::hull_phases(shader) {
+                Ok(phases) => {
+                    let tess = shader.tess.unwrap_or_default();
+                    let mut control = None;
+                    let mut forks = Vec::new();
+                    for phase in phases {
+                        let kind = phase.hull_phase;
+                        let code = Arc::new(Code::new(Stage::Hull, Some(Program::Tokens(phase))));
+                        match kind {
+                            Some(dxbc::HullPhase::Control) => control = Some(code),
+                            Some(dxbc::HullPhase::Fork(instances)) => forks.push((code, instances)),
+                            _ => {}
+                        }
+                    }
+                    if let Some(control) = control {
+                        code_object = Some(control);
+                        hull = Some(Arc::new(Hull { forks, tess }));
+                    } else {
+                        once("a hull shader has no control point phase".into());
+                    }
+                }
+                Err(e) => once(format!("a hull shader cannot be split into phases: {e}")),
+            }
+        }
+    }
+    let code = code_object.unwrap_or_else(|| Arc::new(Code::new(stage, parsed.map(Program::Tokens))));
     let shader = Ref::new(Shader {
         owner: Owner::new(&this.object()),
         id: new_id(),
         stage,
-        code: Arc::new(Code::new(stage, parsed.map(Program::Tokens))),
+        code,
         streams: None,
+        hull,
     });
     // Compiling is slow, and games make shaders right before they need them.
     if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
@@ -293,7 +331,7 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
             }
         }
         // Simple geometry shaders are joined with a vertex shader later.
-        if stage != Stage::Geometry {
+        if !matches!(stage, Stage::Geometry | Stage::Hull | Stage::Domain) {
             once(format!("{stage:?} shaders are not supported, what they draw is missing"));
         }
     }
@@ -379,6 +417,7 @@ pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
         stage: Stage::Geometry,
         code: Arc::new(Code::new(Stage::Geometry, None)),
         streams: Some(Arc::new(StreamOutput { entries, strides: all_strides, draws })),
+        hull: None,
     });
     shader.give_to(out);
     S_OK

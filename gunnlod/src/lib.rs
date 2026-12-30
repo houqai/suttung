@@ -151,9 +151,21 @@ mod tests {
     fn shaders_from_files() {
         for path in std::env::var("GUNNLOD_SHADERS").unwrap_or_default().split(':').filter(|p| !p.is_empty()) {
             let shader = crate::dxbc::parse(&std::fs::read(path).unwrap()).unwrap();
-            let translated = crate::msl::translate(&shader, crate::msl::Role::Usual, 0).unwrap();
-            println!("--- {path}\n{}\n{:?}", translated.source, translated.bindings);
-            crate::metal::compile(&translated.source, crate::msl::ENTRY).unwrap();
+            let phases: Vec<_> = if shader.stage == crate::dxbc::Stage::Hull {
+                crate::dxbc::hull_phases(&shader).unwrap()
+            } else {
+                vec![shader.clone()]
+            };
+            for phase in &phases {
+                let role = if matches!(phase.hull_phase, Some(crate::dxbc::HullPhase::Fork(_))) {
+                    crate::msl::Role::Patch
+                } else {
+                    crate::msl::Role::Usual
+                };
+                let translated = crate::msl::translate(phase, role, 0).unwrap();
+                println!("--- {path}\n{}\n{:?}", translated.source, translated.bindings);
+                crate::metal::compile(&translated.source, crate::msl::ENTRY).unwrap();
+            }
         }
     }
 }

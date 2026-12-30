@@ -25,6 +25,9 @@ const DXGI_ERROR_WAS_STILL_DRAWING: Hresult = 0x887a_000a;
 pub const STAGES: usize = 6;
 pub const VERTEX: usize = 0;
 pub const PIXEL: usize = 1;
+pub const GEOMETRY: usize = 2;
+pub const HULL: usize = 3;
+pub const DOMAIN: usize = 4;
 /// These two exist only in Direct3D 12. Metal calls amplification shaders object shaders.
 pub const MESH: usize = 2;
 pub const OBJECT: usize = 3;
@@ -66,6 +69,15 @@ pub struct StreamTarget {
     pub offset: u32,
     /// How many vertices went into the buffer since its target was set.
     pub vertices: u32,
+}
+/// The memory that a tessellated draw hands from the vertex shader to the domain shader.
+#[derive(Clone)]
+struct TessState {
+    info: [u32; 8],
+    capture: Memory,
+    points: Memory,
+    patches: Memory,
+    factors: Memory,
 }
 /// Everything that the program can set.
 #[derive(Clone)]
@@ -350,6 +362,7 @@ pub struct State {
     capture_states: HashMap<(u64, u64, [u32; VERTEX_BUFFERS], Option<usize>), Option<Obj>>,
     /// How many vertices the program's buffers received from stream output.
     pub stream_counts: HashMap<usize, u32>,
+    tess: Option<TessState>,
     /// What is left of PATIENCE for this frame.
     patience: Duration,
     /// The number of frames shown so far.
@@ -453,6 +466,7 @@ impl Context {
             pipelines: HashMap::new(),
             capture_states: HashMap::new(),
             stream_counts: HashMap::new(),
+            tess: None,
             patience: PATIENCE,
             shown: 0,
             current_pipeline: None,
@@ -1486,21 +1500,26 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
 
     /// Gets everything ready. Returns the encoder and the MTLPrimitiveType.
     fn prepare(&mut self) -> Option<(Id, usize)> {
-        let (primitive, class) = match self.bound.topology {
-            1 => (0, 1),
-            2 => (1, 2),
-            3 => (2, 2),
-            4 => (3, 3),
-            5 => (4, 3),
-            other => {
-                once(format!("primitives of the kind {other} are not supported"));
-                return None;
+        let tess = self.tess.is_some();
+        let (primitive, class) = if tess {
+            (3, 3)
+        } else {
+            match self.bound.topology {
+                1 => (0, 1),
+                2 => (1, 2),
+                3 => (2, 2),
+                4 => (3, 3),
+                5 => (4, 3),
+                other => {
+                    once(format!("primitives of the kind {other} are not supported"));
+                    return None;
+                }
             }
         };
         const TRIANGLES: usize = 3;
         let joinable = |s: &Ref<Shader>| s.streams.is_some() || (s.stage == Stage::Geometry && class == TRIANGLES);
-        if self.bound.stages[2..COMPUTE].iter().flat_map(|s| &s.shader).any(|s| !joinable(s)) {
-            return None; // tessellation and the like
+        if self.bound.stages[GEOMETRY].shader.as_ref().is_some_and(|s| !joinable(s)) {
+            return None;
         }
         if self.bound.viewports.is_empty() || self.bound.sample_mask == 0 {
             return None;
@@ -1520,12 +1539,24 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if changed & changed::FIXED != 0 {
             self.set_fixed(e);
         }
-        for stage in [VERTEX, PIXEL] {
-            if changed & changed::stage(stage) != 0 {
-                self.bind(e, stage);
+        if tess {
+            for (source, target) in [(DOMAIN, VERTEX), (PIXEL, PIXEL)] {
+                if changed & (changed::stage(source) | changed::PIPELINE) != 0 {
+                    let dual = source == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
+                    let role = if dual { Role::DualSource } else { Role::Usual };
+                    if let Some(shader) = self.bound.stages[source].shader.clone() {
+                        self.bind_code(e, source, target, &shader.code, role);
+                    }
+                }
+            }
+        } else {
+            for stage in [VERTEX, PIXEL] {
+                if changed & changed::stage(stage) != 0 {
+                    self.bind(e, stage);
+                }
             }
         }
-        if changed & changed::VERTICES != 0 {
+        if changed & changed::VERTICES != 0 && !tess {
             self.bind_vertices(e);
         }
         self.changed = 0;
@@ -1534,12 +1565,19 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
 
     fn set_pipeline(&mut self, e: Id, topology: usize) -> Option<()> {
         let b = &self.bound;
-        let vertex = b.stages[VERTEX].shader.as_ref()?;
+        let tess_active = self.tess.is_some();
+        let vertex = if tess_active { b.stages[DOMAIN].shader.as_ref()? } else { b.stages[VERTEX].shader.as_ref()? };
         let pixel = b.stages[PIXEL].shader.as_ref();
-        let geometry = b.stages[2..COMPUTE].iter().find_map(|s| s.shader.as_ref()).filter(|g| g.streams.is_none());
+        let geometry = if tess_active {
+            None
+        } else {
+            b.stages[2..COMPUTE].iter().find_map(|s| s.shader.as_ref()).filter(|g| g.streams.is_none())
+        };
+        let hull = if tess_active { b.stages[HULL].shader.as_ref() } else { None };
         let blend: &Blend = b.blend.as_deref().unwrap_or(Blend::default());
+        let third = if tess_active { hull.map_or(0, |h| h.id) } else { geometry.map_or(0, |g| g.id) };
         let mut key = PipelineKey {
-            shaders: [vertex.id, pixel.map_or(0, |p| p.id), geometry.map_or(0, |g| g.id)],
+            shaders: [vertex.id, pixel.map_or(0, |p| p.id), third],
             layout: b.layout.as_ref().map_or(0, |l| l.id),
             blend: blend.id,
             strides: [0; VERTEX_BUFFERS],
@@ -1555,15 +1593,29 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return Some(());
         }
         if !self.pipelines.contains_key(&key) {
+            let patch = if tess_active {
+                let tess = hull?.hull.as_ref()?;
+                Some(crate::dxil::Patch::new(
+                    tess.tess.input_count, tess.tess.output_count, tess.tess.domain, tess.tess.partition,
+                    tess.tess.primitive, tess.tess.most,
+                ))
+            } else {
+                None
+            };
+            let vertex_code = if tess_active {
+                vertex.code.clone()
+            } else {
+                b.layout.as_ref().map_or(vertex.code.clone(), |l| vertex.code.for_layout(&l.attributes))
+            };
             let recipe = Recipe {
                 key: key.clone(),
-                vertex: b.layout.as_ref().map_or(vertex.code.clone(), |l| vertex.code.for_layout(&l.attributes)),
+                vertex: vertex_code,
                 pixel: pixel.map(|p| p.code.clone()),
                 geometry: geometry.map(|g| g.code.clone()),
-                attributes: b.layout.as_ref().map(|l| l.attributes.clone()),
+                attributes: if tess_active { None } else { b.layout.as_ref().map(|l| l.attributes.clone()) },
                 blend: blend.desc,
                 dual_source: blend.dual_source,
-                patch: None,
+                patch,
                 mesh: None,
             };
             let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
@@ -1911,29 +1963,38 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let Some(shader) = self.bound.stages[stage].shader.clone() else { return };
         let dual_source = stage == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
         let role = if dual_source { Role::DualSource } else { Role::Usual };
-        let Some(compiled) = shader.code.compiled(role) else { return };
+        self.bind_code(e, stage, stage, &shader.code, role);
+    }
+    /// Binds the resources of a shader of one Direct3D stage to an encoder of another.
+    fn bind_code(&mut self, e: Id, source: usize, target: usize, code: &Arc<Code>, role: Role) {
+        let Some(compiled) = code.compiled(role) else { return };
         let serial = self.gpu.open.load(SeqCst);
+        let tess = self.tess.clone();
         // In units of 4 bytes, as the shader wants them.
         let mut sizes: Vec<u32> = Vec::new();
         for b in &compiled.bindings {
             let (slot, index) = (b.slot as usize, b.index as usize);
-            let uav = || self.bound.uavs[(stage == COMPUTE) as usize].get(slot).and_then(Option::clone);
+            let uav = || match source {
+                COMPUTE => self.bound.uavs[1].get(slot).and_then(Option::clone),
+                PIXEL => self.bound.uavs[0].get(slot).and_then(Option::clone),
+                _ => None,
+            };
             match b.kind {
                 Kind::Constants => {
-                    let constants = self.bound.stages[stage].constants.get(slot).and_then(Option::as_ref);
+                    let constants = self.bound.stages[source].constants.get(slot).and_then(Option::as_ref);
                     let place = constants.and_then(|c| {
                         c.buffer.note_use(serial, false);
                         let (buffer, start) = c.buffer.place_in_metal()?;
                         Some((buffer, start + c.first as usize * 16))
                     });
                     let (buffer, offset) = place.unwrap_or((self.zeros.buffer(), self.zeros.offset));
-                    self.told.buffer(e, stage, index, buffer, offset);
+                    self.told.buffer(e, target, index, buffer, offset);
                 }
                 Kind::Texture => {
                     let mut texture = std::ptr::null_mut();
-                    if let Some(view) = self.bound.stages[stage].views.get(slot).and_then(Option::as_ref) {
+                    if let Some(view) = self.bound.stages[source].views.get(slot).and_then(Option::as_ref) {
                         // Direct3D takes textures away from shaders while they are drawn to.
-                        let is_target = stage != COMPUTE && {
+                        let is_target = source != COMPUTE && {
                             let depth = self.bound.depth_target.iter().filter(|d| !d.read_only);
                             self.bound.targets.iter().flatten().chain(depth).any(|t| t.overlaps(view))
                         };
@@ -1942,12 +2003,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                             view.resource.note_use(serial, false);
                         }
                     }
-                    self.told.texture(e, stage, index, texture);
+                    self.told.texture(e, target, index, texture);
                 }
                 Kind::Sampler => {
-                    let sampler = self.bound.stages[stage].samplers.get(slot).and_then(Option::as_ref);
+                    let sampler = self.bound.stages[source].samplers.get(slot).and_then(Option::as_ref);
                     let sampler = sampler.map_or(self.default_sampler.0, |s| s.object.0);
-                    self.told.sampler(e, stage, index, sampler);
+                    self.told.sampler(e, target, index, sampler);
                 }
                 Kind::UavTexture => {
                     let view = uav();
@@ -1955,22 +2016,22 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     if let Some(view) = &view {
                         view.resource.note_use(serial, true);
                     }
-                    self.told.texture(e, stage, index, texture);
+                    self.told.texture(e, target, index, texture);
                 }
                 Kind::Buffer | Kind::UavBuffer => {
                     let is_uav = b.kind == Kind::UavBuffer;
-                    let view = if is_uav { uav() } else { self.bound.stages[stage].views.get(slot).and_then(Option::clone) };
+                    let view = if is_uav { uav() } else { self.bound.stages[source].views.get(slot).and_then(Option::clone) };
                     let part = view.as_ref().and_then(|v| Some((v.resource.memory()?, v.bytes?)));
                     match (part, &view) {
                         (Some((memory, bytes)), Some(view)) => {
                             view.resource.note_use(serial, is_uav);
                             sizes.push(bytes.len as u32 / 4);
-                            self.tell_buffer(e, stage, index, &memory, bytes.start);
+                            self.tell_buffer(e, target, index, &memory, bytes.start);
                         }
                         _ => {
                             sizes.push(0);
                             let zeros = self.zeros.clone();
-                            self.tell_buffer(e, stage, index, &zeros, 0);
+                            self.tell_buffer(e, target, index, &zeros, 0);
                         }
                     }
                 }
@@ -1978,17 +2039,122 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     let counter = uav().and_then(|v| v.counter.lock().unwrap().clone());
                     // Whatever is counted without a counter goes nowhere.
                     let Some(counter) = counter.or_else(|| self.gpu.allocate_short(4)) else { return };
-                    self.tell_buffer(e, stage, index, &counter, 0);
+                    self.tell_buffer(e, target, index, &counter, 0);
                 }
                 Kind::Sizes => {
-                    self.told.numbers(e, stage, index, &sizes);
+                    self.told.numbers(e, target, index, &sizes);
                 }
-                // Direct3D 11 has no shaders of model 6, and no tessellation yet.
-                Kind::Table(_) | Kind::Heap(_) | Kind::Memory(_) | Kind::Scene => {}
+                Kind::Memory(which) => {
+                    let memory = tess.as_ref().and_then(|t| match which {
+                        Shared::Info => None,
+                        Shared::Vertices => Some(&t.capture),
+                        Shared::Points => Some(&t.points),
+                        Shared::Patches => Some(&t.patches),
+                        Shared::Factors => Some(&t.factors),
+                        Shared::Indices => None,
+                    });
+                    match (which, memory) {
+                        (Shared::Info, _) => {
+                            let info = tess.as_ref().map_or([0; 8], |t| t.info);
+                            self.told.numbers(e, target, index, &info);
+                        }
+                        (_, Some(memory)) => {
+                            self.told.buffer(e, target, index, memory.buffer(), memory.offset);
+                        }
+                        _ => {
+                            let zeros = self.zeros.clone();
+                            self.told.buffer(e, target, index, zeros.buffer(), zeros.offset);
+                        }
+                    }
+                }
+                Kind::Table(_) | Kind::Heap(_) | Kind::Scene => {}
             }
         }
     }
 
+    /// Draws control point patches through a hull and domain shader.
+    fn draw_patches(
+        &mut self, count: u32, first: u32, base: i32, instances: u32, first_instance: u32, indexed: bool,
+    ) -> Option<()> {
+        let hull_shader = self.bound.stages[HULL].shader.clone()?;
+        let domain = self.bound.stages[DOMAIN].shader.clone()?;
+        let hull = hull_shader.hull.clone()?;
+        if domain.code.compiled(Role::Usual).is_none() {
+            return None;
+        }
+        if self.bound.stages[GEOMETRY].shader.is_some() {
+            once("geometry shaders with tessellation are not supported".into());
+            return None;
+        }
+        let input_count = hull.tess.input_count;
+        let output_count = hull.tess.output_count;
+        if input_count == 0 || output_count == 0 || self.bound.topology.checked_sub(32) != Some(input_count) {
+            return None;
+        }
+        let patches_per_instance = count / input_count;
+        if patches_per_instance == 0 || count % input_count != 0 {
+            return None;
+        }
+        let total_patches = patches_per_instance.checked_mul(instances)?;
+        let factor_count = match hull.tess.domain {
+            2 => 4,
+            3 => 6,
+            _ => {
+                once("tessellation of lines and points is not supported".into());
+                return None;
+            }
+        };
+        let (capture, capture_stride) = self.capture_vertices(count, first, base, instances, first_instance, indexed)?;
+        let control = hull_shader.code.compiled(Role::Usual)?;
+        let control_id = control.pipeline.as_ref()?.0;
+        let control_stride = control.stride;
+        let mut forks = Vec::new();
+        for (phase, instances) in &hull.forks {
+            let compiled = phase.compiled(Role::Patch)?;
+            forks.push((phase.clone(), *instances, compiled.pipeline.as_ref()?.0, compiled.stride));
+        }
+        let patch_stride = forks.iter().map(|(_, _, _, stride)| *stride).max().unwrap_or(0);
+        let points_size = total_patches as usize * output_count as usize * control_stride as usize * 4;
+        let patches_size = total_patches as usize * patch_stride as usize * 4;
+        let factors_size = total_patches as usize * factor_count as usize * 2;
+        let points = self.gpu.allocate_short(points_size.max(4))?;
+        let patches = self.gpu.allocate_short(patches_size.max(4))?;
+        let factors = self.gpu.allocate_short(factors_size.max(4))?;
+        unsafe {
+            points.contents().write_bytes(0, points_size);
+            patches.contents().write_bytes(0, patches_size);
+            factors.contents().write_bytes(0, factors_size);
+        }
+        let info = [capture_stride, count, 0, patches_per_instance, input_count, output_count, control_stride, patch_stride];
+        self.tess = Some(TessState { info, capture, points, patches, factors });
+        {
+            let e = self.compute();
+            self.told = Told::default();
+            msg!(e, "setComputePipelineState:", control_id => Id; ());
+            self.bind_code(e, HULL, COMPUTE, &hull_shader.code, Role::Usual);
+            let threads = Size { width: output_count as usize, height: total_patches as usize, depth: 1 };
+            let group = Size { width: (output_count as usize).clamp(1, 32), height: 1, depth: 1 };
+            msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+        }
+        for (phase, count_per_patch, pipeline, _) in forks {
+            let e = self.compute();
+            self.told = Told::default();
+            msg!(e, "setComputePipelineState:", pipeline => Id; ());
+            self.bind_code(e, HULL, COMPUTE, &phase, Role::Patch);
+            let threads = Size { width: count_per_patch.max(1) as usize, height: total_patches as usize, depth: 1 };
+            let group = Size { width: count_per_patch.max(1) as usize, height: 1, depth: 1 };
+            msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+        }
+        let (e, _) = self.prepare()?;
+        let factors = self.tess.as_ref()?.factors.clone();
+        msg!(e, "setTessellationFactorBuffer:offset:instanceStride:", factors.buffer() => Id,
+            factors.offset => usize, 0 => usize; ());
+        msg!(e,
+            "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
+            output_count as usize => usize, 0 => usize, total_patches as usize => usize,
+            std::ptr::null_mut() => Id, 0 => usize, 1 => usize, 0 => usize; ());
+        Some(())
+    }
     pub fn draw(&mut self, count: u32, first: u32, instances: u32, first_instance: u32) {
         if count == 0 || instances == 0 {
             return;
@@ -1999,6 +2165,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if !self.allowed() {
             return;
         }
+        if self.bound.topology > 32 {
+            let _ = self.draw_patches(count, first, 0, instances, first_instance, false);
+            return;
+        }
+        self.tess = None;
         if let Some(draws) = self.write_streams(count, first, 0, instances, first_instance, false) {
             if !draws {
                 return;
@@ -2039,6 +2210,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if !self.allowed() {
             return;
         }
+        if self.bound.topology > 32 {
+            let _ = self.draw_patches(count, first, base, instances, first_instance, true);
+            return;
+        }
+        self.tess = None;
         if let Some(draws) = self.write_streams(count, first, base, instances, first_instance, true) {
             if !draws {
                 return;
@@ -2063,6 +2239,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if self.bound.stages[2].shader.as_ref().is_some_and(|s| s.streams.is_some()) {
             return once("stream output with indirect drawing is not supported".into());
         }
+        if self.bound.topology > 32 {
+            once("tessellation with indirect drawing is not supported".into());
+            return;
+        }
+        self.tess = None;
         let Some(source) = arguments.memory() else { return };
         let Some((e, primitive)) = self.prepare() else { return };
         arguments.note_use(self.gpu.open.load(SeqCst), false);

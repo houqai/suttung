@@ -1510,7 +1510,120 @@ static void hdr_swap_chain() {
     DestroyWindow(window);
 }
 
-int main() {
+/// Shaders of model 5 from tests/exe. The hull and domain shaders are compiled by FXC from:
+///
+///     cbuffer C : register(b0) { float edge; float scale; float pad0; float pad1; };
+///     struct VSOut { float4 pos : SV_Position; float3 place : PLACE; };
+///     struct Patch { float edges[3] : SV_TessFactor; float inside : SV_InsideTessFactor; };
+///     Patch constants(InputPatch<VSOut, 3> p, uint id : SV_PrimitiveID) {
+///         Patch o; o.edges[0] = o.edges[1] = o.edges[2] = edge; o.inside = edge; return o;
+///     }
+///     [domain("tri")] [partitioning("integer")] [outputtopology("triangle_cw")] [outputcontrolpoints(3)]
+///     [patchconstantfunc("constants")]
+///     VSOut hull(InputPatch<VSOut, 3> p, uint id : SV_OutputControlPointID, uint pid : SV_PrimitiveID) {
+///         VSOut o = p[id]; o.place.y *= scale; o.place.z = 0.25 + pid * 0.25; return o;
+///     }
+///     [domain("tri")]
+///     VSOut domain(Patch p, float3 at : SV_DomainLocation, const OutputPatch<VSOut, 3> patch) {
+///         VSOut o;
+///         o.pos = patch[0].pos * at.x + patch[1].pos * at.y + patch[2].pos * at.z;
+///         o.place = patch[0].place * at.x + patch[1].place * at.y + patch[2].place * at.z;
+///         return o;
+///     }
+static const char *folder;
+static std::string file(const std::string &name) {
+    std::string path = std::string(folder) + "/" + name, all;
+    FILE *f = fopen(path.c_str(), "rb");
+    CHECK(f);
+    if (!f) return all;
+    char part[4096];
+    for (size_t n; (n = fread(part, 1, sizeof part, f)) > 0;) all.append(part, n);
+    fclose(f);
+    return all;
+}
+
+/// Triangle patches: the hull shader doubles PLACE.y and puts the patch number into PLACE.z, the
+/// domain shader interpolates the control points over the patch, and the pixel shader writes PLACE
+/// as the color.
+static void tessellation() {
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}},
+             {{"SV_Position", 0, 1, 3, 0, 15}, {"PLACE", 0, 0, 3, 1, 7}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1, "xyz")}).temps(2);
+    // Two clockwise triangles: (-1,-1), (-1,0), (0,-1) and (0,0), (0,1), (1,0). They cover the
+    // lower left and upper right parts of the target and show their front.
+    v.op(MOV, {rw(1, "x"), from(INPUTS, 0, "x")});
+    v.op(IGE, {rw(0, "x"), r(1, "x"), imm(3)});
+    v.op(AND, {rw(0, "x"), r(0, "x"), imm(1)});
+    v.op(IMAD, {rw(0, "y"), r(0, "x"), imm(-3), r(1, "x")});
+    v.op(IEQ, {rw(0, "z"), r(0, "y"), imm(2)});
+    v.op(IEQ, {rw(0, "w"), r(0, "y"), imm(1)});
+    v.op(AND, {rw(0, "z"), r(0, "z"), imm(1)});
+    v.op(AND, {rw(0, "w"), r(0, "w"), imm(1)});
+    v.op(ITOF, {rw(0), r(0)});
+    v.op(ADD, {rw(1, "x"), r(0, "x"), r(0, "z")});
+    v.op(ADD, {rw(1, "y"), r(0, "x"), r(0, "w")});
+    v.op(ADD, {to(OUTPUT, 0, "xy"), r(1, "xy"), flt(-1, -1, 0, 0)});
+    v.op(MOV, {to(OUTPUT, 0, "zw"), flt(0, 0, 0, 1)});
+    v.op(MOV, {to(OUTPUT, 1, "xyz"), flt(0.25f, 0.25f, 0.25f, 0)}).op(RET);
+    Shader p{PIXEL, {{"PLACE", 0, 0, 3, 0, 15}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    std::string hs_code = file("tess_hs.dxbc"), ds_code = file("tess_ds.dxbc");
+    Ptr<ID3D11HullShader> hs;
+    Ptr<ID3D11DomainShader> ds;
+    CHECK(device->CreateHullShader(hs_code.data(), hs_code.size(), nullptr, &hs) == S_OK);
+    CHECK(device->CreateDomainShader(ds_code.data(), ds_code.size(), nullptr, &ds) == S_OK);
+    context->VSSetShader(vs, nullptr, 0);
+    context->HSSetShader(hs, nullptr, 0);
+    context->DSSetShader(ds, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    Buffer params = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    set_color(params, 2, 2, 0, 0);
+    context->HSSetConstantBuffers(0, 1, &params.p);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(6, 0);
+    auto out = read(target);
+    // The first patch is (0.25, 0.5, 0.25) and the second one is (0.25, 0.5, 0.5).
+    auto color = [](uint32_t pixel, int green, int blue) {
+        return abs((int)(pixel & 0xff) - 64) <= 2 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && abs((int)(pixel >> 16 & 0xff) - blue) <= 2 && (pixel >> 24) == 255;
+    };
+    CHECK(color(out[6 * 8 + 1], 128, 64));
+    CHECK(color(out[2 * 8 + 5], 128, 128));
+    CHECK(out[1 * 8 + 1] == 0);
+    // The second instance numbers its patches from zero again.
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawInstanced(6, 2, 0, 0);
+    auto again = read(target);
+    CHECK(again[6 * 8 + 1] == out[6 * 8 + 1] && again[2 * 8 + 5] == out[2 * 8 + 5]);
+    CHECK(again[1 * 8 + 1] == 0);
+    // The hull shader reads its edge factor from the constant buffer. Zero divides the patch
+    // into nothing, and one leaves PLACE.y alone.
+    set_color(params, 0, 2, 0, 0);
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(6, 0);
+    auto none = read(target);
+    CHECK(none[6 * 8 + 1] == 0 && none[2 * 8 + 5] == 0);
+    set_color(params, 2, 1, 0, 0);
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(6, 0);
+    auto flat = read(target);
+    CHECK(color(flat[6 * 8 + 1], 64, 64) && color(flat[2 * 8 + 5], 64, 128));
+    context->ClearState();
+}
+
+int main(int argc, char **argv) {
+    folder = argc > 1 ? argv[1] : ".";
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, wanted, 2, D3D11_SDK_VERSION, &device, &level, &context);
     if (result == DXGI_ERROR_UNSUPPORTED) {
@@ -1538,6 +1651,7 @@ int main() {
     predicates();
     swap_chain();
     hdr_swap_chain();
+    tessellation();
     CHECK(context->Release() == 0);
     CHECK(device->Release() == 0);
     puts(failures ? "failed" : "done");
