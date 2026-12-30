@@ -1,5 +1,4 @@
-//! COM (ole32.dll and oleaut32.dll): memory, identifiers and strings. The only class is the
-//! list of sound devices.
+//! COM (ole32.dll and oleaut32.dll): apartments, memory streams, identifiers and strings.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, Bool};
 use crate::modules::api;
@@ -17,12 +16,13 @@ const CO_E_CLASSSTRING: u32 = 0x8004_01f3;
 const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
 
 api! {
-    CoInitialize CoInitializeEx CoUninitialize OleInitialize OleUninitialize CoCreateInstance CoGetContextToken
+    CoInitialize CoInitializeEx CoUninitialize OleInitialize OleUninitialize CoCreateInstance CoGetContextToken CoGetApartmentType
     CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree CoGetMalloc PropVariantClear
     CLSIDFromString IIDFromString StringFromGUID2 CoCreateGuid IsEqualGUID
     SysAllocString SysAllocStringLen SysReAllocStringLen SysFreeString SysStringLen SysStringByteLen
+    GetErrorInfo SetErrorInfo
     PropVariantCopy VariantInit VariantClear VariantCopy
-    RegisterDragDrop RevokeDragDrop ReleaseStgMedium
+    RegisterDragDrop RevokeDragDrop ReleaseStgMedium CreateStreamOnHGlobal GetHGlobalFromStream
     CoInitializeSecurity CoSetProxyBlanket RoInitialize RoUninitialize RoGetActivationFactory RoActivateInstance
     WindowsDuplicateString WindowsCompareStringOrdinal
     WindowsCreateString WindowsCreateStringReference WindowsDeleteString WindowsGetStringRawBuffer WindowsGetStringLen
@@ -37,6 +37,8 @@ pub const OLEAUT32_ORDINALS: &[(u16, &str)] = &[
     (9, "VariantClear"),
     (10, "VariantCopy"),
     (149, "SysStringByteLen"),
+    (200, "GetErrorInfo"),
+    (201, "SetErrorInfo"),
 ];
 
 type Guid = [u8; 16];
@@ -54,6 +56,7 @@ thread_local! {
     /// How often this thread was initialized, and with which kind of apartment.
     static APARTMENT: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     static STA: std::cell::RefCell<Option<com::Ref<Context>>> = const { std::cell::RefCell::new(None) };
+    static ERROR_INFO: std::cell::RefCell<Option<com::Unknown>> = const { std::cell::RefCell::new(None) };
 }
 
 struct Context;
@@ -73,6 +76,30 @@ unsafe extern "win64" fn CoGetContextToken(out: *mut usize) -> u32 {
         _ => STA.with_borrow_mut(|slot| slot.get_or_insert_with(|| com::Ref::new(Context)).address()),
     };
     S_OK
+}
+unsafe extern "win64" fn CoGetApartmentType(kind: *mut i32, qualifier: *mut i32) -> u32 {
+    const CO_E_NOTINITIALIZED: u32 = 0x8004_01f0;
+    const APTTYPE_CURRENT: i32 = -1;
+    const APTTYPE_STA: i32 = 0;
+    const APTTYPE_MTA: i32 = 1;
+    if kind.is_null() || qualifier.is_null() {
+        return E_INVALIDARG;
+    }
+    *qualifier = 0;
+    match APARTMENT.get() {
+        (0, _) => {
+            *kind = APTTYPE_CURRENT;
+            CO_E_NOTINITIALIZED
+        }
+        (_, 0) => {
+            *kind = APTTYPE_MTA;
+            S_OK
+        }
+        _ => {
+            *kind = APTTYPE_STA;
+            S_OK
+        }
+    }
 }
 
 unsafe extern "win64" fn CoInitializeEx(_reserved: usize, flags: u32) -> u32 {
@@ -444,6 +471,287 @@ unsafe extern "win64" fn WindowsGetStringRawBuffer(text: *const RuntimeText, len
 }
 unsafe extern "win64" fn WindowsGetStringLen(text: *const RuntimeText) -> u32 {
     if text.is_null() { 0 } else { (*text).len }
+}
+
+// --- IStream on an HGLOBAL ---
+
+const STG_E_INVALIDFUNCTION: u32 = 0x8003_0001;
+const STG_E_INVALIDPOINTER: u32 = 0x8003_0009;
+const OWN_HGLOBAL_STREAM: com::Guid = com::guid(0x7375_7474, 0x756e, 0x6701, 0x4847_4c4f_4241_4c53);
+
+struct GlobalBuffer {
+    handle: *mut c_void,
+    size: usize,
+    capacity: usize,
+    delete_on_release: bool,
+}
+unsafe impl Send for GlobalBuffer {}
+impl Drop for GlobalBuffer {
+    fn drop(&mut self) {
+        if self.delete_on_release && !self.handle.is_null() {
+            unsafe { crate::kernel32::system::GlobalFree(self.handle) };
+        }
+    }
+}
+impl GlobalBuffer {
+    fn resize(&mut self, needed: usize) -> bool {
+        if needed > isize::MAX as usize { return false }
+        if needed <= self.capacity && !self.handle.is_null() {
+            return true;
+        }
+        extern "C" {
+            fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
+        }
+        let next = needed.max(1);
+        let p = unsafe { realloc(self.handle, next) };
+        if p.is_null() {
+            return false;
+        }
+        if next > self.capacity {
+            unsafe { (p as *mut u8).add(self.capacity).write_bytes(0, next - self.capacity) };
+        }
+        self.handle = p;
+        self.capacity = next;
+        true
+    }
+}
+struct GlobalStream {
+    buffer: std::sync::Arc<std::sync::Mutex<GlobalBuffer>>,
+    at: std::sync::Mutex<usize>,
+}
+impl com::Class for GlobalStream {
+    fn interfaces(&self) -> &'static [com::Interface] {
+        const ISEQUENTIAL_STREAM: com::Guid = com::guid(0x0c73_3a30, 0x2a1c, 0x11ce, 0xade5_00aa_0044_773d);
+        const ISTREAM: com::Guid = com::guid(0x0000_000c, 0, 0, 0xc000_0000_0000_0046);
+        gunnlod::interfaces!(GlobalStream, "IStream"; [ISTREAM, ISEQUENTIAL_STREAM, OWN_HGLOBAL_STREAM] {
+            StreamRead StreamWrite StreamSeek StreamSetSize StreamCopyTo StreamCommit StreamRevert
+            StreamLockRegion StreamUnlockRegion StreamStat StreamClone
+        })
+    }
+}
+unsafe extern "win64" fn StreamRead(this: com::This<GlobalStream>, out: *mut u8, len: u32, done: *mut u32) -> u32 {
+    if out.is_null() && len > 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    let buffer = this.buffer.lock().unwrap();
+    let mut at = this.at.lock().unwrap();
+    let left = buffer.size.saturating_sub(*at);
+    let n = (len as usize).min(left);
+    if n > 0 {
+        std::ptr::copy_nonoverlapping((buffer.handle as *const u8).add(*at), out, n);
+        *at += n;
+    }
+    if !done.is_null() {
+        *done = n as u32;
+    }
+    if n < len as usize { S_FALSE } else { S_OK }
+}
+unsafe extern "win64" fn StreamWrite(this: com::This<GlobalStream>, data: *const u8, len: u32, done: *mut u32) -> u32 {
+    if data.is_null() && len > 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    let mut buffer = this.buffer.lock().unwrap();
+    let mut at = this.at.lock().unwrap();
+    let Some(end) = at.checked_add(len as usize) else { return 0x8007_000e };
+    if len > 0 && end > buffer.size && !buffer.resize(end) {
+        return 0x8007_000e; // E_OUTOFMEMORY
+    }
+    if len > 0 {
+        // A clone can still have its old position after SetSize truncated the shared stream.
+        if *at > buffer.size {
+            (buffer.handle as *mut u8).add(buffer.size).write_bytes(0, *at - buffer.size);
+        }
+        std::ptr::copy_nonoverlapping(data, (buffer.handle as *mut u8).add(*at), len as usize);
+        *at = end;
+        buffer.size = buffer.size.max(end);
+    }
+    if !done.is_null() {
+        *done = len;
+    }
+    S_OK
+}
+unsafe extern "win64" fn StreamSeek(this: com::This<GlobalStream>, delta: i64, from: u32, out: *mut u64) -> u32 {
+    let size = this.buffer.lock().unwrap().size as i64;
+    let mut at = this.at.lock().unwrap();
+    let base = match from {
+        0 => 0,
+        1 => *at as i64,
+        2 => size,
+        _ => return STG_E_INVALIDFUNCTION,
+    };
+    let Some(next) = base.checked_add(delta).filter(|n| *n >= 0) else { return STG_E_INVALIDFUNCTION };
+    *at = next as usize;
+    if !out.is_null() {
+        *out = next as u64;
+    }
+    S_OK
+}
+unsafe extern "win64" fn StreamSetSize(this: com::This<GlobalStream>, size: u64) -> u32 {
+    let mut buffer = this.buffer.lock().unwrap();
+    let size = size as usize;
+    if size > buffer.size && !buffer.resize(size) {
+        return 0x8007_000e;
+    }
+    if size > buffer.size {
+        (buffer.handle as *mut u8).add(buffer.size).write_bytes(0, size - buffer.size);
+    }
+    buffer.size = size;
+    S_OK
+}
+unsafe extern "win64" fn StreamCopyTo(
+    this: com::This<GlobalStream>, target: usize, len: u64, read_out: *mut u64, written_out: *mut u64,
+) -> u32 {
+    if target == 0 {
+        return STG_E_INVALIDPOINTER;
+    }
+    // Limit the copy to the original data even if the target is a clone that appends to this buffer.
+    let mut left = {
+        let buffer = this.buffer.lock().unwrap();
+        let at = this.at.lock().unwrap();
+        (len as usize).min(buffer.size.saturating_sub(*at))
+    };
+    let mut chunk = vec![0; left.min(64 * 1024)];
+    let (mut read_total, mut written_total) = (0u64, 0u64);
+    let write: unsafe extern "win64" fn(usize, *const u8, u32, *mut u32) -> u32 =
+        std::mem::transmute((*(target as *const *const usize)).add(4).read());
+    let mut hr = S_OK;
+    while left > 0 {
+        let mut read = 0;
+        StreamRead(this, chunk.as_mut_ptr(), left.min(chunk.len()) as u32, &mut read);
+        if read == 0 { break }
+        left -= read as usize;
+        read_total += read as u64;
+        let mut written = 0;
+        hr = write(target, chunk.as_ptr(), read, &mut written);
+        written_total += written as u64;
+        if hr != S_OK { break }
+        if written != read {
+            hr = 0x8003_0070; // STG_E_MEDIUMFULL
+            break;
+        }
+    }
+    if !read_out.is_null() {
+        *read_out = read_total;
+    }
+    if !written_out.is_null() {
+        *written_out = written_total;
+    }
+    hr
+}
+unsafe extern "win64" fn StreamCommit(_this: com::This<GlobalStream>, _flags: u32) -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn StreamRevert(_this: com::This<GlobalStream>) -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn StreamLockRegion(_this: com::This<GlobalStream>, _at: u64, _len: u64, _kind: u32) -> u32 {
+    STG_E_INVALIDFUNCTION
+}
+unsafe extern "win64" fn StreamUnlockRegion(_this: com::This<GlobalStream>, _at: u64, _len: u64, _kind: u32) -> u32 {
+    STG_E_INVALIDFUNCTION
+}
+#[repr(C)]
+struct StatStg {
+    name: *mut u16,
+    kind: u32,
+    size: u64,
+    mtime: u64,
+    ctime: u64,
+    atime: u64,
+    mode: u32,
+    locks: u32,
+    clsid: Guid,
+    state_bits: u32,
+    reserved: u32,
+}
+unsafe extern "win64" fn StreamStat(this: com::This<GlobalStream>, out: *mut StatStg, _flags: u32) -> u32 {
+    if out.is_null() {
+        return STG_E_INVALIDPOINTER;
+    }
+    let size = this.buffer.lock().unwrap().size as u64;
+    out.write(StatStg {
+        name: std::ptr::null_mut(), kind: 2, size, mtime: 0, ctime: 0, atime: 0, mode: 0, locks: 0,
+        clsid: [0; 16], state_bits: 0, reserved: 0,
+    });
+    S_OK
+}
+unsafe extern "win64" fn StreamClone(this: com::This<GlobalStream>, out: *mut usize) -> u32 {
+    if out.is_null() {
+        return STG_E_INVALIDPOINTER;
+    }
+    let at = *this.at.lock().unwrap();
+    com::Ref::new(GlobalStream { buffer: this.buffer.clone(), at: std::sync::Mutex::new(at) }).give_to(out);
+    S_OK
+}
+unsafe extern "win64" fn CreateStreamOnHGlobal(handle: *mut c_void, delete_on_release: Bool, out: *mut usize) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let (handle, size, capacity) = if handle.is_null() {
+        let p = crate::kernel32::system::GlobalAlloc(0x40, 1);
+        if p.is_null() {
+            return 0x8007_000e;
+        }
+        (p, 0, 1)
+    } else {
+        let n = crate::kernel32::system::GlobalSize(handle);
+        (handle, n, n)
+    };
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(GlobalBuffer {
+        handle, size, capacity, delete_on_release: delete_on_release != 0,
+    }));
+    com::Ref::new(GlobalStream { buffer, at: std::sync::Mutex::new(0) }).give_to(out);
+    S_OK
+}
+unsafe extern "win64" fn GetHGlobalFromStream(stream: usize, out: *mut *mut c_void) -> u32 {
+    if stream == 0 || out.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut found = 0usize;
+    let qi: unsafe extern "win64" fn(usize, *const com::Guid, *mut usize) -> u32 =
+        std::mem::transmute((*(stream as *const *const usize)).read());
+    if qi(stream, &OWN_HGLOBAL_STREAM, &mut found) != S_OK {
+        return E_INVALIDARG;
+    }
+    let object = com::from_address::<GlobalStream>(found).get();
+    let release: unsafe extern "win64" fn(usize) -> u32 =
+        std::mem::transmute((*(found as *const *const usize)).add(2).read());
+    release(found);
+    let Some(object) = object else { return E_INVALIDARG };
+    *out = object.buffer.lock().unwrap().handle;
+    S_OK
+}
+unsafe extern "win64" fn GetErrorInfo(reserved: u32, out: *mut usize) -> u32 {
+    if reserved != 0 || out.is_null() {
+        return E_INVALIDARG;
+    }
+    match ERROR_INFO.with_borrow_mut(Option::take) {
+        Some(info) => {
+            *out = info.0;
+            std::mem::forget(info);
+            S_OK
+        }
+        None => {
+            *out = 0;
+            S_FALSE
+        }
+    }
+}
+unsafe extern "win64" fn SetErrorInfo(reserved: u32, info: usize) -> u32 {
+    if reserved != 0 {
+        return E_INVALIDARG;
+    }
+    let next = if info != 0 {
+        let add_ref: unsafe extern "win64" fn(usize) -> u32 =
+            std::mem::transmute((*(info as *const *const usize)).add(1).read());
+        add_ref(info);
+        Some(com::Unknown(info))
+    } else {
+        None
+    };
+    // Release may reenter COM. Drop the old reference after releasing the borrow.
+    drop(ERROR_INFO.replace(next));
+    S_OK
 }
 
 #[cfg(test)]

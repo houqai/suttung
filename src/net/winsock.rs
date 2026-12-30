@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 api! {
-    WSAStartup WSACleanup WSAGetLastError WSASetLastError socket WSASocketA WSASocketW closesocket shutdown
+    WSAStartup WSACleanup WSAGetLastError WSASetLastError socket WSASocketA WSASocketW WSADuplicateSocketA WSADuplicateSocketW closesocket shutdown
     bind connect listen accept send sendto recv recvfrom select WSAPoll getsockname getpeername
     WSASend WSASendTo WSARecv WSARecvFrom WSARecvMsg WSASendMsg WSAConnect WSAAccept WSAGetOverlappedResult
     AcceptEx GetAcceptExSockaddrs ConnectEx DisconnectEx WSACancelBlockingCall WSAIsBlocking
@@ -102,6 +102,13 @@ unsafe extern "win64" fn WSASocketW(
 }
 unsafe extern "win64" fn WSASocketA(family: i32, kind: i32, protocol: i32, copy_of: usize, group: u32, flags: u32) -> Handle {
     WSASocketW(family, kind, protocol, copy_of, group, flags)
+}
+unsafe extern "win64" fn WSADuplicateSocketW(_socket: Handle, _process: u32, _info: usize) -> i32 {
+    gunnlod::once("suttung: sockets of other processes are not supported".into());
+    set_failure(WSAEOPNOTSUPP, SOCKET_ERROR)
+}
+unsafe extern "win64" fn WSADuplicateSocketA(socket: Handle, process: u32, info: usize) -> i32 {
+    WSADuplicateSocketW(socket, process, info)
 }
 unsafe extern "win64" fn closesocket(h: Handle) -> i32 {
     answer(get(h).map(|_| _ = crate::kernel32::CloseHandle(h)))

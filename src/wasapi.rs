@@ -257,6 +257,7 @@ extern "C" {
 
 /// Makes a stopped unit that asks `client` for samples.
 fn new_unit(format: &StreamFormat, client: *const Client) -> Option<Unit> {
+    let _qos = crate::thread::fibers::host_qos();
     let code = |s: &[u8; 4]| u32::from_be_bytes(*s);
     let wanted = Description { codes: [code(b"auou"), code(b"def "), code(b"appl")], flags: [0; 2] };
     const STREAM_FORMAT: u32 = 8;
@@ -380,6 +381,7 @@ impl Drop for Client {
         // `on_render` may be running. Stopping the unit waits for it, so the lock must be free by then.
         let stream = self.0.lock().unwrap().stream.take();
         if let Some(stream) = stream {
+            let _qos = crate::thread::fibers::host_qos();
             unsafe {
                 AudioOutputUnitStop(stream.unit);
                 AudioComponentInstanceDispose(stream.unit);
@@ -562,6 +564,7 @@ unsafe extern "win64" fn Start(this: This<Client>) -> Hresult {
         unit
     };
     // May call `on_render` at once, which takes the lock.
+    let _qos = crate::thread::fibers::host_qos();
     if AudioOutputUnitStart(unit) != 0 {
         this.0.lock().unwrap().running = false;
         return E_FAIL;
@@ -577,6 +580,7 @@ unsafe extern "win64" fn Stop(this: This<Client>) -> Hresult {
         }
         unit
     };
+    let _qos = crate::thread::fibers::host_qos();
     AudioOutputUnitStop(unit);
     S_OK
 }
@@ -716,6 +720,7 @@ impl Volume {
         f(&mut state);
         let volume = if state.muted { 0.0 } else { state.volume };
         let Some(stream) = &state.stream else { return AUDCLNT_E_NOT_INITIALIZED };
+        let _qos = crate::thread::fibers::host_qos();
         unsafe { AudioUnitSetParameter(stream.unit, VOLUME, GLOBAL, 0, volume, 0) };
         S_OK
     }

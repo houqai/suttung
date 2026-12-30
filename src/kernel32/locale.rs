@@ -20,7 +20,7 @@ api! {
     GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName EnumSystemLocalesW EnumSystemLocalesEx
     LCIDToLocaleName LocaleNameToLCID ResolveLocaleName GetLocaleInfoEx
     GetStringTypeA GetStringTypeW GetStringTypeExW LCMapStringA LCMapStringW LCMapStringEx CompareStringOrdinal CompareStringEx FindStringOrdinal
-    FindNLSStringEx lstrcmpA lstrcmpiA lstrcmpiW lstrcpyW lstrcpynW lstrcatW
+    FindNLSStringEx lstrcmpA lstrcmpiA lstrcmpiW lstrcpyA lstrcpyW lstrcpynA lstrcpynW lstrcatA lstrcatW
 }
 
 // --- Times ---
@@ -689,9 +689,23 @@ unsafe extern "win64" fn lstrcmpiA(a: *const u8, b: *const u8) -> i32 {
 unsafe extern "win64" fn lstrcmpiW(a: *const u16, b: *const u16) -> i32 {
     super::system::CompareStringW(ENGLISH, 1, a, -1, b, -1) - 2
 }
+unsafe extern "win64" fn lstrcpyA(out: *mut u8, text: *const u8) -> *mut u8 {
+    let text = input(text, -1).unwrap_or(&[0]);
+    std::ptr::copy(text.as_ptr(), out, text.len());
+    out
+}
 unsafe extern "win64" fn lstrcpyW(out: *mut u16, text: *const u16) -> *mut u16 {
     let text = input(text, -1).unwrap_or(&[0]);
     std::ptr::copy(text.as_ptr(), out, text.len());
+    out
+}
+/// `room` includes the NUL.
+unsafe extern "win64" fn lstrcpynA(out: *mut u8, text: *const u8, room: i32) -> *mut u8 {
+    if room > 0 {
+        let text = input(text, -1).unwrap_or(&[0]);
+        let len = (text.len() - 1).min(room as usize - 1);
+        copy_or_size(&text[..len].to_vec(), out, room as u32);
+    }
     out
 }
 /// `room` includes the NUL.
@@ -701,6 +715,10 @@ unsafe extern "win64" fn lstrcpynW(out: *mut u16, text: *const u16, room: i32) -
         let len = (text.len() - 1).min(room as usize - 1);
         copy_or_size(&text[..len].to_vec(), out, room as u32);
     }
+    out
+}
+unsafe extern "win64" fn lstrcatA(out: *mut u8, text: *const u8) -> *mut u8 {
+    lstrcpyA(out.add(super::lstrlenA(out) as usize), text);
     out
 }
 unsafe extern "win64" fn lstrcatW(out: *mut u16, text: *const u16) -> *mut u16 {

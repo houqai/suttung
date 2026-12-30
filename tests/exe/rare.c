@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <rpc.h>
 #include <shlwapi.h>
+#include <sddl.h>
 
 static int failures;
 #define CHECK(x) ((x) ? (void)0 : (void)(failures++, printf("FAIL line %d: %s\n", __LINE__, #x)))
@@ -11,6 +12,50 @@ static int failures;
 static BOOL CALLBACK on_locale(LPWSTR name, DWORD flags, LPARAM count) {
     *(int *)count += name[0] != 0 && flags != 0;
     return TRUE;
+}
+
+static void more_functions(void) {
+    char text[1024], volume[64];
+    CHECK(lstrcpyA(text, "start") == text && lstrcatA(text, "end") == text && !strcmp(text, "startend"));
+    CHECK(lstrcpynA(text, "abcdef", 4) == text && !strcmp(text, "abc"));
+    CHECK(!IsBadStringPtrA(text, 100) && !IsBadStringPtrW(L"abc", 100) && IsBadStringPtrW(NULL, 1));
+    CHECK(IsDBCSLeadByteEx(932, 0x81) && !IsDBCSLeadByteEx(CP_UTF8, 0x81));
+    CHECK(GetVolumePathNameA("C:\\Windows", text, sizeof text) && !strcmp(text, "C:\\"));
+    CHECK(GetVolumeNameForVolumeMountPointA(text, volume, sizeof volume) && !strncmp(volume, "\\\\?\\Volume{", 11));
+    CHECK(!QueryDosDeviceA("Z:", text, 2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(QueryDosDeviceA("C:", text, sizeof text) && !strncmp(text, "\\Device\\", 8));
+    WCHAR wide[1024];
+    CHECK(QueryDosDeviceW(L"C:", wide, 1024) && !wcsncmp(wide, L"\\Device\\", 8));
+    HMODULE native = GetModuleHandleA("ntdll.dll");
+    void *(WINAPI *allocate)(HANDLE, ULONG, SIZE_T) = (void *)GetProcAddress(native, "RtlAllocateHeap");
+    void *(WINAPI *resize)(HANDLE, ULONG, void *, SIZE_T) = (void *)GetProcAddress(native, "RtlReAllocateHeap");
+    SIZE_T (WINAPI *size)(HANDLE, ULONG, void *) = (void *)GetProcAddress(native, "RtlSizeHeap");
+    BOOLEAN (WINAPI *release)(HANDLE, ULONG, void *) = (void *)GetProcAddress(native, "RtlFreeHeap");
+    CHECK(allocate && resize && size && release);
+    if (allocate && resize && size && release) {
+        HANDLE heap = GetProcessHeap();
+        BYTE *block = allocate(heap, HEAP_ZERO_MEMORY, 100);
+        CHECK(block && !block[99]);
+        block[0] = 7;
+        block = resize(heap, 0, block, 256);
+        CHECK(block && block[0] == 7 && size(heap, 0, block) >= 256 && release(heap, 0, block));
+    }
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("invalid", 1, &descriptor, NULL));
+    CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"invalid", 1, &descriptor, NULL));
+    HANDLE token;
+    CHECK(!DuplicateToken(NULL, SecurityIdentification, &token) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!DuplicateTokenEx(NULL, 0, NULL, SecurityIdentification, TokenPrimary, &token));
+}
+
+static DWORD CALLBACK cancel_copy(LARGE_INTEGER size, LARGE_INTEGER copied, LARGE_INTEGER stream_size,
+    LARGE_INTEGER stream_copied, DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *context) {
+    int call = (*(int *)context)++;
+    CHECK(size.QuadPart == 4 && stream_size.QuadPart == 4 && stream == 1);
+    CHECK(copied.QuadPart == stream_copied.QuadPart && copied.QuadPart == 4 * call);
+    CHECK(GetFileSize(src, NULL) == 4 && GetFileSize(dst, NULL) == 4 * call);
+    CHECK(reason == (call ? CALLBACK_CHUNK_FINISHED : CALLBACK_STREAM_SWITCH));
+    return call ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
 }
 
 static void file_names(void) {
@@ -49,6 +94,19 @@ static void file_names(void) {
     HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     DWORD bytes;
     CHECK(file != INVALID_HANDLE_VALUE && WriteFile(file, "test", 4, &bytes, NULL) && CloseHandle(file));
+    DeleteFileA("file-copy");
+    BOOL cancel = TRUE;
+    int calls = 0;
+    CHECK(!CopyFileExA("dots\\a", "file-copy", cancel_copy, &calls, NULL, 0));
+    CHECK(GetLastError() == ERROR_REQUEST_ABORTED && calls == 2);
+    CHECK(GetFileAttributesA("file-copy") == INVALID_FILE_ATTRIBUTES);
+    CHECK(!CopyFileExA("dots\\a", "file-copy", NULL, NULL, &cancel, 0) && GetLastError() == ERROR_REQUEST_ABORTED);
+    CHECK(CopyFileExW(path, L"file-copy", NULL, NULL, NULL, COPY_FILE_FAIL_IF_EXISTS));
+    CHECK(!CopyFileExA("dots\\a", "file-copy", NULL, NULL, NULL, COPY_FILE_FAIL_IF_EXISTS));
+    CHECK(GetLastError() == ERROR_FILE_EXISTS && DeleteFileA("file-copy"));
+    CHECK(CreateHardLinkA("file-copy", "dots\\a", NULL));
+    CHECK(!CopyFileExA("dots\\a", "file-copy", NULL, NULL, NULL, 0));
+    CHECK(DeleteFileA("file-copy"));
     h = FindFirstStreamW(path, FindStreamInfoStandard, &stream, 0);
     CHECK(h != INVALID_HANDLE_VALUE && stream.StreamSize.QuadPart == 4 && !wcscmp(stream.cStreamName, L"::$DATA"));
     CHECK(!next(h, &room, name) && GetLastError() == ERROR_INVALID_HANDLE);
@@ -58,6 +116,7 @@ static void file_names(void) {
 }
 
 int main(void) {
+    more_functions();
     WCHAR wide[1024];
     CHECK(wsprintfW(wide, L"%s %d %u %c %04x", L"text", -5, 7u, L'z', 0x1f) == 16 && !wcscmp(wide, L"text -5 7 z 001f"));
 

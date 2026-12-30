@@ -29,9 +29,12 @@ unsafe extern "win64" fn D3DKMTQueryAdapterInfo(_data: usize) -> u32 {
 unsafe extern "win64" fn D3DKMTCloseAdapter(_data: usize) -> u32 {
     STATUS_NOT_SUPPORTED
 }
+unsafe extern "win64" fn D3DKMTEnumAdapters2(_data: usize) -> u32 {
+    STATUS_NOT_SUPPORTED
+}
 
 api! {
-    D3DKMTOpenAdapterFromLuid D3DKMTQueryAdapterInfo D3DKMTCloseAdapter
+    D3DKMTOpenAdapterFromLuid D3DKMTQueryAdapterInfo D3DKMTCloseAdapter D3DKMTEnumAdapters2
     GetDeviceGammaRamp SetDeviceGammaRamp GetICMProfileA GetICMProfileW
     CreateCompatibleDC CreateDCA CreateDCW DeleteDC SaveDC RestoreDC GetDeviceCaps GdiFlush GdiSetBatchLimit GetObjectType
     CreateCompatibleBitmap CreateBitmap CreateDIBSection CreateDIBitmap GetDIBits SetDIBits SetDIBColorTable
@@ -1138,7 +1141,7 @@ unsafe extern "win64" fn CreateCompatibleBitmap(dc: Handle, width: i32, height: 
     CreateBitmap(width, height, 1, if monochrome { 1 } else { 32 }, std::ptr::null())
 }
 /// The pixels are packed as in the memory of old graphics cards: from the top, rows padded to 2 bytes.
-unsafe extern "win64" fn CreateBitmap(width: i32, height: i32, planes: u32, bpp: u32, bits: *const u8) -> Handle {
+pub unsafe extern "win64" fn CreateBitmap(width: i32, height: i32, planes: u32, bpp: u32, bits: *const u8) -> Handle {
     let (width, height) = (width.abs().max(1), height.abs().max(1));
     if planes != 1 || !matches!(bpp, 1 | 32) {
         return fail(ERROR_INVALID_PARAMETER, 0);

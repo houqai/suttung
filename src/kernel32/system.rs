@@ -29,7 +29,7 @@ api! {
     GetVersion GetVersionExA GetVersionExW RtlGetVersion RtlVerifyVersionInfo VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW
     GlobalAlloc GlobalReAlloc GlobalLock GlobalUnlock GlobalSize GlobalFree LocalAlloc LocalFree
     FormatMessageA FormatMessageW OutputDebugStringW SetErrorMode TerminateProcess
-    GetLocaleInfoA GetLocaleInfoW CompareStringA CompareStringW IsDBCSLeadByte
+    GetLocaleInfoA GetLocaleInfoW CompareStringA CompareStringW IsDBCSLeadByte IsDBCSLeadByteEx
     EnumResourceNamesA EnumResourceNamesW RtlCaptureStackBackTrace
 }
 
@@ -716,6 +716,13 @@ pub unsafe extern "win64" fn CompareStringW(_locale: u32, flags: u32, a: *const 
 }
 unsafe extern "win64" fn IsDBCSLeadByte(_byte: u8) -> Bool {
     0
+}
+unsafe extern "win64" fn IsDBCSLeadByteEx(code_page: u32, byte: u8) -> Bool {
+    match code_page {
+        932 => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc) as Bool,
+        936 | 949 | 950 => matches!(byte, 0x81..=0xfe) as Bool,
+        _ => 0,
+    }
 }
 
 // --- Not there yet ---

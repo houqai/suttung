@@ -70,12 +70,28 @@ pub struct Host {
     pub clock: fn() -> u64,
     /// Runs something that waits.
     pub blocking: fn(&mut dyn FnMut()),
+    /// Temporarily restores macOS's gs:0x20 QoS slot while a fiber calls macOS frameworks.
+    pub enter_host: fn() -> usize,
+    pub leave_host: fn(usize),
     /// Returns the function itself, or code that prints its calls. For looking into problems.
     pub trace: fn(name: &str, function: usize) -> usize,
 }
 static HOST: OnceLock<Host> = OnceLock::new();
 pub fn init(host: Host) {
     let _ = HOST.set(host);
+}
+pub struct HostQos(usize);
+impl Drop for HostQos {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            if let Some(host) = HOST.get() {
+                (host.leave_host)(self.0);
+            }
+        }
+    }
+}
+pub fn host_qos() -> HostQos {
+    HostQos(HOST.get().map_or(0, |host| (host.enter_host)()))
 }
 
 /// Reports something that is missing, but only the first time.

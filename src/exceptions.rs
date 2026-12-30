@@ -179,6 +179,13 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
     });
     let mut pointers = ExceptionPointers { record, context };
     let bridge = Bridge::new(context, &0);
+    if let Some(slot) = crate::modules::Module::prepare_for_exception() {
+        let prepare = *(slot as *const usize);
+        if prepare != 0 {
+            let prepare: unsafe extern "win64" fn(*mut Record, *mut Context) = std::mem::transmute(prepare);
+            prepare(record, context);
+        }
+    }
     if ask(&VECTORED, &mut pointers) {
         ask(&BEFORE_CONTINUING, &mut pointers);
         resume(context);

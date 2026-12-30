@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <wincrypt.h>
+#include <dpapi.h>
 #include <process.h>
 #include <stdio.h>
 
@@ -186,6 +187,31 @@ static int roots(void) {
     CHECK(n > 50 && CertCloseStore(store, 0));
     store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_CURRENT_USER, L"Root");
     const CERT_CONTEXT *c = CertEnumCertificatesInStore(store, NULL);
+    CHECK(c);
+    const CERT_CONTEXT *copy = CertCreateCertificateContext(X509_ASN_ENCODING, c->pbCertEncoded, c->cbCertEncoded);
+    CHECK(copy && copy->cbCertEncoded == c->cbCertEncoded && copy->pbCertEncoded != c->pbCertEncoded);
+    BYTE hash[32], other[32];
+    DWORD len = 1;
+    CHECK(!CertGetCertificateContextProperty(copy, 107, hash, &len) && GetLastError() == ERROR_MORE_DATA && len == 32);
+    CHECK(CertGetCertificateContextProperty(copy, 107, hash, &len));
+    CHECK(CertGetCertificateContextProperty(c, 107, other, &len) && !memcmp(hash, other, len));
+    CHECK(CertGetCertificateContextProperty(copy, CERT_SHA1_HASH_PROP_ID, NULL, &len) && len == 20);
+    CHECK(CertGetCertificateContextProperty(copy, CERT_MD5_HASH_PROP_ID, NULL, &len) && len == 16);
+    DWORD chars = CertNameToStrW(X509_ASN_ENCODING, &copy->pCertInfo->Subject, CERT_X500_NAME_STR, NULL, 0);
+    CHECK(chars > 1);
+    WCHAR *name = CryptMemAlloc(chars * sizeof(WCHAR));
+    CHECK(name && CertNameToStrW(1, &copy->pCertInfo->Subject, 3, name, chars) == chars && name[chars-1] == 0);
+    CHECK(CertNameToStrA(1, &copy->pCertInfo->Subject, 3, NULL, 0) > 1);
+    name = CryptMemRealloc(name, chars * 4);
+    CHECK(name && name[0]);
+    CryptMemFree(name);
+    CHECK(CertFreeCertificateContext(copy));
+    len = sizeof hash;
+    CHECK(CryptStringToBinaryW(L"YWJj", 0, CRYPT_STRING_BASE64, hash, &len, NULL, NULL));
+    CHECK(len == 3 && !memcmp(hash, "abc", 3));
+    DATA_BLOB plain = {3, hash}, sealed = {0};
+    CHECK(!CryptProtectData(&plain, NULL, NULL, NULL, NULL, 0, &sealed) && !sealed.pbData);
+    CHECK(!CryptUnprotectData(&plain, NULL, NULL, NULL, NULL, 0, &sealed) && !sealed.pbData);
     CHECK(c && CertFreeCertificateContext(c) && CertCloseStore(store, 0));
     store = CertOpenSystemStoreW(0, L"MY");
     CHECK(store && !CertEnumCertificatesInStore(store, NULL) && CertCloseStore(store, 0));

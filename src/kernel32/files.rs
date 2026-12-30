@@ -25,10 +25,10 @@ api! {
     GetFullPathNameA GetFullPathNameW GetLongPathNameW GetShortPathNameW GetTempPathA GetTempPathW GetTempPath2W
     GetSystemDirectoryA GetSystemDirectoryW GetWindowsDirectoryA GetWindowsDirectoryW GetSystemWindowsDirectoryW
     SetCurrentDirectoryA SetCurrentDirectoryW RemoveDirectoryA RemoveDirectoryW
-    MoveFileA MoveFileW MoveFileExA MoveFileExW CopyFileA CopyFileW ReplaceFileW
+    MoveFileA MoveFileW MoveFileExA MoveFileExW CopyFileA CopyFileW CopyFileExA CopyFileExW ReplaceFileW
     GetDiskFreeSpaceA GetDiskFreeSpaceW GetDiskFreeSpaceExA GetDiskFreeSpaceExW GetDriveTypeA GetDriveTypeW GetLogicalDrives
     GetFinalPathNameByHandleW ReOpenFile GetFileInformationByHandle GetFileInformationByHandleEx SetFileInformationByHandle
-    CreateHardLinkW CreateSymbolicLinkW CreateDirectoryExW
+    CreateHardLinkA CreateHardLinkW CreateSymbolicLinkW CreateDirectoryExW
     CreateFileMappingA CreateFileMappingW OpenFileMappingA OpenFileMappingW MapViewOfFile MapViewOfFileEx UnmapViewOfFile FlushViewOfFile
 }
 
@@ -512,17 +512,74 @@ unsafe extern "win64" fn ReplaceFileW(
     move_file(&str_w(from), &str_w(to), 1)
 }
 fn copy_file(from: &str, to: &str, keep: Bool) -> Bool {
-    let (Some(from), Some(to)) = (std_path(from), std_path(to)) else { return 0 };
-    if keep != 0 && to.exists() {
-        return fail(super::ERROR_FILE_EXISTS, 0);
-    }
-    done(std::fs::copy(from, to).map(drop))
+    unsafe { copy_file_ex(from, to, None, 0, std::ptr::null(), (keep != 0) as u32) }
 }
 unsafe extern "win64" fn CopyFileA(from: *const i8, to: *const i8, keep: Bool) -> Bool {
     copy_file(&str_a(from), &str_a(to), keep)
 }
 unsafe extern "win64" fn CopyFileW(from: *const u16, to: *const u16, keep: Bool) -> Bool {
     copy_file(&str_w(from), &str_w(to), keep)
+}
+type CopyProgress = unsafe extern "win64" fn(i64, i64, i64, i64, u32, u32, Handle, Handle, usize) -> u32;
+unsafe fn copy_file_ex(
+    from: &str, to: &str, progress: Option<CopyProgress>, data: usize, cancel: *const Bool, flags: u32,
+) -> Bool {
+    const COPY_FILE_FAIL_IF_EXISTS: u32 = 1;
+    const ERROR_REQUEST_ABORTED: u32 = 1235;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    let cancelled = || !cancel.is_null() && cancel.read_volatile() != 0;
+    if cancelled() {
+        return fail(ERROR_REQUEST_ABORTED, 0);
+    }
+    let (Some(from), Some(to)) = (std_path(from), std_path(to)) else { return 0 };
+    let Ok(mut source) = std::fs::File::open(from) else { return fail_errno(0) };
+    let Ok(info) = source.metadata() else { return fail_errno(0) };
+    if !info.is_file() { return fail(super::ERROR_ACCESS_DENIED, 0) }
+    let target = std::fs::OpenOptions::new().write(true).create(true)
+        .create_new(flags & COPY_FILE_FAIL_IF_EXISTS != 0).open(&to);
+    let Ok(mut target) = target else { return fail_errno(0) };
+    // Compare the open files before truncating. Two different paths can name the same inode.
+    let Ok(dest) = target.metadata() else { return fail_errno(0) };
+    if (info.dev(), info.ino()) == (dest.dev(), dest.ino()) {
+        return fail(super::ERROR_ACCESS_DENIED, 0);
+    }
+    if target.set_len(0).is_err() { return fail_errno(0) }
+    let mut progress = progress;
+    let mut copied = 0;
+    let size = info.len() as i64;
+    let mut buffer = vec![0; 128 * 1024];
+    loop {
+        let action = progress.map_or(0, |f| {
+            f(size, copied, size, copied, 1, (copied == 0) as u32,
+                super::to_handle(source.as_raw_fd()), super::to_handle(target.as_raw_fd()), data)
+        });
+        if action == 1 || cancelled() {
+            // PROGRESS_CANCEL deletes the partial copy. PROGRESS_STOP keeps it.
+            // The callback may have moved the file and created a new one at the same path.
+            if std::fs::symlink_metadata(&to).is_ok_and(|m| (m.dev(), m.ino()) == (dest.dev(), dest.ino())) {
+                let _ = std::fs::remove_file(&to);
+            }
+            return fail(ERROR_REQUEST_ABORTED, 0);
+        }
+        if action == 2 { return fail(ERROR_REQUEST_ABORTED, 0) }
+        if action == 3 { progress = None }
+        let Ok(n) = source.read(&mut buffer) else { return fail_errno(0) };
+        if n == 0 { break }
+        if target.write_all(&buffer[..n]).is_err() { return fail_errno(0) }
+        copied += n as i64;
+    }
+    done(target.set_permissions(info.permissions()))
+}
+unsafe extern "win64" fn CopyFileExA(
+    from: *const i8, to: *const i8, progress: Option<CopyProgress>, data: usize, cancel: *const Bool, flags: u32,
+) -> Bool {
+    copy_file_ex(&str_a(from), &str_a(to), progress, data, cancel, flags)
+}
+unsafe extern "win64" fn CopyFileExW(
+    from: *const u16, to: *const u16, progress: Option<CopyProgress>, data: usize, cancel: *const Bool, flags: u32,
+) -> Bool {
+    copy_file_ex(&str_w(from), &str_w(to), progress, data, cancel, flags)
 }
 
 // --- Drives ---
@@ -698,8 +755,8 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(h: Handle, class: u32, d
         _ => fail(ERROR_INVALID_PARAMETER, 0),
     }
 }
-unsafe extern "win64" fn CreateHardLinkW(new: *const u16, existing: *const u16, _security: usize) -> Bool {
-    let (Some(new), Some(existing)) = (std_path(&str_w(new)), std_path(&str_w(existing))) else { return 0 };
+fn create_hard_link(new: &str, existing: &str) -> Bool {
+    let (Some(new), Some(existing)) = (std_path(new), std_path(existing)) else { return 0 };
     if std::fs::hard_link(&existing, &new).is_err() { return fail_errno(0) }
     if let Ok(data) = new.symlink_metadata() {
         let folders = [existing, new].map(|p| {
@@ -710,6 +767,12 @@ unsafe extern "win64" fn CreateHardLinkW(new: *const u16, existing: *const u16, 
         known.entry((data.dev(), data.ino())).or_default().extend(folders.into_iter().flatten());
     }
     1
+}
+unsafe extern "win64" fn CreateHardLinkA(new: *const i8, existing: *const i8, _security: usize) -> Bool {
+    create_hard_link(&str_a(new), &str_a(existing))
+}
+unsafe extern "win64" fn CreateHardLinkW(new: *const u16, existing: *const u16, _security: usize) -> Bool {
+    create_hard_link(&str_w(new), &str_w(existing))
 }
 /// Windows only allows this to administrators.
 unsafe extern "win64" fn CreateSymbolicLinkW(_new: *const u16, _target: *const u16, _flags: u32) -> u8 {

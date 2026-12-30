@@ -317,6 +317,7 @@ struct Stream(Owned);
 unsafe impl Send for Stream {}
 impl Stream {
     fn new(request: &Request, agent: &str, body: &[u8]) -> Result<Stream, u32> {
+        let _qos = crate::thread::fibers::host_qos();
         unsafe extern "C" fn nothing(_stream: Ref, _event: usize, _info: *mut c_void) {}
         const ALL_EVENTS: usize = 2 | 8 | 16;
         let url = make_url(&request.url, None).ok_or(INVALID_URL)?;
@@ -353,6 +354,7 @@ impl Stream {
         let deadline = (ms > 0).then(|| Instant::now() + Duration::from_millis(ms as u64));
         let mode = string("suttung.http");
         let _blocking = Blocking::enter();
+        let _qos = crate::thread::fibers::host_qos();
         unsafe {
             let run_loop = CFRunLoopGetCurrent();
             CFReadStreamScheduleWithRunLoop(self.0 .0, run_loop, mode.0);

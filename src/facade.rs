@@ -12,6 +12,8 @@ pub struct Facade {
     /// The image as it was before the program could change it. Places in the file and in memory
     /// are the same, so this is also a valid DLL file.
     pub file: Vec<u8>,
+    /// Writable pointer read by KiUserExceptionDispatcher on Windows (Wow64PrepareForException).
+    pub prepare_for_exception: Option<usize>,
     functions: HashMap<&'static str, usize>,
 }
 
@@ -47,7 +49,9 @@ impl Facade {
         let code = PAGE;
         let exports = code + pages((n * STUB).max(1));
         let exports_len = DIRECTORY + n * 10 + texts;
-        let size = exports + pages(exports_len);
+        let is_ntdll = dll == "ntdll.dll";
+        let data = exports + pages(exports_len);
+        let size = data + if is_ntdll { PAGE } else { 0 };
 
         let raw = sys::map_anon(0, size + GRANULARITY, sys::PROT_READ | sys::PROT_WRITE)?;
         let base = raw.next_multiple_of(GRANULARITY);
@@ -60,7 +64,7 @@ impl Facade {
         put32(image, 0x3c, HEADERS);
         put(image, HEADERS, b"PE\0\0");
         put16(image, HEADERS + 4, 0x8664);
-        put16(image, HEADERS + 6, 2); // sections
+        put16(image, HEADERS + 6, if is_ntdll { 3 } else { 2 }); // sections
         put16(image, HEADERS + 20, OPTIONAL_LEN);
         put16(image, HEADERS + 22, 0x2022); // a DLL that can be anywhere
         put16(image, OPTIONAL, 0x20b);
@@ -79,7 +83,10 @@ impl Facade {
         put32(image, OPTIONAL + 108, 16);
         put32(image, OPTIONAL + 112, exports);
         put32(image, OPTIONAL + 116, exports_len);
-        let sections = [(".text", code, exports - code, 0x6000_0020), (".rdata", exports, size - exports, 0x4000_0040)];
+        let mut sections = vec![(".text", code, exports - code, 0x6000_0020), (".rdata", exports, data - exports, 0x4000_0040)];
+        if is_ntdll {
+            sections.push((".data", data, PAGE, 0xc000_0040));
+        }
         for (i, (name, start, len, flags)) in sections.into_iter().enumerate() {
             let at = OPTIONAL + OPTIONAL_LEN + i * 40;
             put(image, at, name.as_bytes());
@@ -107,6 +114,17 @@ impl Facade {
         for (i, (name, function)) in functions.into_iter().enumerate() {
             let stub = code + i * STUB;
             image[stub..stub + STUB].fill(0xcc);
+            if is_ntdll && name == "KiUserExceptionDispatcher" {
+                // Exactly as in Windows, since programs locate Wow64PrepareForException here.
+                put(image, stub, &[0xfc, 0x48, 0x8b, 0x05]); // cld; mov rax, [rip + Wow64PrepareForException]
+                put32(image, stub + 4, data - (stub + 8));
+                put(image, stub + 8, &[0x48, 0x85, 0xc0, 0x74, 0x0d]); // test rax, rax; je +13
+                put(image, stub + 13, &[0x48, 0x8d, 0x8c, 0x24, 0xf0, 0x04, 0x00, 0x00]); // lea rcx, [rsp+0x4f0]
+                put(image, stub + 21, &[0x48, 0x8b, 0xd4, 0xff, 0xd0, 0xc3]); // mov rdx, rsp; call rax; ret
+                name_function(image, i, stub, &mut text, name);
+                found.insert(name, base + stub);
+                continue;
+            }
             let Some(function) = function else {
                 put(image, stub, &[0x48, 0x8d, 0x0d]); // lea rcx, [name]
                 put32(image, stub + 3, text - (stub + 7));
@@ -134,12 +152,13 @@ impl Facade {
         unsafe {
             sys::mprotect(base as *mut _, code, sys::PROT_READ);
             sys::mprotect((base + code) as *mut _, exports - code, sys::PROT_READ | sys::PROT_EXEC);
-            sys::mprotect((base + exports) as *mut _, size - exports, sys::PROT_READ);
+            sys::mprotect((base + exports) as *mut _, data - exports, sys::PROT_READ);
         }
         watch::add(&format!("{dll} headers"), base, code);
         watch::add(&format!("{dll} code"), base + code, exports - code);
-        watch::add(&format!("{dll} exports"), base + exports, size - exports);
-        Some(Facade { base, size, file, functions: found })
+        watch::add(&format!("{dll} exports"), base + exports, data - exports);
+        let prepare_for_exception = is_ntdll.then_some(base + data);
+        Some(Facade { base, size, file, prepare_for_exception, functions: found })
     }
     pub fn function(&self, name: &str) -> Option<usize> {
         self.functions.get(name).copied()

@@ -66,7 +66,7 @@ api! { lookup_here:
     ExitProcess GetLastError SetLastError GetCommandLineA GetCommandLineW
     GetStdHandle CreateFileA CreateFileW ReadFile WriteFile CloseHandle
     DeleteFileA DeleteFileW WriteConsoleA WriteConsoleW
-    GetProcessHeap HeapAlloc HeapFree VirtualAlloc VirtualFree VirtualProtect
+    GetProcessHeap HeapAlloc HeapFree RtlAllocateHeap RtlFreeHeap VirtualAlloc VirtualFree VirtualProtect
     GetModuleHandleA GetModuleHandleW GetModuleHandleExA GetModuleHandleExW GetProcAddress FreeLibrary
     LoadLibraryA LoadLibraryW LoadLibraryExA LoadLibraryExW GetModuleFileNameA GetModuleFileNameW
     DisableThreadLibraryCalls
@@ -452,6 +452,12 @@ unsafe extern "win64" fn HeapFree(heap: Handle, _flags: u32, p: *mut c_void) -> 
     }
     sys::free(p);
     1
+}
+unsafe extern "win64" fn RtlAllocateHeap(heap: Handle, flags: u32, n: usize) -> *mut c_void {
+    HeapAlloc(heap, flags, n)
+}
+unsafe extern "win64" fn RtlFreeHeap(heap: Handle, flags: u32, p: *mut c_void) -> Bool {
+    HeapFree(heap, flags, p)
 }
 
 fn unix_protection(protect: u32) -> Option<i32> {
@@ -851,7 +857,7 @@ unsafe extern "win64" fn WideCharToMultiByte(
     }
     output(String::from_utf16_lossy(text).as_bytes(), out, room)
 }
-unsafe extern "win64" fn lstrlenA(p: *const u8) -> i32 {
+pub unsafe extern "win64" fn lstrlenA(p: *const u8) -> i32 {
     input(p, -1).map_or(0, |s| s.len() as i32 - 1)
 }
 pub unsafe extern "win64" fn lstrlenW(p: *const u16) -> i32 {

@@ -7,7 +7,8 @@ use super::{exit, fls, program, stack_bounds, teb, Start, STACK};
 use crate::kernel32::{fail, Bool, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY};
 use crate::modules::api;
 use crate::sys;
-use std::arch::naked_asm;
+use std::arch::{asm, naked_asm};
+use std::cell::Cell;
 use std::ffi::c_void;
 
 api! {
@@ -17,11 +18,70 @@ api! {
 
 const ERROR_ALREADY_FIBER: u32 = 1280;
 const ERROR_ALREADY_THREAD: u32 = 1281;
-/// Where the address of the fiber is in the TEB. GetCurrentFiber and GetFiberData are no functions,
-/// they read gs:0x20 directly. That does not work here: macOS has the priority of the thread there.
+/// Where the address of the fiber is in the TEB. MSVC's GetCurrentFiber and GetFiberData
+/// are inline intrinsics that read gs:0x20 directly. macOS keeps the thread QoS integer there,
+/// so we save it while the thread is a fiber and restore it before converting back or exiting.
 const TEB_FIBER: usize = 0x20;
 const TEB_STACK_TOP: usize = 0x08;
 const TEB_STACK_END: usize = 0x10;
+
+thread_local! {
+    static SAVED_QOS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+unsafe fn set_gs_fiber(value: usize) {
+    asm!("mov gs:[0x20], {}", in(reg) value, options(nostack, preserves_flags));
+}
+/// Restores macOS's QoS slot at gs:0x20 before the thread leaves.
+pub unsafe fn restore_gs() {
+    if let Some(qos) = SAVED_QOS.take() {
+        set_gs_fiber(qos);
+    }
+}
+/// Temporarily restores macOS's QoS slot at gs:0x20 while calling macOS frameworks from a fiber.
+pub fn enter_host() -> usize {
+    let Some(qos) = SAVED_QOS.get() else { return 0 };
+    let cur: usize;
+    unsafe { asm!("mov {}, gs:[0x20]", out(reg) cur, options(nostack, preserves_flags)) };
+    if cur == qos {
+        return 0;
+    }
+    unsafe { set_gs_fiber(qos) };
+    cur
+}
+pub fn leave_host(fiber: usize) {
+    if fiber != 0 {
+        unsafe { set_gs_fiber(fiber) };
+    }
+}
+#[test]
+fn native_library_restores_qos_on_a_fiber() {
+    fn slot() -> usize {
+        let value;
+        unsafe { asm!("mov {}, gs:[0x20]", out(reg) value, options(nostack, preserves_flags)) };
+        value
+    }
+    let qos = slot();
+    let fiber = &qos as *const _ as usize;
+    SAVED_QOS.set(Some(qos));
+    unsafe { set_gs_fiber(fiber) };
+    let native = {
+        let _guard = super::WithoutPeb::enter();
+        slot()
+    };
+    let returned = slot();
+    unsafe { restore_gs() };
+    assert_eq!(native, qos);
+    assert_eq!(returned, fiber);
+}
+pub struct HostQos(usize);
+impl Drop for HostQos {
+    fn drop(&mut self) {
+        leave_host(self.0);
+    }
+}
+pub fn host_qos() -> HostQos {
+    HostQos(enter_host())
+}
 
 /// Programs only know the first field.
 #[repr(C)]
@@ -48,7 +108,11 @@ unsafe extern "win64" fn ConvertThreadToFiberEx(argument: usize, _flags: u32) ->
     }
     let fiber = Fiber { argument, at: 0, bounds: stack_bounds(), memory: None, locals: Vec::new() };
     let fiber = Box::into_raw(Box::new(fiber));
+    let mut old_qos: usize;
+    asm!("mov {}, gs:[0x20]", out(reg) old_qos, options(nostack, preserves_flags));
+    SAVED_QOS.set(Some(old_qos));
     *slot(TEB_FIBER) = fiber as usize;
+    set_gs_fiber(fiber as usize);
     fiber
 }
 unsafe extern "win64" fn ConvertThreadToFiber(argument: usize) -> *mut Fiber {
@@ -61,6 +125,7 @@ unsafe extern "win64" fn ConvertFiberToThread() -> Bool {
         return fail(ERROR_ALREADY_THREAD, 0);
     }
     *slot(TEB_FIBER) = 0;
+    restore_gs();
     drop(Box::from_raw(fiber));
     1
 }
@@ -112,6 +177,7 @@ unsafe extern "win64" fn SwitchToFiber(to: *mut Fiber) {
     *slot(TEB_STACK_TOP) = top;
     *slot(TEB_STACK_END) = low;
     *slot(TEB_FIBER) = to as usize;
+    set_gs_fiber(to as usize);
     switch(&mut (*from).at, (*to).at);
 }
 unsafe extern "win64" fn DeleteFiber(fiber: *mut Fiber) {

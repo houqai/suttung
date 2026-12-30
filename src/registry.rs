@@ -30,7 +30,8 @@ const REG_DWORD: u32 = 4;
 const REG_MULTI_SZ: u32 = 7;
 
 api! {
-    RegOpenKeyExA RegOpenKeyExW RegQueryValueExA RegQueryValueExW RegGetValueA RegGetValueW RegCloseKey
+    RegOpenKeyExA RegOpenKeyExW RegQueryValueExA RegQueryValueExW RegQueryMultipleValuesA RegQueryMultipleValuesW
+    RegGetValueA RegGetValueW RegCloseKey
     RegCreateKeyExA RegCreateKeyExW RegCreateKeyA RegCreateKeyW RegSetValueExA RegSetValueExW
     RegDeleteKeyA RegDeleteKeyW RegDeleteKeyExA RegDeleteKeyExW RegDeleteTreeA RegDeleteTreeW SHDeleteKeyA SHDeleteKeyW
     RegDeleteValueA RegDeleteValueW RegEnumKeyA RegEnumKeyW RegEnumKeyExA RegEnumKeyExW RegEnumValueA RegEnumValueW
@@ -506,6 +507,57 @@ unsafe extern "win64" fn RegQueryValueExW(
     key: Handle, name: *const u16, _reserved: usize, kind: *mut u32, out: *mut u8, len: *mut u32,
 ) -> u32 {
     query(value(key, "", &name_w(name)), true, kind, out, len)
+}
+#[repr(C)]
+struct Valent<T> {
+    name: *const T,
+    len: u32,
+    ptr: usize,
+    kind: u32,
+}
+unsafe fn query_multiple<T>(
+    key: Handle, list: *mut Valent<T>, count: u32, out: *mut u8, total: *mut u32, is_wide: bool,
+    read_name: impl Fn(*const T) -> String,
+) -> u32 {
+    if total.is_null() || (count > 0 && list.is_null()) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let entries = if count == 0 { &mut [] } else { std::slice::from_raw_parts_mut(list, count as usize) };
+    let mut values = Vec::with_capacity(entries.len());
+    let mut needed = 0usize;
+    for entry in entries.iter() {
+        let found = match value(key, "", &read_name(entry.name)) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let bytes = encoded(&found, is_wide);
+        needed = (needed + 3) & !3;
+        values.push((needed, found.kind, bytes));
+        needed += values.last().unwrap().2.len();
+    }
+    if out.is_null() || (*total as usize) < needed {
+        *total = needed as u32;
+        return ERROR_MORE_DATA;
+    }
+    for (entry, (offset, kind, bytes)) in entries.iter_mut().zip(values) {
+        let at = out.add(offset);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
+        entry.len = bytes.len() as u32;
+        entry.ptr = at as usize;
+        entry.kind = kind;
+    }
+    *total = needed as u32;
+    ERROR_SUCCESS
+}
+unsafe extern "win64" fn RegQueryMultipleValuesA(
+    key: Handle, list: *mut Valent<i8>, count: u32, out: *mut u8, total: *mut u32,
+) -> u32 {
+    query_multiple(key, list, count, out, total, false, |p| name_a(p))
+}
+unsafe extern "win64" fn RegQueryMultipleValuesW(
+    key: Handle, list: *mut Valent<u16>, count: u32, out: *mut u8, total: *mut u32,
+) -> u32 {
+    query_multiple(key, list, count, out, total, true, |p| name_w(p))
 }
 /// Checks the kind, and texts always end with a zero.
 fn suitable(mut value: Data, flags: u32) -> Result<Data, u32> {

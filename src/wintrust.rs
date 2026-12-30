@@ -332,6 +332,7 @@ impl<'a> Signed<'a> {
         if !allows(self.certificates[self.mine], usage).unwrap_or(false) {
             return Err(CERT_E_WRONG_USAGE);
         }
+        let _qos = crate::thread::fibers::host_qos();
         unsafe {
             // The one to check comes first.
             let ordered = [self.certificates[self.mine]].into_iter().chain(self.certificates.iter().copied());
@@ -487,6 +488,7 @@ unsafe fn certificate(from: &[u8]) -> Option<Owned> {
 
 /// The certificates that macOS trusts from the start.
 pub fn authorities() -> Vec<Vec<u8>> {
+    let _qos = crate::thread::fibers::host_qos();
     let mut all = Vec::new();
     unsafe {
         let mut list = std::ptr::null();

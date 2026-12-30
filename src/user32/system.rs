@@ -16,7 +16,7 @@ api! {
     ChangeWindowMessageFilter ChangeWindowMessageFilterEx
     MessageBoxA MessageBoxW MessageBoxExA MessageBoxExW MessageBeep
     LoadIconA LoadIconW LoadImageA LoadImageW DestroyIcon CreateIconIndirect CreateIconFromResourceEx CopyIcon
-    DrawIcon DrawIconEx
+    DrawIcon DrawIconEx GetIconInfo
     CopyImage CreateIconFromResource DialogBoxIndirectParamA DialogBoxIndirectParamW EndDialog
     CreateCaret DestroyCaret ShowCaret HideCaret SetCaretPos GetCaretPos GetCaretBlinkTime
     GetSystemMenu GetMenu SetMenu DrawMenuBar DeleteMenu RemoveMenu EnableMenuItem DestroyMenu
@@ -614,6 +614,38 @@ unsafe extern "win64" fn DrawIcon(_dc: Handle, _x: i32, _y: i32, _icon: Handle) 
 unsafe extern "win64" fn DrawIconEx(
     _dc: Handle, _x: i32, _y: i32, _icon: Handle, _w: i32, _h: i32, _step: u32, _brush: Handle, _flags: u32,
 ) -> Bool {
+    1
+}
+#[repr(C)]
+struct IconInfo {
+    is_icon: Bool,
+    hot_x: u32,
+    hot_y: u32,
+    mask: Handle,
+    color: Handle,
+}
+unsafe extern "win64" fn GetIconInfo(icon: Handle, out: *mut IconInfo) -> Bool {
+    if icon == 0 || out.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let (is_icon, hot_x, hot_y, width, height, pixels) = match cursors::picture(icon) {
+        Some(pic) => {
+            let mut bgra = pic.pixels.clone();
+            for p in bgra.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+            (0, pic.hot.0 as u32, pic.hot.1 as u32, pic.width as i32, pic.height as i32, Some(bgra))
+        }
+        None if icon == ICON => (1, 16, 16, 32, 32, None),
+        None => (0, 0, 0, 32, 32, None),
+    };
+    let mask = crate::gdi32::CreateBitmap(width, height, 1, 1, std::ptr::null());
+    let bits = pixels.as_ref().map_or(std::ptr::null(), Vec::as_ptr);
+    let color = crate::gdi32::CreateBitmap(width, height, 1, 32, bits);
+    if mask == 0 || color == 0 {
+        return 0;
+    }
+    *out = IconInfo { is_icon, hot_x, hot_y, mask, color };
     1
 }
 

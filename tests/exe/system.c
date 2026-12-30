@@ -312,8 +312,18 @@ static void registry(void) {
     CHECK(how == REG_CREATED_NEW_KEY);
     CHECK(RegQueryValueExW(key, L"a", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND);
     CHECK(RegSetValueExW(key, L"Number", 0, REG_DWORD, (BYTE *)&number, 4) == 0);
+    VALENTW vals[2] = {{.ve_valuename = L"Number"}, {.ve_valuename = L"Text"}};
+    len = 0;
+    CHECK(RegQueryMultipleValuesW(key, vals, 2, NULL, &len) == ERROR_FILE_NOT_FOUND);
     CHECK(RegSetValueExA(key, "Text", 0, REG_SZ, (BYTE *)"gr\xc3\xb6\xc3\x9f" "e", 8) == 0);
     CHECK(RegCreateKeyA(key, "Below\\Deep", &below) == 0 && RegCloseKey(below) == 0);
+    CHECK(RegQueryMultipleValuesW(key, vals, 2, NULL, &len) == ERROR_MORE_DATA && len == 16);
+    CHECK(!RegQueryMultipleValuesW(key, vals, 2, text, &len));
+    CHECK(vals[0].ve_type == REG_DWORD && *(DWORD *)vals[0].ve_valueptr == 7);
+    CHECK(vals[1].ve_type == REG_SZ && vals[1].ve_valuelen == 12 && !wcscmp((WCHAR *)vals[1].ve_valueptr, L"größe"));
+    VALENTA one = {.ve_valuename = "Text"};
+    len = sizeof narrow;
+    CHECK(!RegQueryMultipleValuesA(key, &one, 1, narrow, &len) && len == 8 && one.ve_valueptr == (DWORD_PTR)narrow);
 
     CHECK(RegOpenKeyExA(HKEY_CURRENT_USER, "SOFTWARE\\suttung TEST\\", 0, KEY_READ, &same) == 0);
     len = sizeof text;
@@ -509,7 +519,57 @@ static void images(void) {
     CHECK(!wcscmp(*(WCHAR **)(*(BYTE **)(peb + 0x20) + 0x78), GetCommandLineW()));
 }
 
+static void memory_streams(void) {
+    APTTYPE kind;
+    APTTYPEQUALIFIER qualifier;
+    CHECK(CoGetApartmentType(&kind, &qualifier) == CO_E_NOTINITIALIZED);
+    CHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_OK);
+    CHECK(CoGetApartmentType(&kind, &qualifier) == S_OK && kind == APTTYPE_MTA);
+    IStream *s = NULL, *other = NULL, *dest = NULL;
+    CHECK(CreateStreamOnHGlobal(NULL, TRUE, &s) == S_OK);
+    if (!s) return;
+    ULONG bytes = 0;
+    CHECK(IStream_Write(s, "abcdef", 6, &bytes) == S_OK && bytes == 6);
+    CHECK(IStream_Clone(s, &other) == S_OK);
+    HGLOBAL a, b;
+    CHECK(!GetHGlobalFromStream(s, &a) && !GetHGlobalFromStream(other, &b) && a == b);
+    CHECK(!memcmp(GlobalLock(a), "abcdef", 6));
+    GlobalUnlock(a);
+    LARGE_INTEGER zero = {0}, back = {.QuadPart = -1};
+    ULARGE_INTEGER pos, size = {.QuadPart = 2}, copied;
+    CHECK(FAILED(IStream_Seek(s, back, STREAM_SEEK_SET, NULL)));
+    CHECK(!IStream_SetSize(s, size));
+    CHECK(!IStream_Write(other, "x", 1, NULL));
+    CHECK(!IStream_Seek(s, zero, STREAM_SEEK_CUR, &pos) && pos.QuadPart == 6);
+    STATSTG stat;
+    CHECK(!IStream_Stat(s, &stat, STATFLAG_NONAME) && stat.cbSize.QuadPart == 7 && stat.type == STGTY_STREAM);
+    CHECK(!IStream_Seek(s, zero, STREAM_SEEK_SET, NULL));
+    CHECK(!CreateStreamOnHGlobal(NULL, TRUE, &dest));
+    CHECK(!IStream_CopyTo(s, dest, stat.cbSize, &pos, &copied) && pos.QuadPart == 7 && copied.QuadPart == 7);
+    CHECK(!IStream_Seek(dest, zero, STREAM_SEEK_SET, NULL));
+    char data[8];
+    CHECK(IStream_Read(dest, data, 8, &bytes) == S_FALSE && bytes == 7 && !memcmp(data, "ab\0\0\0\0x", 7));
+    CHECK(!IStream_Commit(dest, 0));
+    size.QuadPart = 131073;
+    CHECK(!IStream_SetSize(s, size));
+    CHECK(!IStream_Seek(s, zero, STREAM_SEEK_SET, NULL));
+    CHECK(!IStream_CopyTo(s, dest, size, &pos, &copied));
+    CHECK(pos.QuadPart == size.QuadPart && copied.QuadPart == size.QuadPart);
+    CHECK(!IStream_Stat(dest, &stat, STATFLAG_NONAME) && stat.cbSize.QuadPart == 7 + size.QuadPart);
+    IErrorInfo *error = NULL;
+    CHECK(GetErrorInfo(0, &error) == S_FALSE && !error);
+    CHECK(!SetErrorInfo(0, (IErrorInfo *)s));
+    CHECK(!GetErrorInfo(0, &error) && error == (IErrorInfo *)s);
+    IErrorInfo_Release(error);
+    CHECK(GetErrorInfo(0, &error) == S_FALSE && !error);
+    IStream_Release(s);
+    IStream_Release(other);
+    IStream_Release(dest);
+    CoUninitialize();
+}
+
 int main(void) {
+    memory_streams();
     pool();
     images();
     registry();

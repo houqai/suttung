@@ -3,7 +3,7 @@
 //! Windows code finds the TEB through the GS register. macOS keeps its own
 //! per-thread data there, but leaves gs:0x30 (TEB self pointer) and gs:0x58
 //! (TLS array) free for Windows compatibility. We also take gs:0x60 (PEB).
-//! Code that reads other fields straight from GS is not supported.
+//! Fibers share gs:0x20 with macOS and restore it for calls into system frameworks.
 #![allow(non_snake_case)]
 pub mod fibers;
 pub mod fls;
@@ -204,7 +204,11 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
 
 /// `localtime` of macOS writes to the address in the place where Windows code looks for the PEB.
 /// So this must live during calls to libraries that may call it, such as that of Steam.
-pub struct WithoutPeb(usize);
+/// Native libraries can also submit work to libdispatch, which reads QoS from the fiber slot.
+pub struct WithoutPeb {
+    peb: usize,
+    _qos: fibers::HostQos,
+}
 thread_local! {
     static LOCALTIME: Cell<usize> = const { Cell::new(0) };
 }
@@ -214,12 +218,12 @@ fn swap_peb(mut value: usize) -> usize {
 }
 impl WithoutPeb {
     pub fn enter() -> WithoutPeb {
-        WithoutPeb(swap_peb(LOCALTIME.get()))
+        WithoutPeb { _qos: fibers::host_qos(), peb: swap_peb(LOCALTIME.get()) }
     }
 }
 impl Drop for WithoutPeb {
     fn drop(&mut self) {
-        LOCALTIME.set(swap_peb(self.0));
+        LOCALTIME.set(swap_peb(self.peb));
     }
 }
 
@@ -248,6 +252,7 @@ unsafe extern "win64" fn run_program(entry: usize) -> u32 {
 /// Ends the process in the ordinary way.
 pub fn exit_process(code: u32) -> ! {
     loader::finish();
+    unsafe { fibers::restore_gs() };
     Module::remove_files();
     crate::registry::save();
     // Steam's native thread-local destructors can fault after Windows DLLs have detached.
@@ -274,6 +279,7 @@ pub fn spawn(stack_size: usize, start: Start, argument: usize, flags: u32) -> Op
     // Our own functions need room too, more than the smallest Windows stacks have.
     const MIN_STACK: usize = 512 * 1024;
     let (id, object, control) = new_object(flags & CREATE_SUSPENDED != 0);
+    let ready = control.clone();
     let handle = objects().add(object.clone());
     let new = Box::into_raw(Box::new(NewThread { id, object, control, start, argument }));
 
@@ -305,6 +311,8 @@ pub fn spawn(stack_size: usize, start: Start, argument: usize, flags: u32) -> Op
         sync::close(handle);
         return None;
     }
+    // Wait until the thread has built its TEB so queries right after creation never see 0.
+    ready.wait_ready();
     Some((handle, id))
 }
 
@@ -323,9 +331,13 @@ pub fn exit(code: u32) -> ! {
     if ALIVE.fetch_sub(1, SeqCst) == 1 {
         exit_process(code);
     }
-    crate::user32::thread_ended();
+    {
+        let _qos = fibers::host_qos();
+        crate::user32::thread_ended();
+    }
     fls::finish();
     loader::notify_thread(loader::THREAD_DETACH);
+    unsafe { fibers::restore_gs() };
     // From here on the thread cannot be suspended.
     if let Some(control) = CONTROL.take() {
         control.end();
@@ -454,7 +466,14 @@ impl Control {
         unsafe { sys::pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
         state.apply_priority();
         drop(state);
+        self.changed.notify_all();
         self.leave_hold();
+    }
+    fn wait_ready(&self) {
+        let mut state = self.state.lock().unwrap();
+        while state.pthread == 0 && state.place != Place::Ended {
+            state = self.changed.wait(state).unwrap();
+        }
     }
     fn end(&self) {
         self.state.lock().unwrap().place = Place::Ended;

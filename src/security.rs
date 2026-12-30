@@ -12,6 +12,7 @@ api! {
     InitializeSecurityDescriptor IsValidSecurityDescriptor GetSecurityDescriptorLength
     SetSecurityDescriptorDacl GetSecurityDescriptorDacl SetSecurityDescriptorSacl
     SetSecurityDescriptorOwner SetSecurityDescriptorGroup
+    ConvertStringSecurityDescriptorToSecurityDescriptorA ConvertStringSecurityDescriptorToSecurityDescriptorW
 }
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_ALLOTTED_SPACE_EXCEEDED: u32 = 1344;
@@ -296,4 +297,29 @@ unsafe extern "win64" fn SetSecurityDescriptorGroup(d: *mut Descriptor, group: *
     d.group = group;
     d.set(GROUP_DEFAULTED, defaulted != 0);
     1
+}
+unsafe fn from_string(text: *const u8, revision: u32, out: *mut *mut u8, size: *mut u32) -> Bool {
+    if text.is_null() || out.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    if revision != REVISION.into() {
+        return fail(ERROR_UNKNOWN_REVISION, 0);
+    }
+    // An empty descriptor would silently discard every access rule in the string.
+    *out = std::ptr::null_mut();
+    if !size.is_null() {
+        *size = 0;
+    }
+    gunnlod::once("security descriptor strings are not supported".into());
+    fail(50, 0) // ERROR_NOT_SUPPORTED
+}
+unsafe extern "win64" fn ConvertStringSecurityDescriptorToSecurityDescriptorA(
+    text: *const i8, revision: u32, out: *mut *mut u8, size: *mut u32,
+) -> Bool {
+    from_string(text as *const u8, revision, out, size)
+}
+unsafe extern "win64" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+    text: *const u16, revision: u32, out: *mut *mut u8, size: *mut u32,
+) -> Bool {
+    from_string(text as *const u8, revision, out, size)
 }

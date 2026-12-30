@@ -16,9 +16,9 @@ const STILL_ACTIVE: u32 = 259;
 const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 
 api! {
-    HeapCreate HeapDestroy HeapReAlloc HeapSize HeapValidate HeapCompact HeapSetInformation HeapQueryInformation
+    HeapCreate HeapDestroy HeapReAlloc HeapSize RtlReAllocateHeap RtlSizeHeap HeapValidate HeapCompact HeapSetInformation HeapQueryInformation
     EncodePointer DecodePointer EncodeSystemPointer DecodeSystemPointer ReadProcessMemory
-    IsBadReadPtr IsBadWritePtr IsBadCodePtr VirtualLock VirtualUnlock GetLargePageMinimum
+    IsBadReadPtr IsBadWritePtr IsBadCodePtr IsBadStringPtrA IsBadStringPtrW VirtualLock VirtualUnlock GetLargePageMinimum
     InitializeSListHead InterlockedPushEntrySList InterlockedPopEntrySList InterlockedFlushSList QueryDepthSList RtlInterlockedFlushSList
     
     IsProcessorFeaturePresent GetLogicalProcessorInformation GetLogicalProcessorInformationEx
@@ -33,6 +33,7 @@ api! {
     SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost
     EnumProcesses K32EnumProcesses K32EnumProcessModules K32EnumProcessModulesEx K32GetModuleFileNameExA K32GetModuleFileNameExW
     K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleInformation K32GetProcessMemoryInfo
+    K32GetProcessImageFileNameA K32GetProcessImageFileNameW GetProcessImageFileNameA GetProcessImageFileNameW
     EnumProcessModules GetModuleFileNameExA GetModuleFileNameExW GetModuleBaseNameA GetModuleBaseNameW
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
     RegisterAppStateChangeNotification UnregisterAppStateChangeNotification LockFile UnlockFile LockFileEx UnlockFileEx
@@ -108,6 +109,12 @@ unsafe extern "win64" fn HeapSize(heap: Handle, _flags: u32, p: *mut c_void) -> 
     }
     if p.is_null() { usize::MAX } else { malloc_size(p) }
 }
+unsafe extern "win64" fn RtlReAllocateHeap(heap: Handle, flags: u32, p: *mut c_void, n: usize) -> *mut c_void {
+    HeapReAlloc(heap, flags, p, n)
+}
+unsafe extern "win64" fn RtlSizeHeap(heap: Handle, flags: u32, p: *mut c_void) -> usize {
+    HeapSize(heap, flags, p)
+}
 unsafe extern "win64" fn HeapValidate(_heap: Handle, _flags: u32, _p: usize) -> Bool {
     1
 }
@@ -163,6 +170,39 @@ unsafe extern "win64" fn IsBadWritePtr(p: usize, len: usize) -> Bool {
 }
 unsafe extern "win64" fn IsBadCodePtr(p: usize) -> Bool {
     !accessible(p, 1, sys::PROT_READ) as Bool
+}
+unsafe fn is_bad_string<T: PartialEq + Default>(p: usize, max: usize) -> Bool {
+    if max == 0 {
+        return 0;
+    }
+    if p == 0 {
+        return 1;
+    }
+    let width = std::mem::size_of::<T>();
+    let mut end = 0usize;
+    for i in 0..max {
+        let Some(at) = p.checked_add(i * width) else { return 1 };
+        let Some(after) = at.checked_add(width) else { return 1 };
+        if after > end {
+            match sys::region(at) {
+                Some(r) if r.start <= at && r.prot & sys::PROT_READ != 0 => end = r.start + r.size,
+                _ => return 1,
+            }
+            if after > end && !accessible(at, width, sys::PROT_READ) {
+                return 1;
+            }
+        }
+        if std::ptr::read_unaligned(at as *const T) == T::default() {
+            return 0;
+        }
+    }
+    0
+}
+unsafe extern "win64" fn IsBadStringPtrA(p: usize, max: usize) -> Bool {
+    is_bad_string::<u8>(p, max)
+}
+unsafe extern "win64" fn IsBadStringPtrW(p: usize, max: usize) -> Bool {
+    is_bad_string::<u16>(p, max)
 }
 pub unsafe extern "win64" fn ReadProcessMemory(process: Handle, at: usize, out: *mut u8, len: usize, done: *mut usize) -> Bool {
     const ERROR_PARTIAL_COPY: u32 = 299;
@@ -792,6 +832,18 @@ unsafe extern "win64" fn GetModuleFileNameExA(process: Handle, module: Handle, o
 }
 unsafe extern "win64" fn GetModuleFileNameExW(process: Handle, module: Handle, out: *mut u16, room: u32) -> u32 {
     K32GetModuleFileNameExW(process, module, out, room)
+}
+unsafe extern "win64" fn K32GetProcessImageFileNameA(process: Handle, out: *mut u8, room: u32) -> u32 {
+    K32GetModuleFileNameExA(process, 0, out, room)
+}
+unsafe extern "win64" fn K32GetProcessImageFileNameW(process: Handle, out: *mut u16, room: u32) -> u32 {
+    K32GetModuleFileNameExW(process, 0, out, room)
+}
+unsafe extern "win64" fn GetProcessImageFileNameA(process: Handle, out: *mut u8, room: u32) -> u32 {
+    K32GetProcessImageFileNameA(process, out, room)
+}
+unsafe extern "win64" fn GetProcessImageFileNameW(process: Handle, out: *mut u16, room: u32) -> u32 {
+    K32GetProcessImageFileNameW(process, out, room)
 }
 fn base_name(process: Handle, module: Handle) -> Option<String> {
     if let Some(parent) = parent::by_handle(process) {

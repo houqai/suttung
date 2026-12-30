@@ -28,7 +28,8 @@ api! {
     ImmSetCompositionWindow ImmSetCandidateWindow ImmGetCandidateListW ImmNotifyIME ImmGetIMEFileNameA
     InitCommonControls InitCommonControlsEx TaskDialogIndirect
     SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
-    GetUserNameA GetUserNameW OpenProcessToken OpenThreadToken LookupPrivilegeValueA LookupPrivilegeValueW
+    GetUserNameA GetUserNameW OpenProcessToken OpenThreadToken DuplicateToken DuplicateTokenEx
+    LookupPrivilegeValueA LookupPrivilegeValueW
     AdjustTokenPrivileges AllocateLocallyUniqueId RegisterEventSourceW DeregisterEventSource ReportEventW
     RegisterTraceGuidsW RegisterTraceGuidsA UnregisterTraceGuids GetTraceLoggerHandle GetTraceEnableLevel
     GetTraceEnableFlags TraceMessage TraceEvent EventRegister EventUnregister EventWriteTransfer
@@ -367,6 +368,20 @@ unsafe extern "win64" fn OpenThreadToken(_thread: Handle, _access: u32, _own: Bo
     const ERROR_NO_TOKEN: u32 = 1008;
     *out = 0;
     fail(ERROR_NO_TOKEN, 0)
+}
+unsafe extern "win64" fn DuplicateToken(_token: Handle, _level: u32, out: *mut Handle) -> Bool {
+    if !out.is_null() {
+        *out = 0;
+    }
+    fail(ERROR_INVALID_HANDLE, 0)
+}
+unsafe extern "win64" fn DuplicateTokenEx(
+    _token: Handle, _access: u32, _attributes: usize, _level: u32, _kind: u32, out: *mut Handle,
+) -> Bool {
+    if !out.is_null() {
+        *out = 0;
+    }
+    fail(ERROR_INVALID_HANDLE, 0)
 }
 /// The program has no special rights.
 unsafe extern "win64" fn PrivilegeCheck(_token: Handle, _wanted: usize, out: *mut Bool) -> Bool {

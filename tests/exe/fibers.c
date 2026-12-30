@@ -15,8 +15,13 @@ static LONG WINAPI on_exception(EXCEPTION_POINTERS *e) {
     steps += 100;
     return EXCEPTION_CONTINUE_EXECUTION;
 }
-// The usual macros read gs:0x20, which belongs to macOS here.
-static void *fiber(void) { return ((NT_TIB *)NtCurrentTeb())->FiberData; }
+// Windows code can read the fiber directly or through the TEB.
+static void *fiber(void) {
+    void *at;
+    __asm__ volatile("movq %%gs:0x20,%0" : "=r"(at));
+    CHECK(at == ((NT_TIB *)NtCurrentTeb())->FiberData);
+    return at;
+}
 static int is_on_stack(void *at) {
     NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
     return at < tib->StackBase && at >= tib->StackLimit;
@@ -36,7 +41,8 @@ static void WINAPI count(void *argument) {
 }
 static void WINAPI finish(void *argument) { steps = -1; }
 static DWORD WINAPI ends_by_fiber(void *argument) {
-    ConvertThreadToFiber(NULL);
+    void *own = ConvertThreadToFiber(NULL);
+    CHECK(own && fiber() == own);
     third = CreateFiber(0, finish, NULL);
     SwitchToFiber(third);
     steps = -2; // never comes here
@@ -48,6 +54,8 @@ int main(void) {
     CHECK(!IsThreadAFiber() && !ConvertFiberToThread() && GetLastError() == ERROR_ALREADY_THREAD);
     first = ConvertThreadToFiber((void *)3);
     CHECK(first && IsThreadAFiber() && fiber() == first && *(void **)first == (void *)3);
+    POINT point;
+    CHECK(GetCursorPos(&point) && fiber() == first);
     CHECK(!ConvertThreadToFiber(NULL) && GetLastError() == ERROR_ALREADY_FIBER);
     fls = FlsAlloc(on_end);
     CHECK(FlsSetValue(fls, (void *)1));
@@ -60,6 +68,8 @@ int main(void) {
     DeleteFiber(second);
     CHECK(ended == 7 && FlsGetValue(fls) == (void *)1);
     CHECK(ConvertFiberToThread() && !IsThreadAFiber());
+    first = ConvertThreadToFiber(NULL);
+    CHECK(first && fiber() == first && ConvertFiberToThread());
 
     HANDLE thread = CreateThread(NULL, 0, ends_by_fiber, NULL, 0, NULL);
     DWORD code = 5;

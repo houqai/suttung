@@ -14,8 +14,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 api! {
     CertOpenStore CertOpenSystemStoreW CertOpenSystemStoreA CertCloseStore CertEnumCertificatesInStore
-    CertFindCertificateInStore CertFreeCertificateContext CertDuplicateCertificateContext
+    CertFindCertificateInStore CertGetIssuerCertificateFromStore CertCreateCertificateContext
+    CertFreeCertificateContext CertDuplicateCertificateContext CertGetCertificateContextProperty
+    CertNameToStrA CertNameToStrW
     CryptQueryObject CryptMsgOpenToDecode CryptMsgUpdate CryptMsgGetParam CryptMsgClose CryptDecodeObjectEx
+    CryptMemAlloc CryptMemRealloc CryptMemFree CryptProtectData CryptUnprotectData
 }
 
 const ERROR_MORE_DATA: u32 = 234;
@@ -263,6 +266,28 @@ unsafe extern "win64" fn CertFindCertificateInStore(
         }
     }
 }
+unsafe extern "win64" fn CertGetIssuerCertificateFromStore(
+    store: Handle, subject: *const Certificate, previous: *mut Certificate, _flags: *mut u32,
+) -> *mut Certificate {
+    const CRYPT_E_SELF_SIGNED: u32 = 0x8009_2007;
+    let none = std::ptr::null_mut();
+    let Some(subject_fields) = (!subject.is_null()).then(|| fields(&(*subject).bytes)).flatten() else {
+        CertFreeCertificateContext(previous);
+        return fail(CRYPT_E_NOT_FOUND, none);
+    };
+    let (Some(issuer), Some(sub_name)) = (subject_fields.get(2), subject_fields.get(4)) else {
+        CertFreeCertificateContext(previous);
+        return fail(CRYPT_E_NOT_FOUND, none);
+    };
+    if issuer.all == sub_name.all {
+        CertFreeCertificateContext(previous);
+        return fail(CRYPT_E_SELF_SIGNED, none);
+    }
+    // Keep the requested verification bits set. A matching issuer name alone proves no signature.
+    next_certificate(store, previous, |c| {
+        fields(c).is_some_and(|f| f.get(4).is_some_and(|s| s.all == issuer.all))
+    })
+}
 /// The first one after `previous`, which is given back, that fits.
 unsafe fn next_certificate(handle: Handle, previous: *mut Certificate, fits: impl Fn(&[u8]) -> bool) -> *mut Certificate {
     let none = std::ptr::null_mut();
@@ -283,6 +308,24 @@ unsafe fn next_certificate(handle: Handle, previous: *mut Certificate, fits: imp
         _info: info,
     }))
 }
+unsafe extern "win64" fn CertCreateCertificateContext(encoding: u32, encoded: *const u8, len: u32) -> *mut Certificate {
+    let none = std::ptr::null_mut();
+    if encoded.is_null() || len == 0 {
+        return fail(CRYPT_E_BAD_ENCODE, none);
+    }
+    let bytes = std::slice::from_raw_parts(encoded, len as usize).to_vec();
+    let Some(info) = certificate_info(&bytes) else { return fail(CRYPT_E_BAD_ENCODE, none) };
+    Box::into_raw(Box::new(Certificate {
+        encoding: if encoding == 0 { X509_AND_PKCS7 } else { encoding },
+        encoded: bytes.as_ptr(),
+        len: bytes.len() as u32,
+        info: info.as_ptr(),
+        store: 0,
+        users: AtomicU32::new(1),
+        bytes,
+        _info: info,
+    }))
+}
 unsafe extern "win64" fn CertFreeCertificateContext(certificate: *mut Certificate) -> Bool {
     if !certificate.is_null() && (*certificate).users.fetch_sub(1, SeqCst) == 1 {
         drop(Box::from_raw(certificate));
@@ -294,6 +337,90 @@ unsafe extern "win64" fn CertDuplicateCertificateContext(certificate: *mut Certi
         (*certificate).users.fetch_add(1, SeqCst);
     }
     certificate
+}
+unsafe extern "win64" fn CertGetCertificateContextProperty(
+    certificate: *const Certificate, id: u32, out: *mut u8, len: *mut u32,
+) -> Bool {
+    const CERT_SHA1_HASH_PROP_ID: u32 = 3;
+    const CERT_MD5_HASH_PROP_ID: u32 = 4;
+    const CERT_SHA256_HASH_PROP_ID: u32 = 107;
+    extern "C" {
+        fn CC_MD5(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
+        fn CC_SHA1(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
+        fn CC_SHA256(data: *const u8, len: u32, out: *mut u8) -> *mut u8;
+    }
+    if certificate.is_null() || len.is_null() {
+        return fail(CRYPT_E_NOT_FOUND, 0);
+    }
+    let bytes = std::slice::from_raw_parts((*certificate).encoded, (*certificate).len as usize);
+    let mut hash = [0u8; 32];
+    let size = match id {
+        CERT_SHA1_HASH_PROP_ID => {
+            CC_SHA1(bytes.as_ptr(), bytes.len() as u32, hash.as_mut_ptr());
+            20
+        }
+        CERT_MD5_HASH_PROP_ID => {
+            CC_MD5(bytes.as_ptr(), bytes.len() as u32, hash.as_mut_ptr());
+            16
+        }
+        CERT_SHA256_HASH_PROP_ID => {
+            CC_SHA256(bytes.as_ptr(), bytes.len() as u32, hash.as_mut_ptr());
+            32
+        }
+        _ => return fail(CRYPT_E_NOT_FOUND, 0),
+    };
+    give(&hash[..size], out, len)
+}
+fn format_name(der: &[u8], kind: u32) -> String {
+    const X500: u32 = 3;
+    let mut parts = Vec::new();
+    let Some(seq) = item(der).and_then(|s| items(s.body)) else { return String::new() };
+    for rdn in seq {
+        let Some(attrs) = items(rdn.body) else { continue };
+        for attr in attrs {
+            let Some(pair) = items(attr.body) else { continue };
+            let [oid, val] = pair.as_slice() else { continue };
+            let text = String::from_utf8_lossy(val.body).into_owned();
+            if kind & 0xff == X500 {
+                let oid = dotted(oid.body);
+                let label = match oid.as_str() {
+                    "2.5.4.3" => "CN",
+                    "2.5.4.6" => "C",
+                    "2.5.4.7" => "L",
+                    "2.5.4.8" => "S",
+                    "2.5.4.10" => "O",
+                    "2.5.4.11" => "OU",
+                    _ => &oid,
+                };
+                parts.push(format!("{label}={text}"));
+            } else {
+                parts.push(text);
+            }
+        }
+    }
+    parts.join(", ")
+}
+unsafe extern "win64" fn CertNameToStrA(_encoding: u32, name: *const Blob, kind: u32, out: *mut u8, room: u32) -> u32 {
+    let text = if name.is_null() { String::new() } else { format_name((*name).get(), kind) };
+    let bytes = text.as_bytes();
+    if !out.is_null() && room > 0 {
+        let n = bytes.len().min(room as usize - 1);
+        out.copy_from_nonoverlapping(bytes.as_ptr(), n);
+        *out.add(n) = 0;
+        return (n + 1) as u32;
+    }
+    (bytes.len() + 1) as u32
+}
+unsafe extern "win64" fn CertNameToStrW(_encoding: u32, name: *const Blob, kind: u32, out: *mut u16, room: u32) -> u32 {
+    let text = if name.is_null() { String::new() } else { format_name((*name).get(), kind) };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if !out.is_null() && room > 0 {
+        let n = units.len().min(room as usize - 1);
+        out.copy_from_nonoverlapping(units.as_ptr(), n);
+        *out.add(n) = 0;
+        return (n + 1) as u32;
+    }
+    (units.len() + 1) as u32
 }
 
 // --- Messages ---
@@ -444,4 +571,42 @@ fn csp_key(modulus: &[u8], exponent: &[u8]) -> Vec<u8> {
     let exponent = exponent.iter().fold(0, |n, b| n << 8 | u32::from(*b));
     let header = [PUBLIC_KEY, RSA_KEY_EXCHANGE, RSA1, modulus.len() as u32 * 8, exponent];
     [header.map(u32::to_le_bytes).concat(), reversed(modulus)].concat()
+}
+
+unsafe extern "win64" fn CryptMemAlloc(len: u32) -> *mut std::ffi::c_void {
+    crate::sys::malloc((len as usize).max(1))
+}
+unsafe extern "win64" fn CryptMemRealloc(p: *mut std::ffi::c_void, len: u32) -> *mut std::ffi::c_void {
+    extern "C" {
+        fn realloc(p: *mut std::ffi::c_void, n: usize) -> *mut std::ffi::c_void;
+    }
+    realloc(p, (len as usize).max(1))
+}
+unsafe extern "win64" fn CryptMemFree(p: *mut std::ffi::c_void) {
+    crate::sys::free(p);
+}
+
+// Callers may save the result as a credential. Never return plaintext as protected data.
+unsafe fn no_data_protection(input: *const Blob, output: *mut Blob) -> Bool {
+    if input.is_null() || output.is_null() {
+        return fail(crate::kernel32::ERROR_INVALID_PARAMETER, 0);
+    }
+    *output = Blob { len: 0, at: std::ptr::null() };
+    gunnlod::once("Windows data protection is not supported".into());
+    fail(50, 0) // ERROR_NOT_SUPPORTED
+}
+unsafe extern "win64" fn CryptProtectData(
+    data_in: *const Blob, _descr: *const u16, _entropy: *const Blob, _reserved: usize, _prompt: usize, _flags: u32,
+    data_out: *mut Blob,
+) -> Bool {
+    no_data_protection(data_in, data_out)
+}
+unsafe extern "win64" fn CryptUnprotectData(
+    data_in: *const Blob, descr_out: *mut *mut u16, _entropy: *const Blob, _reserved: usize, _prompt: usize, _flags: u32,
+    data_out: *mut Blob,
+) -> Bool {
+    if !descr_out.is_null() {
+        *descr_out = std::ptr::null_mut();
+    }
+    no_data_protection(data_in, data_out)
 }

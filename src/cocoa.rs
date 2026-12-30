@@ -169,6 +169,7 @@ fn on_main<F: FnOnce() + Send + 'static>(f: F) {
         unsafe { objc_autoreleasePoolPop(pool) };
     }
     want_main_thread();
+    let _qos = crate::thread::fibers::host_qos();
     unsafe { dispatch_async_f(&_dispatch_main_q, Box::into_raw(Box::new(f)) as *mut c_void, call::<F>) }
 }
 /// Runs a function on the main thread and waits for its result.
@@ -182,6 +183,7 @@ fn on_main_sync<R, F: FnOnce() -> R>(f: F) -> R {
     }
     want_main_thread();
     let _blocking = Blocking::enter();
+    let _qos = crate::thread::fibers::host_qos();
     let mut context = Call(Some(f), None);
     unsafe { dispatch_sync_f(&_dispatch_main_q, &mut context as *mut _ as *mut c_void, call::<R, F>) };
     context.1.unwrap()
@@ -225,6 +227,7 @@ static MODE: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 /// The main screen in points of macOS.
 fn desktop() -> CgRect {
+    let _qos = crate::thread::fibers::host_qos();
     unsafe { CGDisplayBounds(CGMainDisplayID()) }
 }
 /// Whether the program has said that it knows about dense screens. As on Windows, it gets the real pixels of a
@@ -261,6 +264,7 @@ pub fn density() -> i32 {
         if std::env::var_os("SUTTUNG_RETINA").is_some_and(|v| v == "0") {
             return 1;
         }
+        let _qos = crate::thread::fibers::host_qos();
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
         if mode.is_null() {
             return 1;
@@ -309,6 +313,7 @@ pub fn screen_sizes() -> Vec<(i32, i32)> {
     const LARGEST: usize = 3;
     let usual = usual_size();
     let mut all = Vec::new();
+    let _qos = crate::thread::fibers::host_qos();
     unsafe {
         let modes = CGDisplayCopyAllDisplayModes(CGMainDisplayID(), std::ptr::null());
         if !modes.is_null() {
@@ -362,6 +367,7 @@ pub fn work_area() -> Rect {
 /// In images per second.
 pub fn refresh_rate() -> u32 {
     let rate = unsafe {
+        let _qos = crate::thread::fibers::host_qos();
         let mode = CGDisplayCopyDisplayMode(CGMainDisplayID());
         if mode.is_null() {
             return 60;
@@ -702,6 +708,7 @@ pub fn set_cursor(shape: Option<Cursor>) {
     });
 }
 pub fn cursor_position() -> (i32, i32) {
+    let _qos = crate::thread::fibers::host_qos();
     unsafe {
         let event = CGEventCreate(std::ptr::null());
         let at = CGEventGetLocation(event);
@@ -713,6 +720,7 @@ pub fn move_cursor(x: i32, y: i32) {
     if hidden() {
         return;
     }
+    let _qos = crate::thread::fibers::host_qos();
     unsafe {
         // A little inside of the pixel, so that rounding does not lead to the one before.
         let (scale_x, scale_y) = scale();
@@ -730,6 +738,7 @@ pub fn hold_cursor(on: bool) {
     if hidden() || HELD.swap(on, SeqCst) == on {
         return;
     }
+    let _qos = crate::thread::fibers::host_qos();
     unsafe {
         // Otherwise macOS ignores the mouse for a moment after each call of `move_cursor`.
         CGSetLocalEventsSuppressionInterval(if on { 0.0 } else { 0.25 });

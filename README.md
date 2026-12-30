@@ -56,11 +56,13 @@ neither do games that need protection against cheating.
 - Loading PE32+ programs: relocations, imports, thread-local storage.
 - File searches include the unnamed data stream and hard links in the same folder or in folders
   where the process created links. Searches do not scan the entire Mac for other link names.
-  Named Windows data streams are unsupported.
+  Named Windows data streams are unsupported. File copies support progress callbacks and cancellation.
 - Checking the signatures of files, with the certificates that macOS trusts. Those of Microsoft are not
   among them.
 - The C runtime (UCRT): files, printf, scanf, strings, math, time.
 - Threads, events, mutexes, semaphores, critical sections, SRW locks, condition variables.
+- Windows fibers, including direct access to the current fiber and its data through the GS register.
+- COM streams backed by global memory, per-thread error objects and apartment queries.
 - Local named byte pipes with one server instance per name, synchronous reads and writes,
   and synchronous or overlapped connections. Message mode and remote pipes are unsupported.
 - DirectWrite with the fonts of macOS: families, metrics of glyphs, and layouts of text that report their size.
@@ -137,7 +139,8 @@ neither do games that need protection against cheating.
   itself and the one that has started it. Memory dumps.
 - In the Windows Imaging Component: writing images, palettes and metadata. Transparent parts of windows.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
-- Services, fibers, starting other programs, and the keys that Windows itself has in the registry.
+- Services and the keys that Windows itself has in the registry.
+- Windows data protection (DPAPI) and conversion of security descriptor strings (SDDL).
 - Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
   cursors with a picture that are not in files of their own, hooks, dropping files, input methods, and game controllers.
 - All monitors but the main one. On Retina screens, programs that say they know about dense screens get all pixels.

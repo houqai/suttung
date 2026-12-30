@@ -171,6 +171,11 @@ int main(void) {
     // This size is only what the stack has at its start.
     CHECK(join(CreateThread(NULL, 0x10000, big_stack, NULL, 0, NULL)) == 1);
     HANDLE s = CreateThread(NULL, 0, returns_id, NULL, CREATE_SUSPENDED, &id);
+    LONG (WINAPI *query_thread)(HANDLE, ULONG, void *, ULONG, ULONG *) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
+    ULONG_PTR basic[6] = {0};
+    CHECK(query_thread && !query_thread(s, 0, basic, sizeof basic, NULL));
+    CHECK(basic[1] && basic[3] == id && ((NT_TIB *)basic[1])->Self == (NT_TIB *)basic[1]);
     CHECK(WaitForSingleObject(s, 30) == WAIT_TIMEOUT && GetThreadId(s) == id && ResumeThread(s) == 1 && join(s) == id);
     int result = 0;
     CHECK(join((HANDLE)_beginthreadex(NULL, 0, crt_thread, &result, 0, NULL)) == 12 && result == 9);

@@ -27,8 +27,9 @@ api! {
     CreateToolhelp32Snapshot Process32First Process32FirstW Process32Next Process32NextW Thread32First Thread32Next
     Module32First Module32FirstW Module32Next Module32NextW
     GlobalAddAtomA GlobalAddAtomW GlobalFindAtomA GlobalFindAtomW GlobalDeleteAtom
-    GetVolumeInformationA GetVolumeInformationW GetLogicalDriveStringsA GetLogicalDriveStringsW QueryDosDeviceW
-    GetVolumePathNameW GetVolumeNameForVolumeMountPointW GetTempFileNameA GetTempFileNameW
+    GetVolumeInformationA GetVolumeInformationW GetLogicalDriveStringsA GetLogicalDriveStringsW QueryDosDeviceA QueryDosDeviceW
+    GetVolumePathNameA GetVolumePathNameW GetVolumeNameForVolumeMountPointA GetVolumeNameForVolumeMountPointW
+    GetTempFileNameA GetTempFileNameW
 }
 
 const ERROR_NO_MORE_FILES: u32 = 18;
@@ -757,19 +758,51 @@ unsafe extern "win64" fn GetLogicalDriveStringsA(room: u32, out: *mut u8) -> u32
 unsafe extern "win64" fn GetLogicalDriveStringsW(room: u32, out: *mut u16) -> u32 {
     copy_or_size(&wide("C:\\\0Z:\\\0"), out, room)
 }
+fn volume_path(path: &str) -> &'static str {
+    if super::files::full_path(path).to_ascii_lowercase().starts_with("c:") { "C:\\" } else { "Z:\\" }
+}
+unsafe extern "win64" fn GetVolumePathNameA(path: *const i8, out: *mut u8, room: u32) -> Bool {
+    (copy_or_size(volume_path(&str_a(path)).as_bytes(), out, room) == 3) as Bool
+}
 unsafe extern "win64" fn GetVolumePathNameW(path: *const u16, out: *mut u16, room: u32) -> Bool {
-    let is_on_c = super::files::full_path(&str_w(path)).to_ascii_lowercase().starts_with("c:");
-    (copy_or_size(&wide(if is_on_c { "C:\\" } else { "Z:\\" }), out, room) == 3) as Bool
+    (copy_or_size(&wide(volume_path(&str_w(path))), out, room) == 3) as Bool
+}
+fn volume_name() -> String {
+    format!("\\\\?\\Volume{{{:08x}-0000-0000-0000-100000000000}}\\", serial_number())
+}
+unsafe extern "win64" fn GetVolumeNameForVolumeMountPointA(_path: *const i8, out: *mut u8, room: u32) -> Bool {
+    let name = volume_name();
+    (copy_or_size(name.as_bytes(), out, room) as usize == name.len()) as Bool
 }
 unsafe extern "win64" fn GetVolumeNameForVolumeMountPointW(_path: *const u16, out: *mut u16, room: u32) -> Bool {
-    let name = wide(&format!("\\\\?\\Volume{{{:08x}-0000-0000-0000-100000000000}}\\", serial_number()));
+    let name = wide(&volume_name());
     (copy_or_size(&name, out, room) as usize == name.len()) as Bool
 }
-unsafe extern "win64" fn QueryDosDeviceW(name: *const u16, out: *mut u16, room: u32) -> u32 {
-    if name.is_null() || !str_w(name).eq_ignore_ascii_case("z:") {
-        return fail(ERROR_FILE_NOT_FOUND, 0);
+fn dos_device(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("z:") {
+        Some("\\Device\\HarddiskVolume1\0\0")
+    } else if name.eq_ignore_ascii_case("c:") {
+        Some("\\Device\\HarddiskVolume2\0\0")
+    } else {
+        None
     }
-    let text = wide("\\Device\\HarddiskVolume1\0\0");
+}
+unsafe extern "win64" fn QueryDosDeviceA(name: *const i8, out: *mut u8, room: u32) -> u32 {
+    let Some(text) = (!name.is_null()).then(|| dos_device(&str_a(name))).flatten() else {
+        return fail(ERROR_FILE_NOT_FOUND, 0);
+    };
+    let bytes = text.as_bytes();
+    if (room as usize) < bytes.len() {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    bytes.len() as u32
+}
+unsafe extern "win64" fn QueryDosDeviceW(name: *const u16, out: *mut u16, room: u32) -> u32 {
+    let Some(text) = (!name.is_null()).then(|| dos_device(&str_w(name))).flatten() else {
+        return fail(ERROR_FILE_NOT_FOUND, 0);
+    };
+    let text = wide(text);
     if (room as usize) < text.len() {
         return fail(ERROR_INSUFFICIENT_BUFFER, 0);
     }

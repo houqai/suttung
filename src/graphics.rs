@@ -47,6 +47,8 @@ pub fn init() {
             let _blocking = Blocking::enter();
             f();
         },
+        enter_host: thread::fibers::enter_host,
+        leave_host: thread::fibers::leave_host,
         trace: crate::trace::wrap,
     });
 }

@@ -360,7 +360,9 @@ fn direct_input() {
 
 #[test]
 fn clipboard_sound_and_system() {
-    let exe = build("system", &["-static", "-lgdi32", "-luser32", "-lwinmm", "-lole32", "-lshell32", "-ladvapi32", "-luuid"]);
+    let exe = build("system", &[
+        "-static", "-lgdi32", "-luser32", "-lwinmm", "-lole32", "-loleaut32", "-lshell32", "-ladvapi32", "-luuid",
+    ]);
     assert_eq!(run_ok(&exe, 42), "done\n");
 }
 

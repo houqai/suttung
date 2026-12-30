@@ -187,6 +187,10 @@ impl Module {
     pub fn system_call(name: &str) -> Option<usize> {
         lookup_system(name)
     }
+    /// Writable Wow64PrepareForException pointer in ntdll.dll, if loaded.
+    pub fn prepare_for_exception() -> Option<usize> {
+        FACADES[NTDLL].get().and_then(|f| f.prepare_for_exception)
+    }
     /// The start of the image that contains an address.
     pub fn containing(at: usize) -> Option<usize> {
         let mut images = FACADES.iter().filter_map(OnceLock::get);

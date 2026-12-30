@@ -296,6 +296,9 @@ int main(int argc, char **argv) {
         return 0;
     }
     DWORD64 base;
+    void *dispatcher = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "KiUserExceptionDispatcher");
+    MEMORY_BASIC_INFORMATION page;
+    CHECK(dispatcher && VirtualQuery(dispatcher, &page, sizeof page) && page.Protect == PAGE_EXECUTE_READ);
     PVOID (WINAPI *entry)(HANDLE, DWORD64) =
         (void *)GetProcAddress(LoadLibraryW(L"dbghelp.dll"), "SymFunctionTableAccess64");
     CHECK(entry);

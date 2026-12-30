@@ -28,6 +28,7 @@ macro_rules! msg {
         let mut selector = SELECTOR.load(std::sync::atomic::Ordering::Relaxed);
         #[allow(unused_unsafe)]
         unsafe {
+            let _qos = $crate::host_qos();
             if selector.is_null() {
                 selector = $crate::metal::sel_registerName(concat!($name, "\0").as_ptr() as *const _) as *mut _;
                 SELECTOR.store(selector, std::sync::atomic::Ordering::Relaxed);
@@ -44,15 +45,19 @@ pub const PAGE_64_KB: usize = 102;
 
 /// Temporary objects of macOS live until this is dropped. Threads of the program have no
 /// pool of their own, so every function that makes such objects needs one.
-pub struct Pool(*mut c_void);
+pub struct Pool {
+    pool: *mut c_void,
+    _qos: crate::HostQos,
+}
 impl Pool {
     pub fn new() -> Pool {
-        Pool(unsafe { objc_autoreleasePoolPush() })
+        let _qos = crate::host_qos();
+        Pool { pool: unsafe { objc_autoreleasePoolPush() }, _qos }
     }
 }
 impl Drop for Pool {
     fn drop(&mut self) {
-        unsafe { objc_autoreleasePoolPop(self.0) }
+        unsafe { objc_autoreleasePoolPop(self.pool) }
     }
 }
 
@@ -125,7 +130,10 @@ pub fn long_atomic_usage(pixel: u32) -> usize {
 /// The graphics card. None if there is no usable one.
 pub fn device() -> Option<Id> {
     static DEVICE: OnceLock<Option<Obj>> = OnceLock::new();
-    DEVICE.get_or_init(|| Obj::owned(unsafe { MTLCreateSystemDefaultDevice() })).as_ref().map(|d| d.0)
+    DEVICE.get_or_init(|| {
+        let _qos = crate::host_qos();
+        Obj::owned(unsafe { MTLCreateSystemDefaultDevice() })
+    }).as_ref().map(|d| d.0)
 }
 
 /// MTLAccelerationStructureSizes: of the structure, and of the memory for building and for updating it.
@@ -143,6 +151,7 @@ pub fn structure_sizes(device: Id, descriptor: Id) -> StructureSizes {
     }
     const NAME: &CStr = c"accelerationStructureSizesWithDescriptor:";
     unsafe {
+        let _qos = crate::host_qos();
         let f: unsafe extern "C" fn(Id, Selector, Id) -> StructureSizes = std::mem::transmute(objc_msgSend_stret as *const ());
         f(device, sel_registerName(NAME.as_ptr()), descriptor)
     }
