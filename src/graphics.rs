@@ -25,7 +25,11 @@ pub fn init() {
         hidden: cocoa::hidden,
         layer: user32::graphics::add_layer,
         place_layer: user32::graphics::place_layer,
-        remove_layer: cocoa::remove_layer,
+        cursor: user32::input::frame_cursor,
+        remove_layer: |layer| {
+            user32::input::release_cursor(layer.id() as usize);
+            cocoa::remove_layer(layer);
+        },
         client_size: user32::graphics::client_size,
         resize: user32::graphics::resize,
         set_fullscreen: user32::graphics::set_fullscreen,

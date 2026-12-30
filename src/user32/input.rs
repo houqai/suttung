@@ -92,7 +92,7 @@ pub enum Event {
     Minimized(bool),
     Key { key: Key, down: bool, repeated: bool, text: Option<Vec<u16>> },
     /// `dx` and `dy` tell the movement even if the cursor is at the edge of the screen.
-    Move { x: i32, y: i32, dx: i32, dy: i32 },
+    Move { x: i32, y: i32, dx: f64, dy: f64, injected: bool },
     Button { x: i32, y: i32, button: Button, down: bool },
     Wheel { x: i32, y: i32, delta: i32, horizontal: bool },
     /// The mouse has left the window.
@@ -140,6 +140,8 @@ pub(super) struct Shared {
     front: Option<cocoa::Native>,
     /// The real cursor stays where it is, and only `cursor` moves, see `hold_cursor`.
     held: bool,
+    /// The Metal layer drawing the visible cursor, if any.
+    software: Option<usize>,
     /// The program has moved the cursor back while it was hidden, as games do that turn a camera.
     steered: bool,
     /// The cursor set by the program, and how often it was shown minus how often it was hidden.
@@ -164,6 +166,7 @@ impl Default for Shared {
             active: false,
             front: None,
             held: false,
+            software: None,
             steered: false,
             shape: CURSORS + ARROW,
             shown: 0,
@@ -244,6 +247,7 @@ pub fn deliver(root: Hwnd, event: Event) {
         Event::Active(on) => {
             state.input.active = on;
             if !on {
+                state.input.software = None;
                 // Windows does this too when another program comes to the front.
                 state.input.clip = None;
             }
@@ -286,10 +290,17 @@ pub fn deliver(root: Hwnd, event: Event) {
             }
             What::Key { key, down, repeated, text }
         }
-        Event::Move { x, y, dx, dy } => {
+        Event::Move { x, y, dx, dy, injected } => {
             let held = state.input.held;
             let old = state.input.cursor;
-            let (x, y) = if held { (old.0 + dx, old.1 + dy) } else { (x, y) };
+            let (x, y) = if !held || injected {
+                (x, y)
+            } else if state.input.software.is_some() {
+                pointer_move(old, (dx, dy), cocoa::scale(), cocoa::screen())
+            } else {
+                (old.0 + dx.round() as i32, old.1 + dy.round() as i32)
+            };
+            let (dx, dy) = (dx.round() as i32, dy.round() as i32);
             state.input.cursor = (x, y);
             if let Some(clip) = state.input.clip.filter(|c| !c.contains(x, y)) {
                 let inside = nearest(clip, x, y);
@@ -804,9 +815,9 @@ fn simulate_mouse(m: MouseInput) {
     const WHEEL: u32 = 0x800;
     const H_WHEEL: u32 = 0x1000;
     const ABSOLUTE: u32 = 0x8000;
-    let (foreground, mut at) = {
+    let (foreground, mut at, software) = {
         let state = state();
-        (state.foreground, state.input.cursor)
+        (state.foreground, state.input.cursor, state.input.software.is_some())
     };
     if m.flags & MOVE != 0 {
         let screen = cocoa::screen();
@@ -819,9 +830,12 @@ fn simulate_mouse(m: MouseInput) {
             (at.0 + m.dx, at.1 + m.dy)
         };
         at = (at.0.clamp(screen.left, screen.right - 1), at.1.clamp(screen.top, screen.bottom - 1));
-        cocoa::move_cursor(at.0, at.1);
+        if !software {
+            cocoa::move_cursor(at.0, at.1);
+        }
         let (dx, dy) = if m.flags & ABSOLUTE != 0 { (at.0 - old.0, at.1 - old.1) } else { (m.dx, m.dy) };
-        deliver(window_under(at, foreground), Event::Move { x: at.0, y: at.1, dx, dy });
+        let event = Event::Move { x: at.0, y: at.1, dx: dx.into(), dy: dy.into(), injected: true };
+        deliver(window_under(at, foreground), event);
     }
     let target = window_under(at, foreground);
     let (x, y) = at;
@@ -930,11 +944,15 @@ unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> Bool {
     move_cursor(x, y)
 }
 fn move_cursor(x: i32, y: i32) -> Bool {
-    let old = {
+    let (old, (x, y), software) = {
         let mut state = state();
-        std::mem::replace(&mut state.input.cursor, (x, y))
+        let software = state.input.software.is_some();
+        let at = state.input.clip.map_or((x, y), |r| nearest(r, x, y));
+        (std::mem::replace(&mut state.input.cursor, at), at, software)
     };
-    cocoa::move_cursor(x, y);
+    if !software {
+        cocoa::move_cursor(x, y);
+    }
     if old != (x, y) {
         // Windows reports this like any other movement, but not as raw input.
         let mut state = state();
@@ -1016,14 +1034,14 @@ impl Shared {
     }
     /// Keeps the cursor where the program wants it. Games that turn a camera choose a single point, or hide it and
     /// put it back again and again: then only the movements count, and the real cursor is held where it is.
-    /// Any other one moves as usual, and macOS watches the edges. Being hidden is not enough, since some
+    /// A visible software cursor also uses relative movements. Being hidden is not enough, since some
     /// programs hide it for a moment only, and it would get stuck.
     fn hold_cursor(&mut self) {
         let clip = self.clip.filter(|_| self.active || cocoa::hidden());
         let is_point = |r: &Rect| r.width() <= 1 && r.height() <= 1;
         let was_held = self.held;
         self.steered &= clip.is_some() && !self.is_cursor_shown();
-        self.held = clip.as_ref().is_some_and(|r| is_point(r) || self.steered);
+        self.held = self.software.is_some() || clip.as_ref().is_some_and(|r| is_point(r) || self.steered);
         cocoa::hold_cursor(self.held);
         if was_held && !self.held && self.active {
             cocoa::move_cursor(self.cursor.0, self.cursor.1);
@@ -1040,8 +1058,21 @@ impl Shared {
             cocoa::confine_cursor(front, clip.filter(|_| !self.held));
         }
     }
+    fn release_layer(&mut self, layer: usize) {
+        if self.software == Some(layer) {
+            self.software = None;
+            self.hold_cursor();
+            self.apply_cursor();
+        }
+    }
     fn apply_cursor(&mut self) {
         let wanted = self.is_cursor_shown().then(|| shape(self.shape));
+        if self.software.is_some() && matches!(wanted, Some(cocoa::Cursor::Picture(_))) {
+            return;
+        }
+        if self.software.take().is_some() {
+            self.hold_cursor();
+        }
         if self.applied != Some(wanted) {
             self.applied = Some(wanted);
             cocoa::set_cursor(wanted);
@@ -1050,11 +1081,76 @@ impl Shared {
     }
     /// Outside of our windows the cursor is always visible.
     fn leave(&mut self) {
+        if self.software.take().is_some() {
+            self.hold_cursor();
+        }
         if self.applied == Some(None) {
             cocoa::set_cursor(Some(shape(CURSORS + ARROW)));
         }
         self.applied = None;
     }
+}
+
+/// AppKit reports points. Scale before rounding so half a point still moves one Retina pixel.
+fn pointer_move(old: Point, delta: (f64, f64), scale: (f64, f64), bounds: Rect) -> Point {
+    let x = old.0.saturating_add((delta.0 * scale.0).round() as i32);
+    let y = old.1.saturating_add((delta.1 * scale.1).round() as i32);
+    nearest(bounds, x, y)
+}
+#[test]
+fn pointer_uses_retina_pixels_and_stops_at_the_edges() {
+    let bounds = Rect::new(0, 0, 2600, 1626);
+    let movement = |at, delta| pointer_move(at, delta, (2.0, 2.0), bounds);
+    assert_eq!(movement((100, 50), (0.5, -0.5)), (101, 49));
+    assert_eq!(movement((100, 50), (-80.0, 900.0)), (0, 1625));
+    assert_eq!(movement((0, 1625), (1.0, -1.0)), (2, 1623));
+}
+fn software_cursor_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SUTTUNG_SOFTWARE_CURSOR")
+        .map_or_else(|_| crate::loader::program().name == "hades.exe", |v| v == "1"))
+}
+pub fn release_cursor(layer: usize) {
+    if software_cursor_enabled() {
+        state().input.release_layer(layer);
+    }
+}
+/// Only a full screen window can keep the real pointer still without trapping it in a window.
+pub fn frame_cursor(hwnd: Hwnd, layer: usize, can_draw: bool) -> Option<gunnlod::Cursor> {
+    if !software_cursor_enabled() {
+        return None;
+    }
+    let mut state = state();
+    let screen = cocoa::screen();
+    let full = state.foreground == hwnd && state.client_on_screen(hwnd) == screen;
+    let input = &mut state.input;
+    let picture = if full && can_draw && input.active && input.is_cursor_shown() {
+        cursors::picture(input.shape)
+    } else { None };
+    let Some(picture) = picture else {
+        input.release_layer(layer);
+        return None;
+    };
+    if input.software != Some(layer) {
+        if !input.held {
+            let (x, y) = cocoa::cursor_position();
+            input.cursor = nearest(input.clip.unwrap_or(screen), x, y);
+        }
+        input.software = Some(layer);
+        input.applied = Some(None);
+        cocoa::set_cursor(None);
+        input.hold_cursor();
+    }
+    let (x, y) = input.cursor;
+    let (sx, sy) = cocoa::scale();
+    let (w, h) = (screen.width() as f32, screen.height() as f32);
+    Some(gunnlod::Cursor {
+        width: picture.width, height: picture.height, pixels: &picture.pixels,
+        place: [
+            (x as f32 - picture.hot.0 as f32 * sx as f32) / w, (y as f32 - picture.hot.1 as f32 * sy as f32) / h,
+            picture.width as f32 * sx as f32 / w, picture.height as f32 * sy as f32 / h,
+        ],
+    })
 }
 pub(super) fn set_cursor(cursor: usize) -> usize {
     let mut state = state();

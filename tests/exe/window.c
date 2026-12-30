@@ -621,6 +621,12 @@ int main(void) {
     HANDLE f = CreateFileW(L"window-test.cur", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(WriteFile(f, file, sizeof file, &written, NULL) && CloseHandle(f));
     HCURSOR red = LoadCursorFromFileW(L"window-test.cur"), before = SetCursor(red);
+    // Changing the cursor must keep its position, even at the edge of the clip rectangle.
+    CHECK(ClipCursor(&cage) && SetCursorPos(300, 115));
+    CHECK(GetCursorPos(&p) && p.x == 199 && p.y == 115);
+    CHECK(SetCursor(before) == red && SetCursor(red) == before);
+    CHECK(GetCursorPos(&p) && p.x == 199 && p.y == 115);
+    CHECK(ClipCursor(NULL));
     CHECK(red && red != LoadCursorW(NULL, IDC_ARROW) && GetCursor() == red && SetCursor(before) == red);
     CHECK(LoadCursorFromFileA("window-test.cur") == red);
     CHECK(LoadImageW(NULL, L"window-test.cur", IMAGE_CURSOR, 0, 0, LR_LOADFROMFILE) == red);

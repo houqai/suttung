@@ -165,6 +165,11 @@ Pauses of a second or more do not count as frames.
 The overlay also shows the window and rendering sizes, GPU time and load, CPU load, memory,
 draw commands per frame and compiled shaders. `GUNNLOD_HUD=1` shows it from the start.
 
+In full screen with VSync off, Suttung draws Hades' custom cursor in the game frame. This
+keeps the macOS pointer still while the mouse moves. Set `SUTTUNG_SOFTWARE_CURSOR=0` to use
+the system pointer in Hades, or `SUTTUNG_SOFTWARE_CURSOR=1` to try this in other games that
+load cursors from .cur files. Windowed games and standard Windows pointers use macOS cursors.
+
 `GUNNLOD_RAYS=0` hides ray tracing from programs.
 
 `GUNNLOD_DUMP=1` prints every shader after its translation. `GUNNLOD_FRAMES=folder` saves one

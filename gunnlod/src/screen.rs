@@ -7,6 +7,11 @@ use std::ffi::c_void;
 
 pub struct Screen {
     pub layer: Obj,
+    pub window: usize,
+}
+pub struct Frame {
+    pub picture: Obj,
+    pub cursor: Option<crate::Cursor>,
 }
 /// Waits until the screen has given a picture back.
 fn take(layer: &Obj) -> Option<Obj> {
@@ -44,11 +49,8 @@ fn tell_when_shown(picture: &Obj) {
     msg!(picture.0, "addPresentedHandler:", &block => *const Block; ());
 }
 impl Screen {
-    pub fn new(layer: Obj) -> Screen {
-        Screen { layer }
-    }
     /// The next picture to draw.
-    pub fn next(&self, width: u32, height: u32, interval: u32) -> Option<Obj> {
+    pub fn next(&self, width: u32, height: u32, interval: u32) -> Option<Frame> {
         let layer = self.layer.0;
         let size = metal::LayerSize { width: width as f64, height: height as f64 };
         if msg!(layer, "drawableSize"; metal::LayerSize) != size {
@@ -61,6 +63,10 @@ impl Screen {
         crate::timed("waiting for the screen", || {
             (crate::HOST.get().unwrap().blocking)(&mut || picture = take(&self.layer))
         });
-        picture
+        // Read the position after the wait, before taking the device lock.
+        let picture = picture?;
+        let can_draw = interval == 0 && crate::hud::CAN_DRAW_POINTER.load(std::sync::atomic::Ordering::Relaxed);
+        let cursor = (crate::HOST.get().unwrap().cursor)(self.window, layer as usize, can_draw);
+        Some(Frame { picture, cursor })
     }
 }

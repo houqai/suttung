@@ -555,7 +555,7 @@ unsafe fn new_chain(source: Source, window: usize, mut desc: SwapDesc1, refresh:
     Ok(Ref::new(Chain {
         source,
         window,
-        screen: layer.map(Screen::new),
+        screen: layer.map(|layer| Screen { layer, window }),
         layer_place: AtomicUsize::new(0),
         state: Mutex::new(state),
     }))

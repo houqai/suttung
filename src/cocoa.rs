@@ -289,7 +289,7 @@ pub fn screen() -> Rect {
     Rect::new(0, 0, width, height)
 }
 /// How many pixels of the program are in one point of macOS.
-fn scale() -> (f64, f64) {
+pub fn scale() -> (f64, f64) {
     match *MODE.lock().unwrap() {
         Some((width, height)) => {
             let r = desktop();
@@ -692,6 +692,8 @@ pub fn set_cursor(shape: Option<Cursor>) {
             };
             CURSOR.store(cursor as usize, SeqCst);
             send!(cursor, "set"; ());
+        } else {
+            CURSOR.store(0, SeqCst);
         }
         // macOS counts these calls, so they must alternate.
         if CURSOR_HIDDEN.swap(hide, SeqCst) != hide {
@@ -1082,10 +1084,10 @@ extern "C" fn on_mouse(this: Id, _: Sel, event: Id) {
                 }
                 return;
             }
-            8 => Event::Move { x, y, dx: 0, dy: 0 },
+            8 => Event::Move { x, y, dx: 0.0, dy: 0.0, injected: false },
             _ => {
                 let (dx, dy) = (send!(event, "deltaX"; f64), send!(event, "deltaY"; f64));
-                Event::Move { x, y, dx: dx.round() as i32, dy: dy.round() as i32 }
+                Event::Move { x, y, dx, dy, injected: false }
             }
         };
         report(this, event);

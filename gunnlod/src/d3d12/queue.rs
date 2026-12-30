@@ -158,7 +158,7 @@ impl Queue {
         {
             let mut player = self.player.lock().unwrap();
             if let Some(drawable) = &drawable {
-                player.show(&source.body, drawable.0);
+                player.show(&source.body, drawable);
             }
             player.end_encoder();
             let commands = player.commands();

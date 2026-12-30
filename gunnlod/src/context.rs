@@ -625,11 +625,10 @@ impl Context {
             self.lock().flush();
         }
         let picture = screen.and_then(|s| s.next(source.desc.width, source.desc.height, interval));
-        let drawable = picture.as_ref().map_or(std::ptr::null_mut(), Obj::id);
         let latency = self.owner.device().latency.load(SeqCst) as usize;
         let wait_for = {
             let mut state = self.lock();
-            state.show(source, drawable);
+            state.show(source, picture.as_ref());
             state.patience = PATIENCE;
             state.shown += 1;
             state.passes.clear();
@@ -1529,27 +1528,29 @@ impl State {
 
     // --- Showing a frame ---
 
-    fn show(&mut self, source: &Ref<Resource>, drawable: Id) {
+    fn show(&mut self, source: &Ref<Resource>, frame: Option<&crate::screen::Frame>) {
         self.end_encoder();
         self.finish_clears();
-        if drawable.is_null() {
-            return;
-        }
+        let Some(frame) = frame else { return };
         let Some(texture) = source.texture(0) else { return };
         let commands = self.commands();
-        self.show.encode(commands, texture, source.desc.format, drawable);
+        self.show.encode(commands, texture, source.desc.format, frame);
     }
 }
 
 /// Shows textures on the screen, with a shader for each kind of texture.
 #[derive(Default)]
-pub struct Show(HashMap<(bool, bool), Option<Obj>>);
+pub struct Show {
+    pipelines: HashMap<(bool, bool), Option<Obj>>,
+    cursor: crate::hud::Pointer,
+}
 impl Show {
-    pub fn encode(&mut self, commands: Id, texture: Id, format: u32, drawable: Id) {
+    pub fn encode(&mut self, commands: Id, texture: Id, format: u32, frame: &crate::screen::Frame) {
+        let drawable = frame.picture.0;
         let is_multi = msg!(texture, "sampleCount"; usize) > 1;
         let is_linear = format == format::R16G16B16A16_FLOAT;
         let make = || present_pipeline(metal::device().ok_or("no graphics card")?, is_multi, is_linear);
-        let pipeline = self.0.entry((is_multi, is_linear)).or_insert_with(|| make().map_err(once).ok());
+        let pipeline = self.pipelines.entry((is_multi, is_linear)).or_insert_with(|| make().map_err(once).ok());
         let Some(pipeline) = pipeline else { return };
         // The numbers go to the screen as they are, so they must not be decoded.
         let pixel = msg!(texture, "pixelFormat"; usize);
@@ -1571,7 +1572,14 @@ impl Show {
         msg!(e, "setFragmentTexture:atIndex:", raw.0 => Id, 0 => usize; ());
         msg!(e, "drawPrimitives:vertexStart:vertexCount:", 3 => usize, 0 => usize, 3 => usize; ());
         let shown = msg!(drawable, "texture"; Id);
-        crate::hud::draw(e, msg!(shown, "width"; usize), msg!(shown, "height"; usize));
+        let (w, h) = (msg!(shown, "width"; usize), msg!(shown, "height"; usize));
+        crate::hud::draw(e, w, h);
+        if let Some(cursor) = &frame.cursor {
+            if let Err(problem) = self.cursor.draw(e, w, h, cursor) {
+                crate::hud::CAN_DRAW_POINTER.store(false, SeqCst);
+                once(format!("cannot draw the cursor: {problem}"));
+            }
+        }
         msg!(e, "endEncoding"; ());
         msg!(commands, "presentDrawable:", drawable => Id; ());
     }

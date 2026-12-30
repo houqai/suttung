@@ -37,6 +37,14 @@ pub use reflect::{
 };
 pub use hud::{frame_time, toggle_hud};
 
+/// A premultiplied RGBA cursor. The rectangle is in fractions of the client area.
+pub struct Cursor {
+    pub pixels: &'static [u8],
+    pub width: usize,
+    pub height: usize,
+    pub place: [f32; 4],
+}
+
 /// What Gunnlod needs from the rest of the system. Windows are handles as numbers.
 pub struct Host {
     /// Windows are never shown.
@@ -46,6 +54,7 @@ pub struct Host {
     /// Moves the layer if its window has changed since the last call. The number belongs to the layer.
     pub place_layer: fn(window: usize, layer: &metal::Obj, seen: &AtomicUsize),
     pub remove_layer: fn(layer: metal::Obj),
+    pub cursor: fn(window: usize, layer: usize, can_draw: bool) -> Option<Cursor>,
     pub client_size: fn(window: usize) -> (u32, u32),
     /// Changes the size of the client area.
     pub resize: fn(window: usize, width: u32, height: u32),

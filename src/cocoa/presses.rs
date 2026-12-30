@@ -105,7 +105,8 @@ mod tests {
         assert!(now.is_empty());
         assert_eq!(later.unwrap().wait, Duration::from_millis(60));
         // The mouse moves on.
-        assert_eq!(presses.take(7, Event::Move { x: 5, y: 6, dx: 4, dy: 4 }, after(20), FRAME).0.len(), 1);
+        let movement = Event::Move { x: 5, y: 6, dx: 4.0, dy: 4.0, injected: false };
+        assert_eq!(presses.take(7, movement, after(20), FRAME).0.len(), 1);
         let (hwnd, event) = presses.due(later.unwrap()).unwrap();
         assert!(hwnd == 7 && matches!(event, Event::Button { x: 5, y: 6, down: false, .. }));
         assert!(presses.due(later.unwrap()).is_none());

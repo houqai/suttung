@@ -1187,7 +1187,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
 
     // --- Showing a frame ---
 
-    pub fn show(&mut self, body: &Body, drawable: Id) {
+    pub fn show(&mut self, body: &Body, drawable: &crate::screen::Frame) {
         self.end_encoder();
         self.finish_clears();
         let (Some(texture), Some(desc)) = (body.texture(0), body.desc()) else { return };

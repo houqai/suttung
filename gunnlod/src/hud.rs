@@ -311,7 +311,7 @@ impl State {
         if self.letters.as_ref().is_none_or(|l| l.size != size) {
             self.letters = Some(Letters::new(device, size)?);
         }
-        let pipeline = self.pipeline.get_or_insert_with(|| pipeline(device).map_err(once).ok());
+        let pipeline = self.pipeline.get_or_insert_with(|| pipeline(device, false).map_err(once).ok());
         let Some(pipeline) = pipeline.clone() else { return Ok(()) };
         let letters = self.letters.as_ref().ok_or("no letters")?;
         let quads = self.quads(letters);
@@ -363,22 +363,69 @@ fragment float4 hud_color(Out in [[stage_in]], texture2d<float> letters [[textur
     float a = in.is_letter ? letters.read(uint2(in.from)).r : 1;
     return float4(in.color.rgb, in.color.a * a);
 }
+fragment float4 pointer_color(Out in [[stage_in]], texture2d<float> image [[texture(0)]]) {
+    return image.read(uint2(in.from));
+}
 ";
-fn pipeline(device: Id) -> Result<Obj, String> {
+fn pipeline(device: Id, pointer: bool) -> Result<Obj, String> {
     const SOURCE_ALPHA: usize = 4;
     const ONE_MINUS_SOURCE_ALPHA: usize = 5;
     let d = metal::new(c"MTLRenderPipelineDescriptor");
     msg!(d.0, "setVertexFunction:", metal::compile(SOURCE, "hud_corner")?.0 => Id; ());
-    msg!(d.0, "setFragmentFunction:", metal::compile(SOURCE, "hud_color")?.0 => Id; ());
+    let function = if pointer { "pointer_color" } else { "hud_color" };
+    msg!(d.0, "setFragmentFunction:", metal::compile(SOURCE, function)?.0 => Id; ());
     let c = msg!(msg!(d.0, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
     msg!(c, "setPixelFormat:", crate::context::LAYER_FORMAT => usize; ());
     msg!(c, "setBlendingEnabled:", true => bool; ());
-    msg!(c, "setSourceRGBBlendFactor:", SOURCE_ALPHA => usize; ());
+    // The cursor already has alpha multiplied into its colors.
+    let source = if pointer { 1 } else { SOURCE_ALPHA };
+    msg!(c, "setSourceRGBBlendFactor:", source => usize; ());
     msg!(c, "setDestinationRGBBlendFactor:", ONE_MINUS_SOURCE_ALPHA => usize; ());
     msg!(c, "setSourceAlphaBlendFactor:", 0 => usize; ());
     let mut problem: Id = std::ptr::null_mut();
     Obj::owned(msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id))
         .ok_or_else(|| metal::error(problem))
+}
+
+/// Let the host restore the system cursor on the next frame if Metal could not draw it.
+pub static CAN_DRAW_POINTER: AtomicBool = AtomicBool::new(true);
+
+/// Only the rectangle changes as the mouse moves. Keep the last image on the GPU.
+#[derive(Default)]
+pub struct Pointer {
+    pipeline: Option<Obj>,
+    image: Option<(usize, Obj)>,
+}
+impl Pointer {
+    pub fn draw(&mut self, e: Id, width: usize, height: usize, cursor: &crate::Cursor) -> Result<(), String> {
+        let device = metal::device().ok_or("no graphics card")?;
+        if self.pipeline.is_none() {
+            self.pipeline = Some(pipeline(device, true)?);
+        }
+        let (w, h) = (cursor.width, cursor.height);
+        let key = cursor.pixels.as_ptr() as usize;
+        if self.image.as_ref().is_none_or(|(old, _)| *old != key) {
+            const RGBA8_UNORM: usize = 70;
+            let d = msg!(metal::class(c"MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+                RGBA8_UNORM => usize, w => usize, h => usize, false => bool; Id);
+            let image = Obj::owned(msg!(device, "newTextureWithDescriptor:", d => Id; Id)).ok_or("no memory")?;
+            msg!(image.0, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", [0, 0, 0, w, h, 1] => [usize; 6],
+                0 => usize, cursor.pixels.as_ptr() => *const u8, w * 4 => usize; ());
+            self.image = Some((key, image));
+        }
+        let screen = [width as f32, height as f32];
+        let mut place = cursor.place;
+        for (i, value) in place.iter_mut().enumerate() {
+            *value = (*value * screen[i % 2]).round();
+        }
+        let quad = Quad { place, from: [0.0, 0.0, w as f32, h as f32], color: WHITE };
+        msg!(e, "setRenderPipelineState:", self.pipeline.as_ref().unwrap().0 => Id; ());
+        msg!(e, "setVertexBytes:length:atIndex:", &quad => *const Quad, size_of::<Quad>() => usize, 0 => usize; ());
+        msg!(e, "setVertexBytes:length:atIndex:", screen.as_ptr() => *const f32, 8 => usize, 1 => usize; ());
+        msg!(e, "setFragmentTexture:atIndex:", self.image.as_ref().unwrap().1.0 => Id, 0 => usize; ());
+        msg!(e, "drawPrimitives:vertexStart:vertexCount:", 4 => usize, 0 => usize, 4 => usize; ());
+        Ok(())
+    }
 }
 
 /// A texture with all letters of ASCII, which have the same size.
@@ -548,6 +595,15 @@ mod tests {
         msg!(c, "setStoreAction:", 1 => usize; ());
         let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
         state.draw(e, W, H).unwrap();
+        // The first pixel is half red, the second is transparent. Move the same image and clip it at the edge.
+        let mut pointer = Pointer::default();
+        let mut cursor = crate::Cursor {
+            width: 2, height: 1, pixels: &[128, 0, 0, 128, 0, 0, 0, 0],
+            place: [0.5, 0.5, 4.0 / W as f32, 2.0 / H as f32],
+        };
+        pointer.draw(e, W, H, &cursor).unwrap();
+        cursor.place[0] = 1.0 - 1.0 / W as f32;
+        pointer.draw(e, W, H, &cursor).unwrap();
         msg!(e, "endEncoding"; ());
         msg!(commands, "commit"; ());
         msg!(commands, "waitUntilCompleted"; ());
@@ -555,6 +611,8 @@ mod tests {
         msg!(texture.0, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", pixels.as_mut_ptr() => *mut u8, W * 4 => usize,
             [0, 0, 0, W, H, 1] => [usize; 6], 0 => usize; ());
         let is_like = |p: &[u8], c: Color| (0..3).all(|i| (f32::from(p[2 - i]) - c[i] * 255.0).abs() < 2.0);
+        let red = |x| pixels[(H / 2 * W + x) * 4 + 2];
+        assert_eq!([red(W / 2), red(W / 2 + 1), red(W / 2 + 2), red(W - 1)], [128, 128, 0, 128]);
         let count = |c: Color| pixels.chunks(4).filter(|p| is_like(p, c)).count();
         assert!(count(WHITE) > 200 && count(GRAY) > 200 && count(GREEN) > 200 && count(RED) > 50);
         if let Some(file) = std::env::var_os("GUNNLOD_HUD_PICTURE") {
