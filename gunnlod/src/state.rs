@@ -240,11 +240,11 @@ impl Code {
             _ => None,
         }
     }
-    /// The vertex function that reads what a geometry shader emitted.
-    pub fn geometry_vertex(&self) -> Result<String, String> {
+    /// The vertex function that reads a shader's output registers from a captured buffer.
+    pub fn output_vertex(&self, vertices_per_instance: Option<u32>) -> Result<String, String> {
         match self.parsed.as_deref() {
-            Some(Program::Tokens(shader)) => msl::geometry_vertex(shader),
-            _ => Err("a geometry shader could not be read".into()),
+            Some(Program::Tokens(shader)) => msl::output_vertex(shader, vertices_per_instance),
+            _ => Err("a shader could not be read".into()),
         }
     }
     /// Compiles it, or waits for another thread that does so already.

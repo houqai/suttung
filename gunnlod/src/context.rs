@@ -89,6 +89,8 @@ struct GsState {
     vertices: Memory,
     indices: Memory,
     output: Gs,
+    /// The vertices of one instance if the buffer holds captured vertex shader outputs.
+    from_vertex: Option<u32>,
 }
 /// Everything that the program can set.
 #[derive(Clone)]
@@ -183,6 +185,8 @@ pub struct PipelineKey {
     pub samples: u32,
     /// MTLPrimitiveTopologyClass
     pub topology: usize,
+    /// The vertices of one instance when a generated vertex shader reads captured outputs.
+    pub generated: u32,
 }
 /// Everything that a pipeline is made from, for a background thread.
 pub struct Recipe {
@@ -1594,13 +1598,14 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
     }
 
     fn set_pipeline(&mut self, e: Id, topology: usize) -> Option<()> {
+        let from_vertex = self.gs.as_ref().and_then(|state| state.from_vertex);
         let b = &self.bound;
         let tess_active = self.tess.is_some();
         let gs_active = self.gs.is_some();
         let geometry_shader = b.stages[GEOMETRY].shader.as_ref();
         let vertex = if tess_active {
             b.stages[DOMAIN].shader.as_ref()?
-        } else if gs_active {
+        } else if gs_active && from_vertex.is_none() {
             geometry_shader?
         } else {
             b.stages[VERTEX].shader.as_ref()?
@@ -1629,6 +1634,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             depth: b.depth_target.as_ref().map_or(0, |t| t.pixel),
             samples: b.targets.iter().chain([&b.depth_target]).flatten().next().map_or(1, |t| t.resource.desc.samples),
             topology,
+            generated: from_vertex.unwrap_or(0),
         };
         for a in b.layout.iter().flat_map(|l| l.attributes.iter()) {
             key.strides[a.slot as usize] = b.vertices[a.slot as usize].as_ref().map_or(0, |v| v.stride);
@@ -1647,10 +1653,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 None
             };
             let generated = if gs_active {
-                match vertex.code.geometry_vertex() {
+                match vertex.code.output_vertex(from_vertex) {
                     Ok(source) => Some(source),
                     Err(e) => {
-                        once(format!("a geometry shader cannot be drawn: {e}"));
+                        once(format!("a generated vertex shader cannot be drawn: {e}"));
                         return None;
                     }
                 }
@@ -1729,7 +1735,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
 
     /// Hands a capture shader the state of the vertex shader and the memory for its outputs.
     fn bind_capture(
-        &mut self, e: Id, compiled: &Compiled, vertices: &Memory, info: &[u32; 4],
+        &mut self, e: Id, compiled: &Compiled, vertices: &Memory, info: &[u32; 5],
         indices: Option<(Memory, usize, usize)>,
     ) {
         let serial = self.gpu.open.load(SeqCst);
@@ -1838,7 +1844,8 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let stride = compiled.stride;
         let size = stride as usize * count as usize * instances as usize * 4;
         let vertices = self.gpu.allocate_short(size)?;
-        let info = [stride, count, kind.map_or(0, |kind| kind as u32 + 1), 0];
+        let vertex_offset = if indexed { base as u32 } else { first };
+        let info = [stride, count, kind.map_or(0, |kind| kind as u32 + 1), first_instance, vertex_offset];
         let e = self.compute();
         msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
         self.bind_capture(e, compiled, &vertices, &info, indices.as_ref().map(|(m, o, k)| (m.clone(), *o, *k)));
@@ -2316,7 +2323,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let mut info = vec![capture_stride, count, primitives, step];
         info.extend_from_slice(&mapping);
         self.tess = None;
-        self.gs = Some(GsState { info, capture, vertices, indices, output: gs });
+        self.gs = Some(GsState { info, capture, vertices, indices, output: gs, from_vertex: None });
         {
             let e = self.compute();
             self.told = Told::default();
@@ -2334,6 +2341,80 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
             primitive => usize, index_count => usize, 1 => usize, state.indices.buffer() => Id,
             state.indices.offset => usize; ());
+        // The next ordinary draw has to bind the original vertex buffers again.
+        self.changed |= changed::VERTICES;
+        Some(())
+    }
+    /// Draws adjacency primitives without a geometry shader by removing the adjacent vertices.
+    fn draw_adjacency(
+        &mut self, count: u32, first: u32, base: i32, instances: u32, first_instance: u32, indexed: bool,
+    ) -> Option<()> {
+        self.gs = None;
+        let (output, source) = match self.bound.topology {
+            10 => {
+                let mut source = Vec::new();
+                for group in 0..count / 4 {
+                    let at = group * 4;
+                    source.extend([at + 1, at + 2]);
+                }
+                (2u32, source)
+            }
+            11 => {
+                let mut source = Vec::new();
+                for at in 0..count.saturating_sub(3) {
+                    source.extend([at + 1, at + 2]);
+                }
+                (2, source)
+            }
+            12 => {
+                let mut source = Vec::new();
+                for group in 0..count / 6 {
+                    let at = group * 6;
+                    source.extend([at, at + 2, at + 4]);
+                }
+                (4, source)
+            }
+            13 => {
+                let mut source = Vec::new();
+                for triangle in 0..count.saturating_sub(4) / 2 {
+                    let at = triangle * 2;
+                    if triangle & 1 == 0 {
+                        source.extend([at, at + 2, at + 4]);
+                    } else {
+                        source.extend([at, at + 4, at + 2]);
+                    }
+                }
+                (4, source)
+            }
+            topology => {
+                once(format!("adjacency topology {topology} is not supported"));
+                return None;
+            }
+        };
+        if source.is_empty() {
+            return Some(());
+        }
+        let (capture, _) = self.capture_vertices(count, first, base, instances, first_instance, indexed)?;
+        let indices = self.gpu.allocate_short(source.len() * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(source.as_ptr(), indices.contents() as *mut u32, source.len());
+        }
+        let index_count = source.len();
+        self.gs = Some(GsState {
+            info: Vec::new(),
+            capture: capture.clone(),
+            vertices: capture,
+            indices,
+            output: Gs { output, ..Gs::default() },
+            from_vertex: Some(count),
+        });
+        let (e, primitive) = self.prepare()?;
+        let state = self.gs.clone()?;
+        self.tell_buffer(e, VERTEX, 0, &state.vertices, 0);
+        msg!(e,
+            "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:",
+            primitive => usize, index_count => usize, 1 => usize, state.indices.buffer() => Id,
+            state.indices.offset => usize, instances as usize => usize, 0 => isize, 0 => usize; ());
         // The next ordinary draw has to bind the original vertex buffers again.
         self.changed |= changed::VERTICES;
         Some(())
@@ -2359,6 +2440,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 let _ = self.draw_geometry(&shader, count, first, 0, instances, first_instance, false);
                 return;
             }
+        }
+        if matches!(self.bound.topology, 10..=13) && self.bound.stages[GEOMETRY].shader.is_none() {
+            let _ = self.draw_adjacency(count, first, 0, instances, first_instance, false);
+            return;
         }
         self.gs = None;
         if let Some(draws) = self.write_streams(count, first, 0, instances, first_instance, false) {
@@ -2412,6 +2497,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 let _ = self.draw_geometry(&shader, count, first, base, instances, first_instance, true);
                 return;
             }
+        }
+        if matches!(self.bound.topology, 10..=13) && self.bound.stages[GEOMETRY].shader.is_none() {
+            let _ = self.draw_adjacency(count, first, base, instances, first_instance, true);
+            return;
         }
         self.gs = None;
         if let Some(draws) = self.write_streams(count, first, base, instances, first_instance, true) {

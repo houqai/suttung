@@ -1250,17 +1250,22 @@ fn vertex_output_fields(outputs: &[Element], value: impl Fn(u32) -> String) -> (
     }
     (fields, finish)
 }
-/// The vertex function of a pipeline whose vertices come from a geometry shader.
-pub fn geometry_vertex(geometry: &Shader) -> Result<String> {
-    let registers = geometry.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| e.register + 1).max().unwrap_or(0);
+/// The vertex function that reads a shader's output registers from a captured buffer.
+pub fn output_vertex(shader: &Shader, vertices_per_instance: Option<u32>) -> Result<String> {
+    let registers = shader.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| e.register + 1).max().unwrap_or(0);
     if registers == 0 {
-        return Err("a geometry shader has no outputs".into());
+        return Err("a shader has no outputs".into());
     }
-    let (fields, finish) = vertex_output_fields(&geometry.outputs, |register| {
-        format!("((const device uint4*)vertices)[vid * {registers}u + {register}u]")
+    let at = match vertices_per_instance {
+        Some(count) => format!("(vid + iid * {count}u) * {registers}u"),
+        None => format!("vid * {registers}u"),
+    };
+    let (fields, finish) = vertex_output_fields(&shader.outputs, |register| {
+        format!("((const device uint4*)vertices)[{at} + {register}u]")
     });
+    let instance = if vertices_per_instance.is_some() { ", uint iid [[instance_id]]" } else { "" };
     Ok(format!(
-        "{HELPERS}struct Out {{\n{fields}}};\nvertex Out {ENTRY}(const device uint* vertices [[buffer(0)]], uint vid [[vertex_id]]) {{\n    Out out;\n{finish}    return out;\n}}\n"
+        "{HELPERS}struct Out {{\n{fields}}};\nvertex Out {ENTRY}(const device uint* vertices [[buffer(0)]], uint vid [[vertex_id]]{instance}) {{\n    Out out;\n{finish}    return out;\n}}\n"
     ))
 }
 pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
@@ -1548,8 +1553,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             };
             let is_vertex = shader.stage == Stage::Vertex;
             match system {
-                system::VERTEX_ID if capture => set("uint4(in_vertex)"),
-                system::INSTANCE_ID if capture => set("uint4(in_grid.y)"),
+                system::VERTEX_ID if capture => set("uint4(in_vertex + info[4])"),
+                system::INSTANCE_ID if capture => set("uint4(in_grid.y + info[3])"),
                 system::VERTEX_ID if is_vertex => {
                     // Metal adds the first vertex, Direct3D does not.
                     builtin(&mut parameters, "in_vertex", "uint", "vertex_id");

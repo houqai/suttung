@@ -987,6 +987,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
             depth: pixel(&set.targets[TARGETS]),
             samples: set.targets.iter().flatten().next().map_or(1, |t| t.samples),
             topology: graphics.topology,
+            generated: 0,
         };
         for a in graphics.attributes.iter() {
             key.strides[a.slot as usize] = set.vertices[a.slot as usize].as_ref().map_or(0, |(_, stride)| *stride);

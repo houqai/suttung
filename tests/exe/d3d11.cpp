@@ -1872,6 +1872,125 @@ static void geometry_instances() {
         lit += out[i] != 0;
     }
     CHECK(lit == 8);
+    auto check_lit = [&](int first, int last) {
+        auto out = read(target);
+        int lit = 0;
+        for (int i = 0; i < 64; i++) {
+            lit += out[i] != 0;
+        }
+        CHECK(lit == last - first);
+        for (int col = 0; col < 8; col++) {
+            if (col >= first && col < last) {
+                CHECK(color(out[7 * 8 + col], col & 1 ? 255 : 0, 32 * (col / 2 + 1)));
+            } else {
+                CHECK(out[7 * 8 + col] == 0);
+            }
+        }
+        for (int i = 0; i < 56; i++) {
+            CHECK(out[i] == 0);
+        }
+    };
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawInstanced(2, 2, 0, 1);
+    check_lit(4, 8);
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawInstanced(2, 2, 1, 0);
+    check_lit(2, 8);
+    uint16_t ids[2] = {0, 1};
+    Buffer index = buffer(sizeof ids, D3D11_BIND_INDEX_BUFFER, ids);
+    context->IASetIndexBuffer(index, DXGI_FORMAT_R16_UINT, 0);
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawIndexedInstanced(2, 2, 0, 1, 0);
+    check_lit(2, 8);
+    context->ClearState();
+}
+
+/// Draws adjacency topologies without a geometry shader. The instance at index 0 is moved beyond
+/// the viewport, so only the instance at index 1 may cover the target.
+static void adjacency_without_geometry_shader() {
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    const float places[] = {
+        -4, -2, 0,  100, 100, 0,  4, -2, 0,  100, 100, 0,  0, 4, 0,  100, 100, 0,
+        -4, -2, 0,  100, 100, 0,  4, -2, 0,  100, 100, 0,  0, 4, 0,  100, 100, 0,
+    };
+    Buffer vertices = buffer(sizeof places, D3D11_BIND_VERTEX_BUFFER, places);
+    uint16_t indices[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    Buffer index = buffer(sizeof indices, D3D11_BIND_INDEX_BUFFER, indices);
+    Shader v{VERTEX, {{"POSITION", 0, 0, 3, 0, 15}, {"SV_InstanceID", 0, 8, 1, 1, 0x101}},
+             {{"SV_Position", 0, 1, 3, 1, 15}}};
+    v.op(95, {to(INPUTS, 0, "xyz")}).op(96, {to(INPUTS, 1, "x")}, {8});
+    v.op(103, {to(OUTPUT, 1)}, {1}).temps(1);
+    v.op(IEQ, {rw(0, "x"), from(INPUTS, 1, "x"), imm(0)});
+    v.op(MOVC, {rw(0, "x"), r(0, "xxxx"), flt(100), flt(0)});
+    v.op(ADD, {rw(0, "x"), r(0, "x"), from(INPUTS, 0, "x")});
+    v.op(MOV, {to(OUTPUT, 1, "x"), r(0, "x")}).op(MOV, {to(OUTPUT, 1, "y"), from(INPUTS, 0, "y")});
+    v.op(MOV, {to(OUTPUT, 1, "z"), from(INPUTS, 0, "z")}).op(MOV, {to(OUTPUT, 1, "w"), flt(1)}).op(RET);
+    Shader p{PIXEL, {}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(101, {to(OUTPUT, 0)}).op(MOV, {to(OUTPUT, 0), flt(0, 1, 0, 1)}).op(RET);
+    std::string code = v.build();
+    Ptr<ID3D11VertexShader> vs;
+    CHECK(device->CreateVertexShader(code.data(), code.size(), nullptr, &vs) == S_OK);
+    D3D11_INPUT_ELEMENT_DESC element = {
+        "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0,
+    };
+    Ptr<ID3D11InputLayout> layout;
+    CHECK(device->CreateInputLayout(&element, 1, code.data(), code.size(), &layout) == S_OK);
+    auto ps = pixel_shader(p);
+    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+    Ptr<ID3D11RasterizerState> raster;
+    CHECK(device->CreateRasterizerState(&rd, &raster) == S_OK);
+    ID3D11Buffer *buffers[] = {vertices};
+    UINT strides[] = {12}, offsets[] = {0};
+    context->IASetInputLayout(layout);
+    context->IASetVertexBuffers(0, 1, buffers, strides, offsets);
+    context->IASetIndexBuffer(index, DXGI_FORMAT_R16_UINT, 0);
+    context->VSSetShader(vs, nullptr, 0);
+    context->GSSetShader(nullptr, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->RSSetState(raster);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    float zero[4] = {};
+    auto draw = [&](bool indexed, D3D11_PRIMITIVE_TOPOLOGY topology, UINT count) {
+        context->ClearRenderTargetView(rtv, zero);
+        context->IASetPrimitiveTopology(topology);
+        if (indexed) {
+            context->DrawIndexedInstanced(count, 2, 0, 0, 0);
+        } else {
+            context->DrawInstanced(count, 2, 0, 0);
+        }
+        auto out = read(target);
+        for (int i = 0; i < 64; i++) {
+            CHECK(out[i] == 0xff00ff00);
+        }
+    };
+    draw(false, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ, 12);
+    draw(false, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ, 8);
+    draw(true, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ, 12);
+    draw(true, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ, 8);
+    const float lines[] = {-0.75f, 0.625f, 0, -0.75f, -0.625f, 0, 0, -0.625f, 0, 0.75f, -0.625f, 0, 0.75f, 0.625f, 0};
+    Buffer line_vertices = buffer(sizeof lines, D3D11_BIND_VERTEX_BUFFER, lines);
+    ID3D11Buffer *line_buffers[] = {line_vertices};
+    context->IASetVertexBuffers(0, 1, line_buffers, strides, offsets);
+    auto draw_lines = [&](D3D11_PRIMITIVE_TOPOLOGY topology, UINT count) {
+        context->ClearRenderTargetView(rtv, zero);
+        context->IASetPrimitiveTopology(topology);
+        context->DrawInstanced(count, 2, 0, 0);
+        auto out = read(target);
+        int lit = 0;
+        for (int i = 0; i < 64; i++) {
+            if (out[i] != 0) {
+                CHECK(out[i] == 0xff00ff00);
+                CHECK(i / 8 == 6);
+                lit++;
+            }
+        }
+        CHECK(lit > 0);
+    };
+    draw_lines(D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ, 4);
+    draw_lines(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ, 5);
     context->ClearState();
 }
 
@@ -1898,6 +2017,7 @@ int main(int argc, char **argv) {
     geometry_point_output();
     geometry_adjacency();
     geometry_instances();
+    adjacency_without_geometry_shader();
     depth_and_stencil();
     depth_stencil_readback();
     blending_and_samples();

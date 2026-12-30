@@ -441,7 +441,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         }
         work.made(PipelineKey {
             shaders: [0; 3], layout: 0, blend: 0, strides, colors, depth: format::depth(d.depth_format).unwrap_or(0),
-            samples: d.samples[0].max(1), topology: work.topology,
+            samples: d.samples[0].max(1), topology: work.topology, generated: 0,
         });
     }
     Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), root, work: Work::Graphics(Box::new(work)) }))
