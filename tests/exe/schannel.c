@@ -80,5 +80,7 @@ int main(void) {
         &flags, NULL) == SEC_E_TARGET_UNKNOWN);
     CHECK(!FreeCredentialsHandle(&cred));
     CHECK(QueryCredentialsAttributesW(&cred, SECPKG_ATTR_SUPPORTED_PROTOCOLS, &protocols) == SEC_E_INVALID_HANDLE);
+    HMODULE secur32 = GetModuleHandleA("secur32.dll");
+    CHECK(secur32 && GetProcAddress(secur32, "InitSecurityInterfaceW") && !GetProcAddress(secur32, "XInputGetState"));
     return 42;
 }
