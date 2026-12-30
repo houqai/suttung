@@ -979,6 +979,131 @@ static void discard_does_not_pin_chunks() {
     CHECK(after < before + (128ULL << 20));
 }
 
+// --- Deferred contexts ---
+
+static void deferred() {
+    D3D11_FEATURE_DATA_THREADING threading = {};
+    CHECK(device->CheckFeatureSupport(D3D11_FEATURE_THREADING, &threading, sizeof threading) == S_OK);
+    CHECK(threading.DriverCommandLists && threading.DriverConcurrentCreates);
+
+    Ptr<ID3D11DeviceContext> deferred_ctx;
+    CHECK(device->CreateDeferredContext(0, &deferred_ctx) == S_OK);
+    Ptr<ID3D11CommandList> none;
+    CHECK(context->FinishCommandList(FALSE, &none) == E_FAIL);
+
+    auto vs = vertex_shader(cover());
+    auto ps = pixel_shader(plain());
+    Buffer place = buffer(16, D3D11_BIND_CONSTANT_BUFFER), first = buffer(16, D3D11_BIND_CONSTANT_BUFFER),
+           second = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    Texture a = texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Texture b = texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Texture c = texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> ra, rb, rc;
+    CHECK(device->CreateRenderTargetView(a, nullptr, &ra) == S_OK);
+    CHECK(device->CreateRenderTargetView(b, nullptr, &rb) == S_OK);
+    CHECK(device->CreateRenderTargetView(c, nullptr, &rc) == S_OK);
+    D3D11_BUFFER_DESC dynamic_desc = {16, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+    Buffer dynamic_buffer;
+    CHECK(device->CreateBuffer(&dynamic_desc, nullptr, &dynamic_buffer) == S_OK);
+    D3D11_VIEWPORT v = {0, 0, 4, 4, 0, 1};
+    float black[4] = {0, 0, 0, 1}, white[4] = {1, 1, 1, 1};
+    float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1};
+    context->ClearRenderTargetView(ra, white);
+    context->ClearRenderTargetView(rb, white);
+    CHECK(read(a)[0] == 0xffffffff && read(b)[0] == 0xffffffff);
+
+    // A deferred context keeps its own state, which the program can read back.
+    deferred_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    deferred_ctx->RSSetViewports(1, &v);
+    deferred_ctx->VSSetShader(vs, nullptr, 0);
+    deferred_ctx->PSSetShader(ps, nullptr, 0);
+    deferred_ctx->VSSetConstantBuffers(0, 1, &place.p);
+    deferred_ctx->PSSetConstantBuffers(0, 1, &first.p);
+    deferred_ctx->OMSetRenderTargets(1, &ra.p, nullptr);
+    deferred_ctx->ClearRenderTargetView(ra, black);
+    deferred_ctx->UpdateSubresource(first, 0, nullptr, red, 0, 0);
+    deferred_ctx->Draw(3, 0);
+    deferred_ctx->PSSetConstantBuffers(0, 1, &second.p);
+    deferred_ctx->UpdateSubresource(second, 0, nullptr, green, 0, 0);
+    deferred_ctx->Draw(3, 0);
+    deferred_ctx->OMSetRenderTargets(1, &rb.p, nullptr);
+    deferred_ctx->ClearRenderTargetView(rb, white);
+    // A dynamic buffer, filled through Map while the context only records.
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    CHECK(deferred_ctx->Map(dynamic_buffer, 0, D3D11_MAP_READ, 0, &mapped) == E_INVALIDARG);
+    CHECK(deferred_ctx->Map(dynamic_buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped) == S_OK);
+    memcpy(mapped.pData, blue, sizeof blue);
+    deferred_ctx->Unmap(dynamic_buffer, 0);
+    deferred_ctx->PSSetConstantBuffers(0, 1, &dynamic_buffer.p);
+    deferred_ctx->Draw(3, 0);
+    // Nothing has been drawn yet.
+    CHECK(read(a)[0] == 0xffffffff && read(b)[0] == 0xffffffff);
+
+    Ptr<ID3D11CommandList> list;
+    CHECK(deferred_ctx->FinishCommandList(FALSE, &list) == S_OK);
+    CHECK(list && list->GetContextFlags() == 0);
+    Ptr<ID3D11RenderTargetView> bound;
+    deferred_ctx->OMGetRenderTargets(1, &bound.p, nullptr);
+    CHECK(bound == rb);
+    context->ExecuteCommandList(list, FALSE);
+    CHECK(read(a)[0] == 0xff00ff00); // green, the last draw into a
+    CHECK(read(b)[0] == 0xffff0000); // blue, from the buffer that was mapped
+
+    // A list whose state is given up by the deferred context, and the state of the immediate
+    // context that stays as it was.
+    deferred_ctx->OMSetRenderTargets(1, &ra.p, nullptr);
+    deferred_ctx->PSSetConstantBuffers(0, 1, &first.p);
+    deferred_ctx->Draw(3, 0);
+    Ptr<ID3D11CommandList> again;
+    CHECK(deferred_ctx->FinishCommandList(TRUE, &again) == S_OK);
+    CHECK(again->GetContextFlags() == 1);
+    Ptr<ID3D11RenderTargetView> empty;
+    deferred_ctx->OMGetRenderTargets(1, &empty.p, nullptr);
+    CHECK(empty == nullptr);
+    context->OMSetRenderTargets(1, &rc.p, nullptr);
+    context->PSSetShader(ps, nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, &second.p);
+    context->ExecuteCommandList(again, TRUE);
+    CHECK(read(a)[0] == 0xff0000ff); // red
+    Ptr<ID3D11RenderTargetView> kept_target;
+    context->OMGetRenderTargets(1, &kept_target.p, nullptr);
+    CHECK(kept_target == rc);
+    Ptr<ID3D11Buffer> kept_buffer;
+    context->PSGetConstantBuffers(0, 1, &kept_buffer.p);
+    CHECK(kept_buffer == second);
+
+    // A deferred context can execute a command list while it records.
+    deferred_ctx->ExecuteCommandList(again, FALSE);
+    Ptr<ID3D11CommandList> nested;
+    CHECK(deferred_ctx->FinishCommandList(TRUE, &nested) == S_OK);
+    context->ClearRenderTargetView(ra, white);
+    CHECK(read(a)[0] == 0xffffffff);
+    context->ExecuteCommandList(nested, FALSE);
+    CHECK(read(a)[0] == 0xff0000ff);
+
+    // Dispatches, clears of unordered access views and their buffers.
+    Buffer out = buffer(64, D3D11_BIND_UNORDERED_ACCESS, nullptr, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+    auto view = raw_view(out, 64);
+    Buffer cleared = buffer(64, D3D11_BIND_UNORDERED_ACCESS, nullptr, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS);
+    auto cleared_view = raw_view(cleared, 64);
+    Shader s{COMPUTE};
+    s.raw_uav(0).temps(1).threads(1, 1, 1);
+    s.op(STORE_RAW, {to(UAV, 0), imm(0), imm(1, 2, 3, 4)}).op(RET);
+    auto cs = compute_shader(s);
+    UINT fill[4] = {9, 9, 9, 9};
+    deferred_ctx->ClearUnorderedAccessViewUint(cleared_view, fill);
+    deferred_ctx->CSSetShader(cs, nullptr, 0);
+    deferred_ctx->CSSetUnorderedAccessViews(0, 1, &view.p, nullptr);
+    deferred_ctx->Dispatch(1, 1, 1);
+    Ptr<ID3D11CommandList> compute;
+    CHECK(deferred_ctx->FinishCommandList(FALSE, &compute) == S_OK);
+    CHECK(read(out)[0] == 0 && read(cleared)[0] == 0);
+    context->ExecuteCommandList(compute, FALSE);
+    CHECK(read(out)[0] == 1 && read(out)[1] == 2 && read(out)[2] == 3 && read(out)[3] == 4);
+    CHECK(read(cleared)[0] == 9);
+    context->ClearState();
+}
+
 int main() {
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, wanted, 2, D3D11_SDK_VERSION, &device, &level, &context);
@@ -1000,6 +1125,7 @@ int main() {
     levels_and_slices();
     order_of_commands();
     objects();
+    deferred();
     swap_chain();
     CHECK(context->Release() == 0);
     CHECK(device->Release() == 0);

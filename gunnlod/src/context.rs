@@ -2,6 +2,7 @@
 //!
 //! Metal wants commands grouped by kind, and drawing also by target. So an encoder stays open
 //! until something else is needed, and clearing waits for the next drawing to the same target.
+use crate::commands::Command;
 use crate::com::*;
 use crate::device::{Device, Owner};
 use crate::dxbc::Stage;
@@ -45,6 +46,7 @@ pub struct Constants {
     pub count: u32,
 }
 /// What the program has set for one kind of shader.
+#[derive(Clone)]
 pub struct StageState {
     pub shader: Option<Ref<Shader>>,
     pub constants: [Option<Constants>; 14],
@@ -58,6 +60,7 @@ pub struct VertexBuffer {
     pub offset: u32,
 }
 /// Everything that the program can set.
+#[derive(Clone)]
 pub struct Bound {
     pub stages: [StageState; STAGES],
     pub layout: Option<Ref<InputLayout>>,
@@ -357,6 +360,9 @@ pub struct State {
     spares: HashMap<(u32, u32, u32), (Obj, u64)>,
     show: Show,
     frames: VecDeque<u64>,
+    /// The commands that a deferred context has recorded since its last command list. None for
+    /// the immediate context, which does everything at once.
+    pub log: Option<Vec<Command>>,
 }
 
 /// D3D11_MAPPED_SUBRESOURCE
@@ -412,7 +418,8 @@ impl Region {
 }
 
 impl Context {
-    pub fn new(owner: Owner, device: &Device) -> Option<Context> {
+    /// `deferred` makes a context that only records what the program asks it to do.
+    pub fn new(owner: Owner, device: &Device, deferred: bool) -> Option<Context> {
         let gpu = device.gpu.clone();
         const ZEROS: usize = 65536;
         let zeros = gpu.allocate(ZEROS)?;
@@ -443,6 +450,7 @@ impl Context {
             resolved: Vec::new(),
             show: Show::default(),
             frames: VecDeque::new(),
+            log: deferred.then(Vec::new),
             gpu: gpu.clone(),
         };
         Some(Context { owner, gpu, state: Mutex::new(state) })
@@ -735,6 +743,42 @@ impl Drop for Context {
     }
 }
 
+/// Copies the data of UpdateSubresource, which the program is free to change right after the call.
+/// A deferred context keeps this copy until its command list plays.
+pub fn recorded_data(
+    desc: &Desc, sub: u32, region: Option<Region>, data: *const u8, row: u32, slice: u32,
+) -> Option<Vec<u8>> {
+    if data.is_null() || sub >= desc.mips * desc.array {
+        return None;
+    }
+    if desc.dimension == Dimension::Buffer {
+        let (start, end) = region.map_or((0, desc.width), |b| (b.left, b.right.min(desc.width)));
+        if start >= end {
+            return None;
+        }
+        return Some(unsafe { std::slice::from_raw_parts(data, (end - start) as usize) }.to_vec());
+    }
+    let mut len = 0usize;
+    for plane in 0..desc.planes() {
+        let f = desc.plane_format(plane);
+        let place = desc.place(sub, plane);
+        let mut area = region.map_or(Region::whole(&place), |b| b.plane(plane));
+        area.right = area.right.min(place.width.next_multiple_of(f.block));
+        area.bottom = area.bottom.min(place.height.next_multiple_of(f.block));
+        area.back = area.back.min(place.depth);
+        if area.is_empty() {
+            continue;
+        }
+        let size = area.size();
+        let row_length = row_bytes(&f, size.width as u32);
+        let rows = size.height.div_ceil(f.block as usize);
+        let from = if plane == 1 { row as usize * desc.height as usize } else { 0 };
+        let end = from + (size.depth - 1) * slice as usize + (rows - 1) * row as usize + row_length;
+        len = len.max(end);
+    }
+    (len != 0).then(|| unsafe { std::slice::from_raw_parts(data, len) }.to_vec())
+}
+
 /// The byte where a texel is.
 fn at(place: &Place, f: &format::Format, x: u32, y: u32, z: u32) -> usize {
     place.offset
@@ -746,6 +790,16 @@ fn at(place: &Place, f: &format::Format, x: u32, y: u32, z: u32) -> usize {
 // --- Encoders ---
 
 impl State {
+    /// Whether this context only records commands, to play them later.
+    pub fn is_deferred(&self) -> bool {
+        self.log.is_some()
+    }
+    /// Remembers a command of a deferred context. The immediate context does without.
+    pub fn record(&mut self, command: Command) {
+        if let Some(log) = &mut self.log {
+            log.push(command);
+        }
+    }
     fn commands(&mut self) -> Id {
         if self.commands.is_none() {
             self.commands = Obj::retain(msg!(self.gpu.queue.0, "commandBuffer"; Id));
@@ -764,6 +818,9 @@ impl State {
     }
     /// Sends off everything so far.
     pub fn commit(&mut self) {
+        if self.is_deferred() {
+            return;
+        }
         self.end_encoder();
         self.finish_clears();
         let serial = self.gpu.open.load(SeqCst);
@@ -775,7 +832,7 @@ impl State {
         self.gpu.open.store(serial + 1, SeqCst);
     }
     pub fn flush(&mut self) {
-        if self.commands.is_some() || !self.clears.is_empty() {
+        if !self.is_deferred() && (self.commands.is_some() || !self.clears.is_empty()) {
             self.commit();
         }
     }
@@ -812,6 +869,9 @@ impl State {
     // --- Clearing ---
 
     pub fn clear(&mut self, view: Ref<View>, color: [f32; 4], mut depth: Option<f32>, mut stencil: Option<u8>) {
+        if self.is_deferred() {
+            return self.record(Command::Clear { view, color, depth, stencil });
+        }
         // Drawing that came before has to stay before.
         if let Encoder::Render(_) = self.encoder {
             self.end_encoder();
@@ -911,6 +971,10 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
     pub fn copy(
         &mut self, to: &Ref<Resource>, to_sub: u32, corner: [u32; 3], from: &Ref<Resource>, from_sub: u32, region: Option<Region>,
     ) {
+        if self.is_deferred() {
+            let command = Command::Copy { to: to.clone(), to_sub, corner, from: from.clone(), from_sub, region };
+            return self.record(command);
+        }
         self.resolved.retain(|r| r.target != to.address());
         let (d, s) = (&to.desc, &from.desc);
         if to_sub >= d.mips * d.array || from_sub >= s.mips * s.array {
@@ -1012,6 +1076,10 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
     }
 
     pub fn resolve(&mut self, to: &Ref<Resource>, to_sub: u32, from: &Ref<Resource>, from_sub: u32) {
+        if self.is_deferred() {
+            let command = Command::Resolve { to: to.clone(), to_sub, from: from.clone(), from_sub };
+            return self.record(command);
+        }
         if from.desc.samples == 1 {
             return self.copy(to, to_sub, [0; 3], from, from_sub, None);
         }
@@ -1069,6 +1137,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         from.note_use(serial, false);
     }
     pub fn generate_mips(&mut self, view: &Ref<View>) {
+        if self.is_deferred() {
+            return self.record(Command::GenerateMips(view.clone()));
+        }
         let Some(texture) = &view.texture else { return };
         if view.levels < 2 || view.resource.desc.bind & bind::RENDER_TARGET == 0 {
             return;
@@ -1078,6 +1149,10 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         view.resource.note_use(self.gpu.open.load(SeqCst), true);
     }
     pub fn copy_count(&mut self, to: &Ref<Resource>, offset: u32, view: &Ref<View>) {
+        if self.is_deferred() {
+            let command = Command::CopyCount { to: to.clone(), offset, view: view.clone() };
+            return self.record(command);
+        }
         let Some(counter) = view.counter.lock().unwrap().clone() else { return };
         let Some(target) = to.memory() else { return };
         self.copy_bytes(&counter, 0, &target, offset as usize, 4);
@@ -1087,6 +1162,10 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
     /// Fills an unordered access view. The bits of the values are those of floating-point
     /// numbers if `is_float`.
     pub fn clear_uav(&mut self, view: &Ref<View>, values: [u32; 4], is_float: bool) {
+        if self.is_deferred() {
+            let command = Command::ClearUav { view: view.clone(), values, is_float };
+            return self.record(command);
+        }
         let serial = self.gpu.open.load(SeqCst);
         let Some(f) = (match view.bytes {
             Some(bytes) if bytes.is_raw => {
@@ -1483,6 +1562,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if count == 0 || instances == 0 {
             return;
         }
+        if self.is_deferred() {
+            return self.record(Command::Draw { count, first, instances, first_instance });
+        }
         let Some((e, primitive)) = self.prepare() else { return };
         msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", primitive => usize,
             first as usize => usize, count as usize => usize, instances as usize => usize, first_instance as usize => usize; ());
@@ -1497,6 +1579,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if count == 0 || instances == 0 {
             return;
         }
+        if self.is_deferred() {
+            return self.record(Command::DrawIndexed { count, first, base, instances, first_instance });
+        }
         let Some((e, primitive)) = self.prepare() else { return };
         let Some((memory, offset, kind)) = self.indices() else { return };
         let offset = memory.offset + offset + first as usize * (2 << kind);
@@ -1506,6 +1591,10 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
             instances as usize => usize, base as isize => isize, first_instance as usize => usize; ());
     }
     pub fn draw_indirect(&mut self, arguments: &Ref<Resource>, at: u32, indexed: bool) {
+        if self.is_deferred() {
+            let command = Command::DrawIndirect { arguments: arguments.clone(), at, indexed };
+            return self.record(command);
+        }
         let Some(source) = arguments.memory() else { return };
         let Some((e, primitive)) = self.prepare() else { return };
         arguments.note_use(self.gpu.open.load(SeqCst), false);
@@ -1533,11 +1622,18 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if x == 0 || y == 0 || z == 0 {
             return;
         }
+        if self.is_deferred() {
+            return self.record(Command::Dispatch { x, y, z });
+        }
         let Some((e, threads)) = self.prepare_compute() else { return };
         msg!(e, "dispatchThreadgroups:threadsPerThreadgroup:",
             Size { width: x as usize, height: y as usize, depth: z as usize } => Size, threads => Size; ());
     }
     pub fn dispatch_indirect(&mut self, arguments: &Ref<Resource>, at: u32) {
+        if self.is_deferred() {
+            let command = Command::DispatchIndirect { arguments: arguments.clone(), at };
+            return self.record(command);
+        }
         let Some(source) = arguments.memory() else { return };
         let Some((e, threads)) = self.prepare_compute() else { return };
         arguments.note_use(self.gpu.open.load(SeqCst), false);

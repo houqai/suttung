@@ -1,7 +1,9 @@
-//! The methods of ID3D11DeviceContext.
+//! The methods of ID3D11DeviceContext, for the immediate context that does everything at once
+//! and the deferred ones that only record, and the playback of their command lists.
+use crate::commands::{Command, CommandList};
 use crate::com::*;
 use crate::context::*;
-use crate::device::{GetMultithreadProtected, Nothing, SetMultithreadProtected, ID3D11_MULTITHREAD};
+use crate::device::{GetMultithreadProtected, Nothing, Owner, SetMultithreadProtected, ID3D11_MULTITHREAD};
 use crate::metal::Pool;
 use crate::resource::*;
 use crate::state::*;
@@ -35,7 +37,7 @@ impl Class for Context {
                 SOSetTargets "DrawAuto" DrawIndexedInstancedIndirect DrawInstancedIndirect Dispatch DispatchIndirect
                 RSSetState RSSetViewports RSSetScissorRects CopySubresourceRegion CopyResource UpdateSubresource
                 CopyStructureCount ClearRenderTargetView ClearUnorderedAccessViewUint ClearUnorderedAccessViewFloat
-                ClearDepthStencilView GenerateMips SetResourceMinLOD GetResourceMinLOD ResolveSubresource "ExecuteCommandList"
+                ClearDepthStencilView GenerateMips SetResourceMinLOD GetResourceMinLOD ResolveSubresource ExecuteCommandList
                 (SetShaderResources::<HS>) (SetShader::<HS>) (SetSamplers::<HS>) (SetConstantBuffers::<HS>)
                 (SetShaderResources::<DS>) (SetShader::<DS>) (SetSamplers::<DS>) (SetConstantBuffers::<DS>)
                 (SetShaderResources::<CS>) CSSetUnorderedAccessViews (SetShader::<CS>) (SetSamplers::<CS>) (SetConstantBuffers::<CS>)
@@ -48,7 +50,7 @@ impl Class for Context {
                 (GetShaderResources::<HS>) (GetShader::<HS>) (GetSamplers::<HS>) (GetConstantBuffers::<HS>)
                 (GetShaderResources::<DS>) (GetShader::<DS>) (GetSamplers::<DS>) (GetConstantBuffers::<DS>)
                 (GetShaderResources::<CS>) CSGetUnorderedAccessViews (GetShader::<CS>) (GetSamplers::<CS>) (GetConstantBuffers::<CS>)
-                ClearState Flush GetContextType GetContextFlags "FinishCommandList"
+                ClearState Flush GetContextType GetContextFlags FinishCommandList
                 CopySubresourceRegion1 UpdateSubresource1 Discard Discard
                 (SetConstantBuffers1::<VS>) (SetConstantBuffers1::<HS>) (SetConstantBuffers1::<DS>)
                 (SetConstantBuffers1::<GS>) (SetConstantBuffers1::<PS>) (SetConstantBuffers1::<CS>)
@@ -88,7 +90,13 @@ unsafe fn give_all<T: Class>(slots: &[Option<Ref<T>>], start: u32, count: u32, o
 // --- What all kinds of shaders have ---
 
 unsafe extern "win64" fn SetShader<const S: usize>(this: C, shader: This<Shader>, _instances: usize, _count: u32) {
-    let old = std::mem::replace(&mut this.change_only(changed::PIPELINE | changed::stage(S)).bound.stages[S].shader, shader.get());
+    let mut state = this.change_only(changed::PIPELINE | changed::stage(S));
+    let old = std::mem::replace(&mut state.bound.stages[S].shader, shader.get());
+    if state.is_deferred() {
+        let shader = state.bound.stages[S].shader.clone();
+        state.record(Command::Shader(S, shader));
+    }
+    drop(state);
     drop(old);
 }
 unsafe extern "win64" fn GetShader<const S: usize>(this: C, out: *mut usize, _instances: usize, count: *mut u32) {
@@ -98,14 +106,26 @@ unsafe extern "win64" fn GetShader<const S: usize>(this: C, out: *mut usize, _in
     give_all(std::slice::from_ref(&this.lock().bound.stages[S].shader), 0, 1, out);
 }
 unsafe extern "win64" fn SetShaderResources<const S: usize>(this: C, start: u32, count: u32, views: *const This<View>) {
-    let old = replace(&mut this.change_only(changed::stage(S)).bound.stages[S].views, start, count, views);
+    let mut state = this.change_only(changed::stage(S));
+    let old = replace(&mut state.bound.stages[S].views, start, count, views);
+    if state.is_deferred() {
+        let views = state.bound.stages[S].views.iter().skip(start as usize).take(count as usize).cloned().collect();
+        state.record(Command::Views(S, start, views));
+    }
+    drop(state);
     drop(old);
 }
 unsafe extern "win64" fn GetShaderResources<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
     give_all(&this.lock().bound.stages[S].views, start, count, out);
 }
 unsafe extern "win64" fn SetSamplers<const S: usize>(this: C, start: u32, count: u32, samplers: *const This<Sampler>) {
-    let old = replace(&mut this.change_only(changed::stage(S)).bound.stages[S].samplers, start, count, samplers);
+    let mut state = this.change_only(changed::stage(S));
+    let old = replace(&mut state.bound.stages[S].samplers, start, count, samplers);
+    if state.is_deferred() {
+        let samplers = state.bound.stages[S].samplers.iter().skip(start as usize).take(count as usize).cloned().collect();
+        state.record(Command::Samplers(S, start, samplers));
+    }
+    drop(state);
     drop(old);
 }
 unsafe extern "win64" fn GetSamplers<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
@@ -142,6 +162,10 @@ unsafe extern "win64" fn SetConstantBuffers1<const S: usize>(
     if is_new {
         state.changed |= changed::stage(S);
     }
+    if state.is_deferred() {
+        let values = state.bound.stages[S].constants.iter().skip(start as usize).take(count as usize).cloned().collect();
+        state.record(Command::Constants(S, start, values));
+    }
     drop(state);
 }
 unsafe extern "win64" fn GetConstantBuffers<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
@@ -168,7 +192,13 @@ unsafe extern "win64" fn GetConstantBuffers1<const S: usize>(
 // --- Vertices ---
 
 unsafe extern "win64" fn IASetInputLayout(this: C, layout: This<InputLayout>) {
-    let old = std::mem::replace(&mut this.change_only(changed::PIPELINE | changed::VERTICES).bound.layout, layout.get());
+    let mut state = this.change_only(changed::PIPELINE | changed::VERTICES);
+    let old = std::mem::replace(&mut state.bound.layout, layout.get());
+    if state.is_deferred() {
+        let layout = state.bound.layout.clone();
+        state.record(Command::Layout(layout));
+    }
+    drop(state);
     drop(old);
 }
 unsafe extern "win64" fn IAGetInputLayout(this: C, out: *mut usize) {
@@ -191,6 +221,10 @@ unsafe extern "win64" fn IASetVertexBuffers(
         *old = std::mem::replace(slot, new);
     }
     state.changed |= what;
+    if state.is_deferred() {
+        let values = state.bound.vertices.iter().skip(start as usize).take(count as usize).cloned().collect();
+        state.record(Command::VertexBuffers(start, values));
+    }
     drop(state);
 }
 unsafe extern "win64" fn IAGetVertexBuffers(this: C, start: u32, count: u32, out: *mut usize, strides: *mut u32, offsets: *mut u32) {
@@ -209,7 +243,13 @@ unsafe extern "win64" fn IAGetVertexBuffers(this: C, start: u32, count: u32, out
     }
 }
 unsafe extern "win64" fn IASetIndexBuffer(this: C, buffer: This<Resource>, format: u32, offset: u32) {
-    let old = std::mem::replace(&mut this.change_only(0).bound.indices, buffer.get().map(|b| (b, format, offset)));
+    let mut state = this.change_only(0);
+    let old = std::mem::replace(&mut state.bound.indices, buffer.get().map(|b| (b, format, offset)));
+    if state.is_deferred() {
+        let indices = state.bound.indices.clone();
+        state.record(Command::IndexBuffer(indices));
+    }
+    drop(state);
     drop(old);
 }
 unsafe extern "win64" fn IAGetIndexBuffer(this: C, out: *mut usize, format: *mut u32, offset: *mut u32) {
@@ -226,7 +266,11 @@ unsafe extern "win64" fn IAGetIndexBuffer(this: C, out: *mut usize, format: *mut
     }
 }
 unsafe extern "win64" fn IASetPrimitiveTopology(this: C, topology: u32) {
-    this.change_only(changed::PIPELINE).bound.topology = topology;
+    let mut state = this.change_only(changed::PIPELINE);
+    state.bound.topology = topology;
+    if state.is_deferred() {
+        state.record(Command::Topology(topology));
+    }
 }
 unsafe extern "win64" fn IAGetPrimitiveTopology(this: C, out: *mut u32) {
     *out = this.lock().bound.topology;
@@ -328,6 +372,11 @@ unsafe extern "win64" fn OMSetRenderTargets(this: C, count: u32, targets: *const
     let mut state = this.change();
     let old = state.set_targets(targets, depth.get());
     let old_uavs = std::mem::take(&mut state.bound.uavs[0]);
+    if state.is_deferred() {
+        let (targets, depth) = (state.bound.targets.clone(), state.bound.depth_target.clone());
+        state.record(Command::Targets(targets, depth));
+        state.record(Command::Uavs(0, 0, vec![None; TARGETS]));
+    }
     drop(state);
     drop((old, old_uavs));
 }
@@ -338,12 +387,25 @@ unsafe extern "win64" fn OMSetRenderTargetsAndUnorderedAccessViews(
     let mut old = Vec::new();
     if count != KEEP {
         let targets = list(targets, count.min(8));
-        old = this.change().set_targets(targets, depth.get());
+        let mut state = this.change();
+        old = state.set_targets(targets, depth.get());
+        if state.is_deferred() {
+            let (targets, depth) = (state.bound.targets.clone(), state.bound.depth_target.clone());
+            state.record(Command::Targets(targets, depth));
+        }
     }
     if uav_count != KEEP {
         let mut new = list(uavs, uav_count.min(8));
-        start_counters(&this, &new, counts);
         let mut state = this.change();
+        if state.is_deferred() {
+            if !counts.is_null() {
+                let initial: Vec<u32> = (0..new.len()).map(|i| *counts.add(i)).collect();
+                state.record(Command::Counters(new.clone(), initial));
+            }
+            state.record(Command::Uavs(0, start, new.clone()));
+        } else {
+            start_counters(&this, &new, counts);
+        }
         let mut all: [Option<Ref<View>>; TARGETS] = [const { None }; TARGETS];
         for (slot, new) in all.iter_mut().skip(start as usize).zip(&mut new) {
             *slot = new.take();
@@ -366,8 +428,22 @@ unsafe extern "win64" fn OMGetRenderTargetsAndUnorderedAccessViews(
     give_all(&this.lock().bound.uavs[0], start, uav_count, uavs);
 }
 unsafe extern "win64" fn CSSetUnorderedAccessViews(this: C, start: u32, count: u32, uavs: *const This<View>, counts: *const u32) {
-    start_counters(&this, &list(uavs, count.min(8)), counts);
-    let old = replace(&mut this.change().bound.uavs[1], start, count, uavs);
+    let values = list(uavs, count.min(8));
+    let mut state = this.change();
+    if state.is_deferred() {
+        if !counts.is_null() {
+            let initial: Vec<u32> = (0..values.len()).map(|i| *counts.add(i)).collect();
+            state.record(Command::Counters(values.clone(), initial));
+        }
+        state.record(Command::Uavs(1, start, values.clone()));
+        for (slot, value) in state.bound.uavs[1].iter_mut().skip(start as usize).zip(values) {
+            *slot = value;
+        }
+        return;
+    }
+    start_counters(&this, &values, counts);
+    let old = replace(&mut state.bound.uavs[1], start, count, uavs);
+    drop(state);
     drop(old);
 }
 unsafe extern "win64" fn CSGetUnorderedAccessViews(this: C, start: u32, count: u32, out: *mut usize) {
@@ -375,9 +451,14 @@ unsafe extern "win64" fn CSGetUnorderedAccessViews(this: C, start: u32, count: u
 }
 unsafe extern "win64" fn OMSetBlendState(this: C, blend: This<Blend>, factor: *const [f32; 4], mask: u32) {
     let mut state = this.change_only(changed::PIPELINE | changed::FIXED | changed::stage(PIXEL));
-    state.bound.blend_factor = if factor.is_null() { [1.0; 4] } else { *factor };
+    let factor = if factor.is_null() { [1.0; 4] } else { *factor };
+    state.bound.blend_factor = factor;
     state.bound.sample_mask = mask;
     let old = std::mem::replace(&mut state.bound.blend, blend.get());
+    if state.is_deferred() {
+        let blend = state.bound.blend.clone();
+        state.record(Command::Blend(blend, factor, mask));
+    }
     drop(state);
     drop(old);
 }
@@ -395,6 +476,10 @@ unsafe extern "win64" fn OMSetDepthStencilState(this: C, depth: This<Depth>, ref
     let mut state = this.change_only(changed::FIXED);
     state.bound.stencil_reference = reference & 255;
     let old = std::mem::replace(&mut state.bound.depth, depth.get());
+    if state.is_deferred() {
+        let depth = state.bound.depth.clone();
+        state.record(Command::DepthState(depth, reference & 255));
+    }
     drop(state);
     drop(old);
 }
@@ -409,7 +494,13 @@ unsafe extern "win64" fn OMGetDepthStencilState(this: C, out: *mut usize, refere
 // --- Rasterizer ---
 
 unsafe extern "win64" fn RSSetState(this: C, raster: This<Raster>) {
-    let old = std::mem::replace(&mut this.change_only(changed::FIXED).bound.raster, raster.get());
+    let mut state = this.change_only(changed::FIXED);
+    let old = std::mem::replace(&mut state.bound.raster, raster.get());
+    if state.is_deferred() {
+        let raster = state.bound.raster.clone();
+        state.record(Command::Raster(raster));
+    }
+    drop(state);
     drop(old);
 }
 unsafe extern "win64" fn RSGetState(this: C, out: *mut usize) {
@@ -430,13 +521,23 @@ unsafe fn copy_out<T: Copy>(from: &[T], count: *mut u32, out: *mut T, empty: T) 
     *count = (*count).min(from.len() as u32);
 }
 unsafe extern "win64" fn RSSetViewports(this: C, count: u32, viewports: *const [f32; 6]) {
-    this.change_only(changed::FIXED).bound.viewports = copy_in(viewports, count);
+    let mut state = this.change_only(changed::FIXED);
+    state.bound.viewports = copy_in(viewports, count);
+    if state.is_deferred() {
+        let viewports = state.bound.viewports.clone();
+        state.record(Command::Viewports(viewports));
+    }
 }
 unsafe extern "win64" fn RSGetViewports(this: C, count: *mut u32, out: *mut [f32; 6]) {
     copy_out(&this.lock().bound.viewports, count, out, [0.0; 6]);
 }
 unsafe extern "win64" fn RSSetScissorRects(this: C, count: u32, rects: *const [i32; 4]) {
-    this.change_only(changed::FIXED).bound.scissors = copy_in(rects, count);
+    let mut state = this.change_only(changed::FIXED);
+    state.bound.scissors = copy_in(rects, count);
+    if state.is_deferred() {
+        let scissors = state.bound.scissors.clone();
+        state.record(Command::Scissors(scissors));
+    }
 }
 unsafe extern "win64" fn RSGetScissorRects(this: C, count: *mut u32, out: *mut [i32; 4]) {
     copy_out(&this.lock().bound.scissors, count, out, [0; 4]);
@@ -447,21 +548,81 @@ unsafe extern "win64" fn RSGetScissorRects(this: C, count: *mut u32, out: *mut [
 unsafe extern "win64" fn Map(this: C, resource: This<Resource>, sub: u32, how: u32, flags: u32, out: *mut Mapped) -> Hresult {
     let Some(resource) = resource.get() else { return E_INVALIDARG };
     let mut mapped = Mapped::default();
-    let result = this.map(&resource, sub, how, flags, &mut mapped);
+    let result = if this.lock().is_deferred() {
+        map_deferred(&this, &resource, sub, how, &mut mapped)
+    } else {
+        this.map(&resource, sub, how, flags, &mut mapped)
+    };
     if !out.is_null() {
         *out = mapped;
     }
     result
 }
-unsafe extern "win64" fn Unmap(this: C, resource: This<Resource>, sub: u32) {
-    if let Some(resource) = resource.get() {
-        this.unmap(&resource, sub);
+/// A deferred context has no memory of its own for mapped resources, so the bytes go into a copy
+/// that the command list carries to where it is played. Only writing to dynamic resources works,
+/// as in Direct3D.
+fn map_deferred(this: &Context, r: &Ref<Resource>, sub: u32, how: u32, out: &mut Mapped) -> Hresult {
+    const WRITE_DISCARD: u32 = 4;
+    const WRITE_NO_OVERWRITE: u32 = 5;
+    if !matches!(how, WRITE_DISCARD | WRITE_NO_OVERWRITE) || sub >= r.desc.mips * r.desc.array {
+        return E_INVALIDARG;
     }
+    let desc = &r.desc;
+    match &r.storage {
+        Storage::Buffer(_) => {
+            let Some(memory) = this.gpu.allocate(desc.width as usize) else { return E_OUTOFMEMORY };
+            *out = Mapped { memory: memory.contents(), row: desc.width, slice: desc.width };
+            r.mapped.lock().unwrap().push((sub, memory));
+            S_OK
+        }
+        Storage::Texture(_) if desc.usage == usage::DYNAMIC => {
+            let place = desc.place(sub, 0);
+            let end = desc.place(sub, desc.planes() - 1);
+            let size = end.offset - place.offset + end.slice * end.depth as usize;
+            let Some(memory) = this.gpu.allocate(size) else { return E_OUTOFMEMORY };
+            *out = Mapped { memory: memory.contents(), row: place.row as u32, slice: place.slice as u32 };
+            r.mapped.lock().unwrap().push((sub, memory));
+            S_OK
+        }
+        _ => E_INVALIDARG,
+    }
+}
+unsafe extern "win64" fn Unmap(this: C, resource: This<Resource>, sub: u32) {
+    let Some(resource) = resource.get() else { return };
+    if this.lock().is_deferred() {
+        // What the program wrote is copied now: it may change the memory right away.
+        let memory = {
+            let mut mapped = resource.mapped.lock().unwrap();
+            let Some(i) = mapped.iter().position(|(s, _)| *s == sub) else { return };
+            mapped.swap_remove(i).1
+        };
+        let desc = &resource.desc;
+        let (row, slice, size) = match &resource.storage {
+            Storage::Buffer(_) => (desc.width, desc.width, desc.width as usize),
+            Storage::Texture(_) => {
+                let place = desc.place(sub, 0);
+                let end = desc.place(sub, desc.planes() - 1);
+                (place.row as u32, place.slice as u32, end.offset - place.offset + end.slice * end.depth as usize)
+            }
+            _ => return,
+        };
+        let data = std::slice::from_raw_parts(memory.contents(), size).to_vec();
+        this.lock().record(Command::Update { resource, sub, region: None, data, row, slice });
+        return;
+    }
+    this.unmap(&resource, sub);
 }
 unsafe extern "win64" fn UpdateSubresource(
     this: C, resource: This<Resource>, sub: u32, region: *const Region, data: *const u8, row: u32, slice: u32,
 ) {
     if let Some(resource) = resource.get() {
+        if this.lock().is_deferred() {
+            let region = region.as_ref().copied();
+            if let Some(bytes) = recorded_data(&resource.desc, sub, region, data, row, slice) {
+                this.lock().record(Command::Update { resource, sub, region, data: bytes, row, slice });
+            }
+            return;
+        }
         this.update(&resource, sub, region.as_ref().copied(), data, row, slice);
     }
 }
@@ -565,17 +726,33 @@ unsafe extern "win64" fn DiscardView1(_this: C, _view: usize, _rects: usize, _co
 
 unsafe extern "win64" fn Begin(this: C, query: This<Query>) {
     if let Some(query) = query.get() {
+        let mut state = this.lock();
+        if state.is_deferred() {
+            state.record(Command::Begin(query));
+            return;
+        }
+        drop(state);
         this.begin_query(&query);
     }
 }
 unsafe extern "win64" fn End(this: C, query: This<Query>) {
     if let Some(query) = query.get() {
+        let mut state = this.lock();
+        if state.is_deferred() {
+            state.record(Command::End(query));
+            return;
+        }
+        drop(state);
         this.end_query(&query);
     }
 }
 unsafe extern "win64" fn GetData(this: C, query: This<Query>, out: *mut u8, len: u32, flags: u32) -> Hresult {
     const DO_NOT_FLUSH: u32 = 1;
     let Some(query) = query.get() else { return E_INVALIDARG };
+    if this.lock().is_deferred() {
+        // Only the context that does the work has answers.
+        return E_FAIL;
+    }
     if !out.is_null() && len != 0 && len != query.size() {
         return E_INVALIDARG;
     }
@@ -589,6 +766,10 @@ unsafe extern "win64" fn SetPredication(this: C, query: This<Query>, value: i32)
     let mut state = this.change();
     state.bound.predicate_value = value;
     let old = std::mem::replace(&mut state.bound.predicate, query.get());
+    if state.is_deferred() {
+        let predicate = state.bound.predicate.clone();
+        state.record(Command::Predication(predicate, value));
+    }
     drop(state);
     drop(old);
 }
@@ -606,6 +787,9 @@ unsafe extern "win64" fn ClearState(this: C) {
     let mut state = this.change();
     let old = std::mem::take(&mut state.bound);
     state.targets_change();
+    if state.is_deferred() {
+        state.record(Command::ClearState);
+    }
     drop(state);
     drop(old);
 }
@@ -618,4 +802,175 @@ unsafe extern "win64" fn GetContextType(_this: C) -> u32 {
 }
 unsafe extern "win64" fn GetContextFlags(_this: C) -> u32 {
     0
+}
+
+unsafe extern "win64" fn FinishCommandList(this: C, restore: i32, out: *mut usize) -> Hresult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut state = this.lock();
+    if !state.is_deferred() {
+        return E_FAIL; // The immediate context does its work right away.
+    }
+    let commands = std::mem::take(state.log.as_mut().unwrap());
+    let gives_up_state = restore != 0;
+    if gives_up_state {
+        state.bound = Bound::default();
+        state.changed = changed::ALL;
+    }
+    let device = this.owner.device();
+    drop(state);
+    Ref::new(CommandList::new(Owner::new(&device), commands, gives_up_state)).give_to(out);
+    S_OK
+}
+unsafe extern "win64" fn ExecuteCommandList(this: C, list: This<CommandList>, restore: i32) {
+    let Some(list) = list.get() else { return };
+    {
+        let mut state = this.lock();
+        if state.is_deferred() {
+            state.record(Command::Nested(list, restore != 0));
+            return;
+        }
+    }
+    let _pool = Pool::new();
+    let context = this.object();
+    play(&list, &context, restore != 0);
+}
+
+// --- Playing command lists ---
+
+/// Does what a deferred context recorded, here and now. With `restore`, the context keeps the
+/// state that it had before.
+fn play(list: &Ref<CommandList>, context: &Ref<Context>, restore: bool) {
+    let saved = restore.then(|| context.lock().bound.clone());
+    for command in &list.commands {
+        unsafe { apply(context, command) };
+    }
+    if let Some(bound) = saved {
+        let mut state = context.lock();
+        state.bound = bound;
+        state.changed = changed::ALL;
+        state.targets_change();
+    }
+}
+
+/// A pointer to one of our objects for a function that the program would call.
+fn this_of<T: Class>(object: Option<&Ref<T>>) -> This<T> {
+    unsafe { from_address::<T>(object.map_or(0, Ref::address)) }
+}
+/// Interface pointers in memory, as functions that take lists want them.
+fn addresses<T: Class>(list: &[Option<Ref<T>>]) -> Vec<usize> {
+    list.iter().map(|o| o.as_ref().map_or(0, Ref::address)).collect()
+}
+
+unsafe fn apply(context: &Ref<Context>, command: &Command) {
+    let this = from_address::<Context>(context.address());
+    macro_rules! by_stage {
+        ($stage:expr, $f:ident $(, $arg:expr)*) => {
+            match *$stage {
+                0 => $f::<0>(this $(, $arg)*),
+                1 => $f::<1>(this $(, $arg)*),
+                2 => $f::<2>(this $(, $arg)*),
+                3 => $f::<3>(this $(, $arg)*),
+                4 => $f::<4>(this $(, $arg)*),
+                _ => $f::<5>(this $(, $arg)*),
+            }
+        };
+    }
+    match command {
+        Command::Shader(stage, shader) => by_stage!(stage, SetShader, this_of(shader.as_ref()), 0, 0),
+        Command::Constants(stage, start, values) => {
+            let buffers: Vec<usize> = values.iter().map(|c| c.as_ref().map_or(0, |c| c.buffer.address())).collect();
+            let first: Vec<u32> = values.iter().map(|c| c.as_ref().map_or(0, |c| c.first)).collect();
+            let len: Vec<u32> = values.iter().map(|c| c.as_ref().map_or(4096, |c| c.count)).collect();
+            let (count, buffers) = (values.len() as u32, buffers.as_ptr() as *const This<Resource>);
+            by_stage!(stage, SetConstantBuffers1, *start, count, buffers, first.as_ptr(), len.as_ptr());
+        }
+        Command::Views(stage, start, values) => {
+            let pointers = addresses(values);
+            let (count, pointers) = (values.len() as u32, pointers.as_ptr() as *const This<View>);
+            by_stage!(stage, SetShaderResources, *start, count, pointers);
+        }
+        Command::Samplers(stage, start, values) => {
+            let pointers = addresses(values);
+            let (count, pointers) = (values.len() as u32, pointers.as_ptr() as *const This<Sampler>);
+            by_stage!(stage, SetSamplers, *start, count, pointers);
+        }
+        Command::Layout(layout) => IASetInputLayout(this, this_of(layout.as_ref())),
+        Command::VertexBuffers(start, values) => {
+            let buffers: Vec<usize> = values.iter().map(|v| v.as_ref().map_or(0, |v| v.buffer.address())).collect();
+            let strides: Vec<u32> = values.iter().map(|v| v.as_ref().map_or(0, |v| v.stride)).collect();
+            let offsets: Vec<u32> = values.iter().map(|v| v.as_ref().map_or(0, |v| v.offset)).collect();
+            let buffers = buffers.as_ptr() as *const This<Resource>;
+            IASetVertexBuffers(this, *start, values.len() as u32, buffers, strides.as_ptr(), offsets.as_ptr());
+        }
+        Command::IndexBuffer(indices) => match indices {
+            Some((buffer, format, offset)) => IASetIndexBuffer(this, this_of(Some(buffer)), *format, *offset),
+            None => IASetIndexBuffer(this, this_of::<Resource>(None), 0, 0),
+        },
+        Command::Topology(topology) => IASetPrimitiveTopology(this, *topology),
+        Command::Targets(targets, depth) => {
+            let pointers = addresses(&targets[..]);
+            OMSetRenderTargets(this, TARGETS as u32, pointers.as_ptr() as *const This<View>, this_of(depth.as_ref()));
+        }
+        Command::Uavs(which, start, values) => {
+            let pointers = addresses(values);
+            let pointers = pointers.as_ptr() as *const This<View>;
+            if *which == 0 {
+                let keep = KEEP;
+                OMSetRenderTargetsAndUnorderedAccessViews(
+                    this, keep, std::ptr::null(), this_of::<View>(None), *start, values.len() as u32, pointers,
+                    std::ptr::null(),
+                );
+            } else {
+                CSSetUnorderedAccessViews(this, *start, values.len() as u32, pointers, std::ptr::null());
+            }
+        }
+        Command::Counters(views, counts) => start_counters(context, views, counts.as_ptr()),
+        Command::Blend(blend, factor, mask) => {
+            OMSetBlendState(this, this_of(blend.as_ref()), factor as *const [f32; 4], *mask);
+        }
+        Command::DepthState(depth, reference) => OMSetDepthStencilState(this, this_of(depth.as_ref()), *reference),
+        Command::Raster(raster) => RSSetState(this, this_of(raster.as_ref())),
+        Command::Viewports(viewports) => RSSetViewports(this, viewports.len() as u32, viewports.as_ptr()),
+        Command::Scissors(scissors) => RSSetScissorRects(this, scissors.len() as u32, scissors.as_ptr()),
+        Command::Predication(query, value) => SetPredication(this, this_of(query.as_ref()), *value),
+        Command::Draw { count, first, instances, first_instance } => {
+            DrawInstanced(this, *count, *instances, *first, *first_instance);
+        }
+        Command::DrawIndexed { count, first, base, instances, first_instance } => {
+            DrawIndexedInstanced(this, *count, *instances, *first, *base, *first_instance);
+        }
+        Command::DrawIndirect { arguments, at, indexed } => {
+            if *indexed {
+                DrawIndexedInstancedIndirect(this, this_of(Some(arguments)), *at);
+            } else {
+                DrawInstancedIndirect(this, this_of(Some(arguments)), *at);
+            }
+        }
+        Command::Dispatch { x, y, z } => Dispatch(this, *x, *y, *z),
+        Command::DispatchIndirect { arguments, at } => DispatchIndirect(this, this_of(Some(arguments)), *at),
+        Command::Update { resource, sub, region, data, row, slice } => {
+            let region = region.as_ref().map_or(std::ptr::null(), |r| r as *const Region);
+            UpdateSubresource(this, this_of(Some(resource)), *sub, region, data.as_ptr(), *row, *slice);
+        }
+        Command::Copy { to, to_sub, corner, from, from_sub, region } => {
+            let region = region.as_ref().map_or(std::ptr::null(), |r| r as *const Region);
+            let [x, y, z] = *corner;
+            CopySubresourceRegion(this, this_of(Some(to)), *to_sub, x, y, z, this_of(Some(from)), *from_sub, region);
+        }
+        Command::Resolve { to, to_sub, from, from_sub } => {
+            ResolveSubresource(this, this_of(Some(to)), *to_sub, this_of(Some(from)), *from_sub, 0);
+        }
+        Command::GenerateMips(view) => GenerateMips(this, this_of(Some(view))),
+        Command::Clear { view, color, depth, stencil } => {
+            context.lock().clear(view.clone(), *color, *depth, *stencil);
+        }
+        Command::ClearUav { view, values, is_float } => context.lock().clear_uav(view, *values, *is_float),
+        Command::CopyCount { to, offset, view } => context.lock().copy_count(to, *offset, view),
+        Command::Begin(query) => context.begin_query(query),
+        Command::End(query) => context.end_query(query),
+        Command::Nested(list, restore) => play(list, context, *restore),
+        Command::ClearState => ClearState(this),
+    }
 }

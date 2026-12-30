@@ -10,6 +10,7 @@ pub mod com;
 pub mod metal;
 mod bitcode;
 mod calls;
+mod commands;
 mod context;
 mod d3d12;
 mod device;

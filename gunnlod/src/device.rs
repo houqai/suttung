@@ -51,11 +51,11 @@ impl Class for Device {
                 CreateInputLayout CreateVertexShader CreateGeometryShader "CreateGeometryShaderWithStreamOutput"
                 CreatePixelShader CreateHullShader CreateDomainShader CreateComputeShader "CreateClassLinkage"
                 CreateBlendState CreateDepthStencilState CreateRasterizerState CreateSamplerState
-                CreateQuery CreatePredicate "CreateCounter" "CreateDeferredContext" "OpenSharedResource"
+                CreateQuery CreatePredicate "CreateCounter" CreateDeferredContext "OpenSharedResource"
                 CheckFormatSupport CheckMultisampleQualityLevels CheckCounterInfo "CheckCounter" CheckFeatureSupport
                 (get_private::<Device>) (set_private::<Device>) (set_private_interface::<Device>)
                 GetFeatureLevel GetCreationFlags GetDeviceRemovedReason GetImmediateContext SetExceptionMode GetExceptionMode
-                (GetImmediateContext) "CreateDeferredContext1" CreateBlendState1 CreateRasterizerState1
+                (GetImmediateContext) CreateDeferredContext1 CreateBlendState1 CreateRasterizerState1
                 "CreateDeviceContextState" "OpenSharedResource1" "OpenSharedResourceByName"
             }
             [dxgi::IDXGI_DEVICE, dxgi::IDXGI_DEVICE1, dxgi::IDXGI_DEVICE2, dxgi::IDXGI_DEVICE3, dxgi::IDXGI_OBJECT] {
@@ -86,7 +86,7 @@ impl Device {
             latency: AtomicU32::new(3),
             exception_mode: AtomicU32::new(0),
         });
-        let context = Context::new(Owner::new(&device), &device).ok_or(E_FAIL)?;
+        let context = Context::new(Owner::new(&device), &device, false).ok_or(E_FAIL)?;
         let _ = device.context.set(Ref::new(context));
         Ok(device)
     }
@@ -158,6 +158,20 @@ unsafe extern "win64" fn CreateTexture3D(this: This<Device>, desc: *const [u32; 
 }
 unsafe extern "win64" fn CreatePredicate(this: This<Device>, desc: *const [u32; 2], out: *mut usize) -> Hresult {
     CreateQuery(this, desc, out)
+}
+/// A context of the program's own that records what it is asked to do, so that the immediate
+/// context can do all of it later, in one go.
+unsafe extern "win64" fn CreateDeferredContext(this: This<Device>, _flags: u32, out: *mut usize) -> Hresult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let device = this.object();
+    let Some(context) = Context::new(Owner::new(&device), &device, true) else { return E_OUTOFMEMORY };
+    Ref::new(context).give_to(out);
+    S_OK
+}
+unsafe extern "win64" fn CreateDeferredContext1(this: This<Device>, flags: u32, out: *mut usize) -> Hresult {
+    CreateDeferredContext(this, flags, out)
 }
 
 // --- What the device can do ---
@@ -266,7 +280,7 @@ unsafe extern "win64" fn CheckFeatureSupport(this: This<Device>, feature: u32, o
     }
     // Structures of numbers, in the order of the headers.
     let answer: &[u32] = match feature {
-        0 => &[1, 0],                                        // creating objects on other threads, command lists
+        0 => &[1, 1],                                        // creating objects on other threads, command lists
         1 => &[0],                                           // double precision
         4 => &[1],                                           // compute shaders of model 4
         5 => &[0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0],    // partial updates and offsets of constants
