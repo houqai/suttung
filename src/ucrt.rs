@@ -41,6 +41,7 @@ pub fn lookup(name: &str) -> Option<usize> {
     lookup_here(name)
         .or_else(|| more::lookup(name))
         .or_else(|| extra::lookup(name))
+        .or_else(|| extra::lookup_mangled(name))
         .or_else(|| files::lookup(name))
         .or_else(|| jump::lookup(name))
         .or_else(|| locale::lookup(name))

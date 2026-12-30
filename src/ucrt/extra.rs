@@ -7,7 +7,7 @@ use gunnlod::once;
 use std::ffi::{c_char, c_int};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-api! { _aligned_realloc _stat32i64 _get_errno _set_errno set_terminate freopen system _memccpy strtok_s _ftime64 __iob_func }
+api! { _aligned_realloc _stat32i64 _get_errno _set_errno set_terminate freopen system _memccpy strtok_s _ftime64 __iob_func _mbstrlen _CxxThrowException __CxxFrameHandler }
 
 unsafe extern "win64" fn _aligned_realloc(p: Ptr, n: usize, align: usize) -> Ptr {
     if n == 0 {
@@ -143,4 +143,126 @@ unsafe extern "win64" fn _ftime64(out: *mut Moment) {
 /// their addresses on.
 unsafe extern "win64" fn __iob_func() -> usize {
     super::OLD_STREAMS.as_ptr() as usize
+}
+unsafe extern "win64" fn _mbstrlen(s: Str) -> usize {
+    if s.is_null() { 0 } else { std::ffi::CStr::from_ptr(s).to_bytes().len() }
+}
+unsafe extern "win64" fn _CxxThrowException(object: usize, info: usize) {
+    const CXX_EXCEPTION: u32 = 0xe06d_7363;
+    const NONCONTINUABLE: u32 = 1;
+    const MAGIC: u64 = 0x1993_0520;
+    let base = crate::loader::containing(info).map_or(0, |l| l.image.base as u64);
+    let args = [MAGIC, object as u64, info as u64, base];
+    let raise: unsafe extern "win64" fn(u32, u32, u32, *const u64) =
+        std::mem::transmute(crate::exceptions::lookup("RaiseException").unwrap());
+    raise(CXX_EXCEPTION, NONCONTINUABLE, 4, args.as_ptr());
+}
+unsafe extern "win64" fn __CxxFrameHandler(
+    _record: usize, _frame: usize, _context: usize, _dispatcher: usize,
+) -> u32 {
+    1 // ExceptionContinueSearch
+}
+
+// --- Mangled C++ symbols exported by msvcrt.dll ---
+
+#[repr(C)]
+struct MsvcException {
+    vtable: *const usize,
+    message: *const c_char,
+    owned: u8,
+}
+static EXCEPTION_VTABLE: std::sync::LazyLock<[usize; 2]> = std::sync::LazyLock::new(|| [
+    exception_dtor as *const () as usize,
+    exception_what as *const () as usize,
+]);
+unsafe extern "win64" fn cxx_new(n: usize) -> Ptr {
+    c::malloc(n.max(1))
+}
+unsafe extern "win64" fn cxx_delete(p: Ptr) {
+    c::free(p)
+}
+unsafe extern "win64" fn exception_ctor_empty(this: *mut MsvcException) -> *mut MsvcException {
+    *this = MsvcException { vtable: EXCEPTION_VTABLE.as_ptr(), message: std::ptr::null(), owned: 0 };
+    this
+}
+unsafe extern "win64" fn exception_ctor_copy_str(this: *mut MsvcException, msg: *const Str) -> *mut MsvcException {
+    let text = if msg.is_null() || (*msg).is_null() { std::ptr::null() } else { c::strdup(*msg) };
+    *this = MsvcException { vtable: EXCEPTION_VTABLE.as_ptr(), message: text, owned: u8::from(!text.is_null()) };
+    this
+}
+unsafe extern "win64" fn exception_ctor_static_str(
+    this: *mut MsvcException, msg: *const Str, _no_alloc: c_int,
+) -> *mut MsvcException {
+    let text = if msg.is_null() { std::ptr::null() } else { *msg };
+    *this = MsvcException { vtable: EXCEPTION_VTABLE.as_ptr(), message: text, owned: 0 };
+    this
+}
+unsafe extern "win64" fn exception_ctor_copy(this: *mut MsvcException, other: *const MsvcException) -> *mut MsvcException {
+    if other.is_null() {
+        return exception_ctor_empty(this);
+    }
+    let (msg, owned) = if (*other).owned != 0 && !(*other).message.is_null() {
+        (c::strdup((*other).message) as *const c_char, 1)
+    } else {
+        ((*other).message, 0)
+    };
+    *this = MsvcException { vtable: EXCEPTION_VTABLE.as_ptr(), message: msg, owned };
+    this
+}
+unsafe extern "win64" fn exception_assign(this: *mut MsvcException, other: *const MsvcException) -> *mut MsvcException {
+    if this != other as *mut MsvcException {
+        exception_dtor(this);
+        exception_ctor_copy(this, other);
+    }
+    this
+}
+unsafe extern "win64" fn exception_dtor(this: *mut MsvcException) {
+    if !this.is_null() && (*this).owned != 0 && !(*this).message.is_null() {
+        c::free((*this).message as Ptr);
+        (*this).message = std::ptr::null();
+        (*this).owned = 0;
+    }
+}
+unsafe extern "win64" fn exception_what(this: *const MsvcException) -> Str {
+    if !this.is_null() && !(*this).message.is_null() {
+        (*this).message
+    } else {
+        c"Unknown exception".as_ptr()
+    }
+}
+unsafe extern "win64" fn type_info_dtor(this: *mut usize) {
+    if !this.is_null() && *this.add(1) != 0 {
+        c::free(*this.add(1) as Ptr);
+        *this.add(1) = 0;
+    }
+}
+unsafe extern "win64" fn cxx_terminate() {
+    before_terminating();
+    crate::thread::exit_process(3);
+}
+
+pub fn lookup_mangled(name: &str) -> Option<usize> {
+    if name == "*" {
+        crate::modules::list(&[
+            "??2@YAPEAX_K@Z", "??3@YAXPEAX@Z", "??_U@YAPEAX_K@Z", "??_V@YAXPEAX@Z",
+            "??0exception@@QEAA@XZ", "??0exception@@QEAA@AEBQEBD@Z", "??0exception@@QEAA@AEBQEBDH@Z",
+            "??0exception@@QEAA@AEBV0@@Z", "??4exception@@QEAAAEAV0@AEBV0@@Z", "??1exception@@UEAA@XZ",
+            "?what@exception@@UEBAPEBDXZ", "??1type_info@@UEAA@XZ", "?terminate@@YAXXZ",
+        ]);
+        return None;
+    }
+    Some(match name {
+        "??2@YAPEAX_K@Z" | "??_U@YAPEAX_K@Z" => cxx_new as *const () as usize,
+        "??3@YAXPEAX@Z" | "??_V@YAXPEAX@Z" => cxx_delete as *const () as usize,
+        "??0exception@@QEAA@XZ" => exception_ctor_empty as *const () as usize,
+        "??0exception@@QEAA@AEBQEBD@Z" => exception_ctor_copy_str as *const () as usize,
+        "??0exception@@QEAA@AEBQEBDH@Z" => exception_ctor_static_str as *const () as usize,
+        "??0exception@@QEAA@AEBV0@@Z" => exception_ctor_copy as *const () as usize,
+        "??4exception@@QEAAAEAV0@AEBV0@@Z" => exception_assign as *const () as usize,
+        "??1exception@@UEAA@XZ" => exception_dtor as *const () as usize,
+        "?what@exception@@UEBAPEBDXZ" => exception_what as *const () as usize,
+        "??1type_info@@UEAA@XZ" => type_info_dtor as *const () as usize,
+        "?terminate@@YAXXZ" => cxx_terminate as *const () as usize,
+        _ => return None,
+    })
 }

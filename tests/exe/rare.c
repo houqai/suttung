@@ -182,13 +182,33 @@ static void test_profiles_atoms_paths(void) {
     CHECK(SHStrDupW(L"copy", &dup) == S_OK && dup && !wcscmp(dup, L"copy"));
     CoTaskMemFree(dup);
 
-    // _onexit / __dllonexit in msvcrt
+    // _onexit / __dllonexit and C++ operators in msvcrt
     HMODULE crt = GetModuleHandleA("msvcrt.dll");
     if (!crt) crt = LoadLibraryA("msvcrt.dll");
     typedef int (__cdecl *fn_t)(void);
     fn_t (__cdecl *p_onexit)(fn_t) = (void *)GetProcAddress(crt, "_onexit");
     fn_t (__cdecl *p_dllonexit)(fn_t, fn_t **, fn_t **) = (void *)GetProcAddress(crt, "__dllonexit");
-    CHECK(p_onexit && p_dllonexit);
+    void *(__cdecl *op_new)(size_t) = (void *)GetProcAddress(crt, "??2@YAPEAX_K@Z");
+    void (__cdecl *op_del)(void *) = (void *)GetProcAddress(crt, "??3@YAXPEAX@Z");
+    void *(__cdecl *ex_ctor)(void *, const char **, int) = (void *)GetProcAddress(crt, "??0exception@@QEAA@AEBQEBDH@Z");
+    const char *(__cdecl *ex_what)(const void *) = (void *)GetProcAddress(crt, "?what@exception@@UEBAPEBDXZ");
+    void (__cdecl *ex_dtor)(void *) = (void *)GetProcAddress(crt, "??1exception@@UEAA@XZ");
+    size_t (__cdecl *mblen)(const char *) = (void *)GetProcAddress(crt, "_mbstrlen");
+    CHECK(p_onexit && p_dllonexit && op_new && op_del && ex_ctor && ex_what && ex_dtor && mblen);
+    if (op_new && op_del) {
+        char *mem = op_new(64);
+        CHECK(mem != NULL);
+        mem[0] = 'k';
+        op_del(mem);
+    }
+    if (ex_ctor && ex_what && ex_dtor) {
+        void *ex[3] = {0, 0, 0};
+        const char *msg = "boom";
+        ex_ctor(ex, &msg, 1);
+        CHECK(!strcmp(ex_what(ex), "boom"));
+        ex_dtor(ex);
+    }
+    if (mblen) CHECK(mblen("hello") == 5);
     if (p_dllonexit) {
         fn_t *begin = NULL, *end = NULL;
         CHECK(p_dllonexit(onexit_cb, &begin, &end) == onexit_cb && begin && end == begin + 1);
