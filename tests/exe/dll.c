@@ -73,7 +73,13 @@ int main(void) {
     CHECK(GetModuleHandleA(path) == first && LoadLibraryA(path) == first);
     CHECK(GetModuleFileNameA(NULL, path, 5) == 5 && strlen(path) == 4 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     HMODULE found = NULL;
-    CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (char *)&first_data, &found));
+    CHECK(GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (char *)&first_data, &found) && found == first);
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    void *tick = (void *)GetProcAddress(kernel32, "GetTickCount");
+    found = NULL;
+    CHECK(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)tick, &found) && found == kernel32);
+    void *header = NULL;
+    CHECK(RtlPcToFileHeader(tick, &header) == kernel32 && header == kernel32);
 
     CHECK((void *)GetProcAddress(first, "first_count") == (void *)first_count);
     CHECK(!GetProcAddress(first, "first_coun") && !GetProcAddress(first, "zzz") && GetLastError() == ERROR_PROC_NOT_FOUND);

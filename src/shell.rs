@@ -3,7 +3,7 @@
 //! No devices are listed, and there are no input methods. Programs have to cope with that on
 //! Windows too, so they get the ordinary errors.
 #![allow(non_snake_case)]
-use crate::kernel32::{fail, str_w, windows_path, Bool};
+use crate::kernel32::{fail, str_a, str_w, windows_path, Bool};
 use crate::modules::{api, Handle};
 use crate::{cocoa, ole32, sys};
 use std::path::PathBuf;
@@ -515,20 +515,24 @@ unsafe extern "win64" fn CryptEnumProvidersW(
 
 // --- version ---
 
-unsafe extern "win64" fn GetFileVersionInfoSizeA(_file: usize, ignored: *mut u32) -> u32 {
-    if !ignored.is_null() {
-        *ignored = 0;
-    }
-    fail(ERROR_RESOURCE_DATA_NOT_FOUND, 0)
-}
-unsafe fn version(file: *const u16) -> Result<Vec<u8>, u32> {
-    if file.is_null() { return Err(ERROR_FILE_NOT_FOUND) }
-    let path = crate::kernel32::unix_path(&str_w(file)).ok_or(ERROR_FILE_NOT_FOUND)?;
+unsafe fn version_path(path: &str) -> Result<Vec<u8>, u32> {
+    let path = crate::kernel32::unix_path(path).ok_or(ERROR_FILE_NOT_FOUND)?;
     let path = PathBuf::from(path.to_string_lossy().as_ref());
     let bytes = std::fs::read(&path).map_err(|_| ERROR_FILE_NOT_FOUND)?;
     let pe = crate::pe::parse(&bytes).map_err(|_| ERROR_RESOURCE_DATA_NOT_FOUND)?;
     let program = crate::about::Program { path: &path, file: &bytes, pe: &pe };
     program.resource(16, None).map(|v| v.to_vec()).ok_or(ERROR_RESOURCE_DATA_NOT_FOUND)
+}
+unsafe fn version(file: *const u16) -> Result<Vec<u8>, u32> {
+    if file.is_null() { return Err(ERROR_FILE_NOT_FOUND) }
+    version_path(&str_w(file))
+}
+unsafe extern "win64" fn GetFileVersionInfoSizeA(file: *const i8, ignored: *mut u32) -> u32 {
+    if !ignored.is_null() {
+        *ignored = 0;
+    }
+    if file.is_null() { return fail(ERROR_FILE_NOT_FOUND, 0) }
+    version_path(&str_a(file)).map_or_else(|e| fail(e, 0), |v| v.len() as u32)
 }
 unsafe extern "win64" fn GetFileVersionInfoSizeExW(_flags: u32, file: *const u16, ignored: *mut u32) -> u32 {
     if !ignored.is_null() { *ignored = 0 }
@@ -537,8 +541,12 @@ unsafe extern "win64" fn GetFileVersionInfoSizeExW(_flags: u32, file: *const u16
 unsafe extern "win64" fn GetFileVersionInfoSizeW(file: *const u16, ignored: *mut u32) -> u32 {
     GetFileVersionInfoSizeExW(0, file, ignored)
 }
-unsafe extern "win64" fn GetFileVersionInfoA(_file: usize, _ignored: u32, _len: u32, _out: usize) -> Bool {
-    fail(ERROR_RESOURCE_DATA_NOT_FOUND, 0)
+unsafe extern "win64" fn GetFileVersionInfoA(file: *const i8, _ignored: u32, len: u32, out: *mut u8) -> Bool {
+    if file.is_null() { return fail(ERROR_FILE_NOT_FOUND, 0) }
+    let data = match version_path(&str_a(file)) { Ok(v) => v, Err(e) => return fail(e, 0) };
+    if out.is_null() || data.len() > len as usize { return fail(122, 0) }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+    1
 }
 unsafe extern "win64" fn GetFileVersionInfoExW(
     _flags: u32, file: *const u16, _ignored: u32, len: u32, out: *mut u8,
@@ -551,23 +559,21 @@ unsafe extern "win64" fn GetFileVersionInfoExW(
 unsafe extern "win64" fn GetFileVersionInfoW(file: *const u16, ignored: u32, len: u32, out: *mut u8) -> Bool {
     GetFileVersionInfoExW(0, file, ignored, len, out)
 }
-unsafe extern "win64" fn VerQueryValueA(_block: usize, _path: usize, _out: usize, _len: usize) -> Bool {
-    0
-}
 // Each version node starts with three words and a terminated key. Both the value
 // and its children start on DWORD boundaries. Text lengths count UTF-16 units.
-fn version_value(block: &[u16], path: &str) -> Option<(usize, u32)> {
+fn version_value(block: &[u16], path: &str) -> Option<(usize, u32, bool)> {
     let mut start = 0;
     let mut end = block.len();
     let mut parts = path.split('\\').filter(|key| !key.is_empty());
     loop {
         let node = block.get(start..end)?;
         let len = *node.get(1)? as usize;
-        let units = if *node.get(2)? == 1 { len } else { len.div_ceil(2) };
+        let is_text = *node.get(2)? == 1;
+        let units = if is_text { len } else { len.div_ceil(2) };
         let key = node.get(3..)?.iter().position(|&u| u == 0)?;
         let value = start + ((key + 5) & !1);
         if value + units > end { return None }
-        let Some(part) = parts.next() else { return Some((value, len as u32)) };
+        let Some(part) = parts.next() else { return Some((value, len as u32, is_text)) };
         start = (value + units + 1) & !1;
         loop {
             let size = (*block.get(start)? as usize).div_ceil(2);
@@ -582,10 +588,37 @@ fn version_value(block: &[u16], path: &str) -> Option<(usize, u32)> {
         }
     }
 }
+unsafe extern "win64" fn VerQueryValueA(block: *const u16, path: *const i8, out: *mut *const u8, len: *mut u32) -> Bool {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    static TEXTS: Mutex<BTreeMap<Vec<u16>, Box<[u8]>>> = Mutex::new(BTreeMap::new());
+    if block.is_null() || path.is_null() || out.is_null() || len.is_null() { return fail(87, 0) }
+    let words = std::slice::from_raw_parts(block, *block as usize / 2);
+    let Some((at, size, is_text)) = version_value(words, &str_a(path)) else {
+        return fail(ERROR_RESOURCE_DATA_NOT_FOUND, 0);
+    };
+    if !is_text {
+        *out = block.add(at) as *const u8;
+        *len = size;
+        return 1;
+    }
+    let slice = &words[at..at + size as usize];
+    let mut texts = TEXTS.lock().unwrap();
+    let bytes = texts.entry(slice.to_vec()).or_insert_with(|| {
+        let mut out = String::from_utf16_lossy(slice).into_bytes();
+        if out.last() != Some(&0) {
+            out.push(0);
+        }
+        out.into_boxed_slice()
+    });
+    *out = bytes.as_ptr();
+    *len = bytes.len() as u32;
+    1
+}
 unsafe extern "win64" fn VerQueryValueW(block: *const u16, path: *const u16, out: *mut *const u16, len: *mut u32) -> Bool {
     if block.is_null() || path.is_null() || out.is_null() || len.is_null() { return fail(87, 0) }
     let words = std::slice::from_raw_parts(block, *block as usize / 2);
-    let Some((at, size)) = version_value(words, &str_w(path)) else { return fail(ERROR_RESOURCE_DATA_NOT_FOUND, 0) };
+    let Some((at, size, _)) = version_value(words, &str_w(path)) else { return fail(ERROR_RESOURCE_DATA_NOT_FOUND, 0) };
     *out = block.add(at);
     *len = size;
     1

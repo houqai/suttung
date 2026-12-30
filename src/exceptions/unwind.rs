@@ -77,7 +77,11 @@ pub fn image_base(pc: usize) -> usize {
         drop(tables);
         find_added(pc).map(|(base, _)| base)
     };
-    loader::containing(pc).map(|l| l.image.base).or_else(added).unwrap_or(0)
+    loader::containing(pc)
+        .map(|l| l.image.base)
+        .or_else(|| crate::modules::Module::containing(pc))
+        .or_else(added)
+        .unwrap_or(0)
 }
 pub unsafe extern "win64" fn RtlAddFunctionTable(table: usize, count: u32, base: usize) -> u8 {
     ADDED.lock().unwrap().push(Added { table, count: count as usize, base, callback: None });

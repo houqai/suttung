@@ -650,7 +650,10 @@ unsafe extern "win64" fn GetModuleHandleW(name: *const u16) -> Handle {
 unsafe fn module_ex(flags: u32, address: usize, name: impl FnOnce() -> String, out: *mut Handle) -> Bool {
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 4;
     *out = if flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS != 0 {
-        loader::containing(address).map_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0), |l| l.image.base)
+        loader::containing(address)
+            .map(|l| l.image.base)
+            .or_else(|| Module::containing(address))
+            .unwrap_or_else(|| fail(ERROR_MOD_NOT_FOUND, 0))
     } else {
         loader::find((address != 0).then(name).as_deref())
     };
