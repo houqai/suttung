@@ -227,6 +227,12 @@ int main(void) {
     CHECK(DialogBoxIndirectParamW(NULL, (LPCDLGTEMPLATEW)tpl.data, NULL, modal_proc, 0) == 77);
 
     test_gdi_and_comctl();
+
+    // ToAsciiEx translates virtual keys with an explicit keyboard layout.
+    BYTE keys[256] = {0};
+    WORD ascii = 0;
+    CHECK(ToAsciiEx('A', 0, keys, &ascii, 0, GetKeyboardLayout(0)) == 1 && (ascii & 0xff) == 'a');
+
     if (!failures) puts("done");
     return failures ? 1 : 42;
 }

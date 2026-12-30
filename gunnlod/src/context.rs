@@ -846,10 +846,33 @@ impl State {
     // --- Copying ---
 
     fn copy_bytes(&mut self, from: &Memory, from_offset: usize, to: &Memory, to_offset: usize, len: usize) {
-        let blit = self.blit();
-        msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
-            from.buffer() => Id, from.offset + from_offset => usize, to.buffer() => Id, to.offset + to_offset => usize,
-            len => usize; ());
+        let (from_at, to_at) = (from.offset + from_offset, to.offset + to_offset);
+        // Metal blits require offsets and lengths that are multiples of 4.
+        let whole = if (from_at | to_at) % 4 == 0 { len & !3 } else { 0 };
+        if whole > 0 {
+            let blit = self.blit();
+            msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
+                from.buffer() => Id, from_at => usize, to.buffer() => Id, to_at => usize, whole => usize; ());
+        }
+        if len > whole {
+            static COPY: std::sync::OnceLock<Option<Obj>> = std::sync::OnceLock::new();
+            const SOURCE: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buffer(1)]],
+                 constant ulong2& at [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    to[at.x + i] = from[at.y + i];
+}";
+            let Some(shader) = COPY.get_or_init(|| compute_pipeline(SOURCE, "copy")) else { return };
+            let at = [(to_at + whole) as u64, (from_at + whole) as u64];
+            let e = self.compute();
+            msg!(e, "setComputePipelineState:", shader.0 => Id; ());
+            msg!(e, "setBuffer:offset:atIndex:", to.buffer() => Id, 0 => usize, 0 => usize; ());
+            msg!(e, "setBuffer:offset:atIndex:", from.buffer() => Id, 0 => usize, 1 => usize; ());
+            msg!(e, "setBytes:length:atIndex:", at.as_ptr() => *const u64, 16 => usize, 2 => usize; ());
+            let size = |width| Size { width, height: 1, depth: 1 };
+            msg!(e, "dispatchThreads:threadsPerThreadgroup:", size(len - whole) => Size, size(32) => Size; ());
+        }
     }
     /// Copies memory to a region of a texture. `place` tells where the region starts in memory,
     /// the length of its rows, and the size of the mip level.
@@ -901,12 +924,8 @@ impl State {
             if len == 0 {
                 return;
             }
-            if (start | corner[0] | len) % 4 != 0 {
-                once("copying parts of buffers that do not start at a multiple of 4 is not supported".into());
-            }
             let (a, b) = (a.lock().unwrap().clone(), b.lock().unwrap().clone());
-            let len = len.next_multiple_of(4) as usize;
-            self.copy_bytes(&b, start as usize & !3, &a, corner[0] as usize & !3, len);
+            self.copy_bytes(&b, start as usize, &a, corner[0] as usize, len as usize);
             to.note_use(serial, true);
             from.note_use(serial, false);
             return;
@@ -1801,6 +1820,27 @@ fn most_factor(patch: &crate::dxil::Patch) -> usize {
         _ => most,
     }
 }
+/// Matches the signedness of an integer MTLVertexFormat to what the shader attribute declares.
+/// Direct3D allows reading e.g. R16G16_SINT into uint4, while Metal rejects signed/unsigned mismatches.
+fn vertex_format(format: u32, component: crate::dxbc::Component) -> u32 {
+    use crate::dxbc::Component;
+    match component {
+        Component::Uint => match format {
+            4..=6 | 16..=18 => format - 3, // Char2..4 -> UChar2..4, Short2..4 -> UShort2..4
+            46 | 50 => format - 1,         // Char -> UChar, Short -> UShort
+            32..=35 => format + 4,         // Int..Int4 -> UInt..UInt4
+            _ => format,
+        },
+        Component::Int => match format {
+            1..=3 | 13..=15 => format + 3, // UChar2..4 -> Char2..4, UShort2..4 -> Short2..4
+            45 | 49 => format + 1,         // UChar -> Char, UShort -> Short
+            36..=39 => format - 4,         // UInt..UInt4 -> Int..Int4
+            _ => format,
+        },
+        Component::Float => format,
+    }
+}
+
 /// Fills an MTLVertexDescriptor or an MTLStageInputOutputDescriptor. `steps` are the numbers for
 /// buffers that are the same for all, that go on with each vertex, and with each instance.
 pub fn describe_vertices(
@@ -1816,7 +1856,7 @@ pub fn describe_vertices(
         let end = &mut ends[a.slot as usize];
         *end = (a.offset + a.format.bytes).max(*end);
         let m = msg!(attributes, "objectAtIndexedSubscript:", input.register as usize => usize; Id);
-        msg!(m, "setFormat:", a.format.vertex as usize => usize; ());
+        msg!(m, "setFormat:", vertex_format(a.format.vertex, input.component) as usize => usize; ());
         msg!(m, "setOffset:", a.offset as usize => usize; ());
         msg!(m, "setBufferIndex:", vertex_index(a.slot) => usize; ());
         let l = msg!(layouts, "objectAtIndexedSubscript:", vertex_index(a.slot) => usize; Id);
@@ -1917,4 +1957,22 @@ pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
         msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id)
     };
     Obj::owned(made).ok_or_else(|| format!("Metal cannot make a pipeline: {}", metal::error(problem)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dxbc::Component;
+
+    #[test]
+    fn vertex_format_matches_shader_signedness() {
+        assert_eq!(vertex_format(16, Component::Uint), 13); // Short2 -> UShort2
+        assert_eq!(vertex_format(18, Component::Uint), 15); // Short4 -> UShort4
+        assert_eq!(vertex_format(13, Component::Int), 16);  // UShort2 -> Short2
+        assert_eq!(vertex_format(6, Component::Uint), 3);   // Char4 -> UChar4
+        assert_eq!(vertex_format(35, Component::Uint), 39); // Int4 -> UInt4
+        assert_eq!(vertex_format(39, Component::Int), 35);  // UInt4 -> Int4
+        assert_eq!(vertex_format(50, Component::Uint), 49); // Short -> UShort
+        assert_eq!(vertex_format(31, Component::Float), 31); // Float4 unchanged
+    }
 }

@@ -914,6 +914,24 @@ static void swap_chain() {
     DestroyWindow(window);
 }
 
+static void unaligned_buffer_copy() {
+    uint8_t src_data[16], dst_data[16];
+    for (int i = 0; i < 16; i++) src_data[i] = 0x20 + i, dst_data[i] = 0xa0 + i;
+    Buffer src = buffer(16, D3D11_BIND_VERTEX_BUFFER, src_data);
+    Buffer dst = buffer(16, D3D11_BIND_VERTEX_BUFFER, dst_data);
+    D3D11_BUFFER_DESC sd = {16, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0};
+    Buffer stage;
+    CHECK(device->CreateBuffer(&sd, nullptr, &stage) == S_OK);
+    D3D11_BOX box = {2, 0, 0, 7, 1, 1}; // 5 bytes starting at offset 2 -> offset 3
+    context->CopySubresourceRegion(dst, 0, 3, 0, 0, src, 0, &box);
+    context->CopyResource(stage, dst);
+    D3D11_MAPPED_SUBRESOURCE map;
+    CHECK(context->Map(stage, 0, D3D11_MAP_READ, 0, &map) == S_OK);
+    auto *p = (uint8_t *)map.pData;
+    CHECK(p[2] == 0xa2 && p[3] == 0x22 && p[4] == 0x23 && p[5] == 0x24 && p[6] == 0x25 && p[7] == 0x26 && p[8] == 0xa8);
+    context->Unmap(stage, 0);
+}
+
 int main() {
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, wanted, 2, D3D11_SDK_VERSION, &device, &level, &context);
@@ -927,6 +945,7 @@ int main() {
     buffers_in_shaders();
     textures_in_shaders();
     vertices();
+    unaligned_buffer_copy();
     layers();
     depth_and_stencil();
     blending_and_samples();

@@ -39,7 +39,7 @@ const TOGGLED: u8 = 1;
 api! {
     GetKeyState GetAsyncKeyState GetKeyboardState SetKeyboardState SendInput keybd_event mouse_event
     MapVirtualKeyA MapVirtualKeyW MapVirtualKeyExA MapVirtualKeyExW VkKeyScanA VkKeyScanW GetKeyNameTextA GetKeyNameTextW
-    ToUnicode ToUnicodeEx ToAscii GetKeyboardLayout GetKeyboardType GetKeyboardLayoutList
+    ToUnicode ToUnicodeEx ToAscii ToAsciiEx GetKeyboardLayout GetKeyboardType GetKeyboardLayoutList
     SetCapture ReleaseCapture GetCapture TrackMouseEvent GetDoubleClickTime SwapMouseButton
     GetCursorPos SetCursorPos ClipCursor GetClipCursor SetCursor GetCursor ShowCursor GetCursorInfo
     LoadCursorA LoadCursorW CreateCursor DestroyCursor
@@ -728,6 +728,11 @@ unsafe extern "win64" fn ToUnicodeEx(
 }
 unsafe extern "win64" fn ToAscii(code: u32, scan: u32, keys: *const [u8; 256], out: *mut u16, flags: u32) -> i32 {
     ToUnicode(code, scan, keys, out, 1, flags)
+}
+unsafe extern "win64" fn ToAsciiEx(
+    code: u32, scan: u32, keys: *const [u8; 256], out: *mut u16, flags: u32, _layout: usize,
+) -> i32 {
+    ToAscii(code, scan, keys, out, flags)
 }
 const US_LAYOUT: usize = 0x0409_0409;
 unsafe extern "win64" fn GetKeyboardLayout(_thread: u32) -> usize {
