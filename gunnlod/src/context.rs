@@ -1925,19 +1925,32 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let shader = self.bound.stages[2].shader.clone()?;
         let streams = shader.streams.clone()?;
         let vertex = self.bound.stages[VERTEX].shader.clone()?;
-        let (corners, is_strip) = match self.bound.topology {
-            1 => (1, false),
-            2 => (2, false),
-            3 => (2, true),
-            4 => (3, false),
-            5 => (3, true),
+        let (corners, is_strip, adjacent) = match self.bound.topology {
+            1 => (1, false, None),
+            2 => (2, false, None),
+            3 => (2, true, None),
+            4 => (3, false, None),
+            5 => (3, true, None),
+            10..=13 => {
+                let Some((corners, source)) = adjacency_sources(self.bound.topology, count) else {
+                    return Some(streams.draws);
+                };
+                (corners, false, Some(source))
+            }
             other => {
                 once(format!("stream output with topology {other} is not supported"));
                 return Some(streams.draws);
             }
         };
-        let primitives = if is_strip { (count + 1).saturating_sub(corners) } else { count / corners };
-        let desired = primitives.saturating_mul(instances).saturating_mul(corners);
+        let primitives = match &adjacent {
+            Some(source) => source.len() as u32 / corners,
+            None if is_strip => (count + 1).saturating_sub(corners),
+            None => count / corners,
+        };
+        let desired = match &adjacent {
+            Some(source) => (source.len() as u32).saturating_mul(instances),
+            None => primitives.saturating_mul(instances).saturating_mul(corners),
+        };
         let words = match self.stream_words(&streams, &vertex) {
             Ok(words) => words,
             Err(problem) => {
@@ -1972,7 +1985,15 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         }
         let (captured, from_stride) =
             self.capture_vertices(count, first, base, instances, first_instance, indexed)?;
-        let Some(pipeline) = stream_pipeline() else { return Some(streams.draws) };
+        let mapped = if let Some(source) = &adjacent {
+            let Some(table) = self.gpu.allocate_short(source.len() * 4) else { return Some(streams.draws) };
+            unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), table.contents() as *mut u32, source.len()) };
+            Some((table, source.len() as u32))
+        } else {
+            None
+        };
+        let pipeline = if mapped.is_some() { stream_mapped_pipeline() } else { stream_pipeline() };
+        let Some(pipeline) = pipeline else { return Some(streams.draws) };
         let serial = self.gpu.open.load(SeqCst);
         let mut used = [0u32; 4];
         for (i, target) in targets.iter().enumerate() {
@@ -1992,9 +2013,16 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             msg!(e, "setBuffer:offset:atIndex:", to => Id, start + target.offset as usize => usize, 0 => usize; ());
             msg!(e, "setBuffer:offset:atIndex:", captured.buffer() => Id, captured.offset => usize, 1 => usize; ());
             msg!(e, "setBuffer:offset:atIndex:", table.buffer() => Id, table.offset => usize, 2 => usize; ());
-            let parameters = [from_stride, words[i].len() as u32, count, primitives, corners, is_strip as u32];
-            msg!(e, "setBytes:length:atIndex:", parameters.as_ptr() => *const u32, parameters.len() * 4 => usize,
-                3 => usize; ());
+            if let Some((sources, per_instance)) = &mapped {
+                msg!(e, "setBuffer:offset:atIndex:", sources.buffer() => Id, sources.offset => usize, 3 => usize; ());
+                let parameters = [from_stride, words[i].len() as u32, count, *per_instance, limit];
+                msg!(e, "setBytes:length:atIndex:", parameters.as_ptr() => *const u32,
+                    parameters.len() * 4 => usize, 4 => usize; ());
+            } else {
+                let parameters = [from_stride, words[i].len() as u32, count, primitives, corners, is_strip as u32];
+                msg!(e, "setBytes:length:atIndex:", parameters.as_ptr() => *const u32,
+                    parameters.len() * 4 => usize, 3 => usize; ());
+            }
             let threads = limit as usize * words[i].len();
             msg!(e, "dispatchThreads:threadsPerThreadgroup:", Size { width: threads, height: 1, depth: 1 } => Size,
                 Size { width: 32, height: 1, depth: 1 } => Size; ());
@@ -2350,47 +2378,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         &mut self, count: u32, first: u32, base: i32, instances: u32, first_instance: u32, indexed: bool,
     ) -> Option<()> {
         self.gs = None;
-        let (output, source) = match self.bound.topology {
-            10 => {
-                let mut source = Vec::new();
-                for group in 0..count / 4 {
-                    let at = group * 4;
-                    source.extend([at + 1, at + 2]);
-                }
-                (2u32, source)
-            }
-            11 => {
-                let mut source = Vec::new();
-                for at in 0..count.saturating_sub(3) {
-                    source.extend([at + 1, at + 2]);
-                }
-                (2, source)
-            }
-            12 => {
-                let mut source = Vec::new();
-                for group in 0..count / 6 {
-                    let at = group * 6;
-                    source.extend([at, at + 2, at + 4]);
-                }
-                (4, source)
-            }
-            13 => {
-                let mut source = Vec::new();
-                for triangle in 0..count.saturating_sub(4) / 2 {
-                    let at = triangle * 2;
-                    if triangle & 1 == 0 {
-                        source.extend([at, at + 2, at + 4]);
-                    } else {
-                        source.extend([at, at + 4, at + 2]);
-                    }
-                }
-                (4, source)
-            }
-            topology => {
-                once(format!("adjacency topology {topology} is not supported"));
-                return None;
-            }
+        let Some((corners, source)) = adjacency_sources(self.bound.topology, count) else {
+            once(format!("adjacency topology {} is not supported", self.bound.topology));
+            return None;
         };
+        let output = if corners == 2 { 2 } else { 4 };
         if source.is_empty() {
             return Some(());
         }
@@ -2451,6 +2443,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 return;
             }
         }
+        if matches!(self.bound.topology, 10..=13)
+            && self.bound.stages[GEOMETRY].shader.as_ref().is_none_or(|s| s.code.geometry().is_none())
+        {
+            let _ = self.draw_adjacency(count, first, 0, instances, first_instance, false);
+            return;
+        }
         let Some((e, primitive)) = self.prepare() else { return };
         msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", primitive => usize,
             first as usize => usize, count as usize => usize, instances as usize => usize, first_instance as usize => usize; ());
@@ -2507,6 +2505,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             if !draws {
                 return;
             }
+        }
+        if matches!(self.bound.topology, 10..=13)
+            && self.bound.stages[GEOMETRY].shader.as_ref().is_none_or(|s| s.code.geometry().is_none())
+        {
+            let _ = self.draw_adjacency(count, first, base, instances, first_instance, true);
+            return;
         }
         let Some((e, primitive)) = self.prepare() else { return };
         let Some((memory, offset, kind)) = self.indices() else { return };
@@ -2865,6 +2869,47 @@ impl Attachment {
         }
     }
 }
+/// The list primitives of an adjacency topology, as positions in its input vertices.
+fn adjacency_sources(topology: u32, count: u32) -> Option<(u32, Vec<u32>)> {
+    match topology {
+        10 => {
+            let mut source = Vec::new();
+            for group in 0..count / 4 {
+                let at = group * 4;
+                source.extend([at + 1, at + 2]);
+            }
+            Some((2, source))
+        }
+        11 => {
+            let mut source = Vec::new();
+            for at in 0..count.saturating_sub(3) {
+                source.extend([at + 1, at + 2]);
+            }
+            Some((2, source))
+        }
+        12 => {
+            let mut source = Vec::new();
+            for group in 0..count / 6 {
+                let at = group * 6;
+                source.extend([at, at + 2, at + 4]);
+            }
+            Some((3, source))
+        }
+        13 => {
+            let mut source = Vec::new();
+            for triangle in 0..count.saturating_sub(4) / 2 {
+                let at = triangle * 2;
+                if triangle & 1 == 0 {
+                    source.extend([at, at + 2, at + 4]);
+                } else {
+                    source.extend([at, at + 4, at + 2]);
+                }
+            }
+            Some((3, source))
+        }
+        _ => None,
+    }
+}
 pub fn set_layers(pass: Id, slices: u32) {
     if slices != u32::MAX {
         msg!(pass, "setRenderTargetArrayLength:", slices as usize => usize; ());
@@ -2979,6 +3024,24 @@ kernel void stream(device uint* to [[buffer(0)]], const device uint* from [[buff
     // Every second triangle of a strip has two corners the other way round.
     if (s.is_strip && s.corners == 3u && (primitive & 1u) && corner) corner = 3u - corner;
     uint source = instance * s.vertices + (s.is_strip ? primitive + corner : primitive * s.corners + corner);
+    to[i] = from[source * s.from_stride + word];
+}
+";
+    static PIPELINE: std::sync::OnceLock<Option<Obj>> = std::sync::OnceLock::new();
+    PIPELINE.get_or_init(|| compute_pipeline(SOURCE, "stream")).as_ref()
+}
+/// Writes captured vertices whose order is given by a table of positions.
+fn stream_mapped_pipeline() -> Option<&'static Obj> {
+    const SOURCE: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+struct Mapped { uint from_stride, to_stride, vertices, per_instance, limit; };
+kernel void stream(device uint* to [[buffer(0)]], const device uint* from [[buffer(1)]],
+                   const device uint* words [[buffer(2)]], const device uint* sources [[buffer(3)]],
+                   constant Mapped& s [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    uint v = i / s.to_stride, word = words[i % s.to_stride];
+    if (v >= s.limit || word == ~0u) return;
+    uint source = (v / s.per_instance) * s.vertices + sources[v % s.per_instance];
     to[i] = from[source * s.from_stride + word];
 }
 ";

@@ -616,6 +616,89 @@ static void stream_output() {
     context->ClearState();
 }
 
+/// Stream output from a vertex shader discards adjacent vertices and expands strips to lists.
+static void adjacency_stream_output() {
+    const float points[8][3] = {
+        {0, 10, 20}, {1, 11, 21}, {2, 12, 22}, {3, 13, 23},
+        {4, 14, 24}, {5, 15, 25}, {6, 16, 26}, {7, 17, 27},
+    };
+    Buffer vertices = buffer(sizeof points, D3D11_BIND_VERTEX_BUFFER, points);
+    Shader v{VERTEX, {{"POSITION", 0, 0, 3, 0, 15}},
+             {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
+    v.op(95, {to(INPUTS, 0, "xyz")});
+    v.op(101, {to(OUTPUT, 0)}).op(101, {to(OUTPUT, 1)}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)});
+    v.op(MOV, {to(OUTPUT, 1, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 1, "w"), flt(0)}).op(RET);
+    std::string code = v.build();
+    Ptr<ID3D11VertexShader> vs;
+    CHECK(device->CreateVertexShader(code.data(), code.size(), nullptr, &vs) == S_OK);
+    D3D11_INPUT_ELEMENT_DESC element = {
+        "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0,
+    };
+    Ptr<ID3D11InputLayout> layout;
+    CHECK(device->CreateInputLayout(&element, 1, code.data(), code.size(), &layout) == S_OK);
+    Buffer colors = buffer(6 * 16, D3D11_BIND_STREAM_OUTPUT);
+    Buffer heights = buffer(6 * 4, D3D11_BIND_STREAM_OUTPUT);
+    D3D11_SO_DECLARATION_ENTRY declarations[] = {
+        {0, "COLOR", 0, 0, 3, 0},
+        {0, "SV_Position", 0, 1, 1, 0},
+        {0, "SV_Position", 0, 1, 1, 1},
+    };
+    UINT strides[2] = {16, 4};
+    Ptr<ID3D11GeometryShader> geometry;
+    CHECK(device->CreateGeometryShaderWithStreamOutput(code.data(), code.size(), declarations, 3, strides, 2, 0,
+                                                      nullptr, &geometry) == S_OK);
+    uint16_t indices[] = {5, 4, 3, 2, 1, 0};
+    Buffer index = buffer(sizeof indices, D3D11_BIND_INDEX_BUFFER, indices);
+    Ptr<ID3D11Query> stats;
+    D3D11_QUERY_DESC stats_desc = {D3D11_QUERY_SO_STATISTICS, 0};
+    CHECK(device->CreateQuery(&stats_desc, &stats) == S_OK);
+    context->IASetInputLayout(layout);
+    context->VSSetShader(vs, nullptr, 0);
+    context->GSSetShader(geometry, nullptr, 0);
+    ID3D11Buffer *targets[] = {colors, heights};
+    UINT offsets[] = {0, 0};
+    UINT source_stride[] = {12}, source_offset[] = {0};
+    context->IASetVertexBuffers(0, 1, &vertices.p, source_stride, source_offset);
+    auto draw = [&](D3D11_PRIMITIVE_TOPOLOGY topology, UINT count, const int *order, int written, UINT primitives,
+                    bool indexed, UINT instances) {
+        context->SOSetTargets(2, targets, offsets);
+        context->IASetPrimitiveTopology(topology);
+        if (indexed) {
+            context->IASetIndexBuffer(index, DXGI_FORMAT_R16_UINT, 0);
+        }
+        context->Begin(stats);
+        if (indexed) {
+            context->DrawIndexedInstanced(count, instances, 0, 0, 0);
+        } else {
+            context->DrawInstanced(count, instances, 0, 0);
+        }
+        context->End(stats);
+        D3D11_QUERY_DATA_SO_STATISTICS answer = {};
+        HRESULT result;
+        while ((result = context->GetData(stats, &answer, sizeof answer, 0)) == S_FALSE) Sleep(0);
+        CHECK(result == S_OK);
+        CHECK(answer.NumPrimitivesWritten == primitives && answer.PrimitivesStorageNeeded == primitives);
+        auto out = read(colors);
+        auto height = read(heights);
+        for (int i = 0; i < written; i++) {
+            const float *p = points[order[i]];
+            CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
+            CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
+        }
+    };
+    const int line_order[] = {1, 2, 2, 3}, triangle_order[] = {0, 2, 4, 2, 6, 4};
+    draw(D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ, 4, line_order, 2, 1, false, 1);
+    draw(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ, 5, line_order, 4, 2, false, 1);
+    draw(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ, 6, triangle_order, 3, 1, false, 1);
+    draw(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ, 8, triangle_order, 6, 2, false, 1);
+    const int indexed_order[] = {5, 3, 1};
+    draw(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ, 6, indexed_order, 3, 1, true, 1);
+    const int repeated_order[] = {1, 2, 1, 2};
+    draw(D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ, 4, repeated_order, 4, 2, false, 2);
+    context->ClearState();
+}
+
 // --- Drawing ---
 
 static Ptr<ID3D11VertexShader> vertex_shader(const Shader &s) {
@@ -2009,6 +2092,7 @@ int main(int argc, char **argv) {
     textures_in_shaders();
     atomic_textures();
     stream_output();
+    adjacency_stream_output();
     vertices();
     unaligned_buffer_copy();
     discard_does_not_pin_chunks();
