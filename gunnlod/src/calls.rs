@@ -317,7 +317,7 @@ unsafe fn start_counters(context: &Context, views: &[Option<Ref<View>>], counts:
         if counter.is_none() || count == KEEP {
             continue;
         }
-        if let Some(new) = context.gpu.allocate_short(4) {
+        if let Some(new) = context.gpu.allocate(4) {
             (new.contents() as *mut u32).write(count);
             *counter = Some(new);
         }

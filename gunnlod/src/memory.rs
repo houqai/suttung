@@ -1,6 +1,7 @@
 //! Memory that both the processor and the graphics card use, and the order of their work.
 use crate::metal::{Id, Obj, Pool};
 use crate::HOST;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,7 +17,7 @@ pub struct Gpu {
     /// The number of the command buffer that is being filled.
     pub open: AtomicU64,
     sender: OnceLock<Mutex<Sender<Obj>>>,
-    spare: Mutex<Vec<(u64, Buffer)>>,
+    spare: Mutex<Spare>,
     ring: Mutex<Option<(Arc<Chunk>, usize)>>,
 }
 unsafe impl Send for Gpu {}
@@ -26,6 +27,61 @@ struct Buffer {
     buffer: Obj,
     contents: usize,
     size: usize,
+    /// What Metal actually allocated for this buffer.
+    allocated: usize,
+}
+#[derive(Default)]
+struct Spare {
+    /// Finished and in-flight buffers grouped by bucket size, oldest serial first.
+    by_size: HashMap<usize, VecDeque<(u64, Buffer)>>,
+    bytes: usize,
+}
+impl Spare {
+    const MOST: usize = 64 << 20;
+
+    fn has_bucket(&self, size: usize) -> bool {
+        self.by_size.contains_key(&size)
+    }
+    fn take(&mut self, size: usize, finished: u64) -> Option<Buffer> {
+        let list = self.by_size.get_mut(&size)?;
+        if list.front().is_some_and(|(serial, _)| *serial <= finished) {
+            let (_, buffer) = list.pop_front().unwrap();
+            self.bytes -= buffer.allocated;
+            if list.is_empty() {
+                self.by_size.remove(&size);
+            }
+            return Some(buffer);
+        }
+        None
+    }
+    /// Stores a buffer for reuse and returns any evicted ones to drop outside the lock.
+    fn put(&mut self, serial: u64, buffer: Buffer) -> Vec<Buffer> {
+        let mut evicted = Vec::new();
+        if buffer.allocated > Self::MOST / 2 {
+            evicted.push(buffer);
+            return evicted;
+        }
+        self.bytes += buffer.allocated;
+        self.by_size.entry(buffer.size).or_default().push_back((serial, buffer));
+        while self.bytes > Self::MOST {
+            let Some(size) = self.by_size.iter()
+                .filter_map(|(&size, list)| list.front().map(|(s, _)| (*s, size)))
+                .min_by_key(|(s, _)| *s)
+                .map(|(_, size)| size)
+            else {
+                break;
+            };
+            let list = self.by_size.get_mut(&size).unwrap();
+            if let Some((_, old)) = list.pop_front() {
+                self.bytes -= old.allocated;
+                evicted.push(old);
+            }
+            if list.is_empty() {
+                self.by_size.remove(&size);
+            }
+        }
+        evicted
+    }
 }
 struct Chunk {
     buffer: Option<Buffer>,
@@ -35,11 +91,8 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         let buffer = self.buffer.take().unwrap();
         // Commands that are not finished yet may still read it.
-        let mut spare = self.gpu.spare.lock().unwrap();
-        const MOST: usize = 256 << 20;
-        if spare.iter().map(|(_, b)| b.size).sum::<usize>() + buffer.size < MOST {
-            spare.push((self.gpu.open.load(SeqCst), buffer));
-        }
+        let evicted = self.gpu.spare.lock().unwrap().put(self.gpu.open.load(SeqCst), buffer);
+        drop(evicted);
     }
 }
 
@@ -66,9 +119,20 @@ impl Memory {
     }
 }
 
-const CHUNK: usize = 4 << 20;
+const CHUNK: usize = 1 << 20;
 /// Offsets of constants have to be a multiple of this.
 const ALIGNMENT: usize = 256;
+
+/// Rounds a buffer size up to a small set of reusable sizes, keeping waste low.
+fn bucket(size: usize) -> usize {
+    let size = size.max(ALIGNMENT);
+    if size <= 64 << 10 {
+        size.next_power_of_two()
+    } else {
+        let step = (size.next_power_of_two() >> 4).max(4096);
+        size.next_multiple_of(step)
+    }
+}
 
 impl Gpu {
     pub fn new(device: Id) -> Option<Arc<Gpu>> {
@@ -80,7 +144,7 @@ impl Gpu {
             seen: AtomicU64::new(0),
             open: AtomicU64::new(1),
             sender: OnceLock::new(),
-            spare: Mutex::new(Vec::new()),
+            spare: Mutex::new(Spare::default()),
             ring: Mutex::new(None),
         }))
     }
@@ -124,28 +188,37 @@ impl Gpu {
     }
 
     fn buffer(&self, size: usize) -> Option<Buffer> {
-        let finished = self.finished();
-        let mut spare = self.spare.lock().unwrap();
-        let fits = |(serial, b): &(u64, Buffer)| *serial <= finished && b.size >= size && b.size <= size * 2;
-        if let Some(i) = spare.iter().position(fits) {
-            return Some(spare.swap_remove(i).1);
+        let seen = self.seen.load(SeqCst);
+        {
+            let mut spare = self.spare.lock().unwrap();
+            if let Some(buffer) = spare.take(size, seen) {
+                return Some(buffer);
+            }
+            if spare.has_bucket(size) {
+                drop(spare);
+                let finished = self.finished();
+                if let Some(buffer) = self.spare.lock().unwrap().take(size, finished) {
+                    return Some(buffer);
+                }
+            }
         }
-        drop(spare);
         const SHARED: usize = 0;
         let new = || msg!(self.device, "newBufferWithLength:options:", size => usize, SHARED => usize; Id);
         let buffer = Obj::owned(crate::timed("new memory", new))?;
         let contents = msg!(buffer.0, "contents"; usize);
-        Some(Buffer { buffer, contents, size })
+        let allocated = msg!(buffer.0, "allocatedSize"; usize).max(size);
+        Some(Buffer { buffer, contents, size, allocated })
     }
-    /// Memory for something that stays for long.
+    /// Memory for a buffer that stays alive beyond the current command.
     pub fn allocate(self: &Arc<Gpu>, size: usize) -> Option<Memory> {
-        let size = size.max(1).next_multiple_of(ALIGNMENT);
+        let size = bucket(size);
         Some(Memory { chunk: Arc::new(Chunk { buffer: Some(self.buffer(size)?), gpu: self.clone() }), offset: 0 })
     }
-    /// Memory for something that is replaced soon.
+    /// Memory for a temporary staging copy that is dropped as soon as the command is recorded.
+    /// Keeping a slice across frames would pin the whole chunk in memory.
     pub fn allocate_short(self: &Arc<Gpu>, size: usize) -> Option<Memory> {
         let size = size.max(1).next_multiple_of(ALIGNMENT);
-        if size > CHUNK / 8 {
+        if size > CHUNK / 4 {
             return self.allocate(size);
         }
         let mut ring = self.ring.lock().unwrap();
@@ -157,5 +230,48 @@ impl Gpu {
         let memory = Memory { chunk: chunk.clone(), offset: *used };
         *used += size;
         Some(memory)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_sizes() {
+        assert_eq!(bucket(0), 256);
+        assert_eq!(bucket(4), 256);
+        assert_eq!(bucket(256), 256);
+        assert_eq!(bucket(257), 512);
+        assert_eq!(bucket(65536), 65536);
+        assert_eq!(bucket(65537), 65536 + 8192);
+        assert_eq!(bucket(CHUNK), CHUNK);
+    }
+
+    #[test]
+    fn allocate_recycles_and_caps_spare() {
+        let _pool = Pool::new();
+        let Some(device) = crate::metal::device() else { return };
+        let gpu = Gpu::new(device).unwrap();
+
+        // A dropped buffer is reused once its serial finishes.
+        let first = gpu.allocate(1024).unwrap();
+        let first_id = first.buffer();
+        drop(first);
+        assert!(gpu.allocate(1024).unwrap().buffer() != first_id);
+        gpu.open.store(2, SeqCst);
+        msg!(gpu.event.0, "setSignaledValue:", 1u64 => u64; ());
+        let reused = gpu.allocate(1024).unwrap();
+        assert_eq!(reused.buffer(), first_id);
+        drop(reused);
+
+        // Spare memory stays within its cap even when many large buffers are released.
+        for i in 0..80 {
+            let size = (1 << 20) + (i % 7) * (128 << 10);
+            let memory = gpu.allocate(size).unwrap();
+            drop(memory);
+            gpu.open.fetch_add(1, SeqCst);
+        }
+        assert!(gpu.spare.lock().unwrap().bytes <= Spare::MOST);
     }
 }

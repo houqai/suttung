@@ -733,7 +733,7 @@ pub unsafe fn create_view(
         view.bytes = Some(Bytes { start, len, is_raw: is_raw || r.misc & misc::STRUCTURED != 0 });
         const APPEND_OR_COUNTER: u32 = 2 | 4;
         if kind == ViewKind::UnorderedAccess && numbers[2] & APPEND_OR_COUNTER != 0 {
-            let Some(memory) = device.gpu.allocate_short(4) else { return E_OUTOFMEMORY };
+            let Some(memory) = device.gpu.allocate(4) else { return E_OUTOFMEMORY };
             (memory.contents() as *mut u32).write(0);
             view.counter = Mutex::new(Some(memory));
         }

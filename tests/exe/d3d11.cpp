@@ -932,6 +932,53 @@ static void unaligned_buffer_copy() {
     context->Unmap(stage, 0);
 }
 
+static void discard_does_not_pin_chunks() {
+    Ptr<IDXGIDevice1> dxgi;
+    Ptr<IDXGIAdapter> adapter;
+    Ptr<IDXGIAdapter3> adapter3;
+    CHECK(device->QueryInterface(__uuidof(IDXGIDevice1), (void **)&dxgi) == S_OK);
+    CHECK(dxgi->GetAdapter(&adapter) == S_OK && adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void **)&adapter3) == S_OK);
+    auto used = [&]() {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info = {};
+        CHECK(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info) == S_OK);
+        return info.CurrentUsage;
+    };
+    D3D11_BUFFER_DESC small_desc = {256, D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+    D3D11_BUFFER_DESC big_desc = {256 * 1024, D3D11_USAGE_DYNAMIC, D3D11_BIND_VERTEX_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+    Buffer sink_small = buffer(256, D3D11_BIND_VERTEX_BUFFER), sink_big = buffer(256 * 1024, D3D11_BIND_VERTEX_BUFFER);
+    Buffer kept[64], churn;
+    CHECK(device->CreateBuffer(&big_desc, nullptr, &churn) == S_OK);
+    for (int i = 0; i < 64; i++) CHECK(device->CreateBuffer(&small_desc, nullptr, &kept[i]) == S_OK);
+    D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+    Ptr<ID3D11Query> done;
+    CHECK(device->CreateQuery(&qd, &done) == S_OK);
+    auto finish = [&]() {
+        context->End(done);
+        BOOL ready = FALSE;
+        while (context->GetData(done, &ready, sizeof(ready), 0) == S_FALSE) Sleep(0);
+    };
+    finish();
+    UINT64 before = used();
+    // Each kept buffer is discarded while in-flight, interspersed with 4 MiB of churn.
+    // Sharing large chunks would pin 64 * 4 MiB = 256 MiB of GPU memory.
+    for (int i = 0; i < 64; i++) {
+        D3D11_MAPPED_SUBRESOURCE m;
+        context->CopyResource(sink_small, kept[i]);
+        CHECK(context->Map(kept[i], 0, D3D11_MAP_WRITE_DISCARD, 0, &m) == S_OK);
+        ((uint32_t *)m.pData)[0] = i + 1;
+        context->Unmap(kept[i], 0);
+        for (int j = 0; j < 16; j++) {
+            context->CopyResource(sink_big, churn);
+            CHECK(context->Map(churn, 0, D3D11_MAP_WRITE_DISCARD, 0, &m) == S_OK);
+            ((uint32_t *)m.pData)[0] = j;
+            context->Unmap(churn, 0);
+        }
+        finish();
+    }
+    UINT64 after = used();
+    CHECK(after < before + (128ULL << 20));
+}
+
 int main() {
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, wanted, 2, D3D11_SDK_VERSION, &device, &level, &context);
@@ -946,6 +993,7 @@ int main() {
     textures_in_shaders();
     vertices();
     unaligned_buffer_copy();
+    discard_does_not_pin_chunks();
     layers();
     depth_and_stencil();
     blending_and_samples();

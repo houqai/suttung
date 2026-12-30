@@ -501,7 +501,7 @@ impl Context {
         match &r.storage {
             Storage::Buffer(memory) => {
                 if how == WRITE_DISCARD && !self.gpu.is_finished(r.last_use.load(SeqCst)) {
-                    let Some(new) = self.gpu.allocate_short(desc.width as usize) else { return E_OUTOFMEMORY };
+                    let Some(new) = self.gpu.allocate(desc.width as usize) else { return E_OUTOFMEMORY };
                     *memory.lock().unwrap() = new;
                     r.last_use.store(0, SeqCst);
                     drop(self.change_only(changed::MEMORY));
@@ -560,7 +560,7 @@ impl Context {
             let is_idle = || self.gpu.is_finished(r.last_use.load(SeqCst));
             if !is_idle() {
                 if len == desc.width as usize {
-                    let Some(new) = self.gpu.allocate_short(len) else { return };
+                    let Some(new) = self.gpu.allocate(len) else { return };
                     std::ptr::copy_nonoverlapping(data, new.contents(), len);
                     *memory.lock().unwrap() = new;
                     r.last_use.store(0, SeqCst);
@@ -676,7 +676,7 @@ impl Context {
             state.counting.retain(|c| c != q);
             state.count_samples();
         }
-        let commands = Obj::retain(state.commands());
+        let commands = (q.kind == query_kind::TIMESTAMP).then(|| Obj::retain(state.commands())).flatten();
         let mut answer = q.answer.lock().unwrap();
         answer.serial = self.gpu.open.load(SeqCst);
         answer.commands = commands;
