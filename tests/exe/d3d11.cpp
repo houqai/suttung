@@ -1823,6 +1823,58 @@ static void geometry_adjacency() {
     context->ClearState();
 }
 
+/// A geometry shader from tests/exe/gs_inst.dxbc that runs twice for each input point. Two vertex
+/// buffer vertices and two draw instances therefore produce eight points.
+static void geometry_instances() {
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}, {"SV_InstanceID", 0, 8, 1, 1, 0x101}},
+             {{"TEXCOORD", 0, 0, 3, 0, 3}, {"SV_Position", 0, 1, 3, 1, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6}).op(96, {to(INPUTS, 1, "x")}, {8});
+    v.op(103, {to(OUTPUT, 1)}, {1}).op(101, {to(OUTPUT, 0, "xy")}).temps(2);
+    v.op(ITOF, {rw(0, "x"), from(INPUTS, 0, "x")}).op(ITOF, {rw(0, "y"), from(INPUTS, 1, "x")});
+    v.op(MAD, {rw(1, "x"), r(0, "x"), flt(0.5f), flt(-0.875f)});
+    v.op(MAD, {rw(1, "x"), r(0, "y"), flt(1.0f), r(1, "x")});
+    v.op(MAD, {rw(1, "y"), r(0, "x"), flt(0.125f), flt(0.125f)});
+    v.op(MAD, {rw(1, "y"), r(0, "y"), flt(0.25f), r(1, "y")});
+    v.op(MOV, {to(OUTPUT, 0, "x"), r(1, "y")}).op(MOV, {to(OUTPUT, 0, "y"), flt(0.5f)});
+    v.op(MOV, {to(OUTPUT, 1, "x"), r(1, "x")}).op(MOV, {to(OUTPUT, 1, "y"), flt(-0.875f)});
+    v.op(MOV, {to(OUTPUT, 1, "zw"), flt(0, 0, 0, 1)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 3}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xy"), from(INPUTS, 0, "xy")}).op(MOV, {to(OUTPUT, 0, "z"), flt(0)})
+        .op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    std::string code = file("gs_inst.dxbc");
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateGeometryShader(code.data(), code.size(), nullptr, &gs) == S_OK);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    context->VSSetShader(vs, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawInstanced(2, 2, 0, 0);
+    auto out = read(target);
+    auto color = [](uint32_t pixel, int red, int green) {
+        return abs((int)(pixel & 0xff) - red) <= 2 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && (pixel >> 16 & 0xff) == 0 && (pixel >> 24) == 255;
+    };
+    for (int col = 0; col < 8; col++) {
+        CHECK(color(out[7 * 8 + col], col & 1 ? 255 : 0, 32 * (col / 2 + 1)));
+    }
+    int lit = 0;
+    for (int i = 0; i < 64; i++) {
+        lit += out[i] != 0;
+    }
+    CHECK(lit == 8);
+    context->ClearState();
+}
+
 int main(int argc, char **argv) {
     folder = argc > 1 ? argv[1] : ".";
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -1845,6 +1897,7 @@ int main(int argc, char **argv) {
     geometry_shaders();
     geometry_point_output();
     geometry_adjacency();
+    geometry_instances();
     depth_and_stencil();
     depth_stencil_readback();
     blending_and_samples();

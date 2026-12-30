@@ -296,6 +296,7 @@ impl Writer {
             File::PrimitiveId if self.stage == Stage::Hull => "uint4(in_grid.y % info[3])".into(),
             File::PrimitiveId if self.stage == Stage::Geometry => "uint4(in_grid.x % info[2])".into(),
             File::PrimitiveId if self.stage == Stage::Domain => "uint4(in_patch % info[3])".into(),
+            File::Other(37) if self.stage == Stage::Geometry => "uint4(in_grid.z)".into(),
             File::PrimitiveId => "v_primitive".into(),
             File::ThreadId => "v_thread".into(),
             File::ThreadGroupId => "v_group".into(),
@@ -904,7 +905,8 @@ impl Writer {
         match i.op {
             NOP | DCL_RESOURCE..=DCL_GLOBAL_FLAGS | DCL_THREAD_GROUP..=DCL_RESOURCE_STRUCTURED | CUSTOM_DATA
                 | HS_DECLS | HS_CONTROL_POINT_PHASE | HS_FORK_PHASE | HS_JOIN_PHASE | DCL_STREAM
-                | DCL_INPUT_CONTROL_POINT_COUNT..=DCL_HS_JOIN_PHASE_INSTANCE_COUNT => Ok(()),
+                | DCL_INPUT_CONTROL_POINT_COUNT..=DCL_HS_JOIN_PHASE_INSTANCE_COUNT
+                | DCL_GS_INSTANCE_COUNT => Ok(()),
 
             EMIT | EMIT_STREAM | CUT | CUT_STREAM | EMITTHENCUT | EMITTHENCUT_STREAM
                 if self.stage == Stage::Geometry => self.geometry_emit(i),
@@ -1429,7 +1431,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                 w.shared.insert(slot, (bytes / 4, stride));
                 let _ = writeln!(start, "    threadgroup uint g{slot}[{}];", (bytes / 4).max(1));
             }
-            DCL_GS_INSTANCE_COUNT => return Err("instanced geometry shaders are not supported".into()),
+            DCL_GS_INSTANCE_COUNT => {}
             DCL_INPUT..=DCL_INPUT_PS_SIV if !hull && !domain && shader.stage != Stage::Geometry => {
                 let operand = i.operands.first().ok_or("a declaration without an operand")?;
                 declared_inputs.push(Declared { operand, token: i.token, system: i.rest.first().copied().unwrap_or(0) });
@@ -1614,8 +1616,9 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     if shader.stage == Stage::Geometry {
         let gs = shader.gs.ok_or("a geometry shader has no declarations")?;
         let region = gs.index_region().ok_or("this geometry shader output is not supported")?;
-        parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
-        let _ = writeln!(start, "    uint gs_primitive = in_grid.y * info[2] + in_grid.x;");
+        parameters.push("uint3 in_grid [[thread_position_in_grid]]".into());
+        let _ = writeln!(start, "    uint gs_invocation = (in_grid.y * info[2] + in_grid.x) * {}u + in_grid.z;",
+            gs.instances);
         let _ = writeln!(start, "    uint gs_first = in_grid.x * info[3];");
         let _ = writeln!(start, "    uint gs_captured = in_grid.y * info[1] + gs_first;");
         let _ = writeln!(start, "    uint gs_at = gs_captured * info[0];");
@@ -1631,8 +1634,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                 }
             }
         }
-        let _ = writeln!(start, "    uint gs_base = 1u + gs_primitive * {}u;", gs.most);
-        let _ = writeln!(start, "    uint gs_index_base = gs_primitive * {region}u;");
+        let _ = writeln!(start, "    uint gs_base = 1u + gs_invocation * {}u;", gs.most);
+        let _ = writeln!(start, "    uint gs_index_base = gs_invocation * {region}u;");
         let _ = writeln!(start, "    uint gs_emitted = 0u;");
         let _ = writeln!(start, "    uint gs_strip = 0u;");
         let _ = writeln!(start, "    uint gs_index_slot = 0u;");

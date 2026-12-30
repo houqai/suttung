@@ -80,7 +80,7 @@ pub struct Tess {
     pub most: f32,
 }
 /// A geometry shader's declarations.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Gs {
     /// D3D10_SB_PRIMITIVE: 1 points, 2 lines, 3 triangles, 6 lines with adjacency, 7 triangles with adjacency.
     pub input: u32,
@@ -88,6 +88,13 @@ pub struct Gs {
     pub output: u32,
     /// The most vertices that one invocation may write.
     pub most: u32,
+    /// The number of times the shader runs for each input primitive.
+    pub instances: u32,
+}
+impl Default for Gs {
+    fn default() -> Self {
+        Gs { input: 0, output: 0, most: 0, instances: 1 }
+    }
 }
 impl Gs {
     /// The vertices of one input primitive, including its adjacent vertices.
@@ -331,6 +338,7 @@ pub fn parse(data: &[u8]) -> Result<Shader> {
                 crate::op::DCL_GS_INPUT => found.input = i.token >> 11 & 0x3f,
                 crate::op::DCL_GS_OUTPUT => found.output = i.token >> 11 & 0x7f,
                 crate::op::DCL_GS_MOST_VERTICES if !i.rest.is_empty() => found.most = i.rest[0],
+                crate::op::DCL_GS_INSTANCE_COUNT if !i.rest.is_empty() => found.instances = i.rest[0],
                 _ => {}
             }
         }
@@ -506,7 +514,8 @@ pub fn join(vertex: &Shader, geometry: &Shader) -> Result<Shader> {
 fn operand_count(op: u32) -> Option<usize> {
     use super::op::*;
     Some(match op {
-        DCL_TEMPS | DCL_INDEXABLE_TEMP | DCL_GLOBAL_FLAGS | DCL_THREAD_GROUP | 92..=94 | 113..=116 | 147..=154 => 0,
+        DCL_TEMPS | DCL_INDEXABLE_TEMP | DCL_GLOBAL_FLAGS | DCL_THREAD_GROUP | 92..=94 | 113..=116 | 147..=154
+        | DCL_GS_INSTANCE_COUNT => 0,
         DCL_RESOURCE..=DCL_INDEX_RANGE
         | DCL_INPUT..=DCL_OUTPUT_SIV
         | DCL_UAV_TYPED..=DCL_RESOURCE_STRUCTURED

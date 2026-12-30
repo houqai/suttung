@@ -2243,6 +2243,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             once("this geometry shader input primitive is not supported".into());
             return None;
         }
+        if gs.instances == 0 || gs.instances > 32 {
+            once("this geometry shader instance count is not supported".into());
+            return None;
+        }
         let region = gs.index_region().filter(|region| *region != 0).or_else(|| {
             once("this geometry shader output is not supported".into());
             None
@@ -2265,7 +2269,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if primitives == 0 || instances == 0 {
             return Some(());
         }
-        let total = primitives.checked_mul(instances)?;
+        let total = primitives.checked_mul(instances)?.checked_mul(gs.instances)?;
         let vertex = self.bound.stages[VERTEX].shader.clone()?;
         let (capture, capture_stride) = self.capture_vertices(count, first, base, instances, first_instance, indexed)?;
         let compiled = geometry_shader.code.compiled(Role::Usual)?;
@@ -2319,7 +2323,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             msg!(e, "setComputePipelineState:", pipeline => Id; ());
             self.bind_code(e, GEOMETRY, COMPUTE, &geometry_shader.code, Role::Usual);
             let width = primitives as usize;
-            let threads = Size { width, height: instances as usize, depth: 1 };
+            let threads = Size { width, height: instances as usize, depth: gs.instances as usize };
             let group = Size { width: width.clamp(1, 32), height: 1, depth: 1 };
             msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
         }
