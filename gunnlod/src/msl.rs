@@ -38,6 +38,8 @@ pub enum Memory {
     Info,
     /// Of the program.
     Indices,
+    /// How many complete primitives each geometry shader invocation wrote.
+    Counts,
     Vertices,
     Points,
     Patches,
@@ -366,7 +368,8 @@ impl Writer {
         }
         match geometry.output {
             1 => {
-                self.line("indices[gs_index_base + gs_emitted] = gs_slot;");
+                self.line("indices[gs_index_base + gs_index_slot] = gs_slot;");
+                self.line("gs_index_slot += 1u;");
                 self.line("gs_emitted += 1u;");
             }
             2 => {
@@ -1487,6 +1490,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Vertices, "const device uint* vertices"),
             (Memory::Points, "device uint* points"),
             (Memory::Indices, "device uint* indices"),
+            (Memory::Counts, "device uint* counts"),
         ]
     } else {
         &[]
@@ -1788,6 +1792,9 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         } else {
             w.epilogue = "return;\n".into();
         }
+    }
+    if shader.stage == Stage::Geometry {
+        w.epilogue = "counts[gs_invocation] = gs_index_slot;\n".into();
     }
 
     // --- Code ---

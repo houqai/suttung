@@ -123,6 +123,15 @@ impl Gs {
         };
         (most > 0 && most <= 1024).then_some(region)
     }
+    /// The vertices of one output primitive.
+    pub fn output_vertices(self) -> Option<u32> {
+        match self.output {
+            1 => Some(1),
+            2 | 3 => Some(2),
+            4 | 5 => Some(3),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HullPhase {

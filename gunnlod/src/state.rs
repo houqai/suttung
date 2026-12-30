@@ -388,11 +388,15 @@ pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
         return E_INVALIDARG;
     }
     let Some(bytes) = code(p, len) else { return E_INVALIDARG };
+    let mut code = Arc::new(Code::new(Stage::Geometry, None));
     if dxbc::part(bytes, b"SHEX").is_some() {
         match dxbc::parse(bytes) {
             Ok(shader) if shader.stage == Stage::Vertex => {}
+            Ok(shader) if shader.stage == Stage::Geometry => {
+                code = Arc::new(Code::new(Stage::Geometry, Some(Program::Tokens(shader))));
+            }
             Ok(_) => {
-                once("stream output from geometry shaders is not supported".into());
+                once("stream output from this shader stage is not supported".into());
                 return E_NOTIMPL;
             }
             Err(e) => {
@@ -433,7 +437,7 @@ pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
         owner: Owner::new(&this.object()),
         id: new_id(),
         stage: Stage::Geometry,
-        code: Arc::new(Code::new(Stage::Geometry, None)),
+        code,
         streams: Some(Arc::new(StreamOutput { entries, strides: all_strides, draws })),
         hull: None,
     });
