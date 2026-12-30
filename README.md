@@ -94,6 +94,9 @@ neither do games that need protection against cheating.
   background with events, completion ports and `AcceptEx`/`ConnectEx`; names, network adapters, and WinHTTP.
   macOS checks the certificates for HTTPS, and programs that check them on their own find the authorities of
   macOS in the store `ROOT`.
+- Schannel client streams over macOS Secure Transport, with TLS 1.2, ECDHE and AES-GCM.
+  The client requires a server name and validates the certificate against macOS trust settings.
+  It can also require a positive revocation check for the certificate chain.
 - A registry that all programs share, in `~/Library/Application Support/Suttung/registry`.
 - What Mono needs, and so games made with Unity: thread-local values in the TEB, the registers of
   suspended threads, and heaps with code.
@@ -116,7 +119,8 @@ neither do games that need protection against cheating.
 ## What is missing
 
 - Our own Visual C++ runtime, for programs that find none in the ways above.
-- In the network: proxies, web sockets, cookies and passwords in WinHTTP, WinINet, Schannel, and data that
+- Schannel servers, TLS 1.3 in Schannel, client certificates and custom trust stores.
+- In the network: proxies, web sockets, cookies and passwords in WinHTTP, WinINet, and data that
   goes with messages (`WSARecvMsg` gives none).
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
   to textures, recording, and cameras.
@@ -158,6 +162,8 @@ cargo test --workspace
 
 The tests build real Windows programs from `tests/exe` and run them. They set `SUTTUNG_HIDDEN`,
 which keeps all windows off the screen, mutes the sound and leaves the clipboard alone.
+The Schannel test uses the Python 3 and OpenSSL tools in `/usr/bin` for a local TLS peer.
+It exchanges records over pipes and trusts a temporary certificate only inside the test connection.
 
 SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.32.10, 297 pass, 8
 are disabled by SDL, and 3 fail: they need DirectSound, or DirectInput for game controllers.

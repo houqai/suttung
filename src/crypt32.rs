@@ -133,7 +133,7 @@ unsafe fn give(data: &[u8], out: *mut u8, len: *mut u32) -> Bool {
 
 /// What programs get to see of a certificate. The rest belongs to us.
 #[repr(C)]
-struct Certificate {
+pub(crate) struct Certificate {
     encoding: u32,
     encoded: *const u8,
     len: u32,
@@ -308,7 +308,9 @@ unsafe fn next_certificate(handle: Handle, previous: *mut Certificate, fits: imp
         _info: info,
     }))
 }
-unsafe extern "win64" fn CertCreateCertificateContext(encoding: u32, encoded: *const u8, len: u32) -> *mut Certificate {
+pub(crate) unsafe extern "win64" fn CertCreateCertificateContext(
+    encoding: u32, encoded: *const u8, len: u32,
+) -> *mut Certificate {
     let none = std::ptr::null_mut();
     if encoded.is_null() || len == 0 {
         return fail(CRYPT_E_BAD_ENCODE, none);
@@ -326,7 +328,7 @@ unsafe extern "win64" fn CertCreateCertificateContext(encoding: u32, encoded: *c
         _info: info,
     }))
 }
-unsafe extern "win64" fn CertFreeCertificateContext(certificate: *mut Certificate) -> Bool {
+pub(crate) unsafe extern "win64" fn CertFreeCertificateContext(certificate: *mut Certificate) -> Bool {
     if !certificate.is_null() && (*certificate).users.fetch_sub(1, SeqCst) == 1 {
         drop(Box::from_raw(certificate));
     }

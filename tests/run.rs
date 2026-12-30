@@ -146,6 +146,7 @@ fn structured_exceptions() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("access violation"), "{out:?}");
     let out = suttung(&[exe_name, "filter"]);
     assert_eq!((out.status.code(), &out.stdout[..]), (Some(5), &b"filter c0000005\n"[..]));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("fatal exception 0xc0000005 at"));
     let out = suttung(&[exe_name, "breakpoint"]);
     assert_eq!((out.status.code(), &out.stdout[..]), (Some(3), &b"filter 80000003\n"[..]));
     let out = suttung(&[exe_name, "overflow"]);
@@ -218,6 +219,12 @@ fn signatures() {
 #[test]
 fn sockets() {
     let exe = build("sockets", &["-static", "-lws2_32", "-lmswsock", "-liphlpapi", "-luser32"]);
+    assert_eq!(run_ok(&exe, 42), "");
+}
+
+#[test]
+fn schannel() {
+    let exe = build("schannel", &["-static", "-lsecur32"]);
     assert_eq!(run_ok(&exe, 42), "");
 }
 

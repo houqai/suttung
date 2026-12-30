@@ -1,5 +1,5 @@
 //! System DLLs of which only a few functions exist here: d3d9, dwmapi, uxtheme, uiautomationcore,
-//! shlwapi, dsound, xinput, hid, secur32, wininet, avrt, propsys, wtsapi32 and dbghelp.
+//! shlwapi, dsound, xinput, hid, wininet, avrt, propsys, wtsapi32 and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
 use crate::loader;
@@ -23,7 +23,7 @@ api! {
     DirectSoundCaptureCreate8 DirectSoundCaptureEnumerateA DirectSoundCaptureEnumerateW GetDeviceID
     XInputGetState XInputSetState XInputGetCapabilities XInputEnable XInputGetBatteryInformation XInputGetKeystroke
     XInputGetStateEx
-    InitSecurityInterfaceA InitSecurityInterfaceW InternetGetConnectedState
+    InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
     QISearch HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
     EnumerateLoadedModules64 EnumerateLoadedModulesW64 SymFunctionTableAccess64 StackWalk64
@@ -379,25 +379,6 @@ unsafe extern "win64" fn GetDeviceID(_wanted: usize, _out: usize) -> u32 {
     DSERR_NODRIVER
 }
 
-// --- secur32: a table of functions that all refuse ---
-
-unsafe extern "win64" fn refuse() -> u32 {
-    const SEC_E_UNSUPPORTED_FUNCTION: u32 = 0x8009_0302;
-    SEC_E_UNSUPPORTED_FUNCTION
-}
-/// The version of the table, and its functions.
-#[repr(C)]
-struct SecurityTable {
-    version: u32,
-    functions: [unsafe extern "win64" fn() -> u32; 30],
-}
-unsafe extern "win64" fn InitSecurityInterfaceW() -> *const SecurityTable {
-    static TABLE: SecurityTable = SecurityTable { version: 4, functions: [refuse; 30] };
-    &TABLE
-}
-unsafe extern "win64" fn InitSecurityInterfaceA() -> *const SecurityTable {
-    InitSecurityInterfaceW()
-}
 unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, _reserved: u32) -> Bool {
     const LAN: u32 = 2;
     const OFFLINE: u32 = 0x20;

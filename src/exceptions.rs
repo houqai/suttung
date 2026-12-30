@@ -236,6 +236,8 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
     let filter = UNHANDLED.load(SeqCst);
     let mut answer = 0;
     if filter != 0 {
+        trace::event(|| format!("unhandled filter for {:#x} at {}",
+            record.code, loader::describe(record.address as usize)));
         let filter: Filter = std::mem::transmute(filter);
         answer = filter(&mut pointers);
     }
@@ -244,7 +246,12 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
         resume(context);
     }
     drop(bridge);
-    if answer != 1 {
+    if answer == 1 {
+        // A process exit code keeps only the low byte. Identify the fatal exception even when
+        // the program shows its own report and thousands of earlier exceptions were handled.
+        eprintln!("suttung: fatal exception {:#x} at {}, filter {answer}",
+            record.code, loader::describe(record.address as usize));
+    } else {
         report(record, context);
     }
     if empty_stack {

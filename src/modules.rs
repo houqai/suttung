@@ -107,7 +107,7 @@ static BUILTINS: [Builtin; 54] = [
     dll(&["hid"], small::lookup),
     dll(&["propsys"], small::lookup),
     dll(&["dbghelp"], small::lookup),
-    dll(&["secur32", "sspicli", "security"], small::lookup),
+    dll(&["secur32", "sspicli", "security"], |name| crate::schannel::lookup(name).or_else(|| small::lookup(name))),
     dll(&["wininet"], small::lookup),
     dll(&["avrt"], small::lookup),
     dll(&["mfplat"], media::lookup),
