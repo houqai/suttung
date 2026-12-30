@@ -431,6 +431,112 @@ static void atomic_textures() {
     context->ClearState();
 }
 
+static Ptr<ID3D11PixelShader> pixel_shader(const Shader &s);
+static Shader plain();
+static void set_viewport(float w, float h);
+static void set_color(ID3D11Buffer *b, float x, float y, float z, float w);
+
+/// A vertex shader writes its outputs to buffers, and DrawAuto draws them again.
+static void stream_output() {
+    const float places[4][3] = {
+        {-0.8f, -0.8f, 0.1f}, {0.0f, -0.8f, 0.2f}, {-0.8f, 0.0f, 0.3f}, {0.0f, 0.0f, 0.4f},
+    };
+    Buffer vertices = buffer(sizeof places, D3D11_BIND_VERTEX_BUFFER, places);
+    Shader v{VERTEX, {{"POSITION", 0, 0, 3, 0, 15}},
+             {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
+    v.op(95, {to(INPUTS, 0, "xyz")});
+    v.op(101, {to(OUTPUT, 0)}).op(101, {to(OUTPUT, 1)}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)});
+    v.op(MOV, {to(OUTPUT, 1, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 1, "w"), flt(0)}).op(RET);
+    std::string code = v.build();
+    Ptr<ID3D11VertexShader> vs;
+    CHECK(device->CreateVertexShader(code.data(), code.size(), nullptr, &vs) == S_OK);
+    D3D11_INPUT_ELEMENT_DESC element = {
+        "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0,
+    };
+    Ptr<ID3D11InputLayout> layout;
+    CHECK(device->CreateInputLayout(&element, 1, code.data(), code.size(), &layout) == S_OK);
+    Buffer colors = buffer(6 * 16, D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_VERTEX_BUFFER);
+    Buffer heights = buffer(6 * 4, D3D11_BIND_STREAM_OUTPUT);
+    D3D11_SO_DECLARATION_ENTRY declarations[] = {
+        {0, "COLOR", 0, 0, 3, 0},
+        {0, "SV_Position", 0, 1, 1, 0},
+        {0, "SV_Position", 0, 1, 1, 1},
+    };
+    UINT strides[2] = {16, 4};
+    Ptr<ID3D11GeometryShader> geometry;
+    CHECK(device->CreateGeometryShaderWithStreamOutput(code.data(), code.size(), declarations, 3, strides, 2, 0,
+                                                      nullptr, &geometry) == S_OK);
+    context->IASetInputLayout(layout);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    context->VSSetShader(vs, nullptr, 0);
+    context->GSSetShader(geometry, nullptr, 0);
+    ID3D11Buffer *targets[] = {colors, heights};
+    UINT offsets[] = {0, 0};
+    context->SOSetTargets(2, targets, offsets);
+    ID3D11Buffer *source[] = {vertices};
+    UINT source_stride[] = {12}, source_offset[] = {0};
+    context->IASetVertexBuffers(0, 1, source, source_stride, source_offset);
+    context->Draw(4, 0);
+    auto out = read(colors);
+    auto height = read(heights);
+    const int order[] = {0, 1, 2, 1, 3, 2};
+    for (int i = 0; i < 6; i++) {
+        const float *p = places[order[i]];
+        CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
+        CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
+    }
+
+    // DrawAuto takes the count from the buffer bound to the input assembler.
+    context->SOSetTargets(0, nullptr, nullptr);
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Buffer color = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    set_color(color, 1, 0, 0, 1);
+    auto ps = pixel_shader(plain());
+    context->PSSetShader(ps, nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, &color.p);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    D3D11_RASTERIZER_DESC raster = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+    raster.DepthClipEnable = TRUE;
+    Ptr<ID3D11RasterizerState> cull_none;
+    CHECK(device->CreateRasterizerState(&raster, &cull_none) == S_OK);
+    context->RSSetState(cull_none);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->IASetVertexBuffers(0, 1, &colors.p, strides, source_offset);
+    set_viewport(8, 8);
+    float black[4] = {};
+    context->ClearRenderTargetView(rtv, black);
+    context->DrawAuto();
+    out = read(target);
+    bool painted = false;
+    for (int i = 0; i < 64; i++) {
+        painted |= out[i] == 0xff0000ff;
+    }
+    CHECK(painted);
+
+    // Indexed draws use the index buffer for the vertices that are streamed out.
+    uint16_t indices[] = {0, 1, 2, 1, 3, 2};
+    Buffer index = buffer(sizeof indices, D3D11_BIND_INDEX_BUFFER, indices);
+    Buffer indexed_colors = buffer(6 * 16, D3D11_BIND_STREAM_OUTPUT);
+    Buffer indexed_heights = buffer(6 * 4, D3D11_BIND_STREAM_OUTPUT);
+    ID3D11Buffer *indexed_targets[] = {indexed_colors, indexed_heights};
+    context->SOSetTargets(2, indexed_targets, offsets);
+    context->IASetIndexBuffer(index, DXGI_FORMAT_R16_UINT, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->IASetVertexBuffers(0, 1, source, source_stride, source_offset);
+    context->DrawIndexed(6, 0, 0);
+    out = read(indexed_colors);
+    height = read(indexed_heights);
+    for (int i = 0; i < 6; i++) {
+        const float *p = places[order[i]];
+        CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
+        CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
+    }
+    context->ClearState();
+}
+
 // --- Drawing ---
 
 static Ptr<ID3D11VertexShader> vertex_shader(const Shader &s) {
@@ -1338,6 +1444,7 @@ int main() {
     buffers_in_shaders();
     textures_in_shaders();
     atomic_textures();
+    stream_output();
     vertices();
     unaligned_buffer_copy();
     discard_does_not_pin_chunks();

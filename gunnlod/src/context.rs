@@ -9,7 +9,7 @@ use crate::dxbc::Stage;
 use crate::format::{self, Kind as Numbers};
 use crate::memory::{Gpu, Memory};
 use crate::metal::{self, ClearColor, Id, Obj, Origin, Pool, Range, Size};
-use crate::msl::{Kind, Role};
+use crate::msl::{Kind, Memory as Shared, Role};
 use crate::once;
 use crate::resource::*;
 use crate::screen::Screen;
@@ -59,6 +59,14 @@ pub struct VertexBuffer {
     pub stride: u32,
     pub offset: u32,
 }
+/// A buffer that receives vertices, and where the next one goes.
+#[derive(Clone)]
+pub struct StreamTarget {
+    pub buffer: Ref<Resource>,
+    pub offset: u32,
+    /// How many vertices went into the buffer since its target was set.
+    pub vertices: u32,
+}
 /// Everything that the program can set.
 #[derive(Clone)]
 pub struct Bound {
@@ -67,6 +75,8 @@ pub struct Bound {
     pub vertices: [Option<VertexBuffer>; VERTEX_BUFFERS],
     /// The buffer, the format and the offset.
     pub indices: Option<(Ref<Resource>, u32, u32)>,
+    pub stream_targets: [Option<StreamTarget>; 4],
+    pub stream_vertices: u32,
     pub topology: u32,
     pub targets: [Option<Ref<View>>; TARGETS],
     pub depth_target: Option<Ref<View>>,
@@ -95,6 +105,8 @@ impl Default for Bound {
             layout: None,
             vertices: [const { None }; VERTEX_BUFFERS],
             indices: None,
+            stream_targets: std::array::from_fn(|_| None),
+            stream_vertices: 0,
             topology: 0,
             targets: [const { None }; TARGETS],
             depth_target: None,
@@ -334,6 +346,10 @@ pub struct State {
     targets_changed: bool,
     told: Told,
     pipelines: HashMap<PipelineKey, Later<Option<Obj>>>,
+    /// Compute pipelines for vertex capture, by shader, layout, strides and index kind.
+    capture_states: HashMap<(u64, u64, [u32; VERTEX_BUFFERS], Option<usize>), Option<Obj>>,
+    /// How many vertices the program's buffers received from stream output.
+    pub stream_counts: HashMap<usize, u32>,
     /// What is left of PATIENCE for this frame.
     patience: Duration,
     /// The number of frames shown so far.
@@ -433,6 +449,8 @@ impl Context {
             targets_changed: true,
             told: Told::default(),
             pipelines: HashMap::new(),
+            capture_states: HashMap::new(),
+            stream_counts: HashMap::new(),
             patience: PATIENCE,
             shown: 0,
             current_pipeline: None,
@@ -1463,7 +1481,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             }
         };
         const TRIANGLES: usize = 3;
-        let joinable = |s: &Ref<Shader>| s.stage == Stage::Geometry && class == TRIANGLES;
+        let joinable = |s: &Ref<Shader>| s.streams.is_some() || (s.stage == Stage::Geometry && class == TRIANGLES);
         if self.bound.stages[2..COMPUTE].iter().flat_map(|s| &s.shader).any(|s| !joinable(s)) {
             return None; // tessellation and the like
         }
@@ -1501,7 +1519,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let b = &self.bound;
         let vertex = b.stages[VERTEX].shader.as_ref()?;
         let pixel = b.stages[PIXEL].shader.as_ref();
-        let geometry = b.stages[2..COMPUTE].iter().find_map(|s| s.shader.as_ref());
+        let geometry = b.stages[2..COMPUTE].iter().find_map(|s| s.shader.as_ref()).filter(|g| g.streams.is_none());
         let blend: &Blend = b.blend.as_deref().unwrap_or(Blend::default());
         let mut key = PipelineKey {
             shaders: [vertex.id, pixel.map_or(0, |p| p.id), geometry.map_or(0, |g| g.id)],
@@ -1582,6 +1600,270 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let (buffer, offset) = place.unwrap_or((self.zeros.buffer(), self.zeros.offset));
             self.told.buffer(e, VERTEX, vertex_index(a.slot), buffer, offset);
         }
+    }
+
+    /// Hands a capture shader the state of the vertex shader and the memory for its outputs.
+    fn bind_capture(
+        &mut self, e: Id, compiled: &Compiled, vertices: &Memory, info: &[u32; 4],
+        indices: Option<(Memory, usize, usize)>,
+    ) {
+        let serial = self.gpu.open.load(SeqCst);
+        let mut sizes = Vec::new();
+        for b in &compiled.bindings {
+            let (slot, index) = (b.slot as usize, b.index as usize);
+            match b.kind {
+                Kind::Constants => {
+                    let constants = self.bound.stages[VERTEX].constants.get(slot).and_then(Option::as_ref);
+                    let place = constants.and_then(|c| {
+                        c.buffer.note_use(serial, false);
+                        let (buffer, start) = c.buffer.place_in_metal()?;
+                        Some((buffer, start + c.first as usize * 16))
+                    });
+                    let (buffer, offset) = place.unwrap_or((self.zeros.buffer(), self.zeros.offset));
+                    self.told.buffer(e, COMPUTE, index, buffer, offset);
+                }
+                Kind::Texture => {
+                    let texture = self.bound.stages[VERTEX].views.get(slot).and_then(Option::as_ref).map_or(
+                        std::ptr::null_mut(),
+                        |view| {
+                            view.resource.note_use(serial, false);
+                            texture_of(view)
+                        },
+                    );
+                    self.told.texture(e, COMPUTE, index, texture);
+                }
+                Kind::Sampler => {
+                    let sampler = self.bound.stages[VERTEX].samplers.get(slot).and_then(Option::as_ref);
+                    self.told.sampler(e, COMPUTE, index, sampler.map_or(self.default_sampler.0, |s| s.object.0));
+                }
+                Kind::UavTexture => self.told.texture(e, COMPUTE, index, std::ptr::null_mut()),
+                Kind::Buffer | Kind::UavBuffer => {
+                    let view = if b.kind == Kind::Buffer {
+                        self.bound.stages[VERTEX].views.get(slot).and_then(Option::clone)
+                    } else {
+                        None
+                    };
+                    let part = view.as_ref().and_then(|v| Some((v.resource.memory()?, v.bytes?)));
+                    match (part, &view) {
+                        (Some((memory, bytes)), Some(view)) => {
+                            view.resource.note_use(serial, false);
+                            sizes.push(bytes.len as u32 / 4);
+                            self.tell_buffer(e, COMPUTE, index, &memory, bytes.start);
+                        }
+                        _ => {
+                            sizes.push(0);
+                            let zeros = self.zeros.clone();
+                            self.tell_buffer(e, COMPUTE, index, &zeros, 0);
+                        }
+                    }
+                }
+                Kind::Counter => {
+                    let zeros = self.zeros.clone();
+                    self.tell_buffer(e, COMPUTE, index, &zeros, 0);
+                }
+                Kind::Sizes => self.told.numbers(e, COMPUTE, index, &sizes),
+                Kind::Memory(Shared::Info) => self.told.numbers(e, COMPUTE, index, info),
+                Kind::Memory(Shared::Vertices) => {
+                    self.told.buffer(e, COMPUTE, index, vertices.buffer(), vertices.offset);
+                }
+                Kind::Memory(Shared::Indices) => match &indices {
+                    Some((memory, offset, _)) => {
+                        self.told.buffer(e, COMPUTE, index, memory.buffer(), memory.offset + offset);
+                    }
+                    None => {
+                        let zeros = self.zeros.clone();
+                        self.told.buffer(e, COMPUTE, index, zeros.buffer(), zeros.offset);
+                    }
+                },
+                Kind::Memory(_) | Kind::Table(_) | Kind::Heap(_) | Kind::Scene => {}
+            }
+        }
+    }
+    /// Runs the vertex shader as a compute shader and returns its outputs in memory.
+    fn capture_vertices(
+        &mut self, count: u32, first: u32, base: i32, instances: u32, first_instance: u32, indexed: bool,
+    ) -> Option<(Memory, u32)> {
+        let vertex = self.bound.stages[VERTEX].shader.clone()?;
+        let layout = self.bound.layout.clone();
+        let attributes = layout.as_ref().map(|l| l.attributes.clone()).unwrap_or_default();
+        let mut strides = [0; VERTEX_BUFFERS];
+        for a in attributes.iter() {
+            strides[a.slot as usize] = self.bound.vertices[a.slot as usize].as_ref().map_or(0, |v| v.stride);
+        }
+        let indices = if indexed {
+            let (memory, offset, kind) = self.indices()?;
+            Some((memory, offset + first as usize * (2 << kind), kind))
+        } else {
+            None
+        };
+        let kind = indices.as_ref().map(|(_, _, kind)| *kind);
+        let code = layout.as_ref().map_or(vertex.code.clone(), |l| vertex.code.for_layout(&l.attributes));
+        let compiled = code.compiled(Role::Capture)?;
+        let key = (vertex.id, layout.as_ref().map_or(0, |l| l.id), strides, kind);
+        let pipeline = match self.capture_states.get(&key) {
+            Some(pipeline) => pipeline.clone(),
+            None => {
+                let made = capture_pipeline(self.gpu.device, compiled, &code, &attributes, strides, kind)
+                    .map_err(once)
+                    .ok();
+                self.capture_states.insert(key, made.clone());
+                made
+            }
+        }?;
+        let stride = compiled.stride;
+        let size = stride as usize * count as usize * instances as usize * 4;
+        let vertices = self.gpu.allocate_short(size)?;
+        let info = [stride, count, kind.map_or(0, |kind| kind as u32 + 1), 0];
+        let e = self.compute();
+        msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
+        self.bind_capture(e, compiled, &vertices, &info, indices.as_ref().map(|(m, o, k)| (m.clone(), *o, *k)));
+        let serial = self.gpu.open.load(SeqCst);
+        let bound_vertices = self.bound.vertices.clone();
+        for a in attributes.iter() {
+            let stride = strides[a.slot as usize] as i64;
+            let skipped = match (a.per_instance, a.step) {
+                (true, 0) => 0,
+                (true, step) => i64::from(first_instance / step),
+                _ if indexed => i64::from(base),
+                _ => i64::from(first),
+            };
+            let place = bound_vertices[a.slot as usize].as_ref().and_then(|v| {
+                v.buffer.note_use(serial, false);
+                let (buffer, start) = v.buffer.place_in_metal()?;
+                let offset = (start as i64 + v.offset as i64 + skipped * stride).try_into().ok()?;
+                Some((buffer, offset))
+            });
+            let (buffer, offset) = place.unwrap_or((self.zeros.buffer(), self.zeros.offset));
+            self.told.buffer(e, COMPUTE, vertex_index(a.slot), buffer, offset);
+        }
+        let threads = Size { width: count as usize, height: instances as usize, depth: 1 };
+        let group = Size { width: (count as usize).clamp(1, 32), height: 1, depth: 1 };
+        msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+        Some((vertices, stride))
+    }
+    /// Which place in a captured vertex each number of a stream output buffer reads.
+    fn stream_words(&self, streams: &StreamOutput, vertex: &Ref<Shader>) -> Result<[Vec<u32>; 4], String> {
+        for stride in streams.strides {
+            if stride % 4 != 0 {
+                return Err("a stream output buffer stride is not a multiple of 4".into());
+            }
+        }
+        let mut words: [Vec<u32>; 4] = std::array::from_fn(|i| vec![u32::MAX; streams.strides[i] as usize / 4]);
+        let mut places = [0usize; 4];
+        for entry in &streams.entries {
+            let output = vertex.code.outputs.iter()
+                .find(|o| o.name.eq_ignore_ascii_case(&entry.name) && o.index == entry.index)
+                .ok_or_else(|| format!("the vertex shader has no output {}", entry.name))?;
+            if output.register == u32::MAX {
+                return Err(format!("the output {} has no register", entry.name));
+            }
+            let bits: Vec<u32> = (0..4).filter(|c| output.mask >> c & 1 != 0).collect();
+            let buffer = entry.buffer as usize;
+            for j in 0..entry.count as usize {
+                let at = entry.start as usize + j;
+                if at >= bits.len() {
+                    return Err("a stream output declaration reaches past its output".into());
+                }
+                let place = places[buffer];
+                if place >= words[buffer].len() {
+                    return Err("a stream output declaration is longer than its buffer stride".into());
+                }
+                words[buffer][place] = output.register * 4 + bits[at];
+                places[buffer] += 1;
+            }
+        }
+        Ok(words)
+    }
+    /// Writes the vertices of one draw. Returns whether the vertices also go to the rasterizer.
+    fn write_streams(
+        &mut self, count: u32, first: u32, base: i32, instances: u32, first_instance: u32, indexed: bool,
+    ) -> Option<bool> {
+        let shader = self.bound.stages[2].shader.clone()?;
+        let streams = shader.streams.clone()?;
+        let vertex = self.bound.stages[VERTEX].shader.clone()?;
+        let (corners, is_strip) = match self.bound.topology {
+            1 => (1, false),
+            2 => (2, false),
+            3 => (2, true),
+            4 => (3, false),
+            5 => (3, true),
+            other => {
+                once(format!("stream output with topology {other} is not supported"));
+                return Some(streams.draws);
+            }
+        };
+        let primitives = if is_strip { (count + 1).saturating_sub(corners) } else { count / corners };
+        let desired = primitives.saturating_mul(instances).saturating_mul(corners);
+        let words = match self.stream_words(&streams, &vertex) {
+            Ok(words) => words,
+            Err(problem) => {
+                once(format!("stream output is not written: {problem}"));
+                return Some(streams.draws);
+            }
+        };
+        let targets: [Option<StreamTarget>; 4] = std::array::from_fn(|i| self.bound.stream_targets[i].clone());
+        let mut limit = desired;
+        let mut active = 0;
+        for (i, target) in targets.iter().enumerate() {
+            let Some(target) = target else { continue };
+            if words[i].is_empty() {
+                continue;
+            }
+            active += 1;
+            let stride = words[i].len() * 4;
+            let room = target.buffer.desc.width.saturating_sub(target.offset);
+            limit = limit.min(room / stride as u32);
+        }
+        if active == 0 {
+            return Some(streams.draws);
+        }
+        limit -= limit % corners.max(1);
+        if limit == 0 {
+            self.bound.stream_vertices = 0;
+            return Some(streams.draws);
+        }
+        let (captured, from_stride) =
+            self.capture_vertices(count, first, base, instances, first_instance, indexed)?;
+        let Some(pipeline) = stream_pipeline() else { return Some(streams.draws) };
+        let serial = self.gpu.open.load(SeqCst);
+        let mut used = [0u32; 4];
+        for (i, target) in targets.iter().enumerate() {
+            let Some(target) = target else { continue };
+            if words[i].is_empty() {
+                continue;
+            }
+            if target.offset % 4 != 0 {
+                once("a stream output buffer starts at a byte that is not a multiple of 4".into());
+                return Some(streams.draws);
+            }
+            let Some((to, start)) = target.buffer.place_in_metal() else { continue };
+            let Some(table) = self.gpu.allocate_short(words[i].len() * 4) else { continue };
+            unsafe { std::ptr::copy_nonoverlapping(words[i].as_ptr(), table.contents() as *mut u32, words[i].len()) };
+            let e = self.compute();
+            msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
+            msg!(e, "setBuffer:offset:atIndex:", to => Id, start + target.offset as usize => usize, 0 => usize; ());
+            msg!(e, "setBuffer:offset:atIndex:", captured.buffer() => Id, captured.offset => usize, 1 => usize; ());
+            msg!(e, "setBuffer:offset:atIndex:", table.buffer() => Id, table.offset => usize, 2 => usize; ());
+            let parameters = [from_stride, words[i].len() as u32, count, primitives, corners, is_strip as u32];
+            msg!(e, "setBytes:length:atIndex:", parameters.as_ptr() => *const u32, parameters.len() * 4 => usize,
+                3 => usize; ());
+            let threads = limit as usize * words[i].len();
+            msg!(e, "dispatchThreads:threadsPerThreadgroup:", Size { width: threads, height: 1, depth: 1 } => Size,
+                Size { width: 32, height: 1, depth: 1 } => Size; ());
+            target.buffer.note_use(serial, true);
+            used[i] = limit * words[i].len() as u32 * 4;
+        }
+        for (i, target) in targets.iter().enumerate() {
+            if target.is_some() && used[i] != 0 {
+                if let Some(target) = &mut self.bound.stream_targets[i] {
+                    target.offset += used[i];
+                    target.vertices += limit;
+                    self.stream_counts.insert(target.buffer.address(), target.vertices);
+                }
+            }
+        }
+        self.bound.stream_vertices = limit;
+        Some(streams.draws)
     }
 
     // --- Resources of shaders ---
@@ -1683,9 +1965,29 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if !self.allowed() {
             return;
         }
+        if let Some(draws) = self.write_streams(count, first, 0, instances, first_instance, false) {
+            if !draws {
+                return;
+            }
+        }
         let Some((e, primitive)) = self.prepare() else { return };
         msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", primitive => usize,
             first as usize => usize, count as usize => usize, instances as usize => usize, first_instance as usize => usize; ());
+    }
+    /// Draws the vertices that stream output wrote last.
+    pub fn draw_auto(&mut self) {
+        if self.is_deferred() {
+            return self.record(Command::DrawAuto);
+        }
+        if !self.allowed() {
+            return;
+        }
+        let count = self.bound.vertices[0].as_ref()
+            .and_then(|v| self.stream_counts.get(&v.buffer.address()).copied())
+            .unwrap_or(self.bound.stream_vertices);
+        if count != 0 {
+            self.draw(count, 0, 1, 0);
+        }
     }
     /// The index buffer, its offset in bytes and MTLIndexType.
     fn indices(&self) -> Option<(Memory, usize, usize)> {
@@ -1703,6 +2005,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if !self.allowed() {
             return;
         }
+        if let Some(draws) = self.write_streams(count, first, base, instances, first_instance, true) {
+            if !draws {
+                return;
+            }
+        }
         let Some((e, primitive)) = self.prepare() else { return };
         let Some((memory, offset, kind)) = self.indices() else { return };
         let offset = memory.offset + offset + first as usize * (2 << kind);
@@ -1718,6 +2025,9 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         }
         if !self.allowed() {
             return;
+        }
+        if self.bound.stages[2].shader.as_ref().is_some_and(|s| s.streams.is_some()) {
+            return once("stream output with indirect drawing is not supported".into());
         }
         let Some(source) = arguments.memory() else { return };
         let Some((e, primitive)) = self.prepare() else { return };
@@ -2122,6 +2432,54 @@ pub fn describe_vertices(
         msg!(l, "setStepRate:", rate as usize => usize; ());
     }
     Ok(())
+}
+/// A compute pipeline for a vertex shader that writes its outputs to memory.
+fn capture_pipeline(
+    device: Id, compiled: &Compiled, code: &Code, attributes: &[Attribute], strides: [u32; VERTEX_BUFFERS],
+    indices: Option<usize>,
+) -> Result<Obj, String> {
+    const FOR_ALL: usize = 0;
+    const COLUMN: usize = 5;
+    const ROW: usize = 6;
+    const COLUMN_INDEXED: usize = 7;
+    let input = metal::new(c"MTLStageInputOutputDescriptor");
+    let column = if indices.is_some() { COLUMN_INDEXED } else { COLUMN };
+    describe_vertices(input.0, code, attributes, &strides, [FOR_ALL, column, ROW])?;
+    if let Some(kind) = indices {
+        let binding = compiled.bindings.iter().find(|b| b.kind == Kind::Memory(Shared::Indices));
+        let index = binding.ok_or("the shader has no indices")?.index;
+        msg!(input.0, "setIndexType:", kind => usize; ());
+        msg!(input.0, "setIndexBufferIndex:", index as usize => usize; ());
+    }
+    let d = metal::new(c"MTLComputePipelineDescriptor");
+    msg!(d.0, "setComputeFunction:", compiled.function.0 => Id; ());
+    msg!(d.0, "setStageInputDescriptor:", input.0 => Id; ());
+    let mut problem: Id = std::ptr::null_mut();
+    let null: Id = std::ptr::null_mut();
+    Obj::owned(msg!(device, "newComputePipelineStateWithDescriptor:options:reflection:error:",
+        d.0 => Id, 0 => usize, null => Id, &mut problem => *mut Id; Id))
+        .ok_or_else(|| format!("Metal cannot make a pipeline for vertices: {}", metal::error(problem)))
+}
+/// Writes captured vertices to one stream output buffer.
+fn stream_pipeline() -> Option<&'static Obj> {
+    const SOURCE: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+struct Stream { uint from_stride, to_stride, vertices, primitives, corners, is_strip; };
+kernel void stream(device uint* to [[buffer(0)]], const device uint* from [[buffer(1)]],
+                   const device uint* words [[buffer(2)]],
+                   constant Stream& s [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    uint v = i / s.to_stride, word = words[i % s.to_stride], n = v / s.corners, corner = v % s.corners;
+    if (word == ~0u) return;
+    uint instance = n / s.primitives, primitive = n % s.primitives;
+    // Every second triangle of a strip has two corners the other way round.
+    if (s.is_strip && s.corners == 3u && (primitive & 1u) && corner) corner = 3u - corner;
+    uint source = instance * s.vertices + (s.is_strip ? primitive + corner : primitive * s.corners + corner);
+    to[i] = from[source * s.from_stride + word];
+}
+";
+    static PIPELINE: std::sync::OnceLock<Option<Obj>> = std::sync::OnceLock::new();
+    PIPELINE.get_or_init(|| compute_pipeline(SOURCE, "stream")).as_ref()
 }
 pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
     let Recipe { key, vertex, pixel, geometry, attributes, blend, dual_source, patch, mesh } = recipe;

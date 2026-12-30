@@ -56,6 +56,24 @@ pub struct Shader {
     pub id: u64,
     pub stage: Stage,
     pub code: Arc<Code>,
+    /// The buffers that get vertices, when this is a null geometry shader with stream output.
+    pub streams: Option<Arc<StreamOutput>>,
+}
+#[derive(Clone, Debug)]
+pub struct StreamEntry {
+    pub name: String,
+    pub index: u32,
+    pub start: u32,
+    pub count: u32,
+    pub buffer: u32,
+}
+/// What Direct3D 11 writes from a vertex shader, and where.
+#[derive(Clone, Debug)]
+pub struct StreamOutput {
+    pub entries: Vec<StreamEntry>,
+    pub strides: [u32; 4],
+    /// Whether the vertices go to the rasterizer as well.
+    pub draws: bool,
 }
 pub enum Program {
     /// Up to model 5.1.
@@ -82,6 +100,12 @@ impl Program {
             Program::Bitcode(shader) => &shader.inputs,
         }
     }
+    fn outputs(&self) -> &[Element] {
+        match self {
+            Program::Tokens(shader) => &shader.outputs,
+            Program::Bitcode(_) => &[],
+        }
+    }
     pub fn patch(&self) -> Option<&dxil::Patch> {
         match self {
             Program::Tokens(_) => None,
@@ -106,6 +130,7 @@ pub struct Code {
     /// None if it cannot be used. There is one for each `Role`.
     compiled: [OnceLock<Option<Compiled>>; 4],
     pub inputs: Vec<Element>,
+    pub outputs: Vec<Element>,
 }
 pub struct Compiled {
     pub function: Obj,
@@ -155,6 +180,7 @@ impl Code {
         Code {
             stage,
             inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs().to_vec()),
+            outputs: parsed.as_ref().map_or(Vec::new(), |p| p.outputs().to_vec()),
             parsed: parsed.map(Arc::new),
             packed: 0,
             others: Mutex::default(),
@@ -172,6 +198,7 @@ impl Code {
         let make = || Arc::new(Code {
             stage: self.stage, parsed: self.parsed.clone(), packed, others: Mutex::default(), compiled: Default::default(),
             inputs: self.inputs.clone(),
+            outputs: self.outputs.clone(),
         });
         self.others.lock().unwrap().entry(packed).or_insert_with(make).clone()
     }
@@ -247,6 +274,7 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
         id: new_id(),
         stage,
         code: Arc::new(Code::new(stage, parsed.map(Program::Tokens))),
+        streams: None,
     });
     // Compiling is slow, and games make shaders right before they need them.
     if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
@@ -283,6 +311,78 @@ macro_rules! create_shaders {
 }
 create_shaders!(CreateVertexShader Vertex, CreatePixelShader Pixel, CreateGeometryShader Geometry, CreateHullShader Hull,
     CreateDomainShader Domain, CreateComputeShader Compute);
+
+/// D3D11_SO_DECLARATION_ENTRY
+#[repr(C)]
+pub struct StreamDecl {
+    stream: u32,
+    name: *const c_char,
+    index: u32,
+    start: u8,
+    count: u8,
+    buffer: u8,
+}
+/// A null geometry shader that writes the outputs of the vertex shader to buffers.
+pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
+    this: This<Device>, p: *const u8, len: usize, decl: *const StreamDecl, count: u32, strides: *const u32,
+    stride_count: u32, rasterized: u32, _linkage: usize, out: *mut usize,
+) -> Hresult {
+    const NO_RASTERIZED_STREAM: u32 = 0xffff_ffff;
+    if count > 128 || stride_count > 4 || decl.is_null() && count != 0 || strides.is_null() && stride_count != 0 {
+        return E_INVALIDARG;
+    }
+    let Some(bytes) = code(p, len) else { return E_INVALIDARG };
+    if dxbc::part(bytes, b"SHEX").is_some() {
+        match dxbc::parse(bytes) {
+            Ok(shader) if shader.stage == Stage::Vertex => {}
+            Ok(_) => {
+                once("stream output from geometry shaders is not supported".into());
+                return E_NOTIMPL;
+            }
+            Err(e) => {
+                once(format!("a shader cannot be read: {e}"));
+                return E_INVALIDARG;
+            }
+        }
+    } else if dxbc::part(bytes, b"OSGN").is_none() {
+        return E_INVALIDARG;
+    }
+    let draws = match rasterized {
+        0 => true,
+        NO_RASTERIZED_STREAM => false,
+        _ => return E_INVALIDARG,
+    };
+    let mut entries = Vec::new();
+    for i in 0..count as usize {
+        let e = &*decl.add(i);
+        let (start, count, buffer) = (e.start as u32, e.count as u32, e.buffer as u32);
+        if e.name.is_null() || e.stream != 0 || buffer >= 4 || buffer >= stride_count
+            || start + count > 4 || count == 0
+        {
+            return E_INVALIDARG;
+        }
+        let name = CStr::from_ptr(e.name).to_string_lossy().into_owned();
+        entries.push(StreamEntry {
+            name, index: e.index, start, count, buffer,
+        });
+    }
+    let mut all_strides = [0; 4];
+    for i in 0..stride_count as usize {
+        all_strides[i] = *strides.add(i);
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let shader = Ref::new(Shader {
+        owner: Owner::new(&this.object()),
+        id: new_id(),
+        stage: Stage::Geometry,
+        code: Arc::new(Code::new(Stage::Geometry, None)),
+        streams: Some(Arc::new(StreamOutput { entries, strides: all_strides, draws })),
+    });
+    shader.give_to(out);
+    S_OK
+}
 
 // --- Input layouts ---
 

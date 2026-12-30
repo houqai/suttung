@@ -34,7 +34,7 @@ impl Class for Context {
                 (SetConstantBuffers::<GS>) (SetShader::<GS>) IASetPrimitiveTopology (SetShaderResources::<VS>) (SetSamplers::<VS>)
                 Begin End GetData SetPredication (SetShaderResources::<GS>) (SetSamplers::<GS>)
                 OMSetRenderTargets OMSetRenderTargetsAndUnorderedAccessViews OMSetBlendState OMSetDepthStencilState
-                SOSetTargets "DrawAuto" DrawIndexedInstancedIndirect DrawInstancedIndirect Dispatch DispatchIndirect
+                SOSetTargets DrawAuto DrawIndexedInstancedIndirect DrawInstancedIndirect Dispatch DispatchIndirect
                 RSSetState RSSetViewports RSSetScissorRects CopySubresourceRegion CopyResource UpdateSubresource
                 CopyStructureCount ClearRenderTargetView ClearUnorderedAccessViewUint ClearUnorderedAccessViewFloat
                 ClearDepthStencilView GenerateMips SetResourceMinLOD GetResourceMinLOD ResolveSubresource ExecuteCommandList
@@ -275,14 +275,47 @@ unsafe extern "win64" fn IASetPrimitiveTopology(this: C, topology: u32) {
 unsafe extern "win64" fn IAGetPrimitiveTopology(this: C, out: *mut u32) {
     *out = this.lock().bound.topology;
 }
-unsafe extern "win64" fn SOSetTargets(_this: C, count: u32, buffers: *const usize, _offsets: *const u32) {
-    if !buffers.is_null() && (0..count as usize).any(|i| *buffers.add(i) != 0) {
-        crate::once("writing vertices to buffers is not supported".into());
+unsafe extern "win64" fn SOSetTargets(this: C, count: u32, buffers: *const usize, offsets: *const u32) {
+    let mut state = this.lock();
+    let mut targets: [Option<StreamTarget>; 4] = std::array::from_fn(|_| None);
+    let is_append = count > 0 && !buffers.is_null() && !offsets.is_null()
+        && (0..count.min(4) as usize).all(|i| *offsets.add(i) == u32::MAX);
+    for i in 0..count.min(4) as usize {
+        let handle = if buffers.is_null() { 0 } else { *buffers.add(i) };
+        if handle == 0 {
+            continue;
+        }
+        let buffer = from_address::<Resource>(handle).object();
+        let offset = if offsets.is_null() { 0 } else { *offsets.add(i) };
+        let previous = state.bound.stream_targets[i].as_ref().filter(|t| t.buffer == buffer).cloned();
+        let (offset, vertices) = if offset == u32::MAX {
+            previous.as_ref().map_or((0, 0), |t| (t.offset, t.vertices))
+        } else {
+            (offset, 0)
+        };
+        if previous.is_none() || vertices == 0 {
+            state.stream_counts.insert(buffer.address(), vertices);
+        }
+        targets[i] = Some(StreamTarget { buffer, offset, vertices });
+    }
+    state.bound.stream_targets = targets;
+    if count > 0 && !is_append {
+        state.bound.stream_vertices = 0;
+    }
+    if state.is_deferred() {
+        let targets = state.bound.stream_targets.iter().cloned().collect();
+        let vertices = state.bound.stream_vertices;
+        state.record(Command::StreamTargets(targets, vertices));
     }
 }
-unsafe extern "win64" fn SOGetTargets(_this: C, count: u32, out: *mut usize) {
+unsafe extern "win64" fn SOGetTargets(this: C, count: u32, out: *mut usize) {
     if !out.is_null() {
-        out.write_bytes(0, count as usize);
+        let state = this.lock();
+        for i in 0..count as usize {
+            *out.add(i) = state.bound.stream_targets.get(i)
+                .and_then(Option::as_ref)
+                .map_or(0, |target| target.buffer.give());
+        }
     }
 }
 
@@ -295,6 +328,10 @@ unsafe extern "win64" fn Draw(this: C, count: u32, first: u32) {
 unsafe extern "win64" fn DrawInstanced(this: C, count: u32, instances: u32, first: u32, first_instance: u32) {
     let _pool = Pool::new();
     this.lock().draw(count, first, instances, first_instance);
+}
+unsafe extern "win64" fn DrawAuto(this: C) {
+    let _pool = Pool::new();
+    this.lock().draw_auto();
 }
 unsafe extern "win64" fn DrawIndexed(this: C, count: u32, first: u32, base: i32) {
     let _pool = Pool::new();
@@ -908,6 +945,18 @@ unsafe fn apply(context: &Ref<Context>, command: &Command) {
             Some((buffer, format, offset)) => IASetIndexBuffer(this, this_of(Some(buffer)), *format, *offset),
             None => IASetIndexBuffer(this, this_of::<Resource>(None), 0, 0),
         },
+        Command::StreamTargets(targets, vertices) => {
+            let mut state = context.lock();
+            for target in targets {
+                if let Some(target) = target {
+                    state.stream_counts.insert(target.buffer.address(), target.vertices);
+                }
+            }
+            for (slot, target) in state.bound.stream_targets.iter_mut().zip(targets) {
+                *slot = target.clone();
+            }
+            state.bound.stream_vertices = *vertices;
+        }
         Command::Topology(topology) => IASetPrimitiveTopology(this, *topology),
         Command::Targets(targets, depth) => {
             let pointers = addresses(&targets[..]);
@@ -938,6 +987,7 @@ unsafe fn apply(context: &Ref<Context>, command: &Command) {
         Command::Draw { count, first, instances, first_instance } => {
             DrawInstanced(this, *count, *instances, *first, *first_instance);
         }
+        Command::DrawAuto => DrawAuto(this),
         Command::DrawIndexed { count, first, base, instances, first_instance } => {
             DrawIndexedInstanced(this, *count, *instances, *first, *base, *first_instance);
         }

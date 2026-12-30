@@ -5,7 +5,7 @@
 //! but its drawing calls only note what to do. Playing a list on the immediate context calls the
 //! same functions that the program would have called itself.
 use crate::com::*;
-use crate::context::{Constants, Region, VertexBuffer};
+use crate::context::{Constants, Region, StreamTarget, VertexBuffer};
 use crate::device::Owner;
 use crate::resource::{get_device, HasOwner, ID3D11_DEVICE_CHILD, Resource, View};
 use crate::state::{Blend, Depth, InputLayout, Query, Raster, Sampler, Shader};
@@ -39,6 +39,8 @@ pub enum Command {
     Layout(Option<Ref<InputLayout>>),
     VertexBuffers(u32, Vec<Option<VertexBuffer>>),
     IndexBuffer(Option<(Ref<Resource>, u32, u32)>),
+    /// The four stream output targets, and the number of vertices written to them.
+    StreamTargets(Vec<Option<StreamTarget>>, u32),
     Topology(u32),
     Targets([Option<Ref<View>>; 8], Option<Ref<View>>),
     /// The unordered access views of the output merger (0) or of a compute shader (1).
@@ -51,6 +53,7 @@ pub enum Command {
     Scissors(Vec<[i32; 4]>),
     Predication(Option<Ref<Query>>, i32),
     Draw { count: u32, first: u32, instances: u32, first_instance: u32 },
+    DrawAuto,
     DrawIndexed { count: u32, first: u32, base: i32, instances: u32, first_instance: u32 },
     DrawIndirect { arguments: Ref<Resource>, at: u32, indexed: bool },
     Dispatch { x: u32, y: u32, z: u32 },

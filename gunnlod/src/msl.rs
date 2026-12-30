@@ -1039,9 +1039,13 @@ pub fn attribute(register: u32, ty: &str, packed: u32) -> String {
     format!("{ty}4(uint4(in.a{register}.x) >> uint4(0u, 10u, 20u, 30u) & uint4(1023u, 1023u, 1023u, 3u))")
 }
 pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
-    if matches!(role, Role::Capture | Role::Patch) {
+    if role == Role::Patch {
         return Err("tessellation with shaders before model 6 is not supported".into());
     }
+    if role == Role::Capture && shader.stage != Stage::Vertex {
+        return Err("stream output from this stage is not supported".into());
+    }
+    let capture = role == Role::Capture;
     let dual_source = role == Role::DualSource;
     let mut w = Writer {
         stage: shader.stage,
@@ -1209,6 +1213,17 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         parameters.push(format!("constant uint* sizes [[buffer({buffers})]]"));
         buffers += 1;
     }
+    if capture {
+        for (memory, text) in [
+            (Memory::Info, "constant uint* info"),
+            (Memory::Vertices, "device uint* vertices"),
+            (Memory::Indices, "const device ushort* indices"),
+        ] {
+            bindings.push(Binding { kind: Kind::Memory(memory), slot: 0, index: buffers });
+            parameters.push(format!("{text} [[buffer({buffers})]]"));
+            buffers += 1;
+        }
+    }
     const METAL_BUFFERS: u32 = 31;
     if buffers > METAL_BUFFERS || samplers > 16 || textures > 128 {
         return Err("the shader uses more resources than Metal allows".into());
@@ -1258,6 +1273,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             };
             let is_vertex = shader.stage == Stage::Vertex;
             match system {
+                system::VERTEX_ID if capture => set("uint4(in_vertex)"),
+                system::INSTANCE_ID if capture => set("uint4(in_grid.y)"),
                 system::VERTEX_ID if is_vertex => {
                     // Metal adds the first vertex, Direct3D does not.
                     builtin(&mut parameters, "in_vertex", "uint", "vertex_id");
@@ -1340,7 +1357,18 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         let _ = writeln!(fields, "    {ty} {name} [[{attribute}]];");
         let _ = writeln!(finish, "out.{name} = {value};");
     };
-    if shader.stage == Stage::Vertex {
+    let mut has_output = false;
+    if capture {
+        let mut stores = String::new();
+        for e in shader.outputs.iter().filter(|e| e.register != u32::MAX) {
+            for c in components(e.mask) {
+                let _ = writeln!(stores, "vertices[at + {}u] = o[{}].{};", e.register * 4 + c as u32,
+                    e.register, LETTERS[c]);
+            }
+        }
+        w.epilogue = format!("{{ {stores}return; }}\n");
+    } else {
+        if shader.stage == Stage::Vertex {
         let mut clip = Vec::new();
         for e in shader.outputs.iter().filter(|e| e.register != u32::MAX) {
             let register = format!("o[{}]", e.register);
@@ -1402,28 +1430,42 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             output("float", "depth", &format!("depth({how})"), "as_type<float>(o_depth.x)");
         }
     }
-    let has_output = !fields.is_empty();
-    if has_output {
-        let _ = writeln!(globals, "struct Out {{\n{fields}}};");
-        w.epilogue = format!("{{ Out out;\n{finish}return out; }}\n");
-    } else {
-        w.epilogue = "return;\n".into();
+        has_output = !fields.is_empty();
+        if has_output {
+            let _ = writeln!(globals, "struct Out {{\n{fields}}};");
+            w.epilogue = format!("{{ Out out;\n{finish}return out; }}\n");
+        } else {
+            w.epilogue = "return;\n".into();
+        }
     }
 
     // --- Code ---
 
+    if capture {
+        start.insert_str(0, CAPTURE_START);
+        parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+    }
     for i in &shader.code {
         w.instruction(i)?;
     }
-    let (kind, result) = match shader.stage {
-        Stage::Vertex => ("vertex", if has_output { "Out" } else { "void" }),
-        Stage::Pixel => ("fragment", if has_output { "Out" } else { "void" }),
-        Stage::Compute => ("kernel", "void"),
-        other => return Err(format!("{other:?} shaders are not supported")),
+    let (kind, result) = if capture {
+        ("kernel", "void")
+    } else {
+        match shader.stage {
+            Stage::Vertex => ("vertex", if has_output { "Out" } else { "void" }),
+            Stage::Pixel => ("fragment", if has_output { "Out" } else { "void" }),
+            Stage::Compute => ("kernel", "void"),
+            other => return Err(format!("{other:?} shaders are not supported")),
+        }
     };
     let early = if early_tests && shader.stage == Stage::Pixel { "[[early_fragment_tests]] " } else { "" };
     let source = format!(
         "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );
-    Ok(Translated { source, bindings, threads, registers: None, stride: 0 })
+    let stride = if capture {
+        shader.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| (e.register + 1) * 4).max().unwrap_or(4)
+    } else {
+        0
+    };
+    Ok(Translated { source, bindings, threads, registers: None, stride })
 }

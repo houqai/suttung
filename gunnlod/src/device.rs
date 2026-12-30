@@ -48,7 +48,7 @@ impl Class for Device {
                 CreateBuffer CreateTexture1D CreateTexture2D CreateTexture3D
                 (resource::CreateShaderResourceView) (resource::CreateUnorderedAccessView)
                 (resource::CreateRenderTargetView) (resource::CreateDepthStencilView)
-                CreateInputLayout CreateVertexShader CreateGeometryShader "CreateGeometryShaderWithStreamOutput"
+                CreateInputLayout CreateVertexShader CreateGeometryShader CreateGeometryShaderWithStreamOutput
                 CreatePixelShader CreateHullShader CreateDomainShader CreateComputeShader "CreateClassLinkage"
                 CreateBlendState CreateDepthStencilState CreateRasterizerState CreateSamplerState
                 CreateQuery CreatePredicate "CreateCounter" CreateDeferredContext "OpenSharedResource"
