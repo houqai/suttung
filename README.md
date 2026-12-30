@@ -94,9 +94,11 @@ neither do games that need protection against cheating.
   background with events, completion ports and `AcceptEx`/`ConnectEx`; names, network adapters, and WinHTTP.
   macOS checks the certificates for HTTPS, and programs that check them on their own find the authorities of
   macOS in the store `ROOT`.
-- Schannel client streams over macOS Secure Transport, with TLS 1.2, ECDHE and AES-GCM.
-  The client requires a server name and validates the certificate against macOS trust settings.
-  It can also require a positive revocation check for the certificate chain.
+- SSPI package discovery, credential queries and Schannel client streams. TLS 1.2 works with
+  Secure Transport. Clients that allow TLS 1.3 use the system LibreSSL when its x86-64
+  `/usr/lib/libssl.48.dylib` interface is available. A TLS 1.3-only request fails if it is unavailable.
+  Both paths require a server name and use macOS certificate validation. When the caller requests
+  revocation checks, missing confirmation of certificate status fails the handshake.
 - A registry that all programs share, in `~/Library/Application Support/Suttung/registry`.
 - What Mono needs, and so games made with Unity: thread-local values in the TEB, the registers of
   suspended threads, and heaps with code.
@@ -119,7 +121,8 @@ neither do games that need protection against cheating.
 ## What is missing
 
 - Our own Visual C++ runtime, for programs that find none in the ways above.
-- Schannel servers, TLS 1.3 in Schannel, client certificates and custom trust stores.
+- Schannel servers, client certificates and custom trust stores. Other SSPI packages such as
+  Kerberos and NTLM are unavailable.
 - In the network: proxies, web sockets, cookies and passwords in WinHTTP, WinINet, and data that
   goes with messages (`WSARecvMsg` gives none).
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
@@ -162,8 +165,8 @@ cargo test --workspace
 
 The tests build real Windows programs from `tests/exe` and run them. They set `SUTTUNG_HIDDEN`,
 which keeps all windows off the screen, mutes the sound and leaves the clipboard alone.
-The Schannel test uses the Python 3 and OpenSSL tools in `/usr/bin` for a local TLS peer.
-It exchanges records over pipes and trusts a temporary certificate only inside the test connection.
+The Schannel tests use `python3` with TLS 1.3 support and `/usr/bin/openssl` for a local TLS peer.
+They exchange records over pipes and trust a temporary certificate only inside test connections.
 
 SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.32.10, 297 pass, 8
 are disabled by SDL, and 3 fail: they need DirectSound, or DirectInput for game controllers.
@@ -188,6 +191,8 @@ to use macOS cursors everywhere.
 picture of each second there. `GUNNLOD_TIMES=1` reports what frames cost, once a second,
 and late frames with what they waited for. It also names the passes for Instruments.
 `SUTTUNG_SOUND=1` reports gaps in the sound. `MTL_DEBUG_LAYER=1` turns on the checks of Metal itself.
+`SUTTUNG_TLS=1` reports negotiated TLS versions, trust errors and the presence of OCSP or
+CRL information in the chain, without logging server names or certificate contents.
 
 For programs that do not start: `SUTTUNG_MISSING=1` prints functions that a program needs and that
 do not exist here. `SUTTUNG_TRACE=Sleep,TlsGetValue` prints all calls of our functions except the

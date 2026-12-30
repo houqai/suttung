@@ -1,4 +1,4 @@
-//! Client Schannel over Secure Transport. SSPI hands us TLS records, not a socket.
+//! Client Schannel over Secure Transport and LibreSSL. SSPI hands us TLS records, not a socket.
 //! Leave certificate and host name validation enabled even for callers that also check the peer.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_a, str_w};
@@ -7,11 +7,16 @@ use std::collections::HashMap;
 use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+mod packages;
+mod tls;
+use packages::*;
 
 crate::modules::api! {
     InitSecurityInterfaceA InitSecurityInterfaceW AcquireCredentialsHandleA AcquireCredentialsHandleW
     FreeCredentialsHandle InitializeSecurityContextA InitializeSecurityContextW DeleteSecurityContext
     QueryContextAttributesA QueryContextAttributesW FreeContextBuffer EncryptMessage DecryptMessage ApplyControlToken
+    EnumerateSecurityPackagesA EnumerateSecurityPackagesW QuerySecurityPackageInfoA QuerySecurityPackageInfoW
+    QueryCredentialsAttributesA QueryCredentialsAttributesW
 }
 
 const INVALID: u32 = 0x8009_0301;
@@ -33,6 +38,15 @@ const MAX: usize = 16384;
 // TLS 1.2 AES-GCM uses a five byte record header, an explicit nonce and an authentication tag.
 const PREFIX: usize = 13;
 const TAG: usize = 16;
+const TLS12: u32 = 0x800;
+const TLS13: u32 = 0x2000;
+const CERT_UNKNOWN: u32 = 0x8009_0327;
+
+#[derive(Clone, Copy)]
+struct Policy {
+    protocols: u32,
+    revocation: bool,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -78,9 +92,12 @@ extern "C" {
     fn SSLClose(ctx: usize) -> i32;
     fn SSLCopyPeerTrust(ctx: usize, trust: *mut Ref) -> i32;
     fn SecTrustGetCertificateAtIndex(trust: Ref, index: isize) -> Ref;
+    fn SecTrustGetCertificateCount(trust: Ref) -> isize;
     fn SecTrustCopyPolicies(trust: Ref, policies: *mut Ref) -> i32;
     fn SecTrustSetPolicies(trust: Ref, policies: Ref) -> i32;
     fn SecTrustEvaluateWithError(trust: Ref, error: *mut Ref) -> bool;
+    fn SecTrustSetNetworkFetchAllowed(trust: Ref, allowed: u8) -> i32;
+    fn CFErrorGetCode(error: Ref) -> isize;
     fn SecPolicyCreateRevocation(flags: usize) -> Ref;
     fn CFArrayCreateMutableCopy(allocator: Ref, capacity: isize, original: Ref) -> Ref;
     fn CFArrayAppendValue(array: Ref, value: Ref);
@@ -111,6 +128,7 @@ unsafe extern "C" fn send(io: *mut Io, data: *mut u8, size: *mut usize) -> i32 {
 }
 struct Client {
     ssl: usize,
+    stream: Option<tls::Stream>,
     revocation: bool,
     io: Box<Io>,
     ready: bool,
@@ -120,15 +138,23 @@ struct Client {
 impl Drop for Client {
     fn drop(&mut self) {
         let _qos = thread::fibers::host_qos();
-        unsafe { CFRelease(self.ssl as Ref) };
+        if self.ssl != 0 { unsafe { CFRelease(self.ssl as Ref) } }
     }
 }
 impl Client {
-    unsafe fn new(name: &str, revocation: bool) -> Result<Self, u32> {
+    unsafe fn new(name: &str, policy: Policy) -> Result<Self, u32> {
         if name.is_empty() { return Err(0x8009_0303) }
+        let mut client = Self {
+            ssl: 0, stream: None, revocation: policy.revocation, io: Box::default(),
+            ready: false, closing: false, failed: None,
+        };
+        if policy.protocols & TLS13 != 0 {
+            client.stream = Some(tls::Stream::new(name, policy)?);
+            return Ok(client);
+        }
         let ssl = SSLCreateContext(0, 1, 0);
         if ssl == 0 { return Err(0x8009_0300) }
-        let mut client = Self { ssl, revocation, io: Box::default(), ready: false, closing: false, failed: None };
+        client.ssl = ssl;
         // ECDHE with RSA or ECDSA and AES-128/256-GCM. SSLCipherSuite is 32 bits on Intel macOS.
         let suites = [0xc02f, 0xc02b, 0xc030, 0xc02c];
         let io = std::ptr::from_mut(&mut *client.io).cast();
@@ -150,20 +176,16 @@ impl Client {
         if SSLCopyPeerTrust(self.ssl, &mut trust) != 0 { return None }
         Owned::new(trust)
     }
-    // Keep the SSL policy and host name. Require positive OCSP or CRL evidence before
-    // releasing the finished token or allowing any application data on this connection.
-    unsafe fn check_revocation(&self) -> Option<bool> {
-        let trust = self.trust()?;
-        let mut policies = std::ptr::null();
-        if SecTrustCopyPolicies(trust.0, &mut policies) != 0 { return None }
-        let original = Owned::new(policies)?;
-        let all = Owned::new(CFArrayCreateMutableCopy(std::ptr::null(), 0, original.0))?;
-        let policy = Owned::new(SecPolicyCreateRevocation(1 | 2 | 8))?;
-        CFArrayAppendValue(all.0, policy.0);
-        if SecTrustSetPolicies(trust.0, all.0) != 0 { return None }
-        Some(SecTrustEvaluateWithError(trust.0, null_mut()))
+    fn modern(&self) -> bool { self.stream.as_ref().is_some_and(tls::Stream::modern) }
+    fn sizes(&self) -> (usize, usize) {
+        if self.modern() { (5, TAG + 1) } else { (PREFIX, TAG) }
     }
     unsafe fn peer(&self, out: *mut usize) -> u32 {
+        if let Some(stream) = &self.stream {
+            let der = stream.leaf();
+            *out = crypt32::CertCreateCertificateContext(1, der.as_ptr(), der.len() as u32) as usize;
+            return if *out == 0 { TOKEN_ERROR } else { 0 };
+        }
         let Some(trust) = self.trust() else { return INVALID };
         let leaf = SecTrustGetCertificateAtIndex(trust.0, 0);
         if leaf.is_null() { return INVALID }
@@ -173,6 +195,89 @@ impl Client {
         CFRelease(data);
         if *out == 0 { TOKEN_ERROR } else { 0 }
     }
+}
+
+fn trust_error(code: isize) -> u32 {
+    match code {
+        -67602 => 0x8009_0322, // Host name mismatch.
+        -67612 | -67843 | -25318 => 0x8009_0325,
+        -67818 | -67819 => 0x8009_0328,
+        -67820 => 0x800b_010c, // CERT_E_REVOKED
+        -67635 => 0x8009_2012, // CRYPT_E_NO_REVOCATION_CHECK
+        -67632 | -67636 | -67643 => 0x8009_0353, // SEC_E_REVOCATION_OFFLINE_C
+        _ => CERT_UNKNOWN,
+    }
+}
+// Report only protocol and error codes. Names, certificates and tokens can identify users.
+fn diagnostic(message: impl FnOnce() -> String) {
+    if std::env::var_os("SUTTUNG_TLS").is_some() {
+        eprintln!("suttung: Schannel {}", message());
+    } else {
+        trace::event(|| format!("Schannel {}", message()));
+    }
+}
+// Only read extension identifiers. Security performs all validation and network requests.
+fn methods(der: &[u8]) -> Option<(bool, bool)> {
+    use crate::wintrust::{fields, item, items};
+    const AIA: &[u8] = &[43, 6, 1, 5, 5, 7, 1, 1];
+    const OCSP: &[u8] = &[43, 6, 1, 5, 5, 7, 48, 1];
+    let list = fields(der)?;
+    let ext = list.iter().find(|e| e.tag == 0xa3)?;
+    let (mut ocsp, mut crl) = (false, false);
+    for field in items(item(ext.body)?.body)? {
+        let parts = items(field.body)?;
+        match parts.first()?.body {
+            [85, 29, 31] => crl = true,
+            AIA => {
+                for access in items(item(parts.last()?.body)?.body)? {
+                    ocsp |= item(access.body)?.body == OCSP;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some((ocsp, crl))
+}
+unsafe fn certificate_methods(trust: Ref, index: isize) -> Option<(bool, bool)> {
+    let cert = SecTrustGetCertificateAtIndex(trust, index);
+    if cert.is_null() { return None }
+    let data = Owned::new(SecCertificateCopyData(cert))?;
+    let der = std::slice::from_raw_parts(CFDataGetBytePtr(data.0), CFDataGetLength(data.0) as usize);
+    methods(der)
+}
+unsafe fn log_methods(trust: Ref) {
+    for index in 0..SecTrustGetCertificateCount(trust) {
+        if let Some((ocsp, crl)) = certificate_methods(trust, index) {
+            diagnostic(|| format!("certificate {index}, OCSP {ocsp}, CRL {crl}"));
+        }
+    }
+}
+fn revocation_policy(methods: Option<(bool, bool)>) -> usize {
+    const BOTH: usize = 1 | 2;
+    const PREFER_CRL: usize = 4;
+    const REQUIRE_POSITIVE_RESPONSE: usize = 8;
+    let preference = if methods == Some((false, true)) { PREFER_CRL } else { 0 };
+    BOTH | REQUIRE_POSITIVE_RESPONSE | preference
+}
+// Keep the host name policy when adding a requirement for positive OCSP or CRL evidence.
+unsafe fn evaluate(trust: &Owned, revocation: bool) -> Option<u32> {
+    if revocation {
+        let mut policies = std::ptr::null();
+        if SecTrustCopyPolicies(trust.0, &mut policies) != 0 { return None }
+        let original = Owned::new(policies)?;
+        let all = Owned::new(CFArrayCreateMutableCopy(std::ptr::null(), 0, original.0))?;
+        let flags = revocation_policy(certificate_methods(trust.0, 0));
+        let policy = Owned::new(SecPolicyCreateRevocation(flags))?;
+        CFArrayAppendValue(all.0, policy.0);
+        if SecTrustSetPolicies(trust.0, all.0) != 0 || SecTrustSetNetworkFetchAllowed(trust.0, 1) != 0 { return None }
+    }
+    let mut error = std::ptr::null();
+    if SecTrustEvaluateWithError(trust.0, &mut error) { return Some(0) }
+    let error = Owned::new(error)?;
+    let code = CFErrorGetCode(error.0);
+    diagnostic(|| format!("trust error {code}, revocation {revocation}"));
+    if revocation && std::env::var_os("SUTTUNG_TLS").is_some() { log_methods(trust.0) }
+    Some(trust_error(code))
 }
 struct Owned(Ref);
 impl Owned {
@@ -200,8 +305,15 @@ fn status(code: i32) -> u32 {
 // Programs can copy handles. Never treat an old handle as a pointer after the last close.
 type Session = Arc<Mutex<Client>>;
 enum Object {
-    Credentials { revocation: bool },
+    Credentials(Policy),
     Context(Session),
+}
+fn credentials(h: &Handle) -> Option<Policy> {
+    if h.1 != 0 { return None }
+    match OBJECTS.lock().unwrap().get(&h.0)? {
+        Object::Credentials(policy) => Some(*policy),
+        _ => None,
+    }
 }
 static OBJECTS: LazyLock<Mutex<HashMap<usize, Object>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -237,12 +349,12 @@ unsafe extern "win64" fn FreeContextBuffer(p: *mut u8) -> u32 {
 }
 
 unsafe fn acquire(package: &str, usage: u32, auth: *const u32, out: *mut Handle, expiry: *mut i64) -> u32 {
-    if !package.eq_ignore_ascii_case("Schannel")
-        && !package.eq_ignore_ascii_case("Microsoft Unified Security Protocol Provider") {
+    if !packages::supported(package) {
         return 0x8009_0305;
     }
     if usage != 2 || out.is_null() { return UNSUPPORTED }
     let mut revocation = false;
+    let mut protocols = TLS12 | TLS13;
     if !auth.is_null() {
         // These are the x64 layouts of SCHANNEL_CRED and SCH_CREDENTIALS. Reject client
         // certificates, custom trust stores and policies we cannot enforce.
@@ -257,9 +369,9 @@ unsafe fn acquire(package: &str, usage: u32, auth: *const u32, out: *mut Handle,
         });
         let flags = match word(0) {
             4 => {
-                let protocols = word(14);
+                if word(14) != 0 { protocols &= word(14) }
                 if word(1) != 0 || pointer(4) != 0 || word(6) != 0 || word(10) != 0
-                    || (protocols != 0 && protocols & 0x800 == 0) || word(15) > 128
+                    || word(15) > 128
                     || (word(16) != 0 && word(16) < 256) { return UNSUPPORTED }
                 word(18)
             }
@@ -267,8 +379,8 @@ unsafe fn acquire(package: &str, usage: u32, auth: *const u32, out: *mut Handle,
                 if word(14) != 0 {
                     let options = pointer(16) as *const u32;
                     if word(14) != 1 || options.is_null() { return UNSUPPORTED }
-                    // One policy for every ALPN, with TLS 1.2 allowed and no custom cipher blacklist.
-                    if *options != 0 || *options.add(4) & 0x800 != 0 || *options.add(5) != 0 { return UNSUPPORTED }
+                    if *options != 0 || *options.add(5) != 0 { return UNSUPPORTED }
+                    protocols &= !*options.add(4);
                 }
                 word(13)
             }
@@ -277,7 +389,9 @@ unsafe fn acquire(package: &str, usage: u32, auth: *const u32, out: *mut Handle,
         revocation = flags & 0x700 != 0;
         if flags & 0x4000 != 0 { return UNSUPPORTED }
     }
-    *out = insert(Object::Credentials { revocation });
+    if protocols & TLS13 != 0 && !tls::available() { protocols &= !TLS13 }
+    if protocols == 0 { return UNSUPPORTED }
+    *out = insert(Object::Credentials(Policy { protocols, revocation }));
     if !expiry.is_null() { *expiry = i64::MAX }
     0
 }
@@ -295,15 +409,21 @@ fn record(data: &[u8], spare: &mut [Buffer]) -> Result<usize, u32> {
     Ok(needed)
 }
 
+unsafe fn advance(client: &mut Client, data: &[u8]) -> u32 {
+    if let Some(stream) = &mut client.stream { return stream.handshake(data, &mut client.io.output) }
+    client.feed(data);
+    status(SSLHandshake(client.ssl))
+}
 unsafe fn handshake(client: &mut Client, first: bool, input: &mut [Buffer]) -> u32 {
     client.io.output.clear();
     if let Some(error) = client.failed { return error }
     if client.closing {
         client.ready = false;
+        if let Some(stream) = &client.stream { return stream.close(&mut client.io.output) }
         return status(SSLClose(client.ssl));
     }
     if client.ready { return UNSUPPORTED }
-    let mut code = if first { SSLHandshake(client.ssl) } else { WOULD_BLOCK };
+    let mut code = if first { advance(client, &[]) } else { CONTINUE };
     if !first {
         let Some(token) = input.iter().find(|b| b.kind == TOKEN).copied() else { return INCOMPLETE };
         let mut bytes = token.bytes();
@@ -312,26 +432,26 @@ unsafe fn handshake(client: &mut Client, first: bool, input: &mut [Buffer]) -> u
                 Ok(n) => n,
                 Err(e) => return e,
             };
-            client.feed(&bytes[..n]);
-            code = SSLHandshake(client.ssl);
+            code = advance(client, &bytes[..n]);
             bytes = &bytes[n..];
-            if code != WOULD_BLOCK || bytes.is_empty() || !client.io.output.is_empty() { break }
+            if code != CONTINUE || bytes.is_empty() { break }
             // Return a partial tail as EXTRA. Only the first incomplete record may be retried in full.
             if record(bytes, &mut []).is_err() { break }
         }
-        if !bytes.is_empty() {
+        if !bytes.is_empty() && code & 0x8000_0000 == 0 {
             let Some(b) = input.iter_mut().find(|b| b.kind == 0) else { return TOKEN_ERROR };
             *b = Buffer { len: bytes.len() as u32, kind: EXTRA, data: bytes.as_ptr().cast_mut() };
         }
     }
-    if code == 0 && client.revocation && client.check_revocation() != Some(true) {
-        trace::event(|| "Schannel revocation check failed".to_owned());
-        client.failed = Some(0x8009_0327);
-        return 0x8009_0327;
+    let result = if code == 0 && client.stream.is_none() && client.revocation {
+        client.trust().and_then(|t| evaluate(&t, true)).unwrap_or(CERT_UNKNOWN)
+    } else { code };
+    client.ready = result == 0;
+    if client.ready {
+        diagnostic(|| format!("TLS {} connected, revocation {}", if client.modern() { "1.3" } else { "1.2" },
+            client.revocation));
     }
-    client.ready = code == 0;
-    trace::event(|| format!("Schannel handshake {code}, output {}", client.io.output.len()));
-    let result = status(code);
+    trace::event(|| format!("Schannel handshake {result:#x}, output {}", client.io.output.len()));
     if result & 0x8000_0000 != 0 { client.failed = Some(result) }
     result
 }
@@ -340,7 +460,7 @@ unsafe fn initialize(
     cred: *const Handle, old: *const Handle, name: &str, request: u32, input: *mut Desc, new: *mut Handle,
     output: *mut Desc, attrs: *mut u32, expiry: *mut i64,
 ) -> u32 {
-    let _qos = thread::fibers::host_qos();
+    let _host = thread::WithoutPeb::enter();
     let list = buffers(output);
     let slot = list.iter().position(|b| b.kind == TOKEN)
         .or_else(|| list.iter().position(|b| b.kind == 0 && request & ALLOCATE != 0));
@@ -357,11 +477,8 @@ unsafe fn initialize(
     let shared = if first {
         let Some(h) = cred.as_ref() else { return INVALID };
         if new.is_null() || h.1 != 0 { return INVALID }
-        let revocation = match OBJECTS.lock().unwrap().get(&h.0) {
-            Some(Object::Credentials { revocation }) => *revocation,
-            _ => return INVALID,
-        };
-        match Client::new(name, revocation) {
+        let Some(policy) = credentials(h) else { return INVALID };
+        match Client::new(name, policy) {
             Ok(c) => Arc::new(Mutex::new(c)),
             Err(e) => return e,
         }
@@ -391,27 +508,38 @@ unsafe fn initialize(
     code
 }
 
-unsafe extern "win64" fn QueryContextAttributesW(h: *const Handle, kind: u32, out: *mut usize) -> u32 {
+unsafe fn attributes(h: *const Handle, kind: u32, out: *mut usize, wide: bool) -> u32 {
     let _qos = thread::fibers::host_qos();
     let Some(shared) = session(h) else { return INVALID };
     let client = shared.lock().unwrap();
     if out.is_null() || !client.ready { return INVALID }
     match kind {
-        4 => out.cast::<[u32; 5]>().write([PREFIX as u32, TAG as u32, MAX as u32, 4, 1]),
+        10 => return packages::package("Schannel", wide, out.cast()),
+        4 => {
+            let (prefix, tag) = client.sizes();
+            out.cast::<[u32; 5]>().write([prefix as u32, tag as u32, MAX as u32, 4, 1]);
+        }
         0x53 => return client.peer(out),
         0x5a => {
             let mut suite = 0;
-            if SSLGetNegotiatedCipher(client.ssl, &mut suite) != 0 { return INVALID }
-            let strong = matches!(suite, 0xc030 | 0xc02c);
+            if let Some(stream) = &client.stream {
+                suite = stream.suite();
+            } else if SSLGetNegotiatedCipher(client.ssl, &mut suite) != 0 { return INVALID }
+            let strong = matches!(suite, 0xc030 | 0xc02c | 0x1302);
             let (alg, bits, hash, size) = if strong { (0x6611, 256, 0x800d, 384) } else { (0x660e, 128, 0x800c, 256) };
-            out.cast::<[u32; 7]>().write([0x800, alg, bits, hash, size, 0xaa06, 0]);
+            let (alg, bits) = if suite == 0x1303 { (0, 256) } else { (alg, bits) };
+            let protocol = if client.modern() { TLS13 } else { TLS12 };
+            out.cast::<[u32; 7]>().write([protocol, alg, bits, hash, size, 0xaa06, 0]);
         }
         _ => return UNSUPPORTED,
     }
     0
 }
+unsafe extern "win64" fn QueryContextAttributesW(h: *const Handle, kind: u32, out: *mut usize) -> u32 {
+    attributes(h, kind, out, true)
+}
 unsafe extern "win64" fn QueryContextAttributesA(h: *const Handle, kind: u32, out: *mut usize) -> u32 {
-    QueryContextAttributesW(h, kind, out)
+    attributes(h, kind, out, false)
 }
 unsafe extern "win64" fn ApplyControlToken(h: *const Handle, input: *mut Desc) -> u32 {
     let Some(shared) = session(h) else { return INVALID };
@@ -420,7 +548,7 @@ unsafe extern "win64" fn ApplyControlToken(h: *const Handle, input: *mut Desc) -
     0
 }
 unsafe extern "win64" fn EncryptMessage(h: *const Handle, qop: u32, desc: *mut Desc, _seq: u32) -> u32 {
-    let _qos = thread::fibers::host_qos();
+    let _host = thread::WithoutPeb::enter();
     let Some(shared) = session(h) else { return INVALID };
     let mut c = shared.lock().unwrap();
     if !c.ready || c.closing { return INVALID }
@@ -428,24 +556,31 @@ unsafe extern "win64" fn EncryptMessage(h: *const Handle, qop: u32, desc: *mut D
     let [head, data, tail, ..] = buffers(desc) else { return TOKEN_ERROR };
     if (head.kind, data.kind, tail.kind) != (HEADER, DATA, TRAILER) { return TOKEN_ERROR }
     let n = data.len as usize;
-    if n == 0 || n > MAX || head.bytes().len() < PREFIX || tail.bytes().len() < TAG || data.data.is_null() {
+    let (prefix, tag) = c.sizes();
+    if n == 0 || n > MAX || head.bytes().len() < prefix || tail.bytes().len() < tag || data.data.is_null() {
         return SMALL;
     }
     c.io.output.clear();
-    let mut done = 0;
-    let code = SSLWrite(c.ssl, data.data, n, &mut done);
-    if code != 0 { return status(code) }
-    if done != n || c.io.output.len() != PREFIX + n + TAG { return TOKEN_ERROR }
+    let c = &mut *c;
+    if let Some(stream) = &c.stream {
+        if !stream.write(data.bytes(), &mut c.io.output) { return TOKEN_ERROR }
+    } else {
+        let mut done = 0;
+        let code = SSLWrite(c.ssl, data.data, n, &mut done);
+        if code != 0 { return status(code) }
+        if done != n { return TOKEN_ERROR }
+    }
+    if c.io.output.len() != prefix + n + tag { return TOKEN_ERROR }
     let src = c.io.output.as_ptr();
-    copy_nonoverlapping(src, head.data, PREFIX);
-    copy_nonoverlapping(src.add(PREFIX), data.data, n);
-    copy_nonoverlapping(src.add(PREFIX + n), tail.data, TAG);
-    head.len = PREFIX as u32;
-    tail.len = TAG as u32;
+    copy_nonoverlapping(src, head.data, prefix);
+    copy_nonoverlapping(src.add(prefix), data.data, n);
+    copy_nonoverlapping(src.add(prefix + n), tail.data, tag);
+    head.len = prefix as u32;
+    tail.len = tag as u32;
     0
 }
 unsafe extern "win64" fn DecryptMessage(h: *const Handle, desc: *mut Desc, _seq: u32, qop: *mut u32) -> u32 {
-    let _qos = thread::fibers::host_qos();
+    let _host = thread::WithoutPeb::enter();
     let Some(shared) = session(h) else { return INVALID };
     let mut c = shared.lock().unwrap();
     if !c.ready { return INVALID }
@@ -457,22 +592,30 @@ unsafe extern "win64" fn DecryptMessage(h: *const Handle, desc: *mut Desc, _seq:
         Ok(n) => n,
         Err(e) => return e,
     };
-    c.feed(&bytes[..n]);
     c.io.output.clear();
     let mut plain = [0u8; MAX];
     let mut done = 0;
-    let code = SSLRead(c.ssl, plain.as_mut_ptr(), MAX, &mut done);
-    if code == -9805 { c.ready = false; return EXPIRED }
-    if code != 0 && (code != WOULD_BLOCK || done == 0) {
-        c.ready = false;
-        return if code == WOULD_BLOCK { TOKEN_ERROR } else { status(code) };
+    let (prefix, tag) = c.sizes();
+    if let Some(stream) = &c.stream {
+        done = match stream.read(&bytes[..n], &mut plain) {
+            Ok(size) => size,
+            Err(e) => { c.ready = false; return e }
+        };
+    } else {
+        c.feed(&bytes[..n]);
+        let code = SSLRead(c.ssl, plain.as_mut_ptr(), MAX, &mut done);
+        if code == -9805 { c.ready = false; return EXPIRED }
+        if code != 0 && (code != WOULD_BLOCK || done == 0) {
+            c.ready = false;
+            return if code == WOULD_BLOCK { TOKEN_ERROR } else { status(code) };
+        }
     }
-    if n != PREFIX + done + TAG { return TOKEN_ERROR }
+    if n < prefix + done + tag { return TOKEN_ERROR }
     let extra = bytes.len() - n;
-    copy_nonoverlapping(plain.as_ptr(), src.data.add(PREFIX), done);
-    list[0] = Buffer { kind: HEADER, len: PREFIX as u32, data: src.data };
-    list[1] = Buffer { kind: DATA, len: done as u32, data: src.data.add(PREFIX) };
-    list[2] = Buffer { kind: TRAILER, len: TAG as u32, data: src.data.add(PREFIX + done) };
+    copy_nonoverlapping(plain.as_ptr(), src.data.add(prefix), done);
+    list[0] = Buffer { kind: HEADER, len: prefix as u32, data: src.data };
+    list[1] = Buffer { kind: DATA, len: done as u32, data: src.data.add(prefix) };
+    list[2] = Buffer { kind: TRAILER, len: (n - prefix - done) as u32, data: src.data.add(prefix + done) };
     list[3] = if extra > 0 {
         Buffer { kind: EXTRA, len: extra as u32, data: src.data.add(n) }
     } else {
@@ -513,6 +656,15 @@ macro_rules! interface {
             static TABLE: OnceLock<Table> = OnceLock::new();
             TABLE.get_or_init(|| {
                 let mut f = [refuse as *const () as usize; 31];
+                if size_of::<$char>() == 1 {
+                    f[0] = EnumerateSecurityPackagesA as *const () as usize;
+                    f[1] = QueryCredentialsAttributesA as *const () as usize;
+                    f[16] = QuerySecurityPackageInfoA as *const () as usize;
+                } else {
+                    f[0] = EnumerateSecurityPackagesW as *const () as usize;
+                    f[1] = QueryCredentialsAttributesW as *const () as usize;
+                    f[16] = QuerySecurityPackageInfoW as *const () as usize;
+                }
                 f[2] = $acquire as *const () as usize;
                 f[3] = FreeCredentialsHandle as *const () as usize;
                 f[5] = $start as *const () as usize;
