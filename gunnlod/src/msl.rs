@@ -617,6 +617,13 @@ impl Writer {
             (None, &i.operands[..], PLAIN[(i.op - ATOMIC_AND) as usize])
         };
         let [memory, address, values @ ..] = operands else { return Err("too few operands".into()) };
+        if memory.file == File::Uav {
+            if let Some(Resource::Typed { shape, ty, .. }) = self.uavs.get(&memory.register()).copied() {
+                if shape != Buffer {
+                    return self.atomic_texture(dest, name, memory, address, values, shape, ty);
+                }
+            }
+        }
         let (buffer, size) = self.memory(memory)?;
         let is_typed = memory.file == File::Uav && matches!(self.uavs.get(&memory.register()), Some(Resource::Typed { .. }));
         let word = if is_typed {
@@ -649,6 +656,51 @@ impl Writer {
             }
         };
         self.line(&format!("if ({at} < {size}) {{ {code} }}"));
+        match dest {
+            Some(dest) => self.store(dest, U, &splat(U, components(dest.mask).len(), &old)),
+            None => Ok(()),
+        }
+    }
+    /// Atomic functions on texels, which only the newer Metal calls provide.
+    fn atomic_texture(
+        &mut self, dest: Option<&Operand>, name: &str, memory: &Operand, address: &Operand, values: &[Operand],
+        shape: Shape, ty: Type,
+    ) -> Result {
+        if !matches!(shape, D1 | D1Array | D2 | D2Array | D3) {
+            return Err("atomic functions on this kind of texture are not supported".into());
+        }
+        if ty == F {
+            return Err("atomic functions on floating-point textures are not supported".into());
+        }
+        let signed = ty == I;
+        let texture = format!("u{}", memory.register());
+        let at = self.place(address, shape, [0; 3])?;
+        let value = |w: &Self, n: usize| w.source(values.get(n).ok_or("too few operands")?, ty, &[0]);
+        let old = self.temporary();
+        if name == "compare" {
+            let (wanted, replacement) = (value(self, 0)?, value(self, 1)?);
+            let expected = self.temporary();
+            let vector = if signed { "int4" } else { "uint4" };
+            self.line(&format!("{vector} {expected} = {vector}({wanted});"));
+            self.line(&format!(
+                "while (!{texture}.atomic_compare_exchange_weak({at}, &{expected}, {vector}({replacement})) \
+                 && {expected}.x == {wanted}) {{}}"
+            ));
+            self.line(&format!("uint {old} = uint({expected}.x);"));
+        } else {
+            let operand = value(self, 0)?;
+            let call = if name == "exchange" {
+                format!("{texture}.atomic_exchange({at}, {operand})")
+            } else {
+                let function = match name {
+                    "imax" | "umax" => "max",
+                    "imin" | "umin" => "min",
+                    other => other,
+                };
+                format!("{texture}.atomic_fetch_{function}({at}, {operand})")
+            };
+            self.line(&format!("uint {old} = uint({call}.x);"));
+        }
         match dest {
             Some(dest) => self.store(dest, U, &splat(U, components(dest.mask).len(), &old)),
             None => Ok(()),
@@ -932,6 +984,7 @@ impl Writer {
 
 pub const HELPERS: &str = "\
 #include <metal_stdlib>
+#include <metal_atomic>
 using namespace metal;
 static int to_int(float x) { return isnan(x) ? 0 : x >= 2147483648.0 ? 0x7fffffff : x <= -2147483648.0 ? int(0x80000000) : int(x); }
 static uint to_uint(float x) { return !(x > 0.0) ? 0u : x >= 4294967296.0 ? ~0u : uint(x); }
@@ -1093,10 +1146,18 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                 }
                 w.uavs.insert(slot, resource);
                 if uses(&atomics, File::Uav, slot) {
-                    // Atomic functions need the memory itself.
                     if shape != Buffer {
-                        return Err("atomic functions on textures are not supported".into());
+                        // Atomic functions of Metal work on the texture itself.
+                        if !matches!(shape, D1 | D1Array | D2 | D2Array | D3) || ty == F {
+                            return Err("atomic functions on this kind of texture are not supported".into());
+                        }
+                        let at = take(&mut textures, Kind::UavTexture, slot);
+                        parameters.push(format!(
+                            "texture{}<{}, access::read_write> u{slot} [[texture({at})]]", shape.metal(), ty.name(1)
+                        ));
+                        continue;
                     }
+                    // A buffer of texels is plain memory to Metal.
                     let at = take(&mut buffers, Kind::UavBuffer, slot);
                     parameters.push(format!("device uint* u{slot} [[buffer({at})]]"));
                     continue;

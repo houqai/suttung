@@ -270,7 +270,7 @@ fn buffer_view(body: &Arc<Body>, dxgi: u32, e: Elements, is_uav: bool) -> Option
         offset -= offset % alignment;
     }
     const SHARED: usize = 0;
-    let usage = if is_uav { 3 | metal::long_atomic_usage(f.pixel) } else { 1 };
+    let usage = if is_uav { 3 | metal::long_atomic_usage(f.pixel) | metal::texture_atomic_usage(f.pixel) } else { 1 };
     let key = [f.pixel as usize, usize::MAX, offset, len, usage, 0, 0, 0];
     view.texture = body.view(key, || {
         let d = msg!(metal::class(c"MTLTextureDescriptor"),

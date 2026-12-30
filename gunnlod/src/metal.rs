@@ -127,6 +127,35 @@ pub fn long_atomic_usage(pixel: u32) -> usize {
     const SHADER_ATOMIC: usize = 0x20;
     if pixel == RG32_UINT && has_long_atomics() { SHADER_ATOMIC } else { 0 }
 }
+/// Whether shaders can run atomic functions on textures. Metal can from macOS 14 on.
+fn has_texture_atomics() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        extern "C" {
+            fn sysctlbyname(
+                name: *const c_char, old: *mut c_void, size: *mut usize, new: *const c_void, new_size: usize,
+            ) -> i32;
+        }
+        let mut version = [0u8; 32];
+        let mut size = version.len();
+        let found = unsafe {
+            sysctlbyname(c"kern.osproductversion".as_ptr(), version.as_mut_ptr() as *mut c_void, &mut size,
+                std::ptr::null(), 0) == 0
+        };
+        if !found || size == 0 {
+            return false;
+        }
+        let text = std::str::from_utf8(&version[..size - 1]).unwrap_or("");
+        text.split('.').next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|major| major >= 14)
+    })
+}
+/// What a texture needs for atomic functions on its texels, in addition to its usage.
+pub fn texture_atomic_usage(pixel: u32) -> usize {
+    const R32_UINT: u32 = 53;
+    const R32_SINT: u32 = 54;
+    const SHADER_ATOMIC: usize = 0x20;
+    if has_texture_atomics() && matches!(pixel, R32_UINT | R32_SINT) { SHADER_ATOMIC } else { 0 }
+}
 /// The graphics card. None if there is no usable one.
 pub fn device() -> Option<Id> {
     static DEVICE: OnceLock<Option<Obj>> = OnceLock::new();

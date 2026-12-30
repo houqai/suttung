@@ -292,7 +292,7 @@ pub fn new_texture_of(device: Id, desc: &Desc, is_sparse: bool) -> Option<Vec<Ob
             if desc.format == R32G32_TYPELESS {
                 pixel = format::format(R32G32_UINT)?.pixel;
             }
-            usage |= WRITE | crate::metal::long_atomic_usage(pixel);
+            usage |= WRITE | crate::metal::long_atomic_usage(pixel) | crate::metal::texture_atomic_usage(pixel);
         }
         if desc.bind & (bind::RENDER_TARGET | bind::DEPTH_STENCIL) != 0 {
             usage |= TARGET;

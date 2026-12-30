@@ -366,6 +366,71 @@ static void textures_in_shaders() {
     context->ClearState();
 }
 
+/// Atomic functions on typed unordered access textures.
+static void atomic_textures() {
+    uint32_t pixels[16] = {};
+    pixels[0] = 7;
+    pixels[2 * 4 + 1] = 3;
+    Texture target = texture(4, 4, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS, pixels, 16);
+    Ptr<ID3D11UnorderedAccessView> view;
+    CHECK(device->CreateUnorderedAccessView(target, nullptr, &view) == S_OK);
+    Shader s{COMPUTE};
+    s.uav(0, 3, 4).temps(3).threads(1, 1, 1);
+    // Add three to (1,2), then save the old value at (0,0).
+    s.op(IMM_IADD, {rw(0, "x"), operand(0, UAV, {0}), imm(1, 2, 0, 0), imm(3)});
+    s.op(STORE_UAV, {to(UAV, 0), imm(0, 0, 0, 0), r(0, "xxxx")});
+    // Replace six with three, then compare and exchange three for nine.
+    s.op(ATOMIC_XOR, {operand(0, UAV, {0}), imm(1, 2, 0, 0), imm(5)});
+    s.op(IMM_COMPARE, {rw(1, "x"), operand(0, UAV, {0}), imm(1, 2, 0, 0), imm(3), imm(9)});
+    s.op(STORE_UAV, {to(UAV, 0), imm(0, 1, 0, 0), r(1, "xxxx")});
+    // Both maximums leave nine and the second one returns it.
+    s.op(ATOMIC_UMAX, {operand(0, UAV, {0}), imm(1, 2, 0, 0), imm(4)});
+    s.op(IMM_UMAX, {rw(2, "x"), operand(0, UAV, {0}), imm(1, 2, 0, 0), imm(7)});
+    s.op(STORE_UAV, {to(UAV, 0), imm(0, 2, 0, 0), r(2, "xxxx")});
+    s.op(RET);
+    auto cs = compute_shader(s);
+    context->CSSetShader(cs, nullptr, 0);
+    context->CSSetUnorderedAccessViews(0, 1, &view.p, nullptr);
+    context->Dispatch(1, 1, 1);
+    auto out = read(target);
+    CHECK(out[0] == 3 && out[4] == 3 && out[8] == 9 && out[2 * 4 + 1] == 9 && out[6] == 0);
+    context->ClearState();
+
+    int32_t signed_pixels[8] = {0, -5, 0, 0, 0, 0, 0, 0};
+    Texture signed_target = texture(4, 2, DXGI_FORMAT_R32_SINT, D3D11_BIND_UNORDERED_ACCESS,
+                                   signed_pixels, 16);
+    Ptr<ID3D11UnorderedAccessView> signed_view;
+    CHECK(device->CreateUnorderedAccessView(signed_target, nullptr, &signed_view) == S_OK);
+    Shader t{COMPUTE};
+    t.uav(0, 3, 3).temps(2).threads(1, 1, 1);
+    t.op(IMM_IADD, {rw(0, "x"), operand(0, UAV, {0}), imm(1, 0, 0, 0), imm(3)});
+    t.op(STORE_UAV, {to(UAV, 0), imm(0, 1, 0, 0), r(0, "xxxx")});
+    t.op(RET);
+    auto signed_cs = compute_shader(t);
+    context->CSSetShader(signed_cs, nullptr, 0);
+    context->CSSetUnorderedAccessViews(0, 1, &signed_view.p, nullptr);
+    context->Dispatch(1, 1, 1);
+    out = read(signed_target);
+    CHECK(out[0] == 0 && out[1] == (uint32_t)-2 && out[4] == (uint32_t)-5 && out[5] == 0);
+    context->ClearState();
+
+    // The coordinate of a texture array has the slice as its third number.
+    Texture slices = texture(2, 2, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS, nullptr, 0, 1, 2);
+    Ptr<ID3D11UnorderedAccessView> slice_view;
+    CHECK(device->CreateUnorderedAccessView(slices, nullptr, &slice_view) == S_OK);
+    UINT zero[4] = {};
+    context->ClearUnorderedAccessViewUint(slice_view, zero);
+    Shader a{COMPUTE};
+    a.uav(0, 8, 4).temps(1).threads(1, 1, 1);
+    a.op(ATOMIC_IADD, {operand(0, UAV, {0}), imm(1, 1, 1, 0), imm(7)}).op(RET);
+    auto array_cs = compute_shader(a);
+    context->CSSetShader(array_cs, nullptr, 0);
+    context->CSSetUnorderedAccessViews(0, 1, &slice_view.p, nullptr);
+    context->Dispatch(1, 1, 1);
+    CHECK(read(slices, 0)[3] == 0 && read(slices, 1)[3] == 7);
+    context->ClearState();
+}
+
 // --- Drawing ---
 
 static Ptr<ID3D11VertexShader> vertex_shader(const Shader &s) {
@@ -1195,6 +1260,7 @@ int main() {
     control_flow();
     buffers_in_shaders();
     textures_in_shaders();
+    atomic_textures();
     vertices();
     unaligned_buffer_copy();
     discard_does_not_pin_chunks();

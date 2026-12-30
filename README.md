@@ -115,7 +115,7 @@ neither do games that need protection against cheating.
   so programs that need one must bring `d3dcompiler_47.dll` along.
 - DLLs of C++/CLI, as long as only their machine code is used. There is no .NET.
 - Direct3D 11 with feature level 11.0: vertex, pixel and compute shaders of models 4 and 5, all
-  usual textures and buffers, unordered access views, multisampling, queries, swap chains,
+  usual textures and buffers, unordered access views, atomic functions on textures, multisampling, queries, swap chains,
   deferred contexts and command lists, and predicates that skip commands.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
@@ -135,8 +135,8 @@ neither do games that need protection against cheating.
   goes with messages (`WSARecvMsg` gives none).
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
   to textures, recording, and cameras.
-- In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output, atomic
-  functions on textures, reading back depth buffers with a stencil, and HDR output. What needs
+- In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output,
+  reading back depth buffers with a stencil, and HDR output. What needs
   one of these is not drawn, and Gunnlod says so once.
 - In shaders of model 6: numbers of type `double`, geometry shaders, and atomic functions with 64 bits, except
   for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
