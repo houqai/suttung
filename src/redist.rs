@@ -1,15 +1,52 @@
-//! The DLLs of Visual C++, such as msvcp140.dll. Many programs expect that they are installed.
+//! The DLLs of Visual C++, such as msvcp140.dll and msvcr100.dll. Many programs expect that they
+//! are installed.
 //!
-//! They are not part of Suttung. But Steam downloads the installer of Microsoft along with games
-//! that need it. This is a program with archives inside: the first ones contain others, and
-//! those contain the DLLs. The installer itself never runs.
+//! They are not part of Suttung. But Steam downloads the installers of Microsoft along with games
+//! that need them. Each installer is a program with archives inside: the first ones contain others,
+//! and those contain the DLLs. The installer itself never runs.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-const INSTALLER: &str = "Steamworks Shared/_CommonRedist/vcredist/2022/VC_redist.x64.exe";
-/// What follows the names of DLLs for this processor in the archives.
-const SUFFIX: &str = ".dll_amd64";
+const COMMON_REDIST: &str = "Steamworks Shared/_CommonRedist/vcredist";
+
+struct Series {
+    subdir: &'static str,
+    sentinel: &'static str,
+    families: &'static [&'static str],
+    installers: &'static [&'static str],
+    local: &'static [&'static str],
+}
+const SERIES: [Series; 4] = [
+    Series {
+        subdir: "",
+        sentinel: "vcruntime140.dll",
+        families: &["vcruntime140", "msvcp140", "concrt140", "vccorlib140", "vcomp140", "mfc140", "mfcm140", "vcamp140"],
+        installers: &["2022/VC_redist.x64.exe", "2019/VC_redist.x64.exe"],
+        local: &[],
+    },
+    Series {
+        subdir: "2010",
+        sentinel: "msvcr100.dll",
+        families: &["msvcr100", "msvcp100", "atl100", "mfc100", "mfcm100", "vcomp100"],
+        installers: &["2010/vcredist_x64.exe"],
+        local: &["dependencies/vcredist_x64.exe"],
+    },
+    Series {
+        subdir: "2012",
+        sentinel: "msvcr110.dll",
+        families: &["msvcr110", "msvcp110", "atl110", "mfc110", "mfcm110", "vcomp110", "vccorlib110", "vcamp110"],
+        installers: &["2012/vcredist_x64.exe"],
+        local: &["dependencies/vcredist_x64_2012.exe"],
+    },
+    Series {
+        subdir: "2013",
+        sentinel: "msvcr120.dll",
+        families: &["msvcr120", "msvcp120", "atl120", "mfc120", "mfcm120", "vcomp120", "vccorlib120", "vcamp120"],
+        installers: &["2013/vcredist_x64.exe"],
+        local: &[],
+    },
+];
 
 /// The folder with the DLLs that have been unpacked.
 pub fn folder() -> Option<&'static Path> {
@@ -21,28 +58,69 @@ pub fn folder() -> Option<&'static Path> {
     FOLDER.get_or_init(find).as_deref()
 }
 
-fn belongs(name: &str) -> bool {
-    const FAMILIES: [&str; 6] = ["vcruntime140", "msvcp140", "concrt140", "vccorlib140", "vcomp140", "mfc140"];
-    name.ends_with(".dll") && FAMILIES.iter().any(|f| name.starts_with(f))
-}
-
-/// The file of a DLL. `name` must be in lower case. The first time, this unpacks all of them.
-pub fn find(name: &str, program: &Path) -> Option<PathBuf> {
-    static UNPACKED: OnceLock<()> = OnceLock::new();
-    if !belongs(name) {
+fn series_for(name: &str) -> Option<usize> {
+    if !name.ends_with(".dll") {
         return None;
     }
-    let folder = folder()?;
-    if !folder.exists() {
-        UNPACKED.get_or_init(|| {
-            let games = program.ancestors().find(|p| p.ends_with("steamapps/common"));
-            let installer = games.map(|p| p.join(INSTALLER)).filter(|p| p.exists());
-            if let Some(Err(e)) = installer.map(|i| unpack(&i, folder)) {
+    SERIES.iter().position(|s| s.families.iter().any(|f| name.starts_with(f)))
+}
+
+fn find_installer(series: &Series, program: &Path) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(games) = program.ancestors().find(|p| p.ends_with("steamapps/common")) {
+        roots.push(games.join(COMMON_REDIST));
+    }
+    if let Some(steam) = std::env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
+        roots.push(PathBuf::from(steam).join("steamapps/common").join(COMMON_REDIST));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Library/Application Support/Steam/steamapps/common").join(COMMON_REDIST));
+    }
+    for root in &roots {
+        for rel in series.installers {
+            let path = root.join(rel);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    if let Some(dir) = program.parent() {
+        for rel in series.local {
+            let path = dir.join(rel);
+            if path.exists() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// The file of a DLL. `name` must be in lower case. The first time, this unpacks all of its series.
+pub fn find(name: &str, program: &Path) -> Option<PathBuf> {
+    static UNPACKED: [OnceLock<()>; SERIES.len()] = [const { OnceLock::new() }; SERIES.len()];
+    let index = series_for(name)?;
+    let series = &SERIES[index];
+    let root = folder()?;
+    let target = if series.subdir.is_empty() { root.to_path_buf() } else { root.join(series.subdir) };
+    if !target.join(series.sentinel).exists() {
+        UNPACKED[index].get_or_init(|| {
+            if let Some(Err(e)) = find_installer(series, program).map(|i| unpack(&i, &target)) {
                 eprintln!("suttung: the DLLs of Visual C++ cannot be unpacked: {e}");
             }
         });
     }
-    Some(folder.join(name)).filter(|f| f.exists())
+    Some(target.join(name)).filter(|f| f.exists())
+}
+
+fn dll_name(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(stem) = lower.strip_suffix(".dll_amd64") {
+        return Some(format!("{stem}.dll"));
+    }
+    if let Some(stem) = lower.strip_prefix("f_central_").and_then(|s| s.strip_suffix("_x64")) {
+        return Some(format!("{stem}.dll"));
+    }
+    None
 }
 
 /// The archives inside of a file, by their headers.
@@ -66,7 +144,9 @@ fn archives(file: &[u8]) -> Vec<&[u8]> {
 
 /// The folder appears when everything is in it, because other programs may start meanwhile.
 fn unpack(installer: &Path, folder: &Path) -> std::io::Result<()> {
-    let work = folder.with_extension(std::process::id().to_string());
+    let parent = folder.parent().unwrap_or(folder);
+    std::fs::create_dir_all(parent)?;
+    let work = parent.join(format!("visual-c++.{}", std::process::id()));
     let result = (|| {
         let done = work.join("done");
         std::fs::create_dir_all(&done)?;
@@ -87,9 +167,9 @@ fn unpack(installer: &Path, folder: &Path) -> std::io::Result<()> {
                     continue;
                 }
                 for file in extract(&inner, &work.join(format!("{count}-{i}")))? {
-                    let name = file.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-                    if let Some(name) = name.strip_suffix(SUFFIX) {
-                        std::fs::rename(&file, done.join(format!("{name}.dll")))?;
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    if let Some(dll) = dll_name(&name) {
+                        std::fs::rename(&file, done.join(dll))?;
                     }
                 }
             }
@@ -97,8 +177,17 @@ fn unpack(installer: &Path, folder: &Path) -> std::io::Result<()> {
         if std::fs::read_dir(&done)?.next().is_none() {
             return Err(std::io::Error::other("nothing found in the installer"));
         }
-        // If another program was faster, its folder is as good.
-        std::fs::rename(&done, folder).or_else(|e| if folder.exists() { Ok(()) } else { Err(e) })
+        // If the folder already exists (e.g. a sibling series created visual-c++), move files into it.
+        if folder.exists() {
+            for entry in std::fs::read_dir(&done)?.flatten() {
+                let target = folder.join(entry.file_name());
+                let _ = std::fs::rename(entry.path(), target);
+            }
+            Ok(())
+        } else {
+            // If another program was faster, its folder is as good.
+            std::fs::rename(&done, folder).or_else(|e| if folder.exists() { Ok(()) } else { Err(e) })
+        }
     })();
     let _ = std::fs::remove_dir_all(&work);
     result
@@ -120,7 +209,12 @@ mod tests {
     }
     #[test]
     fn names() {
-        assert!(belongs("vcruntime140_1.dll") && belongs("msvcp140.dll") && belongs("mfc140u.dll"));
-        assert!(!belongs("vcruntime140") && !belongs("msvcp120.dll") && !belongs("kernel32.dll"));
+        assert!(series_for("vcruntime140_1.dll").is_some() && series_for("msvcp140.dll").is_some());
+        assert!(series_for("mfc100u.dll").is_some() && series_for("msvcr100.dll").is_some());
+        assert!(series_for("msvcr110.dll").is_some() && series_for("msvcr120.dll").is_some());
+        assert!(series_for("vcruntime140").is_none() && series_for("kernel32.dll").is_none());
+        assert_eq!(dll_name("msvcp140.dll_amd64").as_deref(), Some("msvcp140.dll"));
+        assert_eq!(dll_name("F_CENTRAL_mfc100u_x64").as_deref(), Some("mfc100u.dll"));
+        assert_eq!(dll_name("F_CENTRAL_msvcr100_x86"), None);
     }
 }

@@ -172,7 +172,7 @@ fn hashes() {
 
 #[test]
 fn rare_functions() {
-    let exe = build("rare", &["-static", "-lrpcrt4", "-lshlwapi"]);
+    let exe = build("rare", &["-static", "-lrpcrt4", "-lshlwapi", "-lole32"]);
     assert_eq!(run_ok(&exe, 42), "");
 }
 
@@ -356,6 +356,12 @@ fn windows_drawing_and_input() {
 #[test]
 fn windows_in_all_pixels() {
     let exe = build("window", &["-static", "-DKNOWS_DENSITY", "-lgdi32", "-luser32"]);
+    assert_eq!(run_ok(&exe, 42), "done\n");
+}
+
+#[test]
+fn dialogs_and_controls() {
+    let exe = build("dialogs", &["-static", "-lgdi32", "-luser32", "-lcomctl32"]);
     assert_eq!(run_ok(&exe, 42), "done\n");
 }
 

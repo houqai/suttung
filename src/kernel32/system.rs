@@ -27,9 +27,13 @@ api! {
     GetSystemInfo GetNativeSystemInfo GlobalMemoryStatus GlobalMemoryStatusEx GetSystemPowerStatus SetThreadExecutionState
     CreateMemoryResourceNotification QueryMemoryResourceNotification
     GetVersion GetVersionExA GetVersionExW RtlGetVersion RtlVerifyVersionInfo VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW
-    GlobalAlloc GlobalReAlloc GlobalLock GlobalUnlock GlobalSize GlobalFree LocalAlloc LocalFree
+    GlobalAlloc GlobalReAlloc GlobalLock GlobalUnlock GlobalSize GlobalFree GlobalFlags GlobalHandle
+    LocalAlloc LocalReAlloc LocalLock LocalUnlock LocalSize LocalFree
     FormatMessageA FormatMessageW OutputDebugStringW SetErrorMode TerminateProcess
     GetLocaleInfoA GetLocaleInfoW CompareStringA CompareStringW IsDBCSLeadByte IsDBCSLeadByteEx
+    GetProfileIntA GetProfileIntW GetProfileStringA GetProfileStringW
+    GetPrivateProfileIntA GetPrivateProfileIntW GetPrivateProfileStringA GetPrivateProfileStringW
+    WritePrivateProfileStringA WritePrivateProfileStringW SearchPathA SearchPathW
     EnumResourceNamesA EnumResourceNamesW RtlCaptureStackBackTrace
 }
 
@@ -520,8 +524,14 @@ pub unsafe extern "win64" fn GlobalAlloc(flags: u32, n: usize) -> *mut c_void {
     const ZERO: u32 = 0x40;
     if flags & ZERO != 0 { sys::calloc(1, n.max(1)) } else { sys::malloc(n.max(1)) }
 }
-unsafe extern "win64" fn GlobalReAlloc(p: *mut c_void, n: usize, _flags: u32) -> *mut c_void {
-    realloc(p, n.max(1))
+unsafe extern "win64" fn GlobalReAlloc(p: *mut c_void, n: usize, flags: u32) -> *mut c_void {
+    const ZERO: u32 = 0x40;
+    let old = if p.is_null() { 0 } else { malloc_size(p) };
+    let new = realloc(p, n.max(1));
+    if flags & ZERO != 0 && !new.is_null() && n > old {
+        (new as *mut u8).add(old).write_bytes(0, n - old);
+    }
+    new
 }
 unsafe extern "win64" fn GlobalLock(p: *mut c_void) -> *mut c_void {
     p
@@ -537,8 +547,26 @@ pub unsafe extern "win64" fn GlobalFree(p: *mut c_void) -> usize {
     sys::free(p);
     0
 }
+unsafe extern "win64" fn GlobalFlags(p: *mut c_void) -> u32 {
+    if p.is_null() { fail(ERROR_INVALID_HANDLE, 0x8000) } else { 0 }
+}
+unsafe extern "win64" fn GlobalHandle(p: *mut c_void) -> *mut c_void {
+    if p.is_null() { fail(ERROR_INVALID_HANDLE, std::ptr::null_mut()) } else { p }
+}
 unsafe extern "win64" fn LocalAlloc(flags: u32, n: usize) -> *mut c_void {
     GlobalAlloc(flags, n)
+}
+unsafe extern "win64" fn LocalReAlloc(p: *mut c_void, n: usize, flags: u32) -> *mut c_void {
+    GlobalReAlloc(p, n, flags)
+}
+unsafe extern "win64" fn LocalLock(p: *mut c_void) -> *mut c_void {
+    GlobalLock(p)
+}
+unsafe extern "win64" fn LocalUnlock(p: *mut c_void) -> Bool {
+    GlobalUnlock(p)
+}
+unsafe extern "win64" fn LocalSize(p: *mut c_void) -> usize {
+    GlobalSize(p)
 }
 unsafe extern "win64" fn LocalFree(p: *mut c_void) -> usize {
     GlobalFree(p)
@@ -723,6 +751,228 @@ unsafe extern "win64" fn IsDBCSLeadByteEx(code_page: u32, byte: u8) -> Bool {
         936 | 949 | 950 => matches!(byte, 0x81..=0xfe) as Bool,
         _ => 0,
     }
+}
+
+// --- INI files and path search ---
+
+fn profile_path(file: &str) -> Option<std::path::PathBuf> {
+    let unix = unix_path(file)?;
+    Some(std::path::PathBuf::from(unix.to_string_lossy().into_owned()))
+}
+fn read_ini(file: &str, section: &str, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(profile_path(file)?).ok()?;
+    let mut in_section = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            in_section = name.trim().eq_ignore_ascii_case(section);
+            continue;
+        }
+        if in_section {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    let v = v.trim();
+                    let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
+                    return Some(v.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+fn write_ini(file: &str, section: &str, key: Option<&str>, value: Option<&str>) -> Bool {
+    let Some(path) = profile_path(file) else { return fail(ERROR_PATH_NOT_FOUND, 0) };
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
+    let mut sec_start = None;
+    let mut sec_end = lines.len();
+    for (i, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if sec_start.is_some() {
+                sec_end = i;
+                break;
+            }
+            if name.trim().eq_ignore_ascii_case(section) {
+                sec_start = Some(i);
+            }
+        }
+    }
+    match (key, value) {
+        (None, _) => {
+            if let Some(start) = sec_start {
+                lines.drain(start..sec_end);
+            }
+        }
+        (Some(k), val) => {
+            if let Some(start) = sec_start {
+                let found = (start + 1..sec_end).find(|&i| {
+                    lines[i].split_once('=').is_some_and(|(lhs, _)| lhs.trim().eq_ignore_ascii_case(k))
+                });
+                match (found, val) {
+                    (Some(i), Some(v)) => lines[i] = format!("{k}={v}"),
+                    (Some(i), None) => _ = lines.remove(i),
+                    (None, Some(v)) => lines.insert(sec_end, format!("{k}={v}")),
+                    (None, None) => {}
+                }
+            } else if let Some(v) = val {
+                lines.push(format!("[{section}]"));
+                lines.push(format!("{k}={v}"));
+            }
+        }
+    }
+    let body = if lines.is_empty() { String::new() } else { format!("{}\r\n", lines.join("\r\n")) };
+    if std::fs::write(path, body).is_ok() { 1 } else { fail_errno(0) }
+}
+fn parse_ini_int(text: &str, default: i32) -> u32 {
+    let s = text.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).unwrap_or(default as u32)
+    } else {
+        s.parse::<i32>().map_or(default as u32, |n| n as u32)
+    }
+}
+unsafe fn write_profile_out<T: Copy + Default>(text: &[T], out: *mut T, room: u32) -> u32 {
+    if out.is_null() || room == 0 {
+        return 0;
+    }
+    let n = text.len().min(room as usize - 1);
+    std::ptr::copy_nonoverlapping(text.as_ptr(), out, n);
+    *out.add(n) = T::default();
+    n as u32
+}
+unsafe extern "win64" fn GetProfileIntA(_section: *const i8, _key: *const i8, default: i32) -> u32 {
+    default as u32
+}
+unsafe extern "win64" fn GetProfileIntW(_section: *const u16, _key: *const u16, default: i32) -> u32 {
+    default as u32
+}
+unsafe extern "win64" fn GetProfileStringA(
+    _section: *const i8, _key: *const i8, default: *const i8, out: *mut u8, room: u32,
+) -> u32 {
+    let text = if default.is_null() { String::new() } else { str_a(default) };
+    write_profile_out(text.as_bytes(), out, room)
+}
+unsafe extern "win64" fn GetProfileStringW(
+    _section: *const u16, _key: *const u16, default: *const u16, out: *mut u16, room: u32,
+) -> u32 {
+    let text = if default.is_null() { String::new() } else { str_w(default) };
+    write_profile_out(&wide(&text), out, room)
+}
+unsafe extern "win64" fn GetPrivateProfileIntA(section: *const i8, key: *const i8, default: i32, file: *const i8) -> u32 {
+    if section.is_null() || key.is_null() || file.is_null() {
+        return default as u32;
+    }
+    read_ini(&str_a(file), &str_a(section), &str_a(key)).map_or(default as u32, |v| parse_ini_int(&v, default))
+}
+unsafe extern "win64" fn GetPrivateProfileIntW(section: *const u16, key: *const u16, default: i32, file: *const u16) -> u32 {
+    if section.is_null() || key.is_null() || file.is_null() {
+        return default as u32;
+    }
+    read_ini(&str_w(file), &str_w(section), &str_w(key)).map_or(default as u32, |v| parse_ini_int(&v, default))
+}
+unsafe extern "win64" fn GetPrivateProfileStringA(
+    section: *const i8, key: *const i8, default: *const i8, out: *mut u8, room: u32, file: *const i8,
+) -> u32 {
+    let fallback = if default.is_null() { String::new() } else { str_a(default).trim_end().to_owned() };
+    let text = if !section.is_null() && !key.is_null() && !file.is_null() {
+        read_ini(&str_a(file), &str_a(section), &str_a(key)).unwrap_or(fallback)
+    } else {
+        fallback
+    };
+    write_profile_out(text.as_bytes(), out, room)
+}
+unsafe extern "win64" fn GetPrivateProfileStringW(
+    section: *const u16, key: *const u16, default: *const u16, out: *mut u16, room: u32, file: *const u16,
+) -> u32 {
+    let fallback = if default.is_null() { String::new() } else { str_w(default).trim_end().to_owned() };
+    let text = if !section.is_null() && !key.is_null() && !file.is_null() {
+        read_ini(&str_w(file), &str_w(section), &str_w(key)).unwrap_or(fallback)
+    } else {
+        fallback
+    };
+    write_profile_out(&wide(&text), out, room)
+}
+unsafe extern "win64" fn WritePrivateProfileStringA(
+    section: *const i8, key: *const i8, value: *const i8, file: *const i8,
+) -> Bool {
+    if section.is_null() || file.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let key = (!key.is_null()).then(|| str_a(key));
+    let value = (!value.is_null()).then(|| str_a(value));
+    write_ini(&str_a(file), &str_a(section), key.as_deref(), value.as_deref())
+}
+unsafe extern "win64" fn WritePrivateProfileStringW(
+    section: *const u16, key: *const u16, value: *const u16, file: *const u16,
+) -> Bool {
+    if section.is_null() || file.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let key = (!key.is_null()).then(|| str_w(key));
+    let value = (!value.is_null()).then(|| str_w(value));
+    write_ini(&str_w(file), &str_w(section), key.as_deref(), value.as_deref())
+}
+fn search_path(dirs: Option<&str>, file: &str, ext: Option<&str>) -> Option<String> {
+    let name = match ext {
+        Some(ext) if !file.contains('.') => format!("{file}{ext}"),
+        _ => file.to_owned(),
+    };
+    let mut candidates = Vec::new();
+    if let Some(dirs) = dirs {
+        candidates.extend(dirs.split(';').filter(|d| !d.is_empty()).map(String::from));
+    } else {
+        candidates.push(current_directory());
+    }
+    for dir in candidates {
+        let full = super::files::full_path(&format!("{}\\{name}", dir.trim_end_matches(['\\', '/'])));
+        if let Some(unix) = unix_path(&full) {
+            if std::path::Path::new(&unix.to_string_lossy().into_owned()).exists() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+unsafe extern "win64" fn SearchPathA(
+    path: *const i8, file: *const i8, ext: *const i8, room: u32, out: *mut u8, part: *mut *mut u8,
+) -> u32 {
+    if file.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let dirs = (!path.is_null()).then(|| str_a(path));
+    let ext = (!ext.is_null()).then(|| str_a(ext));
+    let Some(found) = search_path(dirs.as_deref(), &str_a(file), ext.as_deref()) else {
+        return fail(super::ERROR_FILE_NOT_FOUND, 0);
+    };
+    let len = copy_or_size(found.as_bytes(), out, room);
+    if !part.is_null() && !out.is_null() && len < room {
+        let at = found.rfind(['\\', '/']).map_or(0, |i| i + 1);
+        *part = out.add(at);
+    }
+    len
+}
+unsafe extern "win64" fn SearchPathW(
+    path: *const u16, file: *const u16, ext: *const u16, room: u32, out: *mut u16, part: *mut *mut u16,
+) -> u32 {
+    if file.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let dirs = (!path.is_null()).then(|| str_w(path));
+    let ext = (!ext.is_null()).then(|| str_w(ext));
+    let Some(found) = search_path(dirs.as_deref(), &str_w(file), ext.as_deref()) else {
+        return fail(super::ERROR_FILE_NOT_FOUND, 0);
+    };
+    let units = wide(&found);
+    let len = copy_or_size(&units, out, room);
+    if !part.is_null() && !out.is_null() && len < room {
+        let at = found.rfind(['\\', '/']).map_or(0, |i| i + 1);
+        *part = out.add(wide(&found[..at]).len());
+    }
+    len
 }
 
 // --- Not there yet ---

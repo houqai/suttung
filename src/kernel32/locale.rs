@@ -13,13 +13,16 @@ api! {
     FileTimeToLocalFileTime LocalFileTimeToFileTime SystemTimeToTzSpecificLocalTime TzSpecificLocalTimeToSystemTime
     GetTimeZoneInformation GetDynamicTimeZoneInformation
     FileTimeToDosDateTime DosDateTimeToFileTime EnumCalendarInfoA EnumCalendarInfoExEx GetCalendarInfoEx EnumDateFormatsExEx EnumTimeFormatsEx GetDateFormatA GetTimeFormatA
-    GetDateFormatW GetDateFormatEx GetTimeFormatW GetTimeFormatEx GetNumberFormatEx GetCurrencyFormatEx
+    GetDateFormatW GetDateFormatEx GetTimeFormatW GetTimeFormatEx GetNumberFormatW GetNumberFormatEx
+    GetCurrencyFormatW GetCurrencyFormatEx
     GetACP GetOEMCP GetCPInfo GetCPInfoExW IsValidCodePage AreFileApisANSI
     GetThreadLocale SetThreadLocale GetUserDefaultLCID GetSystemDefaultLCID GetUserDefaultLangID GetSystemDefaultLangID
     GetUserDefaultUILanguage GetSystemDefaultUILanguage GetUserDefaultLocaleName GetSystemDefaultLocaleName
-    GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName EnumSystemLocalesW EnumSystemLocalesEx
-    LCIDToLocaleName LocaleNameToLCID ResolveLocaleName GetLocaleInfoEx
-    GetStringTypeA GetStringTypeW GetStringTypeExW LCMapStringA LCMapStringW LCMapStringEx CompareStringOrdinal CompareStringEx FindStringOrdinal
+    GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName
+    EnumSystemLocalesA EnumSystemLocalesW EnumSystemLocalesEx
+    LCIDToLocaleName LocaleNameToLCID ResolveLocaleName ConvertDefaultLocale GetLocaleInfoEx
+    GetStringTypeA GetStringTypeW GetStringTypeExW LCMapStringA LCMapStringW LCMapStringEx FoldStringW
+    CompareStringOrdinal CompareStringEx FindStringOrdinal
     FindNLSStringEx lstrcmpA lstrcmpiA lstrcmpiW lstrcpyA lstrcpyW lstrcpynA lstrcpynW lstrcatA lstrcatW
 }
 
@@ -385,10 +388,20 @@ fn group_digits(number: &str) -> String {
     }
     format!("{out}.{part:0<2.2}")
 }
+unsafe extern "win64" fn GetNumberFormatW(
+    _locale: u32, flags: u32, number: *const u16, format: usize, out: *mut u16, room: i32,
+) -> i32 {
+    GetNumberFormatEx(0, flags, number, format, out, room)
+}
 unsafe extern "win64" fn GetNumberFormatEx(
     _locale: usize, _flags: u32, number: *const u16, _format: usize, out: *mut u16, room: i32,
 ) -> i32 {
     write_text(&group_digits(&str_w(number)), out, room)
+}
+unsafe extern "win64" fn GetCurrencyFormatW(
+    _locale: u32, flags: u32, number: *const u16, format: usize, out: *mut u16, room: i32,
+) -> i32 {
+    GetCurrencyFormatEx(0, flags, number, format, out, room)
 }
 unsafe extern "win64" fn GetCurrencyFormatEx(
     _locale: usize, _flags: u32, number: *const u16, _format: usize, out: *mut u16, room: i32,
@@ -488,9 +501,17 @@ unsafe extern "win64" fn IsValidLocale(locale: u32, _flags: u32) -> Bool {
 unsafe extern "win64" fn IsValidLocaleName(name: *const u16) -> Bool {
     str_w(name).eq_ignore_ascii_case("en-US") as Bool
 }
+unsafe extern "win64" fn EnumSystemLocalesA(f: unsafe extern "win64" fn(*const i8) -> Bool, _flags: u32) -> Bool {
+    f(c"00000409".as_ptr());
+    1
+}
 unsafe extern "win64" fn EnumSystemLocalesW(f: unsafe extern "win64" fn(*const u16) -> Bool, _flags: u32) -> Bool {
     f(wide("00000409\0").as_ptr());
     1
+}
+unsafe extern "win64" fn FoldStringW(_flags: u32, text: *const u16, len: i32, out: *mut u16, room: i32) -> i32 {
+    let Some(units) = input(text, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    output(units, out, room)
 }
 unsafe extern "win64" fn EnumSystemLocalesEx(
     f: unsafe extern "win64" fn(*const u16, u32, usize) -> Bool, _flags: u32, argument: usize, _reserved: usize,
@@ -507,6 +528,12 @@ unsafe extern "win64" fn LocaleNameToLCID(_name: *const u16, _flags: u32) -> u32
 }
 unsafe extern "win64" fn ResolveLocaleName(_name: *const u16, out: *mut u16, room: i32) -> i32 {
     write_text("en-US", out, room)
+}
+unsafe extern "win64" fn ConvertDefaultLocale(locale: u32) -> u32 {
+    match locale {
+        0 | 0x400 | 0x800 | 0x1000 => ENGLISH,
+        _ => locale,
+    }
 }
 unsafe extern "win64" fn GetLocaleInfoEx(locale: *const u16, what: u32, out: *mut u16, room: i32) -> i32 {
     let name = if locale.is_null() { "en-US".to_owned() } else { str_w(locale) };

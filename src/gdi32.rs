@@ -43,6 +43,7 @@ api! {
     SelectObject DeleteObject GetObjectA GetObjectW GetStockObject GetCurrentObject
     CreateSolidBrush CreateBrushIndirect CreateHatchBrush CreatePatternBrush CreatePen CreatePenIndirect ExtCreatePen
     CreateFontA CreateFontW CreateFontIndirectA CreateFontIndirectW
+    EnumFontFamiliesA EnumFontFamiliesW EnumFontFamiliesExA EnumFontFamiliesExW
     TextOutA TextOutW ExtTextOutA ExtTextOutW GetTextMetricsA GetTextMetricsW GetTextFaceA GetTextFaceW
     GetTextExtentPoint32A GetTextExtentPoint32W GetTextExtentPointA GetTextExtentPointW GetTextExtentExPointW
     GetCharWidth32A GetCharWidth32W GetCharWidthA GetCharWidthW
@@ -54,7 +55,7 @@ api! {
     SetViewportExtEx SetWindowExtEx DPtoLP LPtoDP
     CreateRectRgn CreateRoundRectRgn CreateRectRgnIndirect SetRectRgn CombineRgn OffsetRgn EqualRgn GetRgnBox PtInRegion FillRgn
     SelectClipRgn ExtSelectClipRgn IntersectClipRect ExcludeClipRect GetClipBox GetClipRgn PtVisible RectVisible
-    GdiEntry13 GetRandomRgn GetRegionData RectInRegion SetLayout CreateICW
+    GdiEntry13 GetRandomRgn GetRegionData RectInRegion SetLayout GetLayout GetTextCharset GetTextCharsetInfo CreateICW
     CreatePalette SelectPalette RealizePalette GetSystemPaletteEntries
     ChoosePixelFormat SetPixelFormat GetPixelFormat DescribePixelFormat SwapBuffers
 }
@@ -516,6 +517,25 @@ unsafe extern "win64" fn CreateICW(_driver: usize, _device: usize, _port: usize,
 unsafe extern "win64" fn SetLayout(dc: Handle, _layout: u32) -> u32 {
     const GDI_ERROR: u32 = u32::MAX;
     with(dc, GDI_ERROR, |_| 0)
+}
+unsafe extern "win64" fn GetLayout(dc: Handle) -> u32 {
+    const GDI_ERROR: u32 = u32::MAX;
+    with(dc, GDI_ERROR, |_| 0)
+}
+unsafe extern "win64" fn GetTextCharset(dc: Handle) -> i32 {
+    GetTextCharsetInfo(dc, std::ptr::null_mut(), 0)
+}
+unsafe extern "win64" fn GetTextCharsetInfo(dc: Handle, sig: *mut [u32; 6], _flags: u32) -> i32 {
+    const ANSI_CHARSET: i32 = 0;
+    const DEFAULT_CHARSET: i32 = 1;
+    let is_valid = with(dc, false, |_| true);
+    if !is_valid {
+        return DEFAULT_CHARSET;
+    }
+    if !sig.is_null() {
+        sig.write_unaligned([1, 0, 0, 0, 1, 0]);
+    }
+    ANSI_CHARSET
 }
 unsafe extern "win64" fn DeleteDC(dc: Handle) -> Bool {
     delete_dc(dc) as Bool
@@ -1215,6 +1235,66 @@ unsafe extern "win64" fn SetDIBits(
     copy_all(&b.view(), &view, y);
     view.height
 }
+/// Creates a bitmap from a packed DIB (BITMAPINFOHEADER, optional palette or masks, then pixels).
+pub unsafe fn bitmap_from_dib(info: *const u8) -> Handle {
+    if info.is_null() {
+        return 0;
+    }
+    let u32_at = |at: usize| (info.add(at) as *const u32).read_unaligned();
+    let u16_at = |at: usize| (info.add(at) as *const u16).read_unaligned();
+    let header = u32_at(0) as usize;
+    let (width, height, bpp, compression, used, entry) = match header {
+        12 => (u16_at(4) as i32, u16_at(6) as i32, u16_at(10), 0u32, 0usize, 3usize),
+        40.. => (u32_at(4) as i32, u32_at(8) as i32, u16_at(14), u32_at(16), u32_at(32) as usize, 4usize),
+        _ => return 0,
+    };
+    let palette_bytes = if bpp <= 8 {
+        let count = if used == 0 { 1usize << bpp } else { used.min(1 << bpp) };
+        count * entry
+    } else if header == 40 && compression == 3 {
+        12
+    } else {
+        used * entry
+    };
+    let bits = info.add(header + palette_bytes) as *mut u8;
+    let handle = CreateBitmap(width, height.abs(), 1, 32, std::ptr::null());
+    if handle != 0 {
+        SetDIBits(0, handle, 0, height.unsigned_abs(), bits, info, 0);
+    }
+    handle
+}
+pub fn bitmap_size(handle: Handle) -> Option<(i32, i32)> {
+    bitmap(handle).map(|b| (b.width, b.height))
+}
+pub fn draw_bitmap(dc: Handle, handle: Handle, dst: Rect) -> bool {
+    let Some(b) = bitmap(handle) else { return false };
+    draw(dc, |dc, c| {
+        let to_rect = c.rect(dst);
+        let from = b.view();
+        copy_to(dc, c, to_rect, &from, from.rect(), 0xcc_0020);
+    }) != 0
+}
+pub fn select_object(dc: Handle, handle: Handle) -> Handle {
+    unsafe { SelectObject(dc, handle) }
+}
+pub fn stock_object(index: i32) -> Handle {
+    unsafe { GetStockObject(index) }
+}
+pub fn delete_object(handle: Handle) -> bool {
+    unsafe { DeleteObject(handle) != 0 }
+}
+pub fn set_bk_mode(dc: Handle, mode: i32) -> i32 {
+    unsafe { SetBkMode(dc, mode) }
+}
+pub fn set_text_color(dc: Handle, color: u32) -> u32 {
+    unsafe { SetTextColor(dc, color) }
+}
+pub fn create_font(height: i32, weight: i32, italic: bool, face: &str) -> Handle {
+    add_font(Description {
+        height, weight: if weight == 0 { 400 } else { weight }, italic, underline: false, strike_out: false,
+        char_set: 1, quality: 5, pitch_and_family: 0, face: face.into(),
+    })
+}
 unsafe extern "win64" fn GetDIBits(
     _dc: Handle, handle: Handle, start: u32, lines: u32, bits: *mut u8, info: *mut u8, _usage: u32,
 ) -> i32 {
@@ -1562,6 +1642,7 @@ unsafe extern "win64" fn GetCharWidthA(dc: Handle, first: u32, last: u32, out: *
 }
 
 #[repr(C)]
+#[derive(Clone, std::marker::Copy)]
 struct TextMetric<T> {
     height: i32,
     ascent: i32,
@@ -1628,6 +1709,85 @@ unsafe extern "win64" fn GetTextFaceA(dc: Handle, room: i32, out: *mut u8) -> i3
 }
 unsafe extern "win64" fn GetTextFaceW(dc: Handle, room: i32, out: *mut u16) -> i32 {
     face(dc, room, out, |s| s.encode_utf16().collect())
+}
+#[repr(C)]
+struct EnumLogFontEx<T> {
+    log: LogFont<T>,
+    full: [T; 64],
+    style: [T; 32],
+    script: [T; 32],
+}
+#[repr(C)]
+struct NewTextMetricEx<T> {
+    metric: TextMetric<T>,
+    flags: u32,
+    size_em: u32,
+    cell_height: u32,
+    avg_width: u32,
+    signature: [u32; 6],
+}
+type EnumFontProc<T> = unsafe extern "win64" fn(*const EnumLogFontEx<T>, *const NewTextMetricEx<T>, u32, isize) -> i32;
+unsafe fn enum_fonts<T: std::marker::Copy + Default + PartialEq>(
+    dc: Handle, wanted: &str, callback: Option<EnumFontProc<T>>, param: isize, characters: [T; 4],
+    units: fn(&str) -> Vec<T>,
+) -> i32 {
+    const TRUETYPE_FONTTYPE: u32 = 4;
+    let Some(callback) = callback else { return 0 };
+    let Some(metric) = metrics(dc, characters) else { return 0 };
+    let families: Vec<&str> = if wanted.is_empty() {
+        vec!["Tahoma", "Arial", "Segoe UI", "Courier New", "MS Shell Dlg"]
+    } else {
+        vec![wanted]
+    };
+    let mut last = 1;
+    let copy_to = |dst: &mut [T], text: &str| {
+        let limit = dst.len() - 1;
+        dst.iter_mut().take(limit).zip(units(text)).for_each(|(to, from)| *to = from);
+    };
+    for name in families {
+        let mut entry = EnumLogFontEx {
+            log: LogFont::new(&Description::new(16, name), units(name).into_iter()),
+            full: [T::default(); 64],
+            style: [T::default(); 32],
+            script: [T::default(); 32],
+        };
+        copy_to(&mut entry.full, name);
+        copy_to(&mut entry.style, "Regular");
+        copy_to(&mut entry.script, "Western");
+        let tm = NewTextMetricEx {
+            metric, flags: 0x40, size_em: 2048, cell_height: 16, avg_width: metric.average_width as u32,
+            signature: [1, 0, 0, 0, 1, 0],
+        };
+        last = callback(&entry, &tm, TRUETYPE_FONTTYPE, param);
+        if last == 0 {
+            break;
+        }
+    }
+    last
+}
+unsafe extern "win64" fn EnumFontFamiliesA(
+    dc: Handle, family: *const i8, callback: Option<EnumFontProc<u8>>, param: isize,
+) -> i32 {
+    let wanted = if family.is_null() { String::new() } else { str_a(family) };
+    enum_fonts(dc, &wanted, callback, param, [0x20, 0xff, 0x1f, 0x20], |s| s.as_bytes().to_vec())
+}
+unsafe extern "win64" fn EnumFontFamiliesW(
+    dc: Handle, family: *const u16, callback: Option<EnumFontProc<u16>>, param: isize,
+) -> i32 {
+    let wanted = if family.is_null() { String::new() } else { str_w(family) };
+    enum_fonts(dc, &wanted, callback, param, [0x20, 0xfffd, 0x1f, 0x20], |s| s.encode_utf16().collect())
+}
+unsafe extern "win64" fn EnumFontFamiliesExA(
+    dc: Handle, log: *const LogFont<u8>, callback: Option<EnumFontProc<u8>>, param: isize, _flags: u32,
+) -> i32 {
+    let wanted = if log.is_null() { String::new() } else { (*log).describe(|s| String::from_utf8_lossy(s).into()).face };
+    enum_fonts(dc, &wanted, callback, param, [0x20, 0xff, 0x1f, 0x20], |s| s.as_bytes().to_vec())
+}
+unsafe extern "win64" fn EnumFontFamiliesExW(
+    dc: Handle, log: *const LogFont<u16>, callback: Option<EnumFontProc<u16>>, param: isize, _flags: u32,
+) -> i32 {
+    let wanted = if log.is_null() { String::new() } else { (*log).describe(String::from_utf16_lossy).face };
+    enum_fonts(dc, &wanted, callback, param, [0x20, 0xfffd, 0x1f, 0x20], |s| s.encode_utf16().collect())
 }
 
 // --- Regions ---

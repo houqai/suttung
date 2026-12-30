@@ -27,6 +27,7 @@ api! {
     CreateToolhelp32Snapshot Process32First Process32FirstW Process32Next Process32NextW Thread32First Thread32Next
     Module32First Module32FirstW Module32Next Module32NextW
     GlobalAddAtomA GlobalAddAtomW GlobalFindAtomA GlobalFindAtomW GlobalDeleteAtom
+    GlobalGetAtomNameA GlobalGetAtomNameW AddAtomA AddAtomW FindAtomA FindAtomW DeleteAtom GetAtomNameA GetAtomNameW
     GetVolumeInformationA GetVolumeInformationW GetLogicalDriveStringsA GetLogicalDriveStringsW QueryDosDeviceA QueryDosDeviceW
     GetVolumePathNameA GetVolumePathNameW GetVolumeNameForVolumeMountPointA GetVolumeNameForVolumeMountPointW
     GetTempFileNameA GetTempFileNameW
@@ -683,15 +684,16 @@ unsafe fn atom(name: usize, read: impl FnOnce() -> String, add: bool) -> u16 {
     if name < 0x1_0000 {
         return name as u16;
     }
-    let name = read().to_lowercase();
-    if let Some(number) = name.strip_prefix('#').and_then(|n| n.parse().ok()).filter(|n| usize::from(*n) < FIRST_ATOM) {
+    let raw = read();
+    let lower = raw.to_lowercase();
+    if let Some(number) = lower.strip_prefix('#').and_then(|n| n.parse().ok()).filter(|n| usize::from(*n) < FIRST_ATOM) {
         return number;
     }
     let mut atoms = ATOMS.lock().unwrap();
-    let found = atoms.iter().position(|(n, count)| *n == name && *count > 0);
+    let found = atoms.iter().position(|(n, count)| n.to_lowercase() == lower && *count > 0);
     let Some(i) = found.or_else(|| add.then_some(atoms.len())) else { return fail(ERROR_FILE_NOT_FOUND, 0) };
     if i == atoms.len() {
-        atoms.push((name, 0));
+        atoms.push((raw, 0));
     }
     atoms[i].1 += add as u32;
     (FIRST_ATOM + i) as u16
@@ -715,6 +717,56 @@ unsafe extern "win64" fn GlobalDeleteAtom(atom: u16) -> u16 {
         }
     }
     0
+}
+fn atom_name(atom: u16) -> Option<String> {
+    if usize::from(atom) < FIRST_ATOM {
+        return (atom != 0).then(|| format!("#{atom}"));
+    }
+    let atoms = ATOMS.lock().unwrap();
+    atoms.get(usize::from(atom) - FIRST_ATOM).filter(|(_, count)| *count > 0).map(|(name, _)| name.clone())
+}
+unsafe extern "win64" fn GlobalGetAtomNameA(atom: u16, out: *mut u8, room: i32) -> u32 {
+    if out.is_null() || room <= 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let Some(name) = atom_name(atom) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(room as usize - 1);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n);
+    *out.add(n) = 0;
+    n as u32
+}
+unsafe extern "win64" fn GlobalGetAtomNameW(atom: u16, out: *mut u16, room: i32) -> u32 {
+    if out.is_null() || room <= 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let Some(name) = atom_name(atom) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let units = wide(&name);
+    let n = units.len().min(room as usize - 1);
+    std::ptr::copy_nonoverlapping(units.as_ptr(), out, n);
+    *out.add(n) = 0;
+    n as u32
+}
+unsafe extern "win64" fn AddAtomA(name: *const i8) -> u16 {
+    GlobalAddAtomA(name)
+}
+unsafe extern "win64" fn AddAtomW(name: *const u16) -> u16 {
+    GlobalAddAtomW(name)
+}
+unsafe extern "win64" fn FindAtomA(name: *const i8) -> u16 {
+    GlobalFindAtomA(name)
+}
+unsafe extern "win64" fn FindAtomW(name: *const u16) -> u16 {
+    GlobalFindAtomW(name)
+}
+unsafe extern "win64" fn DeleteAtom(atom: u16) -> u16 {
+    GlobalDeleteAtom(atom)
+}
+unsafe extern "win64" fn GetAtomNameA(atom: u16, out: *mut u8, room: i32) -> u32 {
+    GlobalGetAtomNameA(atom, out, room)
+}
+unsafe extern "win64" fn GetAtomNameW(atom: u16, out: *mut u16, room: i32) -> u32 {
+    GlobalGetAtomNameW(atom, out, room)
 }
 
 // --- Volumes and temporary files ---

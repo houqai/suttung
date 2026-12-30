@@ -178,6 +178,9 @@ unsafe extern "win64" fn DispatchMessageA(m: *const Msg) -> isize {
     let Some((f, unicode)) = state().get(m.hwnd).map(|w| (w.procedure, w.unicode)) else { return 0 };
     call(f, unicode, m.hwnd, m.message, m.w, m.l, unicode)
 }
+pub(super) unsafe fn dispatch(m: *const Msg, _unicode: bool) -> isize {
+    DispatchMessageA(m)
+}
 unsafe extern "win64" fn DispatchMessageW(m: *const Msg) -> isize {
     DispatchMessageA(m)
 }
@@ -217,7 +220,7 @@ unsafe extern "win64" fn GetWindowTextLengthW(hwnd: Hwnd) -> i32 {
 
 // --- The default procedure ---
 
-unsafe fn default(hwnd: Hwnd, message: u32, w: usize, l: isize, unicode: bool) -> isize {
+pub(super) unsafe fn default(hwnd: Hwnd, message: u32, w: usize, l: isize, unicode: bool) -> isize {
     const SC_CLOSE: usize = 0xf060;
     match message {
         WM_NCCREATE | WM_QUERYOPEN | WM_NCACTIVATE | WM_QUERYENDSESSION => 1,
@@ -338,9 +341,12 @@ unsafe extern "win64" fn DefWindowProcA(hwnd: Hwnd, message: u32, w: usize, l: i
 unsafe extern "win64" fn DefWindowProcW(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
     default(hwnd, message, w, l, true)
 }
+pub(super) fn def_dlg_proc_w_addr() -> usize {
+    DefDlgProcW as *const () as usize
+}
 unsafe extern "win64" fn DefDlgProcA(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
-    default(hwnd, message, w, l, false)
+    dialogs::def_dlg_proc(hwnd, message, w, l, false)
 }
 unsafe extern "win64" fn DefDlgProcW(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
-    default(hwnd, message, w, l, true)
+    dialogs::def_dlg_proc(hwnd, message, w, l, true)
 }

@@ -353,6 +353,12 @@ unsafe extern "win64" fn EndPaint(hwnd: Hwnd, p: *const PaintStruct) -> Bool {
     present(hwnd);
     1
 }
+pub(super) unsafe fn begin_paint(hwnd: Hwnd, out: *mut u8) -> Handle {
+    BeginPaint(hwnd, out as *mut PaintStruct)
+}
+pub(super) unsafe fn end_paint(hwnd: Hwnd, p: *const u8) -> Bool {
+    EndPaint(hwnd, p as *const PaintStruct)
+}
 /// What DefWindowProc does for WM_PAINT.
 pub(super) fn paint_nothing(hwnd: Hwnd) {
     let mut p = PaintStruct { dc: 0, erase: 0, area: Rect::default(), reserved: [0; 10] };
@@ -579,6 +585,15 @@ fn draw_text(dc: Handle, text: Vec<u16>, r: &mut Rect, flags: u32) -> i32 {
         y += line_height;
     }
     height
+}
+pub(super) unsafe fn frame_rect(dc: Handle, r: Rect, brush: Handle) -> i32 {
+    FrameRect(dc, &r, brush)
+}
+pub(super) unsafe fn draw_edge(dc: Handle, r: &mut Rect, edge: u32, flags: u32) -> Bool {
+    DrawEdge(dc, r, edge, flags)
+}
+pub(super) fn draw_text_w(dc: Handle, text: &[u16], r: &mut Rect, flags: u32) -> i32 {
+    draw_text(dc, text.to_vec(), r, flags)
 }
 unsafe extern "win64" fn DrawTextA(dc: Handle, text: *const u8, len: i32, r: *mut Rect, flags: u32) -> i32 {
     let text = if len < 0 { str_a(text as *const i8).encode_utf16().collect() } else { gdi32::text_a(text, len) };

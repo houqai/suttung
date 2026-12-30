@@ -169,6 +169,7 @@ pub fn unix_path(path: &str) -> Option<CString> {
         return None;
     }
     let path = match path.as_bytes() {
+        [b'z' | b'Z', b':'] => "/",
         [b'z' | b'Z', b':', rest @ ..] if rest.first() == Some(&b'/') => &path[2..],
         [b'c' | b'C', b':', rest @ ..] if rest.is_empty() || rest[0] == b'/' => {
             return CString::new(crate::drive::file(&path[2..])?.to_str()?).ok();
@@ -183,8 +184,8 @@ pub fn windows_path(path: &std::path::Path) -> String {
     if let Some(name) = steam::windows_files().and_then(|folder| path.strip_prefix(folder).ok()) {
         return format!("C:\\Program Files (x86)\\Steam\\{}", name.to_string_lossy().replace('/', "\\"));
     }
-    if let Some(name) = redist::folder().and_then(|folder| path.strip_prefix(folder).ok()) {
-        return format!("C:\\Windows\\System32\\{}", name.to_string_lossy().replace('/', "\\"));
+    if let Some(name) = redist::folder().and_then(|folder| path.strip_prefix(folder).ok()).and_then(|p| p.file_name()) {
+        return format!("C:\\Windows\\System32\\{}", name.to_string_lossy());
     }
     if let Some(name) = crate::drive::place().and_then(|root| path.strip_prefix(root).ok()) {
         return format!("C:\\{}", name.to_string_lossy().replace('/', "\\"));

@@ -899,6 +899,18 @@ unsafe extern "win64" fn ReleaseCapture() -> Bool {
     }
     1
 }
+pub(super) fn is_key_down(code: u8) -> bool {
+    unsafe { GetKeyState(code as i32) < 0 }
+}
+pub(super) fn set_capture(hwnd: Hwnd) -> Hwnd {
+    unsafe { SetCapture(hwnd) }
+}
+pub(super) fn release_capture() -> Bool {
+    unsafe { ReleaseCapture() }
+}
+pub(super) fn get_capture() -> Hwnd {
+    unsafe { GetCapture() }
+}
 unsafe extern "win64" fn GetCapture() -> Hwnd {
     own_queue(&mut state()).capture
 }

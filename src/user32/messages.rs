@@ -21,7 +21,7 @@ api! {
     MsgWaitForMultipleObjects MsgWaitForMultipleObjectsEx GetQueueStatus GetInputState
     GetMessageTime GetMessagePos GetMessageExtraInfo SetMessageExtraInfo InSendMessage InSendMessageEx ReplyMessage
     SetTimer KillTimer RegisterWindowMessageA RegisterWindowMessageW RegisterClipboardFormatA RegisterClipboardFormatW
-    IsDialogMessageA IsDialogMessageW TranslateAcceleratorA TranslateAcceleratorW
+    TranslateAcceleratorA TranslateAcceleratorW
     WaitForInputIdle AttachThreadInput
 }
 
@@ -596,14 +596,11 @@ unsafe extern "win64" fn KillTimer(hwnd: Hwnd, id: usize) -> Bool {
     (queue.timers.len() < before) as Bool
 }
 
+pub(super) unsafe fn get_for_dialog(out: *mut Msg) -> Bool {
+    GetMessageW(out, 0, 0, 0)
+}
 // --- Without an effect ---
 
-unsafe extern "win64" fn IsDialogMessageA(_dialog: Hwnd, _m: *const Msg) -> Bool {
-    0
-}
-unsafe extern "win64" fn IsDialogMessageW(_dialog: Hwnd, _m: *const Msg) -> Bool {
-    0
-}
 unsafe extern "win64" fn TranslateAcceleratorA(_hwnd: Hwnd, _table: Handle, _m: *const Msg) -> i32 {
     0
 }

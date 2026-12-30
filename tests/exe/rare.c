@@ -115,8 +115,92 @@ static void file_names(void) {
     CHECK(GetLastError() == ERROR_HANDLE_EOF);
 }
 
+static BOOL CALLBACK on_locale_a(LPSTR name) {
+    return name && name[0] != 0;
+}
+static int onexit_ran;
+static int __cdecl onexit_cb(void) {
+    onexit_ran++;
+    return 0;
+}
+static void test_profiles_atoms_paths(void) {
+    // Z: drive root resolves to macOS root directory.
+    DWORD attrs = GetFileAttributesW(L"Z:");
+    CHECK(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY));
+
+    // Local/Global memory helpers
+    HLOCAL loc = LocalAlloc(LMEM_FIXED | LMEM_ZEROINIT, 16);
+    CHECK(loc != NULL && LocalLock(loc) == loc && LocalSize(loc) >= 16);
+    ((BYTE *)loc)[0] = 9;
+    loc = LocalReAlloc(loc, 64, LMEM_MOVEABLE | LMEM_ZEROINIT);
+    CHECK(loc != NULL && ((BYTE *)loc)[0] == 9 && ((BYTE *)loc)[63] == 0 && LocalSize(loc) >= 64);
+    LocalUnlock(loc);
+    CHECK(LocalFree(loc) == NULL);
+    HGLOBAL glob = GlobalAlloc(GMEM_FIXED, 16);
+    CHECK(glob && GlobalHandle(glob) == glob && GlobalFlags(glob) == 0 && GlobalFree(glob) == NULL);
+
+    // INI profile APIs
+    DeleteFileW(L"test.ini");
+    CHECK(WritePrivateProfileStringW(L"Video", L"Width", L"2600", L".\\test.ini"));
+    CHECK(WritePrivateProfileStringA("Video", "FullScreen", "1", ".\\test.ini"));
+    WCHAR wbuf[64];
+    char abuf[64];
+    CHECK(GetPrivateProfileStringW(L"Video", L"Width", L"0", wbuf, 64, L".\\test.ini") == 4 && !wcscmp(wbuf, L"2600"));
+    CHECK(GetPrivateProfileIntW(L"Video", L"Width", 0, L".\\test.ini") == 2600);
+    CHECK(GetPrivateProfileStringA("Video", "FullScreen", "0", abuf, 64, ".\\test.ini") == 1 && !strcmp(abuf, "1"));
+    CHECK(GetPrivateProfileIntA("Video", "FullScreen", 0, ".\\test.ini") == 1);
+    CHECK(GetProfileIntW(L"None", L"Missing", 17) == 17);
+    CHECK(GetProfileStringW(L"None", L"Missing", L"def", wbuf, 64) == 3 && !wcscmp(wbuf, L"def"));
+    CHECK(SearchPathW(L".", L"test.ini", NULL, 64, wbuf, NULL) > 0);
+    CHECK(SearchPathA(".", "test.ini", NULL, 64, abuf, NULL) > 0);
+    DeleteFileW(L"test.ini");
+
+    // Atoms
+    ATOM ga = GlobalAddAtomW(L"SuttungAtom");
+    CHECK(ga && GlobalGetAtomNameW(ga, wbuf, 64) == 11 && !wcscmp(wbuf, L"SuttungAtom"));
+    GlobalDeleteAtom(ga);
+    ATOM la = AddAtomA("LocalAtom");
+    CHECK(la && GetAtomNameA(la, abuf, 64) == 9 && !strcmp(abuf, "LocalAtom"));
+    DeleteAtom(la);
+
+    // Locale and string folding
+    CHECK(ConvertDefaultLocale(LOCALE_USER_DEFAULT) == 0x0409);
+    CHECK(EnumSystemLocalesA(on_locale_a, LCID_INSTALLED));
+    CHECK(GetNumberFormatW(LOCALE_USER_DEFAULT, 0, L"1234.5", NULL, wbuf, 64) > 0 && wcsstr(wbuf, L"1,234.50"));
+    CHECK(GetCurrencyFormatW(LOCALE_USER_DEFAULT, 0, L"12.5", NULL, wbuf, 64) > 0 && wcsstr(wbuf, L"$12.50"));
+    CHECK(FoldStringW(MAP_FOLDDIGITS, L"42", -1, wbuf, 64) == 3 && !wcscmp(wbuf, L"42"));
+
+    // SHLWAPI wide path helpers
+    WCHAR p[MAX_PATH];
+    wcscpy(p, L"C:\\dir\\game.exe");
+    CHECK(!wcscmp(PathFindExtensionW(p), L".exe"));
+    PathRemoveExtensionW(p);
+    CHECK(!wcscmp(p, L"C:\\dir\\game"));
+    CHECK(PathStripToRootW(p) && !wcscmp(p, L"C:\\"));
+    CHECK(PathIsUNCW(L"\\\\server\\share") && !PathIsUNCW(L"C:\\dir"));
+    LPWSTR dup = NULL;
+    CHECK(SHStrDupW(L"copy", &dup) == S_OK && dup && !wcscmp(dup, L"copy"));
+    CoTaskMemFree(dup);
+
+    // _onexit / __dllonexit in msvcrt
+    HMODULE crt = GetModuleHandleA("msvcrt.dll");
+    if (!crt) crt = LoadLibraryA("msvcrt.dll");
+    typedef int (__cdecl *fn_t)(void);
+    fn_t (__cdecl *p_onexit)(fn_t) = (void *)GetProcAddress(crt, "_onexit");
+    fn_t (__cdecl *p_dllonexit)(fn_t, fn_t **, fn_t **) = (void *)GetProcAddress(crt, "__dllonexit");
+    CHECK(p_onexit && p_dllonexit);
+    if (p_dllonexit) {
+        fn_t *begin = NULL, *end = NULL;
+        CHECK(p_dllonexit(onexit_cb, &begin, &end) == onexit_cb && begin && end == begin + 1);
+        begin[0]();
+        CHECK(onexit_ran == 1);
+        free(begin);
+    }
+}
+
 int main(void) {
     more_functions();
+    test_profiles_atoms_paths();
     WCHAR wide[1024];
     CHECK(wsprintfW(wide, L"%s %d %u %c %04x", L"text", -5, 7u, L'z', 0x1f) == 16 && !wcscmp(wide, L"text -5 7 z 001f"));
 

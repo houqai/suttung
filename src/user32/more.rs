@@ -7,7 +7,7 @@ api! {
     GetTouchInputInfo CloseTouchInputHandle RegisterTouchWindow UnregisterTouchWindow IsTouchWindow
     RegisterHotKey UnregisterHotKey
     GetKeyboardLayoutNameW
-    DialogBoxParamA DialogBoxParamW SetDlgItemTextA SetDlgItemTextW DrawStateW LoadStringA LoadStringW
+    DrawStateW LoadStringA LoadStringW
 }
 
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
@@ -116,19 +116,6 @@ unsafe extern "win64" fn UnregisterHotKey(_hwnd: Hwnd, _id: i32) -> Bool {
     1
 }
 
-// Dialogs from templates and their controls do not exist yet.
-unsafe extern "win64" fn DialogBoxParamW(_module: usize, _template: usize, _owner: Hwnd, _f: usize, _argument: isize) -> isize {
-    fail(ERROR_CALL_NOT_IMPLEMENTED, -1)
-}
-unsafe extern "win64" fn DialogBoxParamA(_module: usize, _template: usize, _owner: Hwnd, _f: usize, _argument: isize) -> isize {
-    fail(ERROR_CALL_NOT_IMPLEMENTED, -1)
-}
-unsafe extern "win64" fn SetDlgItemTextW(_dialog: Hwnd, _item: i32, _text: usize) -> Bool {
-    0
-}
-unsafe extern "win64" fn SetDlgItemTextA(_dialog: Hwnd, _item: i32, _text: usize) -> Bool {
-    0
-}
 unsafe extern "win64" fn DrawStateW(
     _dc: usize, _brush: usize, _f: usize, _data: isize, _wide: usize, _x: i32, _y: i32, _w: i32, _h: i32, _flags: u32,
 ) -> Bool {

@@ -71,7 +71,7 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| rare::lookup_kernel(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 54] = [
+static BUILTINS: [Builtin; 55] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
@@ -87,6 +87,7 @@ static BUILTINS: [Builtin; 54] = [
     dll(&["setupapi", "cfgmgr32"], shell::lookup),
     dll(&["imm32"], shell::lookup),
     Builtin { names: &["comctl32"], lookup: shell::lookup, ordinals: shell::COMCTL32_ORDINALS },
+    dll(&["riched20", "msftedit"], small::lookup),
     dll(&["d3d11"], graphics::lookup_d3d11),
     Builtin { names: &["d3d12"], lookup: graphics::lookup_d3d12, ordinals: graphics::D3D12_ORDINALS },
     dll(&["dxgi"], graphics::lookup_dxgi),

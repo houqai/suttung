@@ -80,16 +80,18 @@ neither do games that need protection against cheating.
   the game (`steamapps/compatdata/<number>/pfx/drive_c`, as with Proton), or in
   `~/Library/Application Support/Suttung/games/<program>/drive_c`. Steam Cloud loads saved games of
   Windows into the first one.
-- Windows and child windows, messages, timers, keyboard, mouse, raw input, DirectInput, message boxes.
+- Windows and child windows, messages, timers, keyboard, mouse, raw input, DirectInput, message boxes,
+  thread CBT hooks, dialogs from templates and standard controls (buttons, labels, edit and rich edit fields,
+  list boxes, combo boxes and tabs).
 - The main screen and its current resolution, refresh rate and SDR color format through `QueryDisplayConfig`
   and `DisplayConfigGetDeviceInfo`. Programs can choose another resolution: the Mac keeps its own one, and the
   windows of the program are stretched.
 - Drawing with GDI: shapes, bitmaps, text, regions.
 - Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.
-- Visual C++ runtime DLLs that a program brings along. If it does not, they come from the installer
-  of Microsoft that Steam downloads with many games. It is unpacked once, into
-  `~/Library/Application Support/Suttung/visual-c++`, and never runs.
+- Visual C++ runtime DLLs that a program brings along. If it does not, they come from the Microsoft
+  Visual C++ 2010–2022 installers that Steam downloads with many games. They are unpacked once, into
+  `~/Library/Application Support/Suttung/visual-c++`, and never run.
 - The network: TCP and UDP sockets for IPv4 and IPv6 that wait, do not wait, report events, or work in the
   background with events, completion ports and `AcceptEx`/`ConnectEx`; names, network adapters, and WinHTTP.
   macOS checks the certificates for HTTPS, and programs that check them on their own find the authorities of
@@ -149,8 +151,8 @@ neither do games that need protection against cheating.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
 - Services and the keys that Windows itself has in the registry.
 - Windows data protection (DPAPI) and conversion of security descriptor strings (SDDL).
-- Standard controls such as buttons and text fields, menus, dialogs from templates, icons,
-  cursors with a picture that are not in files of their own, hooks, dropping files, input methods, and game controllers.
+- Menus, icons, cursors with a picture that are not in files of their own, global hooks, dropping files,
+  input methods, and game controllers.
 - All monitors but the main one. On Retina screens, programs that say they know about dense screens get all pixels.
   For the others one pixel covers several of the screen. `SUTTUNG_RETINA=0` does that for all programs, which is faster.
 - Stack overflow ends the program instead of raising an exception.

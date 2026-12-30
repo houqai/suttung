@@ -53,7 +53,7 @@ api! { lookup_here:
     _configure_narrow_argv _configure_wide_argv _initialize_narrow_environment _initialize_wide_environment
     _get_initial_narrow_environment _set_app_type _set_new_mode _set_fmode _configthreadlocale __setusermatherr
     _set_invalid_parameter_handler _initterm _initterm_e
-    _initialize_onexit_table _register_onexit_function _execute_onexit_table
+    _initialize_onexit_table _register_onexit_function _execute_onexit_table __dllonexit _onexit
     _crt_atexit _cexit exit _exit abort _assert signal getenv strerror
 
     malloc calloc realloc free _msize _aligned_malloc _aligned_free
@@ -490,6 +490,35 @@ unsafe extern "win64" fn _register_onexit_function(table: usize, f: Option<Callb
 unsafe extern "win64" fn _execute_onexit_table(table: usize) -> c_int {
     run_exit_functions(table);
     0
+}
+unsafe extern "win64" fn _onexit(f: Option<Callback>) -> Option<Callback> {
+    if _register_onexit_function(0, f) == 0 { f } else { None }
+}
+/// Appends `func` to a DLL's malloc-backed exit list (`*pbegin..*pend`), growing it when full.
+unsafe extern "win64" fn __dllonexit(func: usize, pbegin: *mut *mut usize, pend: *mut *mut usize) -> usize {
+    extern "C" {
+        fn malloc_size(p: Ptr) -> usize;
+    }
+    if pbegin.is_null() || pend.is_null() {
+        return 0;
+    }
+    let mut begin = *pbegin;
+    let mut end = *pend;
+    let count = if begin.is_null() { 0 } else { (end as usize).saturating_sub(begin as usize) / size_of::<usize>() };
+    let cap = if begin.is_null() { 0 } else { malloc_size(begin.cast()) / size_of::<usize>() };
+    if count >= cap {
+        let next = (count + 32).max(32);
+        let grown = c::realloc(begin.cast(), next * size_of::<usize>()).cast::<usize>();
+        if grown.is_null() {
+            return 0;
+        }
+        begin = grown;
+        end = grown.add(count);
+        *pbegin = begin;
+    }
+    *end = func;
+    *pend = end.add(1);
+    func
 }
 unsafe extern "win64" fn _cexit() {
     run_exit_functions(0);

@@ -17,10 +17,10 @@ api! {
     MessageBoxA MessageBoxW MessageBoxExA MessageBoxExW MessageBeep
     LoadIconA LoadIconW LoadImageA LoadImageW DestroyIcon CreateIconIndirect CreateIconFromResourceEx CopyIcon
     DrawIcon DrawIconEx GetIconInfo
-    CopyImage CreateIconFromResource DialogBoxIndirectParamA DialogBoxIndirectParamW EndDialog
+    CopyImage CreateIconFromResource GetDialogBaseUnits
+    GetMenuCheckMarkDimensions
     CreateCaret DestroyCaret ShowCaret HideCaret SetCaretPos GetCaretPos GetCaretBlinkTime
     GetSystemMenu GetMenu SetMenu DrawMenuBar DeleteMenu RemoveMenu EnableMenuItem DestroyMenu
-    SetWindowsHookExA SetWindowsHookExW UnhookWindowsHookEx CallNextHookEx
     RegisterDeviceNotificationA RegisterDeviceNotificationW UnregisterDeviceNotification
     SetRect SetRectEmpty CopyRect IsRectEmpty PtInRect OffsetRect InflateRect IntersectRect UnionRect EqualRect
     SubtractRect SetProcessDefaultLayout NotifyWinEvent
@@ -566,23 +566,25 @@ unsafe extern "win64" fn LoadIconA(_instance: usize, _name: usize) -> Handle {
 unsafe extern "win64" fn LoadIconW(_instance: usize, _name: usize) -> Handle {
     ICON
 }
-unsafe fn load_image(name: usize, kind: u32, flags: u32, unicode: bool) -> Handle {
+unsafe fn load_image(instance: usize, name: usize, kind: u32, flags: u32, unicode: bool) -> Handle {
     const LR_LOADFROMFILE: u32 = 0x10;
+    const IMAGE_BITMAP: u32 = 0;
     const IMAGE_ICON: u32 = 1;
     const IMAGE_CURSOR: u32 = 2;
     const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
     match kind {
+        IMAGE_BITMAP if flags & LR_LOADFROMFILE == 0 => dialogs::load_bitmap(instance, name, unicode),
         IMAGE_ICON => ICON,
         IMAGE_CURSOR if flags & LR_LOADFROMFILE != 0 => cursors::load(&string(name, unicode)),
         IMAGE_CURSOR => input::load_cursor(name),
         _ => fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0),
     }
 }
-unsafe extern "win64" fn LoadImageA(_instance: usize, name: usize, kind: u32, _w: i32, _h: i32, flags: u32) -> Handle {
-    load_image(name, kind, flags, false)
+unsafe extern "win64" fn LoadImageA(instance: usize, name: usize, kind: u32, _w: i32, _h: i32, flags: u32) -> Handle {
+    load_image(instance, name, kind, flags, false)
 }
-unsafe extern "win64" fn LoadImageW(_instance: usize, name: usize, kind: u32, _w: i32, _h: i32, flags: u32) -> Handle {
-    load_image(name, kind, flags, true)
+unsafe extern "win64" fn LoadImageW(instance: usize, name: usize, kind: u32, _w: i32, _h: i32, flags: u32) -> Handle {
+    load_image(instance, name, kind, flags, true)
 }
 /// An icon, or a cursor, which then looks like an arrow.
 unsafe extern "win64" fn CreateIconIndirect(info: *const Bool) -> Handle {
@@ -649,20 +651,13 @@ unsafe extern "win64" fn GetIconInfo(icon: Handle, out: *mut IconInfo) -> Bool {
     1
 }
 
-// --- Not there yet: dialogs from templates, carets, menus and hooks ---
+// --- Carets and menus ---
 
-unsafe extern "win64" fn DialogBoxIndirectParamA(
-    _instance: usize, _template: usize, _owner: Hwnd, _procedure: usize, _argument: isize,
-) -> isize {
-    fail(ERROR_NOT_SUPPORTED, -1)
+unsafe extern "win64" fn GetDialogBaseUnits() -> u32 {
+    16 << 16 | 8
 }
-unsafe extern "win64" fn DialogBoxIndirectParamW(
-    _instance: usize, _template: usize, _owner: Hwnd, _procedure: usize, _argument: isize,
-) -> isize {
-    fail(ERROR_NOT_SUPPORTED, -1)
-}
-unsafe extern "win64" fn EndDialog(_dialog: Hwnd, _result: isize) -> Bool {
-    fail(ERROR_NOT_SUPPORTED, 0)
+unsafe extern "win64" fn GetMenuCheckMarkDimensions() -> u32 {
+    15 << 16 | 15
 }
 
 unsafe extern "win64" fn CreateCaret(_hwnd: Hwnd, _bitmap: Handle, _w: i32, _h: i32) -> Bool {
@@ -710,18 +705,6 @@ unsafe extern "win64" fn EnableMenuItem(_menu: Handle, _item: u32, _flags: u32) 
 }
 unsafe extern "win64" fn DestroyMenu(_menu: Handle) -> Bool {
     1
-}
-unsafe extern "win64" fn SetWindowsHookExA(_kind: i32, _f: usize, _module: usize, _thread: u32) -> Handle {
-    fail(ERROR_NOT_SUPPORTED, 0)
-}
-unsafe extern "win64" fn SetWindowsHookExW(_kind: i32, _f: usize, _module: usize, _thread: u32) -> Handle {
-    fail(ERROR_NOT_SUPPORTED, 0)
-}
-unsafe extern "win64" fn UnhookWindowsHookEx(_hook: Handle) -> Bool {
-    0
-}
-unsafe extern "win64" fn CallNextHookEx(_hook: Handle, _code: i32, _w: usize, _l: isize) -> isize {
-    0
 }
 unsafe extern "win64" fn RegisterDeviceNotificationA(_target: Handle, _filter: usize, _flags: u32) -> Handle {
     1 // devices never change

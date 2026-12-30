@@ -26,7 +26,9 @@ api! {
     ImmAssociateContextEx ImmGetConversionStatus ImmSetConversionStatus
     ImmGetContext ImmReleaseContext ImmAssociateContext ImmGetCompositionStringW ImmSetCompositionStringW
     ImmSetCompositionWindow ImmSetCandidateWindow ImmGetCandidateListW ImmNotifyIME ImmGetIMEFileNameA
-    InitCommonControls InitCommonControlsEx TaskDialogIndirect
+    InitCommonControls InitCommonControlsEx InitNetworkAddressControl TaskDialogIndirect DllGetVersion
+    ImageList_Create ImageList_Destroy ImageList_GetIconSize ImageList_GetImageCount
+    ImageList_AddMasked ImageList_ReplaceIcon ImageList_Remove ImageList_GetIcon ImageList_DrawEx
     SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
     GetUserNameA GetUserNameW OpenProcessToken OpenThreadToken DuplicateToken DuplicateTokenEx
     LookupPrivilegeValueA LookupPrivilegeValueW
@@ -816,6 +818,103 @@ unsafe extern "win64" fn ImmGetIMEFileNameA(_layout: Handle, _out: usize, _len: 
 
 unsafe extern "win64" fn InitCommonControls() {}
 unsafe extern "win64" fn InitCommonControlsEx(_which: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn InitNetworkAddressControl() -> Bool {
+    1
+}
+unsafe extern "win64" fn DllGetVersion(info: *mut u32) -> u32 {
+    if info.is_null() || *info < 20 {
+        return E_INVALIDARG;
+    }
+    *info.add(1) = 6; // major
+    *info.add(2) = 10; // minor
+    *info.add(3) = 19045; // build
+    *info.add(4) = 2; // DLLVER_PLATFORM_NT
+    0
+}
+
+struct ImageList {
+    width: i32,
+    height: i32,
+    images: Vec<Handle>,
+}
+static IMAGE_LISTS: std::sync::LazyLock<std::sync::Mutex<(std::collections::HashMap<Handle, ImageList>, usize)>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new((std::collections::HashMap::new(), 0x5ec0_0000)));
+
+unsafe extern "win64" fn ImageList_Create(cx: i32, cy: i32, _flags: u32, _initial: i32, _grow: i32) -> Handle {
+    let mut table = IMAGE_LISTS.lock().unwrap();
+    table.1 += 1;
+    let handle = table.1;
+    table.0.insert(handle, ImageList { width: cx.max(1), height: cy.max(1), images: Vec::new() });
+    handle
+}
+unsafe extern "win64" fn ImageList_Destroy(handle: Handle) -> Bool {
+    (handle == 0 || IMAGE_LISTS.lock().unwrap().0.remove(&handle).is_some()) as Bool
+}
+unsafe extern "win64" fn ImageList_GetIconSize(handle: Handle, cx: *mut i32, cy: *mut i32) -> Bool {
+    let table = IMAGE_LISTS.lock().unwrap();
+    let Some(list) = table.0.get(&handle) else { return 0 };
+    if !cx.is_null() {
+        *cx = list.width;
+    }
+    if !cy.is_null() {
+        *cy = list.height;
+    }
+    1
+}
+unsafe extern "win64" fn ImageList_GetImageCount(handle: Handle) -> i32 {
+    IMAGE_LISTS.lock().unwrap().0.get(&handle).map_or(0, |l| l.images.len() as i32)
+}
+unsafe extern "win64" fn ImageList_AddMasked(handle: Handle, bitmap: Handle, _mask: u32) -> i32 {
+    let mut table = IMAGE_LISTS.lock().unwrap();
+    let Some(list) = table.0.get_mut(&handle) else { return -1 };
+    let start = list.images.len() as i32;
+    let count = crate::gdi32::bitmap_size(bitmap).map_or(1, |(w, _)| (w / list.width).max(1)) as usize;
+    list.images.extend(std::iter::repeat_n(bitmap, count));
+    start
+}
+unsafe extern "win64" fn ImageList_ReplaceIcon(handle: Handle, index: i32, icon: Handle) -> i32 {
+    let mut table = IMAGE_LISTS.lock().unwrap();
+    let Some(list) = table.0.get_mut(&handle) else { return -1 };
+    if index < 0 {
+        list.images.push(icon);
+        list.images.len() as i32 - 1
+    } else if (index as usize) < list.images.len() {
+        list.images[index as usize] = icon;
+        index
+    } else {
+        -1
+    }
+}
+unsafe extern "win64" fn ImageList_Remove(handle: Handle, index: i32) -> Bool {
+    let mut table = IMAGE_LISTS.lock().unwrap();
+    let Some(list) = table.0.get_mut(&handle) else { return 0 };
+    if index < 0 {
+        list.images.clear();
+        return 1;
+    }
+    if (index as usize) < list.images.len() {
+        list.images.remove(index as usize);
+        return 1;
+    }
+    0
+}
+unsafe extern "win64" fn ImageList_GetIcon(handle: Handle, index: i32, _flags: u32) -> Handle {
+    let table = IMAGE_LISTS.lock().unwrap();
+    table.0.get(&handle).and_then(|l| usize::try_from(index).ok().and_then(|i| l.images.get(i))).copied().unwrap_or(0)
+}
+unsafe extern "win64" fn ImageList_DrawEx(
+    handle: Handle, index: i32, dc: Handle, x: i32, y: i32, dx: i32, dy: i32, _bk: u32, _fg: u32, _style: u32,
+) -> Bool {
+    let (item, w, h) = {
+        let table = IMAGE_LISTS.lock().unwrap();
+        let Some(list) = table.0.get(&handle) else { return 0 };
+        let Some(&item) = usize::try_from(index).ok().and_then(|i| list.images.get(i)) else { return 0 };
+        (item, if dx > 0 { dx } else { list.width }, if dy > 0 { dy } else { list.height })
+    };
+    let r = crate::gdi32::region::Rect::new(x, y, x + w, y + h);
+    let _ = crate::gdi32::draw_bitmap(dc, item, r);
     1
 }
 

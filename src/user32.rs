@@ -11,7 +11,9 @@
 //! title bars. The title bar of macOS is the only frame that windows have.
 #![allow(non_snake_case)]
 mod clipboard;
+mod controls;
 mod cursors;
+mod dialogs;
 pub mod direct_input;
 pub mod graphics;
 pub mod input;
@@ -121,6 +123,7 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| system::lookup(name))
         .or_else(|| clipboard::lookup(name))
         .or_else(|| pointer::lookup(name))
+        .or_else(|| dialogs::lookup(name))
         .or_else(|| more::lookup(name).or_else(|| cursors::lookup(name)))
 }
 /// The functions of shcore.dll.
@@ -238,7 +241,11 @@ struct State {
     foreground: Hwnd,
     input: input::Shared,
 }
-static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+    let mut state = State::default();
+    controls::register_builtins(&mut state);
+    Mutex::new(state)
+});
 /// Changes whenever a device context may have to look at its window again.
 static LAYOUT_VERSION: AtomicUsize = AtomicUsize::new(0);
 
@@ -651,6 +658,18 @@ unsafe fn create(mut c: CreateStruct, unicode: bool) -> Hwnd {
         hwnd
     };
 
+    if !dialogs::cbt_create(hwnd, &mut c) {
+        let mut state = state();
+        state.siblings(hwnd).retain(|other| *other != hwnd);
+        state.windows.remove(&hwnd);
+        layout_changed();
+        return 0;
+    }
+    if let Some(w) = state().windows.get_mut(&hwnd) {
+        let rect = Rect::new(c.x, c.y, c.x.saturating_add(c.width.max(0)), c.y.saturating_add(c.height.max(0)));
+        w.rect = rect;
+        w.restored = rect;
+    }
     if c.style & (WS_THICKFRAME | WS_CAPTION) != 0 && !is_child {
         let screen = cocoa::screen();
         let size = (screen.width(), screen.height());
@@ -737,6 +756,7 @@ fn destroy(hwnd: Hwnd) {
         state.windows.iter().filter(|(_, w)| w.owner == hwnd).map(|(h, _)| *h).collect()
     };
     owned.into_iter().filter(|h| is_own(*h)).for_each(destroy);
+    dialogs::cbt_destroy(hwnd);
     notify_parent(hwnd, WM_DESTROY);
     if state().windows.get(&hwnd).is_some_and(|w| w.is_visible()) {
         set_position(hwnd, 0, Rect::default(), KEEP_PLACE | SWP_HIDEWINDOW | SWP_NOACTIVATE | SWP_NOSENDCHANGING, false);

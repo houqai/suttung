@@ -57,7 +57,10 @@ unsafe extern "win64" fn wsprintfW(_out: *mut u16, _format: *const u16) -> c_int
 
 // --- shlwapi ---
 
-api! { lookup_paths: PathCombineA PathStripPathA PathRemoveFileSpecA AssocQueryStringW }
+api! {
+    lookup_paths: PathCombineA PathStripPathA PathRemoveFileSpecA PathFindExtensionW PathRemoveExtensionW
+    PathStripToRootW PathIsUNCW SHStrDupW AssocQueryStringW
+}
 const MAX_PATH: usize = 260;
 unsafe extern "win64" fn PathCombineA(out: *mut u8, folder: *const i8, file: *const i8) -> *mut u8 {
     let text = |p: *const i8| if p.is_null() { String::new() } else { str_a(p) };
@@ -114,6 +117,77 @@ unsafe extern "win64" fn PathRemoveFileSpecA(path: *mut u8) -> i32 {
         *path.add(end) = 0;
     }
     is_shorter.into()
+}
+unsafe extern "win64" fn PathFindExtensionW(path: *mut u16) -> *mut u16 {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut len = 0usize;
+    let mut dot = None;
+    while *path.add(len) != 0 {
+        match *path.add(len) {
+            0x2e => dot = Some(len),
+            0x5c | 0x2f | 0x3a => dot = None,
+            _ => {}
+        }
+        len += 1;
+    }
+    path.add(dot.unwrap_or(len))
+}
+unsafe extern "win64" fn PathRemoveExtensionW(path: *mut u16) {
+    let ext = PathFindExtensionW(path);
+    if !ext.is_null() {
+        *ext = 0;
+    }
+}
+unsafe extern "win64" fn PathStripToRootW(path: *mut u16) -> Bool {
+    if path.is_null() {
+        return 0;
+    }
+    let text = str_w(path);
+    let end = if text.as_bytes().get(1) == Some(&b':') {
+        if text.as_bytes().get(2).is_some_and(|c| *c == b'\\' || *c == b'/') { 3 } else { 2 }
+    } else if text.starts_with("\\\\") {
+        let mut slashes = 0;
+        let mut cut = text.len();
+        for (i, c) in text.char_indices().skip(2) {
+            if c == '\\' {
+                slashes += 1;
+                if slashes == 2 {
+                    cut = i;
+                    break;
+                }
+            }
+        }
+        cut
+    } else {
+        return 0;
+    };
+    let units: Vec<u16> = text[..end].encode_utf16().collect();
+    std::ptr::copy_nonoverlapping(units.as_ptr(), path, units.len());
+    *path.add(units.len()) = 0;
+    1
+}
+unsafe extern "win64" fn PathIsUNCW(path: *const u16) -> Bool {
+    (!path.is_null() && str_w(path).starts_with("\\\\")) as Bool
+}
+unsafe extern "win64" fn SHStrDupW(text: *const u16, out: *mut *mut u16) -> u32 {
+    const E_OUTOFMEMORY: u32 = 0x8007_000e;
+    if text.is_null() || out.is_null() {
+        return 0x8007_0057;
+    }
+    let mut len = 0usize;
+    while *text.add(len) != 0 {
+        len += 1;
+    }
+    let p = sys::malloc((len + 1) * 2).cast::<u16>();
+    if p.is_null() {
+        *out = std::ptr::null_mut();
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::copy_nonoverlapping(text, p, len + 1);
+    *out = p;
+    0
 }
 /// No kind of file belongs to a program.
 unsafe extern "win64" fn AssocQueryStringW(
