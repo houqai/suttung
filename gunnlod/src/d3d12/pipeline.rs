@@ -233,6 +233,7 @@ impl Graphics {
             dual_source: self.dual_source,
             patch: self.tessellation.as_ref().map(|t| t.patch),
             mesh: self.is_mesh.then(|| self.amplification.as_ref().map(|a| a.code.clone())),
+            generated: None,
         };
         let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
         let pipeline = Arc::new(Later::new(false, make));

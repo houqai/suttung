@@ -59,6 +59,8 @@ pub struct Shader {
     /// Patch constants from the PCSG signature.
     pub patch: Vec<Element>,
     pub tess: Option<Tess>,
+    /// How a geometry shader takes primitives and gives them back.
+    pub gs: Option<Gs>,
     /// Which part of a hull shader this is.
     pub hull_phase: Option<HullPhase>,
     pub code: Vec<Instruction>,
@@ -76,6 +78,40 @@ pub struct Tess {
     pub input_count: u32,
     pub output_count: u32,
     pub most: f32,
+}
+/// A geometry shader's declarations.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Gs {
+    /// D3D10_SB_PRIMITIVE: 1 points, 2 lines, 3 triangles, 6 lines with adjacency, 7 triangles with adjacency.
+    pub input: u32,
+    /// D3D10_SB_PRIMITIVE_TOPOLOGY: 1 points, 2 lines, 3 line strips, 4 triangles, 5 triangle strips.
+    pub output: u32,
+    /// The most vertices that one invocation may write.
+    pub most: u32,
+}
+impl Gs {
+    /// The vertices of one input primitive: 1 for a point, 2 for a line, 3 for a triangle.
+    pub fn input_vertices(self) -> Option<u32> {
+        match self.input {
+            1 => Some(1),
+            2 => Some(2),
+            3 => Some(3),
+            _ => None,
+        }
+    }
+    /// How many generated indices one invocation can need for its output.
+    pub fn index_region(self) -> Option<u32> {
+        let most = self.most;
+        let region = match self.output {
+            1 => most,
+            2 => most / 2 * 2,
+            3 => most.saturating_sub(1) * 2,
+            4 => most / 3 * 3,
+            5 => most.saturating_sub(2) * 3,
+            _ => return None,
+        };
+        (most > 0 && most <= 1024).then_some(region)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HullPhase {
@@ -285,9 +321,22 @@ pub fn parse(data: &[u8]) -> Result<Shader> {
         }
         tess = Some(found);
     }
+    let mut gs = None;
+    if stage == Stage::Geometry {
+        let mut found = Gs::default();
+        for i in &code {
+            match i.op {
+                crate::op::DCL_GS_INPUT => found.input = i.token >> 11 & 0x3f,
+                crate::op::DCL_GS_OUTPUT => found.output = i.token >> 11 & 0x7f,
+                crate::op::DCL_GS_MOST_VERTICES if !i.rest.is_empty() => found.most = i.rest[0],
+                _ => {}
+            }
+        }
+        gs = Some(found);
+    }
     const MODEL_5_1: u32 = 0x51;
     let registers = if version & 0xff == MODEL_5_1 { number_resources(&mut code)? } else { Registers::default() };
-    Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, patch, tess, hull_phase: None, code, registers })
+    Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, patch, tess, gs, hull_phase: None, code, registers })
 }
 /// Splits a hull shader into its control point phase and its patch constant phases.
 pub fn hull_phases(shader: &Shader) -> Result<Vec<Shader>> {

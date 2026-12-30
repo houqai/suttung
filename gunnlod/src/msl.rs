@@ -172,12 +172,19 @@ enum Resource {
     Raw,
     Structured { stride: u32 },
 }
+/// What a geometry shader needs to write emitted vertices and their indices.
+#[derive(Clone, Copy)]
+struct GeometryInfo {
+    registers: u32,
+    output: u32,
+}
 
 struct Writer {
     stage: Stage,
     role: Role,
     /// The tessellation domain: 2 triangles, 3 quads.
     domain: u32,
+    geometry: Option<GeometryInfo>,
     body: String,
     indent: usize,
     next: usize,
@@ -235,6 +242,11 @@ impl Writer {
                     "((const device uint4*)vertices)[((first_vertex + ({cp})) * info[0] + ({register}) * 4u) / 4u]"
                 )
             }
+            File::Input if self.stage == Stage::Geometry => {
+                let vertex = self.index(o, 0)?;
+                let register = self.index(o, 1)?;
+                format!("v[{}][{}]", vertex, register)
+            }
             File::Other(22) | File::Other(23) | File::Other(24) if self.stage == Stage::Hull => {
                 "uint4(in_grid.x)".into()
             }
@@ -282,6 +294,7 @@ impl Writer {
             File::InputCoverage => "v_coverage".into(),
             // Direct3D resets the primitive number for each instance.
             File::PrimitiveId if self.stage == Stage::Hull => "uint4(in_grid.y % info[3])".into(),
+            File::PrimitiveId if self.stage == Stage::Geometry => "uint4(in_grid.x % info[2])".into(),
             File::PrimitiveId if self.stage == Stage::Domain => "uint4(in_patch % info[3])".into(),
             File::PrimitiveId => "v_primitive".into(),
             File::ThreadId => "v_thread".into(),
@@ -330,6 +343,90 @@ impl Writer {
                 _ => "uint4(~0u)",
             };
             self.line(&format!("ow[{at}].{} = {mark};", letters(&to)));
+        }
+        Ok(())
+    }
+    /// Writes the current output registers and an index for the vertex, or ends a strip.
+    fn geometry_emit(&mut self, i: &Instruction) -> Result {
+        let geometry = self.geometry.ok_or("a geometry shader has no output description")?;
+        for operand in &i.operands {
+            if operand.file == File::Other(16) && operand.register() != 0 {
+                return Err("geometry shader streams other than 0 are not supported".into());
+            }
+        }
+        if i.op == CUT || i.op == CUT_STREAM {
+            self.line("gs_strip = 0u;");
+            return Ok(());
+        }
+        self.line("gs_slot = gs_base + gs_emitted;");
+        for register in 0..geometry.registers {
+            let text = format!(
+                "((device uint4*)points)[gs_slot * {}u + {register}u] = o[{register}];", geometry.registers
+            );
+            self.line(&text);
+        }
+        match geometry.output {
+            1 => {
+                self.line("indices[gs_index_base + gs_emitted] = gs_slot;");
+                self.line("gs_emitted += 1u;");
+            }
+            2 => {
+                self.line("gs_strip += 1u;");
+                self.line("if (gs_strip == 2u) {");
+                self.indent += 1;
+                self.line("indices[gs_index_base + gs_index_slot] = gs_slot - 1u;");
+                self.line("indices[gs_index_base + gs_index_slot + 1u] = gs_slot;");
+                self.line("gs_index_slot += 2u;");
+                self.line("gs_strip = 0u;");
+                self.indent -= 1;
+                self.line("}");
+                self.line("gs_emitted += 1u;");
+            }
+            3 => {
+                self.line("gs_strip += 1u;");
+                self.line("if (gs_strip >= 2u) {");
+                self.indent += 1;
+                self.line("indices[gs_index_base + gs_index_slot] = gs_slot - 1u;");
+                self.line("indices[gs_index_base + gs_index_slot + 1u] = gs_slot;");
+                self.line("gs_index_slot += 2u;");
+                self.indent -= 1;
+                self.line("}");
+                self.line("gs_emitted += 1u;");
+            }
+            4 => {
+                self.line("gs_strip += 1u;");
+                self.line("if (gs_strip == 3u) {");
+                self.indent += 1;
+                self.line("indices[gs_index_base + gs_index_slot] = gs_slot - 2u;");
+                self.line("indices[gs_index_base + gs_index_slot + 1u] = gs_slot - 1u;");
+                self.line("indices[gs_index_base + gs_index_slot + 2u] = gs_slot;");
+                self.line("gs_index_slot += 3u;");
+                self.line("gs_strip = 0u;");
+                self.indent -= 1;
+                self.line("}");
+                self.line("gs_emitted += 1u;");
+            }
+            5 => {
+                self.line("gs_strip += 1u;");
+                self.line("if (gs_strip >= 3u) {");
+                self.indent += 1;
+                self.line("uint gs_tri = gs_strip - 3u;");
+                self.line("uint gs_a = gs_slot - 2u;");
+                self.line("uint gs_b = gs_slot - 1u;");
+                self.line("uint gs_c = gs_slot;");
+                self.line("if (gs_tri & 1u) { uint gs_t = gs_b; gs_b = gs_c; gs_c = gs_t; }");
+                self.line("indices[gs_index_base + gs_index_slot] = gs_a;");
+                self.line("indices[gs_index_base + gs_index_slot + 1u] = gs_b;");
+                self.line("indices[gs_index_base + gs_index_slot + 2u] = gs_c;");
+                self.line("gs_index_slot += 3u;");
+                self.indent -= 1;
+                self.line("}");
+                self.line("gs_emitted += 1u;");
+            }
+            _ => return Err("this geometry shader output is not supported".into()),
+        }
+        if i.op == EMITTHENCUT || i.op == EMITTHENCUT_STREAM {
+            self.line("gs_strip = 0u;");
         }
         Ok(())
     }
@@ -806,8 +903,11 @@ impl Writer {
     fn instruction(&mut self, i: &Instruction) -> Result {
         match i.op {
             NOP | DCL_RESOURCE..=DCL_GLOBAL_FLAGS | DCL_THREAD_GROUP..=DCL_RESOURCE_STRUCTURED | CUSTOM_DATA
-                | HS_DECLS | HS_CONTROL_POINT_PHASE | HS_FORK_PHASE | HS_JOIN_PHASE
+                | HS_DECLS | HS_CONTROL_POINT_PHASE | HS_FORK_PHASE | HS_JOIN_PHASE | DCL_STREAM
                 | DCL_INPUT_CONTROL_POINT_COUNT..=DCL_HS_JOIN_PHASE_INSTANCE_COUNT => Ok(()),
+
+            EMIT | EMIT_STREAM | CUT | CUT_STREAM | EMITTHENCUT | EMITTHENCUT_STREAM
+                if self.stage == Stage::Geometry => self.geometry_emit(i),
 
             MOV => self.compute(i, F, F, |s, _| s[0].clone()).and(Ok(())),
             MOVC => {
@@ -1105,6 +1205,62 @@ pub fn attribute(register: u32, ty: &str, packed: u32) -> String {
     }
     format!("{ty}4(uint4(in.a{register}.x) >> uint4(0u, 10u, 20u, 30u) & uint4(1023u, 1023u, 1023u, 3u))")
 }
+/// The fields of a vertex output structure, and how to fill them from its registers.
+fn vertex_output_fields(outputs: &[Element], value: impl Fn(u32) -> String) -> (String, String) {
+    let mut fields = String::new();
+    let mut finish = String::new();
+    let mut clip = Vec::new();
+    for e in outputs.iter().filter(|e| e.register != u32::MAX) {
+        let register = value(e.register);
+        let first = LETTERS[e.mask.trailing_zeros().min(3) as usize];
+        match e.system {
+            system::POSITION => {
+                let _ = writeln!(fields, "    float4 position [[position, invariant]];");
+                let _ = writeln!(finish, "out.position = as_type<float4>({register});");
+                continue;
+            }
+            system::TARGET_ARRAY_INDEX => {
+                let _ = writeln!(fields, "    uint array_index [[render_target_array_index]];");
+                let _ = writeln!(finish, "out.array_index = {register}.{first};");
+                continue;
+            }
+            system::VIEWPORT_INDEX => {
+                let _ = writeln!(fields, "    uint viewport [[viewport_array_index]];");
+                let _ = writeln!(finish, "out.viewport = {register}.{first};");
+                continue;
+            }
+            system::CLIP_DISTANCE => {
+                clip.extend(components(e.mask).iter().map(|c| format!("as_type<float>({register}.{})", LETTERS[*c])));
+            }
+            _ => {}
+        }
+        let ty = component_type(e.component);
+        let value = if ty == U { register } else { format!("as_type<{}>({register})", ty.name(4)) };
+        let name = link_name(e);
+        let _ = writeln!(fields, "    {} {name} [[user({name})]];", ty.name(4));
+        let _ = writeln!(finish, "out.{name} = {value};");
+    }
+    if !clip.is_empty() {
+        let _ = writeln!(fields, "    float clip [[clip_distance]] [{}];", clip.len());
+        for (n, value) in clip.iter().enumerate() {
+            let _ = writeln!(finish, "out.clip[{n}] = {value};");
+        }
+    }
+    (fields, finish)
+}
+/// The vertex function of a pipeline whose vertices come from a geometry shader.
+pub fn geometry_vertex(geometry: &Shader) -> Result<String> {
+    let registers = geometry.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| e.register + 1).max().unwrap_or(0);
+    if registers == 0 {
+        return Err("a geometry shader has no outputs".into());
+    }
+    let (fields, finish) = vertex_output_fields(&geometry.outputs, |register| {
+        format!("((const device uint4*)vertices)[vid * {registers}u + {register}u]")
+    });
+    Ok(format!(
+        "{HELPERS}struct Out {{\n{fields}}};\nvertex Out {ENTRY}(const device uint* vertices [[buffer(0)]], uint vid [[vertex_id]]) {{\n    Out out;\n{finish}    return out;\n}}\n"
+    ))
+}
 pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
     let hull = shader.stage == Stage::Hull;
     let domain = shader.stage == Stage::Domain;
@@ -1123,6 +1279,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         stage: shader.stage,
         role,
         domain: shader.tess.map_or(0, |t| t.domain),
+        geometry: None,
         body: String::new(),
         indent: 1,
         next: 0,
@@ -1272,7 +1429,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                 w.shared.insert(slot, (bytes / 4, stride));
                 let _ = writeln!(start, "    threadgroup uint g{slot}[{}];", (bytes / 4).max(1));
             }
-            DCL_INPUT..=DCL_INPUT_PS_SIV if !hull && !domain => {
+            DCL_GS_INSTANCE_COUNT => return Err("instanced geometry shaders are not supported".into()),
+            DCL_INPUT..=DCL_INPUT_PS_SIV if !hull && !domain && shader.stage != Stage::Geometry => {
                 let operand = i.operands.first().ok_or("a declaration without an operand")?;
                 declared_inputs.push(Declared { operand, token: i.token, system: i.rest.first().copied().unwrap_or(0) });
             }
@@ -1313,6 +1471,13 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Points, "const device uint* points"),
             (Memory::Patches, "const device uint* patches"),
         ]
+    } else if shader.stage == Stage::Geometry {
+        &[
+            (Memory::Info, "constant uint* info"),
+            (Memory::Vertices, "const device uint* vertices"),
+            (Memory::Points, "device uint* points"),
+            (Memory::Indices, "device uint* indices"),
+        ]
     } else {
         &[]
     };
@@ -1329,9 +1494,20 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     // --- Inputs ---
 
     let mut fields = String::new(); // of the input structure
-    let registers = shader.inputs.iter().filter(|e| e.register != u32::MAX).map(|e| e.register + 1).max().unwrap_or(0);
-    if registers > 0 {
-        let _ = writeln!(start, "    uint4 v[{registers}] = {{}};");
+    let input_registers = shader.inputs.iter().filter(|e| e.register != u32::MAX).map(|e| e.register + 1).max().unwrap_or(0);
+    let geometry_inputs = if shader.stage == Stage::Geometry {
+        shader.gs.ok_or("a geometry shader has no declarations")?
+            .input_vertices().ok_or("geometry shader inputs with adjacency are not supported")?
+    } else {
+        0
+    };
+    if shader.stage == Stage::Geometry {
+        if input_registers == 0 {
+            return Err("a geometry shader has no input registers".into());
+        }
+        let _ = writeln!(start, "    uint4 v[{geometry_inputs}][{input_registers}] = {{}};");
+    } else if input_registers > 0 {
+        let _ = writeln!(start, "    uint4 v[{input_registers}] = {{}};");
     }
     let builtin = |list: &mut Vec<String>, name: &str, ty: &str, attribute: &str| {
         let text = format!("{ty} {name} [[{attribute}]]");
@@ -1435,6 +1611,33 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             }
         }
     }
+    if shader.stage == Stage::Geometry {
+        let gs = shader.gs.ok_or("a geometry shader has no declarations")?;
+        let region = gs.index_region().ok_or("this geometry shader output is not supported")?;
+        parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+        let _ = writeln!(start, "    uint gs_primitive = in_grid.y * info[2] + in_grid.x;");
+        let _ = writeln!(start, "    uint gs_first = info[3] == 0u ? in_grid.x * {geometry_inputs}u : in_grid.x;");
+        let _ = writeln!(start, "    uint gs_captured = in_grid.y * info[1] + gs_first;");
+        let _ = writeln!(start, "    uint gs_at = gs_captured * info[0];");
+        for r in 0..input_registers {
+            let _ = writeln!(start, "    uint4 gs_map_{r} = ((constant uint4*)info)[{}u];", r + 1);
+        }
+        for c in 0..geometry_inputs {
+            for r in 0..input_registers {
+                for component in 0..4 {
+                    let letter = LETTERS[component];
+                    let _ = writeln!(start,
+                        "    v[{c}][{r}].{letter} = gs_map_{r}.{letter} == 0xffffffffu ? 0u : vertices[gs_at + {c}u * info[0] + gs_map_{r}.{letter}];");
+                }
+            }
+        }
+        let _ = writeln!(start, "    uint gs_base = 1u + gs_primitive * {}u;", gs.most);
+        let _ = writeln!(start, "    uint gs_index_base = gs_primitive * {region}u;");
+        let _ = writeln!(start, "    uint gs_emitted = 0u;");
+        let _ = writeln!(start, "    uint gs_strip = 0u;");
+        let _ = writeln!(start, "    uint gs_index_slot = 0u;");
+        let _ = writeln!(start, "    uint gs_slot = 0u;");
+    }
     if !fields.is_empty() {
         let _ = writeln!(globals, "struct In {{\n{fields}}};");
         parameters.insert(0, "In in [[stage_in]]".into());
@@ -1444,7 +1647,15 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
 
     // A shader joined with a geometry shader may write to registers that nobody needs.
     let written = declared_outputs.iter().filter(|o| o.file == File::Output).map(|o| o.register());
-    let registers = shader.outputs.iter().map(|e| e.register).filter(|r| *r != u32::MAX).chain(written).max().map_or(0, |r| r + 1);
+    let registers = if shader.stage == Stage::Geometry {
+        shader.outputs.iter().map(|e| e.register).filter(|r| *r != u32::MAX).max().map_or(0, |r| r + 1)
+    } else {
+        shader.outputs.iter().map(|e| e.register).filter(|r| *r != u32::MAX).chain(written).max().map_or(0, |r| r + 1)
+    };
+    if shader.stage == Stage::Geometry {
+        let gs = shader.gs.ok_or("a geometry shader has no declarations")?;
+        w.geometry = Some(GeometryInfo { registers, output: gs.output });
+    }
     if registers > 0 {
         let _ = writeln!(start, "    uint4 o[{registers}] = {{}};");
         if hull && role == Role::Patch {
@@ -1528,39 +1739,9 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         w.epilogue = format!("{{ {stores}return; }}\n");
     } else {
         if matches!(shader.stage, Stage::Vertex | Stage::Domain) {
-        let mut clip = Vec::new();
-        for e in shader.outputs.iter().filter(|e| e.register != u32::MAX) {
-            let register = format!("o[{}]", e.register);
-            let first = LETTERS[e.mask.trailing_zeros().min(3) as usize];
-            match e.system {
-                system::POSITION => {
-                    output("float4", "position", "position, invariant", &format!("as_type<float4>({register})"));
-                    continue;
-                }
-                system::TARGET_ARRAY_INDEX => {
-                    output("uint", "array_index", "render_target_array_index", &format!("{register}.{first}"));
-                    continue;
-                }
-                system::VIEWPORT_INDEX => {
-                    output("uint", "viewport", "viewport_array_index", &format!("{register}.{first}"));
-                    continue;
-                }
-                system::CLIP_DISTANCE => {
-                    clip.extend(components(e.mask).iter().map(|c| format!("as_type<float>({register}.{})", LETTERS[*c])));
-                }
-                _ => {}
-            }
-            let ty = component_type(e.component);
-            let value = if ty == U { register } else { format!("as_type<{}>({register})", ty.name(4)) };
-            let name = link_name(e);
-            output(&ty.name(4), &name, &format!("user({name})"), &value);
-        }
-        if !clip.is_empty() {
-            let _ = writeln!(fields, "    float clip [[clip_distance]] [{}];", clip.len());
-            for (n, value) in clip.iter().enumerate() {
-                let _ = writeln!(finish, "out.clip[{n}] = {value};");
-            }
-        }
+            let (f, fin) = vertex_output_fields(&shader.outputs, |register| format!("o[{register}]"));
+            fields.push_str(&f);
+            finish.push_str(&fin);
     } else if shader.stage == Stage::Pixel {
         for e in shader.outputs.iter().filter(|e| e.register < 8) {
             let ty = component_type(e.component);
@@ -1633,6 +1814,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             }
             Stage::Pixel => ("fragment".to_string(), if has_output { "Out" } else { "void" }),
             Stage::Compute => ("kernel".to_string(), "void"),
+            Stage::Geometry => ("kernel".to_string(), "void"),
             other => return Err(format!("{other:?} shaders are not supported")),
         }
     };

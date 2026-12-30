@@ -233,6 +233,20 @@ impl Code {
         }
         metal::compile(&source, msl::ENTRY)
     }
+    /// The declarations of a geometry shader, if this is one.
+    pub fn geometry(&self) -> Option<dxbc::Gs> {
+        match self.parsed.as_deref() {
+            Some(Program::Tokens(shader)) => shader.gs,
+            _ => None,
+        }
+    }
+    /// The vertex function that reads what a geometry shader emitted.
+    pub fn geometry_vertex(&self) -> Result<String, String> {
+        match self.parsed.as_deref() {
+            Some(Program::Tokens(shader)) => msl::geometry_vertex(shader),
+            _ => Err("a geometry shader could not be read".into()),
+        }
+    }
     /// Compiles it, or waits for another thread that does so already.
     pub fn compiled(&self, role: Role) -> Option<&Compiled> {
         let compile = || crate::timed("a shader", || {
@@ -243,7 +257,7 @@ impl Code {
                 }
                 let function = metal::compile(&source, msl::ENTRY)?;
                 let mut pipeline = None;
-                if matches!(self.stage, Stage::Compute | Stage::Hull) {
+                if matches!(self.stage, Stage::Compute | Stage::Hull | Stage::Geometry) {
                     let mut problem: Id = std::ptr::null_mut();
                     let device = metal::device().ok_or("no graphics card")?;
                     let made = Obj::owned(msg!(device, "newComputePipelineStateWithFunction:error:",

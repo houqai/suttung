@@ -734,7 +734,7 @@ static void layers() {
     v.op(IEQ, {rw(0, "xy"), from(INPUTS, 0, "xxxx"), imm(2, 1, 0, 0)});
     v.op(MOVC, {to(OUTPUT, 1, "xy"), r(0), flt(3, 3, 0, 0), flt(-1, -1, 0, 0)}).op(MOV, {to(OUTPUT, 1, "zw"), flt(0, 0, 0, 1)});
     v.op(MOV, {to(OUTPUT, 0, "x"), from(INPUTS, 1, "x")}).op(MOV, {to(OUTPUT, 2), flt(1)}).op(RET);
-    auto geometry = [](bool bad) {
+    auto geometry = [](bool from_first) {
         const uint32_t TRIANGLES = 3, STRIP = 5, EMIT_STREAM = 117;
         Shader g{GEOMETRY, {{"PLACE", 0, 0, 1, 0, 0x101}, {"SV_Position", 0, 1, 3, 1, 0xf0f}},
                  {{"SV_RenderTargetArrayIndex", 0, 4, 1, 0, 1}, {"SV_Position", 0, 1, 3, 1, 15}}};
@@ -742,7 +742,7 @@ static void layers() {
         g.op(93 | TRIANGLES << 11).op(143, {operand(0, STREAM, {0})}).op(92 | STRIP << 11);
         g.op(103, {to(OUTPUT, 0, "x")}, {4}).op(103, {to(OUTPUT, 1)}, {1}).op(94, {}, {3});
         for (uint32_t i = 0; i < 3; i++) {
-            g.op(MOV, {to(OUTPUT, 0, "x"), operand(swizzle("x"), INPUTS, {bad ? 0 : i, 0})});
+            g.op(MOV, {to(OUTPUT, 0, "x"), operand(swizzle("x"), INPUTS, {from_first ? 0 : i, 0})});
             g.op(MOV, {to(OUTPUT, 1), operand(swizzle("xyzw"), INPUTS, {i, 1})}).op(EMIT_STREAM, {operand(0, STREAM, {0})});
         }
         std::string code = g.op(RET).build();
@@ -754,7 +754,7 @@ static void layers() {
     p.op(100 | 1 << 11, {to(INPUTS, 0, "x")}, {4}).op(101, {to(OUTPUT, 0)}).op(IADD, {to(OUTPUT, 0), from(INPUTS, 0, "x"), imm(10)}).op(RET);
     auto vs = vertex_shader(v);
     auto ps = pixel_shader(p);
-    auto gs = geometry(false), unsupported = geometry(true);
+    auto gs = geometry(false), from_first = geometry(true);
     float zero[4] = {};
     context->ClearRenderTargetView(rtv, zero);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -762,15 +762,15 @@ static void layers() {
     context->OMSetRenderTargets(1, &rtv.p, nullptr);
     set_viewport(2, 2);
     context->DrawInstanced(3, 2, 0, 0);
-    context->GSSetShader(unsupported, nullptr, 0);
-    context->DrawInstanced(3, 3, 0, 0); // draws nothing
+    context->GSSetShader(from_first, nullptr, 0);
+    context->DrawInstanced(3, 3, 0, 0); // reads the layer from the first input vertex
     d.Usage = D3D11_USAGE_STAGING, d.BindFlags = 0, d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     CHECK(device->CreateTexture3D(&d, nullptr, &staging) == S_OK);
     context->CopyResource(staging, target);
     D3D11_MAPPED_SUBRESOURCE m;
     CHECK(context->Map(staging, 0, D3D11_MAP_READ, 0, &m) == S_OK);
     auto at = [&](UINT z) { return *(uint32_t *)((char *)m.pData + z * m.DepthPitch); };
-    CHECK(at(0) == 10 && at(1) == 11 && at(2) == 0);
+    CHECK(at(0) == 10 && at(1) == 11 && at(2) == 12);
     context->Unmap(staging, 0);
     context->ClearState();
 }
@@ -1647,6 +1647,124 @@ static void tessellation() {
     context->ClearState();
 }
 
+/// A geometry shader from tests/exe/gs_quad.dxbc, compiled by FXC from a triangle stream that turns
+/// each point into a quad and also writes one vertex after a cut. The vertex shader here puts its
+/// outputs in the opposite registers to the geometry shader's input signature, so they have to be
+/// linked by semantics. The highest input register is also above the last output register, so the
+/// whole input signature has to be captured. The last draw is indexed.
+static void geometry_shaders() {
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}},
+             {{"TEXCOORD", 0, 0, 3, 0, 3}, {"SV_Position", 0, 1, 3, 1, 15},
+              {"TEXCOORD", 1, 0, 3, 2, 3}, {"TEXCOORD", 2, 0, 3, 3, 3}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 1)}, {1}).op(101, {to(OUTPUT, 0, "xy")}).op(101, {to(OUTPUT, 2, "xy")})
+        .op(101, {to(OUTPUT, 3, "xy")}).temps(1);
+    v.op(IEQ, {rw(0, "x"), from(INPUTS, 0, "x"), imm(0)});
+    v.op(MOVC, {to(OUTPUT, 1), r(0, "xxxx"), flt(-0.5f, -0.5f, 0, 1), flt(0.5f, 0.5f, 0, 1)});
+    v.op(MOVC, {to(OUTPUT, 0, "xy"), r(0, "xxxx"), flt(0.25f, 0.25f, 0, 0), flt(0.75f, 0.5f, 0, 0)});
+    v.op(MOV, {to(OUTPUT, 2, "xy"), flt(0, 0, 0, 0)});
+    v.op(MOV, {to(OUTPUT, 3, "xy"), flt(0, 0.125f, 0, 0)});
+    v.op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 3}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xy"), from(INPUTS, 0, "xy")}).op(MOV, {to(OUTPUT, 0, "z"), flt(0)})
+        .op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    std::string gs_code = file("gs_quad.dxbc");
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateGeometryShader(gs_code.data(), gs_code.size(), nullptr, &gs) == S_OK);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    context->VSSetShader(vs, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    // The quads are counterclockwise, so Direct3D's default clockwise front face is culled.
+    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_FRONT};
+    Ptr<ID3D11RasterizerState> rs;
+    CHECK(device->CreateRasterizerState(&rd, &rs) == S_OK);
+    context->RSSetState(rs);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(2, 0);
+    auto out = read(target);
+    auto color = [](uint32_t pixel, int red, int green) {
+        return abs((int)(pixel & 0xff) - red) <= 2 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && (pixel >> 16 & 0xff) == 0 && (pixel >> 24) == 255;
+    };
+    // The first point is at (-0.5, -0.5), and the second at (0.5, 0.5). Each quad covers four pixels.
+    CHECK(color(out[5 * 8 + 1], 64, 96) && color(out[6 * 8 + 2], 64, 96));
+    CHECK(color(out[1 * 8 + 5], 191, 159) && color(out[2 * 8 + 6], 191, 159));
+    int lit = 0;
+    for (int i = 0; i < 64; i++) {
+        lit += out[i] != 0;
+    }
+    CHECK(lit == 8);
+    uint16_t indices[2] = {1, 1};
+    Buffer index = buffer(8, D3D11_BIND_INDEX_BUFFER, indices);
+    context->IASetIndexBuffer(index, DXGI_FORMAT_R16_UINT, 0);
+    context->ClearRenderTargetView(rtv, zero);
+    context->DrawIndexed(2, 0, 0);
+    out = read(target);
+    CHECK(color(out[1 * 8 + 5], 191, 159) && color(out[2 * 8 + 6], 191, 159));
+    lit = 0;
+    for (int i = 0; i < 64; i++) {
+        lit += out[i] != 0;
+    }
+    CHECK(lit == 4);
+    context->ClearState();
+}
+
+/// A geometry shader from tests/exe/gs_points.dxbc that writes two points for each input point.
+static void geometry_point_output() {
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}},
+             {{"TEXCOORD", 0, 0, 3, 0, 3}, {"SV_Position", 0, 1, 3, 1, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 1)}, {1}).op(101, {to(OUTPUT, 0, "xy")}).temps(1);
+    v.op(IEQ, {rw(0, "x"), from(INPUTS, 0, "x"), imm(0)});
+    v.op(MOVC, {to(OUTPUT, 1), r(0, "xxxx"), flt(-0.375f, -0.375f, 0, 1), flt(0.375f, 0.375f, 0, 1)});
+    v.op(MOVC, {to(OUTPUT, 0, "xy"), r(0, "xxxx"), flt(0.25f, 0.25f, 0, 0), flt(0.75f, 0.75f, 0, 0)});
+    v.op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 3}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xy"), from(INPUTS, 0, "xy")}).op(MOV, {to(OUTPUT, 0, "z"), flt(0)})
+        .op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    std::string gs_code = file("gs_points.dxbc");
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateGeometryShader(gs_code.data(), gs_code.size(), nullptr, &gs) == S_OK);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    context->VSSetShader(vs, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(2, 0);
+    auto out = read(target);
+    auto color = [](uint32_t pixel, int red, int green) {
+        return abs((int)(pixel & 0xff) - red) <= 2 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && (pixel >> 16 & 0xff) == 0 && (pixel >> 24) == 255;
+    };
+    CHECK(color(out[5 * 8 + 2], 0, 64) && color(out[4 * 8 + 3], 128, 64));
+    CHECK(color(out[2 * 8 + 5], 64, 191) && color(out[1 * 8 + 6], 191, 191));
+    int lit = 0;
+    for (int i = 0; i < 64; i++) {
+        lit += out[i] != 0;
+    }
+    CHECK(lit == 4);
+    context->ClearState();
+}
+
 int main(int argc, char **argv) {
     folder = argc > 1 ? argv[1] : ".";
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -1666,6 +1784,8 @@ int main(int argc, char **argv) {
     unaligned_buffer_copy();
     discard_does_not_pin_chunks();
     layers();
+    geometry_shaders();
+    geometry_point_output();
     depth_and_stencil();
     depth_stencil_readback();
     blending_and_samples();

@@ -5,7 +5,7 @@
 use crate::commands::Command;
 use crate::com::*;
 use crate::device::{Device, Owner};
-use crate::dxbc::Stage;
+use crate::dxbc::{Gs, Stage};
 use crate::format::{self, Kind as Numbers};
 use crate::memory::{Gpu, Memory};
 use crate::metal::{self, ClearColor, Id, Obj, Origin, Pool, Range, Size};
@@ -78,6 +78,17 @@ struct TessState {
     points: Memory,
     patches: Memory,
     factors: Memory,
+}
+/// The vertices and indices that a geometry shader produced for one draw.
+#[derive(Clone)]
+struct GsState {
+    /// The size of a captured vertex, the vertices of an instance, its primitive count, and whether
+    /// its input is a strip.
+    info: Vec<u32>,
+    capture: Memory,
+    vertices: Memory,
+    indices: Memory,
+    output: Gs,
 }
 /// Everything that the program can set.
 #[derive(Clone)]
@@ -186,6 +197,8 @@ pub struct Recipe {
     pub patch: Option<crate::dxil::Patch>,
     /// There is a mesh shader in the place of the vertex shader, and maybe an amplification shader.
     pub mesh: Option<Option<Arc<Code>>>,
+    /// The vertex function that reads the vertices of a geometry shader, when there is one.
+    pub generated: Option<String>,
 }
 /// How long the drawing of one frame may wait for pipelines that it could do without.
 pub const PATIENCE: Duration = Duration::from_millis(6);
@@ -363,6 +376,7 @@ pub struct State {
     /// How many vertices the program's buffers received from stream output.
     pub stream_counts: HashMap<usize, u32>,
     tess: Option<TessState>,
+    gs: Option<GsState>,
     /// What is left of PATIENCE for this frame.
     patience: Duration,
     /// The number of frames shown so far.
@@ -467,6 +481,7 @@ impl Context {
             capture_states: HashMap::new(),
             stream_counts: HashMap::new(),
             tess: None,
+            gs: None,
             patience: PATIENCE,
             shown: 0,
             current_pipeline: None,
@@ -1501,8 +1516,19 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
     /// Gets everything ready. Returns the encoder and the MTLPrimitiveType.
     fn prepare(&mut self) -> Option<(Id, usize)> {
         let tess = self.tess.is_some();
+        let gs = self.gs.as_ref().map(|state| state.output);
         let (primitive, class) = if tess {
             (3, 3)
+        } else if let Some(gs) = gs {
+            match gs.output {
+                1 => (0, 1),
+                2 | 3 => (1, 2),
+                4 | 5 => (3, 3),
+                other => {
+                    once(format!("geometry shader output {other} is not supported"));
+                    return None;
+                }
+            }
         } else {
             match self.bound.topology {
                 1 => (0, 1),
@@ -1518,7 +1544,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         };
         const TRIANGLES: usize = 3;
         let joinable = |s: &Ref<Shader>| s.streams.is_some() || (s.stage == Stage::Geometry && class == TRIANGLES);
-        if self.bound.stages[GEOMETRY].shader.as_ref().is_some_and(|s| !joinable(s)) {
+        if gs.is_none() && self.bound.stages[GEOMETRY].shader.as_ref().is_some_and(|s| !joinable(s)) {
             return None;
         }
         if self.bound.viewports.is_empty() || self.bound.sample_mask == 0 {
@@ -1549,6 +1575,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     }
                 }
             }
+        } else if gs.is_some() {
+            if changed & (changed::stage(PIXEL) | changed::PIPELINE) != 0 {
+                self.bind(e, PIXEL);
+            }
         } else {
             for stage in [VERTEX, PIXEL] {
                 if changed & changed::stage(stage) != 0 {
@@ -1556,7 +1586,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 }
             }
         }
-        if changed & changed::VERTICES != 0 && !tess {
+        if changed & changed::VERTICES != 0 && !tess && gs.is_none() {
             self.bind_vertices(e);
         }
         self.changed = 0;
@@ -1566,16 +1596,30 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
     fn set_pipeline(&mut self, e: Id, topology: usize) -> Option<()> {
         let b = &self.bound;
         let tess_active = self.tess.is_some();
-        let vertex = if tess_active { b.stages[DOMAIN].shader.as_ref()? } else { b.stages[VERTEX].shader.as_ref()? };
+        let gs_active = self.gs.is_some();
+        let geometry_shader = b.stages[GEOMETRY].shader.as_ref();
+        let vertex = if tess_active {
+            b.stages[DOMAIN].shader.as_ref()?
+        } else if gs_active {
+            geometry_shader?
+        } else {
+            b.stages[VERTEX].shader.as_ref()?
+        };
         let pixel = b.stages[PIXEL].shader.as_ref();
-        let geometry = if tess_active {
+        let geometry = if tess_active || gs_active {
             None
         } else {
             b.stages[2..COMPUTE].iter().find_map(|s| s.shader.as_ref()).filter(|g| g.streams.is_none())
         };
         let hull = if tess_active { b.stages[HULL].shader.as_ref() } else { None };
         let blend: &Blend = b.blend.as_deref().unwrap_or(Blend::default());
-        let third = if tess_active { hull.map_or(0, |h| h.id) } else { geometry.map_or(0, |g| g.id) };
+        let third = if tess_active {
+            hull.map_or(0, |h| h.id)
+        } else if gs_active {
+            0
+        } else {
+            geometry.map_or(0, |g| g.id)
+        };
         let mut key = PipelineKey {
             shaders: [vertex.id, pixel.map_or(0, |p| p.id), third],
             layout: b.layout.as_ref().map_or(0, |l| l.id),
@@ -1602,7 +1646,18 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             } else {
                 None
             };
-            let vertex_code = if tess_active {
+            let generated = if gs_active {
+                match vertex.code.geometry_vertex() {
+                    Ok(source) => Some(source),
+                    Err(e) => {
+                        once(format!("a geometry shader cannot be drawn: {e}"));
+                        return None;
+                    }
+                }
+            } else {
+                None
+            };
+            let vertex_code = if tess_active || gs_active {
                 vertex.code.clone()
             } else {
                 b.layout.as_ref().map_or(vertex.code.clone(), |l| vertex.code.for_layout(&l.attributes))
@@ -1612,11 +1667,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 vertex: vertex_code,
                 pixel: pixel.map(|p| p.code.clone()),
                 geometry: geometry.map(|g| g.code.clone()),
-                attributes: if tess_active { None } else { b.layout.as_ref().map(|l| l.attributes.clone()) },
+                attributes: if tess_active || gs_active { None } else { b.layout.as_ref().map(|l| l.attributes.clone()) },
                 blend: blend.desc,
                 dual_source: blend.dual_source,
                 patch,
                 mesh: None,
+                generated,
             };
             let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
             self.pipelines.insert(key.clone(), Later::new(true, make));
@@ -1970,6 +2026,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let Some(compiled) = code.compiled(role) else { return };
         let serial = self.gpu.open.load(SeqCst);
         let tess = self.tess.clone();
+        let gs = self.gs.clone();
         // In units of 4 bytes, as the shader wants them.
         let mut sizes: Vec<u32> = Vec::new();
         for b in &compiled.bindings {
@@ -2045,6 +2102,20 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     self.told.numbers(e, target, index, &sizes);
                 }
                 Kind::Memory(which) => {
+                    if source == GEOMETRY {
+                        let Some(gs) = gs.as_ref() else { continue };
+                        match which {
+                            Shared::Info => self.told.numbers(e, target, index, &gs.info),
+                            Shared::Vertices => self.told.buffer(e, target, index, gs.capture.buffer(), gs.capture.offset),
+                            Shared::Points => self.told.buffer(e, target, index, gs.vertices.buffer(), gs.vertices.offset),
+                            Shared::Indices => self.told.buffer(e, target, index, gs.indices.buffer(), gs.indices.offset),
+                            _ => {
+                                let zeros = self.zeros.clone();
+                                self.told.buffer(e, target, index, zeros.buffer(), zeros.offset);
+                            }
+                        }
+                        continue;
+                    }
                     let memory = tess.as_ref().and_then(|t| match which {
                         Shared::Info => None,
                         Shared::Vertices => Some(&t.capture),
@@ -2076,6 +2147,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
     fn draw_patches(
         &mut self, count: u32, first: u32, base: i32, instances: u32, first_instance: u32, indexed: bool,
     ) -> Option<()> {
+        self.gs = None;
         let hull_shader = self.bound.stages[HULL].shader.clone()?;
         let domain = self.bound.stages[DOMAIN].shader.clone()?;
         let hull = hull_shader.hull.clone()?;
@@ -2161,6 +2233,103 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             std::ptr::null_mut() => Id, 0 => usize, 1 => usize, 0 => usize; ());
         Some(())
     }
+    /// Runs a geometry shader as a compute kernel and draws the vertices that it wrote.
+    fn draw_geometry(
+        &mut self, geometry_shader: &Ref<Shader>, count: u32, first: u32, base: i32, instances: u32,
+        first_instance: u32, indexed: bool,
+    ) -> Option<()> {
+        let gs = geometry_shader.code.geometry()?;
+        if gs.input_vertices().is_none() {
+            once("geometry shader inputs with adjacency are not supported".into());
+            return None;
+        }
+        let region = gs.index_region().filter(|region| *region != 0).or_else(|| {
+            once("this geometry shader output is not supported".into());
+            None
+        })?;
+        let (is_strip, primitives) = match (self.bound.topology, gs.input) {
+            (1, 1) => (false, count),
+            (2, 2) => (false, count / 2),
+            (3, 2) => (true, count.saturating_sub(1)),
+            (4, 3) => (false, count / 3),
+            (5, 3) => (true, count.saturating_sub(2)),
+            (topology, input) => {
+                once(format!("geometry shader input {input} with topology {topology} is not supported"));
+                return None;
+            }
+        };
+        if primitives == 0 || instances == 0 {
+            return Some(());
+        }
+        let total = primitives.checked_mul(instances)?;
+        let vertex = self.bound.stages[VERTEX].shader.clone()?;
+        let (capture, capture_stride) = self.capture_vertices(count, first, base, instances, first_instance, indexed)?;
+        let compiled = geometry_shader.code.compiled(Role::Usual)?;
+        let pipeline = compiled.pipeline.as_ref()?.0;
+        let registers = geometry_shader.code.outputs.iter().filter(|e| e.register != u32::MAX)
+            .map(|e| e.register + 1).max().unwrap_or(0);
+        if registers == 0 || gs.most == 0 {
+            once("a geometry shader has no outputs".into());
+            return None;
+        }
+        let Some(position) = geometry_shader.code.outputs.iter().find(|e| e.system == crate::dxbc::system::POSITION) else {
+            once("geometry shaders without a position output are not supported".into());
+            return None;
+        };
+        let input_registers = geometry_shader.code.inputs.iter().filter(|e| e.register != u32::MAX)
+            .map(|e| e.register as usize + 1).max().unwrap_or(0);
+        let mut mapping = vec![u32::MAX; input_registers * 4];
+        for input in geometry_shader.code.inputs.iter().filter(|e| e.register != u32::MAX) {
+            let Some(output) = vertex.code.outputs.iter()
+                .find(|o| o.name.eq_ignore_ascii_case(&input.name) && o.index == input.index)
+            else {
+                continue;
+            };
+            for c in (0..4).filter(|c| input.mask >> c & 1 != 0 && output.mask >> c & 1 != 0) {
+                mapping[input.register as usize * 4 + c as usize] = output.register * 4 + c;
+            }
+        }
+        let slots = total.checked_mul(gs.most)?.checked_add(1)? as usize;
+        let stride = registers as usize * 16;
+        let vertices_size = slots.checked_mul(stride)?;
+        let index_count = total.checked_mul(region)? as usize;
+        let indices_size = index_count.checked_mul(4)?;
+        let vertices = self.gpu.allocate_short(vertices_size.max(4))?;
+        let indices = self.gpu.allocate_short(indices_size.max(4))?;
+        unsafe {
+            // The first vertex is never emitted. It is where unused indices point. Its position
+            // is outside the clip volume, so a point drawn there disappears.
+            vertices.contents().write_bytes(0, stride);
+            let at = vertices.contents().add(position.register as usize * 16);
+            let far = [10.0f32, 10.0, 10.0, 1.0];
+            std::ptr::copy_nonoverlapping(far.as_ptr() as *const u8, at, 16);
+            indices.contents().write_bytes(0, indices_size);
+        }
+        let mut info = vec![capture_stride, count, primitives, is_strip as u32];
+        info.extend_from_slice(&mapping);
+        self.tess = None;
+        self.gs = Some(GsState { info, capture, vertices, indices, output: gs });
+        {
+            let e = self.compute();
+            self.told = Told::default();
+            msg!(e, "setComputePipelineState:", pipeline => Id; ());
+            self.bind_code(e, GEOMETRY, COMPUTE, &geometry_shader.code, Role::Usual);
+            let width = primitives as usize;
+            let threads = Size { width, height: instances as usize, depth: 1 };
+            let group = Size { width: width.clamp(1, 32), height: 1, depth: 1 };
+            msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+        }
+        let (e, primitive) = self.prepare()?;
+        let state = self.gs.clone()?;
+        self.tell_buffer(e, VERTEX, 0, &state.vertices, 0);
+        msg!(e,
+            "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+            primitive => usize, index_count => usize, 1 => usize, state.indices.buffer() => Id,
+            state.indices.offset => usize; ());
+        // The next ordinary draw has to bind the original vertex buffers again.
+        self.changed |= changed::VERTICES;
+        Some(())
+    }
     pub fn draw(&mut self, count: u32, first: u32, instances: u32, first_instance: u32) {
         if count == 0 || instances == 0 {
             return;
@@ -2172,10 +2341,18 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return;
         }
         if self.bound.topology > 32 {
+            self.gs = None;
             let _ = self.draw_patches(count, first, 0, instances, first_instance, false);
             return;
         }
         self.tess = None;
+        if let Some(shader) = self.bound.stages[GEOMETRY].shader.clone() {
+            if shader.streams.is_none() && shader.code.geometry().is_some() {
+                let _ = self.draw_geometry(&shader, count, first, 0, instances, first_instance, false);
+                return;
+            }
+        }
+        self.gs = None;
         if let Some(draws) = self.write_streams(count, first, 0, instances, first_instance, false) {
             if !draws {
                 return;
@@ -2217,10 +2394,18 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return;
         }
         if self.bound.topology > 32 {
+            self.gs = None;
             let _ = self.draw_patches(count, first, base, instances, first_instance, true);
             return;
         }
         self.tess = None;
+        if let Some(shader) = self.bound.stages[GEOMETRY].shader.clone() {
+            if shader.streams.is_none() && shader.code.geometry().is_some() {
+                let _ = self.draw_geometry(&shader, count, first, base, instances, first_instance, true);
+                return;
+            }
+        }
+        self.gs = None;
         if let Some(draws) = self.write_streams(count, first, base, instances, first_instance, true) {
             if !draws {
                 return;
@@ -2250,6 +2435,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return;
         }
         self.tess = None;
+        self.gs = None;
         let Some(source) = arguments.memory() else { return };
         let Some((e, primitive)) = self.prepare() else { return };
         arguments.note_use(self.gpu.open.load(SeqCst), false);
@@ -2583,7 +2769,7 @@ impl Attachment {
     }
 }
 pub fn set_layers(pass: Id, slices: u32) {
-    if slices > 1 && slices != u32::MAX {
+    if slices != u32::MAX {
         msg!(pass, "setRenderTargetArrayLength:", slices as usize => usize; ());
     }
 }
@@ -2703,16 +2889,21 @@ kernel void stream(device uint* to [[buffer(0)]], const device uint* from [[buff
     PIPELINE.get_or_init(|| compute_pipeline(SOURCE, "stream")).as_ref()
 }
 pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
-    let Recipe { key, vertex, pixel, geometry, attributes, blend, dual_source, patch, mesh } = recipe;
+    let Recipe { key, vertex, pixel, geometry, attributes, blend, dual_source, patch, mesh, generated } = recipe;
     let layout = attributes.as_ref();
     let device = metal::device().ok_or("no graphics card")?;
     let broken = || String::from("something is not drawn because of its shader");
     let d = metal::new(if mesh.is_some() { c"MTLMeshRenderPipelineDescriptor" } else { c"MTLRenderPipelineDescriptor" });
-    let mut function = Obj::retain(vertex.compiled(Role::Usual).ok_or_else(broken)?.function.0);
-    if let Some(geometry) = geometry {
-        function = Some(vertex.joined(geometry).map_err(|e| format!("something is not drawn: {e}"))?);
+    let function = if let Some(source) = generated {
+        Some(metal::compile(source, crate::msl::ENTRY).map_err(|e| format!("something is not drawn: {e}"))?)
+    } else {
+        let mut function = Obj::retain(vertex.compiled(Role::Usual).ok_or_else(broken)?.function.0);
+        if let Some(geometry) = geometry {
+            function = Some(vertex.joined(geometry).map_err(|e| format!("something is not drawn: {e}"))?);
+        }
+        function
     }
-    let function = function.ok_or_else(broken)?;
+    .ok_or_else(broken)?;
     if let Some(object) = mesh {
         msg!(d.0, "setMeshFunction:", function.0 => Id; ());
         if let Some(object) = object {
@@ -2740,7 +2931,7 @@ pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
         // 1 means counter-clockwise. In a patch, v goes up in Metal and down in Direct3D.
         msg!(d.0, "setTessellationOutputWindingOrder:", (patch.primitive == CLOCKWISE) as usize => usize; ());
         msg!(d.0, "setMaxTessellationFactor:", most_factor(patch) => usize; ());
-    } else if mesh.is_none() {
+    } else if mesh.is_none() && generated.is_none() {
         // The numbers of Metal: the same for all, for each vertex, and for each instance.
         let v = metal::new(c"MTLVertexDescriptor");
         describe_vertices(v.0, vertex, layout.map_or(&[], |l| l), &key.strides, [0, 1, 2])?;
