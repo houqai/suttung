@@ -406,6 +406,32 @@ impl Stream {
         }
     }
 }
+/// Gets a small file for ourselves, or nothing if that does not work in time.
+pub fn download(url: &str) -> Option<Vec<u8>> {
+    const MOST: usize = 32 << 20;
+    const TIME: Duration = Duration::from_secs(15);
+    let request = Request { method: "GET".into(), url: url.into(), ..Request::default() };
+    let mut stream = Stream::new(&request, "Suttung", &[]).ok()?;
+    let deadline = Instant::now() + TIME;
+    let (mut data, never) = (Vec::new(), AtomicBool::new(false));
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now()).as_millis() as i32;
+        if left == 0 {
+            return None;
+        }
+        stream.wait(left, &never).ok()?;
+        let part = stream.read().ok()?;
+        if part.is_empty() {
+            break;
+        }
+        data.extend(part);
+        if data.len() > MOST {
+            return None;
+        }
+    }
+    let is_ok = stream.head()?.split(' ').nth(1) == Some("200");
+    is_ok.then_some(data)
+}
 impl Drop for Stream {
     fn drop(&mut self) {
         unsafe { CFReadStreamClose(self.0 .0) };

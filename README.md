@@ -98,7 +98,8 @@ neither do games that need protection against cheating.
   Secure Transport. Clients that allow TLS 1.3 use the system LibreSSL when its x86-64
   `/usr/lib/libssl.48.dylib` interface is available. A TLS 1.3-only request fails if it is unavailable.
   Both paths require a server name and use macOS certificate validation. When the caller requests
-  revocation checks, missing confirmation of certificate status fails the handshake.
+  revocation checks, missing confirmation of certificate status fails the handshake. macOS asks OCSP
+  servers, and signed lists of revoked certificates (CRL) are downloaded and checked here.
 - A registry that all programs share, in `~/Library/Application Support/Suttung/registry`.
 - What Mono needs, and so games made with Unity: thread-local values in the TEB, the registers of
   suspended threads, and heaps with code.

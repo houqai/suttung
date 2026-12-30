@@ -38,9 +38,6 @@ fn tls13() { exchange(TLS13, TLS13) }
 fn negotiate_tls12() { exchange(TLS12 | TLS13, TLS12) }
 #[test]
 fn trust_failures() {
-    assert_eq!(revocation_policy(None), 11);
-    assert_eq!(revocation_policy(Some((true, true))), 11);
-    assert_eq!(revocation_policy(Some((false, true))), 15);
     assert_eq!(trust_error(-67635), 0x8009_2012);
     assert_eq!(trust_error(-67636), 0x8009_0353);
     assert_eq!(trust_error(-67820), 0x800b_010c);

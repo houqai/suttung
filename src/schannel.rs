@@ -8,6 +8,7 @@ use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
 mod packages;
+mod revocation;
 mod tls;
 use packages::*;
 
@@ -252,31 +253,50 @@ unsafe fn log_methods(trust: Ref) {
         }
     }
 }
-fn revocation_policy(methods: Option<(bool, bool)>) -> usize {
-    const BOTH: usize = 1 | 2;
-    const PREFER_CRL: usize = 4;
-    const REQUIRE_POSITIVE_RESPONSE: usize = 8;
-    let preference = if methods == Some((false, true)) { PREFER_CRL } else { 0 };
-    BOTH | REQUIRE_POSITIVE_RESPONSE | preference
+unsafe fn chain(trust: Ref) -> Option<Vec<Vec<u8>>> {
+    (0..SecTrustGetCertificateCount(trust)).map(|index| {
+        let cert = SecTrustGetCertificateAtIndex(trust, index);
+        if cert.is_null() { return None }
+        let data = Owned::new(SecCertificateCopyData(cert))?;
+        Some(std::slice::from_raw_parts(CFDataGetBytePtr(data.0), CFDataGetLength(data.0) as usize).to_vec())
+    }).collect()
 }
-// Keep the host name policy when adding a requirement for positive OCSP or CRL evidence.
-unsafe fn evaluate(trust: &Owned, revocation: bool) -> Option<u32> {
-    if revocation {
-        let mut policies = std::ptr::null();
-        if SecTrustCopyPolicies(trust.0, &mut policies) != 0 { return None }
-        let original = Owned::new(policies)?;
-        let all = Owned::new(CFArrayCreateMutableCopy(std::ptr::null(), 0, original.0))?;
-        let flags = revocation_policy(certificate_methods(trust.0, 0));
-        let policy = Owned::new(SecPolicyCreateRevocation(flags))?;
-        CFArrayAppendValue(all.0, policy.0);
-        if SecTrustSetPolicies(trust.0, all.0) != 0 || SecTrustSetNetworkFetchAllowed(trust.0, 1) != 0 { return None }
-    }
+unsafe fn trust_code(trust: &Owned) -> Option<isize> {
     let mut error = std::ptr::null();
     if SecTrustEvaluateWithError(trust.0, &mut error) { return Some(0) }
-    let error = Owned::new(error)?;
-    let code = CFErrorGetCode(error.0);
-    diagnostic(|| format!("trust error {code}, revocation {revocation}"));
-    if revocation && std::env::var_os("SUTTUNG_TLS").is_some() { log_methods(trust.0) }
+    Some(CFErrorGetCode(Owned::new(error)?.0))
+}
+/// The policies of the trust, such as the host name, stay in force for revocation checks.
+unsafe fn evaluate(trust: &Owned, revocation: bool) -> Option<u32> {
+    const BOTH_METHODS: usize = 1 | 2;
+    const REQUIRE_POSITIVE_RESPONSE: usize = 8;
+    const UNCONFIRMED: [isize; 4] = [-67635, -67632, -67636, -67643];
+    if !revocation {
+        let code = trust_code(trust)?;
+        if code != 0 { diagnostic(|| format!("trust error {code}, revocation false")) }
+        return Some(if code == 0 { 0 } else { trust_error(code) });
+    }
+    let mut policies = std::ptr::null();
+    if SecTrustCopyPolicies(trust.0, &mut policies) != 0 { return None }
+    let original = Owned::new(policies)?;
+    let all = Owned::new(CFArrayCreateMutableCopy(std::ptr::null(), 0, original.0))?;
+    let policy = Owned::new(SecPolicyCreateRevocation(BOTH_METHODS | REQUIRE_POSITIVE_RESPONSE))?;
+    CFArrayAppendValue(all.0, policy.0);
+    if SecTrustSetPolicies(trust.0, all.0) != 0 || SecTrustSetNetworkFetchAllowed(trust.0, 1) != 0 { return None }
+    let mut code = trust_code(trust)?;
+    if code == 0 { return Some(0) }
+    if UNCONFIRMED.contains(&code) {
+        // macOS has no answer from OCSP. Everything else must be right before the lists count.
+        if SecTrustSetPolicies(trust.0, original.0) != 0 { return None }
+        code = trust_code(trust)?;
+        if code == 0 {
+            let result = revocation::check(&chain(trust.0)?);
+            diagnostic(|| format!("revocation lists {result:#x}"));
+            if result != 0 && std::env::var_os("SUTTUNG_TLS").is_some() { log_methods(trust.0) }
+            return Some(result);
+        }
+    }
+    diagnostic(|| format!("trust error {code}, revocation true"));
     Some(trust_error(code))
 }
 struct Owned(Ref);

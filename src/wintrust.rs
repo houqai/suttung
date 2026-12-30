@@ -373,6 +373,23 @@ pub fn fields(certificate: &[u8]) -> Option<Vec<Item<'_>>> {
     }
     Some(list)
 }
+/// Whether the owner of a certificate has signed this. The algorithm must name its hash, which RSA-PSS does elsewhere.
+pub fn signed_by(signer: &[u8], algorithm: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let hash = match algorithm {
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 11] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2] => Hash::Sha256,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 12] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 3] => Hash::Sha384,
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 13] | [0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 4] => Hash::Sha512,
+        _ => return false,
+    };
+    let _qos = crate::thread::fibers::host_qos();
+    (|| unsafe {
+        let certificate = certificate(signer)?;
+        let key = Owned::new(SecCertificateCopyKey(certificate.0))?;
+        let (message, signature) = (bytes(message), bytes(signature));
+        let kind = hash.algorithm(algorithm)?;
+        Some(SecKeyVerifySignature(key.0, kind, message.0, signature.0, std::ptr::null_mut()) != 0)
+    })().unwrap_or(false)
+}
 fn issuer_and_serial(certificate: &[u8]) -> Option<(&[u8], &[u8])> {
     let fields = fields(certificate)?;
     Some((fields.get(2)?.all, fields.first()?.body))
