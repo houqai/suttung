@@ -205,15 +205,45 @@ pub struct Frame {
     pub minimizable: bool,
     pub topmost: bool,
 }
+/// Bits of an AppKit style mask.
+const STYLE_TITLED: usize = 1;
+const STYLE_CLOSABLE: usize = 2;
+const STYLE_MINIMIZABLE: usize = 4;
+const STYLE_RESIZABLE: usize = 8;
+const STYLE_FULL_SCREEN: usize = 1 << 14;
+/// A window that may go to its own full-screen space.
+const BEHAVIOR_FULL_SCREEN_PRIMARY: usize = 1 << 7;
+
 impl Frame {
     fn mask(self) -> usize {
         if !self.caption {
             return 0;
         }
-        const TITLED_CLOSABLE: usize = 1 | 2;
-        TITLED_CLOSABLE | if self.minimizable { 4 } else { 0 } | if self.resizable { 8 } else { 0 }
+        STYLE_TITLED | STYLE_CLOSABLE | if self.minimizable { STYLE_MINIMIZABLE } else { 0 }
+            | if self.resizable { STYLE_RESIZABLE } else { 0 }
     }
 }
+/// Native full screen needs a resizable window, even when Windows made it a borderless popup.
+fn style_for(frame: Frame, client: Rect, current: usize) -> usize {
+    style_for_screen(frame, client, current, screen())
+}
+fn style_for_screen(frame: Frame, client: Rect, current: usize, screen: Rect) -> usize {
+    let mut mask = frame.mask() | current & STYLE_RESIZABLE;
+    if !frame.caption && (covers(client, screen) || current & STYLE_FULL_SCREEN != 0) {
+        mask |= STYLE_RESIZABLE;
+    }
+    mask
+}
+
+#[derive(Default)]
+struct FullState {
+    /// A windowed frame the program asked for while its window was in full screen.
+    after: Option<(Rect, Frame)>,
+    /// The user left full screen and the program still asks for the whole screen.
+    stays: bool,
+}
+/// Native full screen of each window, by its address.
+static FULL: Mutex<Option<HashMap<usize, FullState>>> = Mutex::new(None);
 
 /// Which Windows window a macOS view belongs to.
 static OWNERS: Mutex<Option<HashMap<usize, Hwnd>>> = Mutex::new(None);
@@ -391,8 +421,43 @@ pub fn refresh_rate() -> u32 {
     if rate > 0.0 { rate.round() as u32 } else { 60 }
 }
 fn is_whole_screen(r: Rect) -> bool {
-    let s = screen();
+    covers(r, screen())
+}
+fn covers(r: Rect, s: Rect) -> bool {
     r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom
+}
+/// Puts a borderless window that covers the screen into native full screen. The program asked for
+/// a full-screen window in the Windows way; macOS gives it a space of its own instead.
+unsafe fn enter_full_screen_if_asked(window: Id) {
+    if hidden() || send!(window, "isMiniaturized"; bool) {
+        return;
+    }
+    let style = send!(window, "styleMask"; usize);
+    if style & (STYLE_TITLED | STYLE_FULL_SCREEN) != 0 {
+        return;
+    }
+    if !send!(window, "isVisible"; bool) || !send!(window, "isKeyWindow"; bool) {
+        return;
+    }
+    if !is_whole_screen(client_of(window)) {
+        return;
+    }
+    let blocked = {
+        let mut all = FULL.lock().unwrap();
+        let state = all.get_or_insert_default().entry(window as usize).or_default();
+        state.stays || state.after.is_some()
+    };
+    if blocked {
+        return;
+    }
+    if style & STYLE_RESIZABLE == 0 {
+        send!(window, "setStyleMask:", style | STYLE_RESIZABLE => usize; ());
+    }
+    let behavior = send!(window, "collectionBehavior"; usize);
+    if behavior & BEHAVIOR_FULL_SCREEN_PRIMARY == 0 {
+        send!(window, "setCollectionBehavior:", behavior | BEHAVIOR_FULL_SCREEN_PRIMARY => usize; ());
+    }
+    send!(window, "toggleFullScreen:", std::ptr::null_mut() => Id; ());
 }
 
 /// The height of a title bar.
@@ -432,7 +497,7 @@ pub fn create(hwnd: Hwnd, client: Rect, frame: Frame, title: String) -> Native {
         let rect = to_cocoa(client);
         let window = send!(class(c"SuttungWindow"), "alloc");
         let window = send!(window, "initWithContentRect:styleMask:backing:defer:",
-            rect => CgRect, frame.mask() => usize, BUFFERED => usize, false => bool);
+            rect => CgRect, style_for(frame, client, 0) => usize, BUFFERED => usize, false => bool);
         let view = send!(class(c"SuttungView"), "alloc");
         let view = send!(view, "initWithFrame:", CgRect { x: 0.0, y: 0.0, ..rect } => CgRect);
         OWNERS.lock().unwrap().get_or_insert_default().insert(view as usize, hwnd);
@@ -447,6 +512,7 @@ pub fn create(hwnd: Hwnd, client: Rect, frame: Frame, title: String) -> Native {
         send!(layer, "setContentsScale:", scale().0 => f64; ());
 
         send!(window, "setReleasedWhenClosed:", false => bool; ());
+        send!(window, "setCollectionBehavior:", BEHAVIOR_FULL_SCREEN_PRIMARY => usize; ());
         send!(window, "setContentView:", view => Id; ());
         send!(window, "setDelegate:", view => Id; ());
         send!(window, "makeFirstResponder:", view => Id; bool);
@@ -458,6 +524,9 @@ pub fn create(hwnd: Hwnd, client: Rect, frame: Frame, title: String) -> Native {
 }
 pub fn destroy(native: Native) {
     OWNERS.lock().unwrap().get_or_insert_default().remove(&native.view);
+    if let Some(all) = FULL.lock().unwrap().as_mut() {
+        all.remove(&native.window);
+    }
     if let Some(image) = IMAGES.lock().unwrap().get_or_insert_default().remove(&native) {
         unsafe { CFRelease(image as *const c_void) };
     }
@@ -488,6 +557,9 @@ pub fn show(native: Native, visible: bool, activate: bool) {
             (true, false) => send!(window, "orderFront:", none => Id; ()),
             (false, _) => send!(window, "orderOut:", none => Id; ()),
         }
+        if visible {
+            enter_full_screen_if_asked(window);
+        }
     });
 }
 pub fn minimize(native: Native, on: bool) {
@@ -503,20 +575,13 @@ pub fn minimize(native: Native, on: bool) {
         }
     });
 }
-/// Above the menu bar and the Dock, as games want. Only for active windows, so that the windows of
-/// other programs can come to the front.
-const WHOLE_SCREEN: isize = 25;
-/// How far in front a window is.
+/// How far in front a window is. Whole-screen games use a native full-screen space instead.
 fn level(client: Rect, frame: Frame) -> isize {
+    level_for(client, frame, screen())
+}
+fn level_for(client: Rect, frame: Frame, screen: Rect) -> isize {
     const FLOATING: isize = 3;
-    match frame {
-        Frame { caption: false, .. } if is_whole_screen(client) => {
-            let app = unsafe { send!(class(c"NSApplication"), "sharedApplication") };
-            if unsafe { send!(app, "isActive"; bool) } { WHOLE_SCREEN } else { 0 }
-        }
-        Frame { topmost: true, .. } => FLOATING,
-        _ => 0,
-    }
+    if !frame.caption && covers(client, screen) { 0 } else if frame.topmost { FLOATING } else { 0 }
 }
 /// Brings a visible window in front of the others.
 pub fn raise(native: Native) {
@@ -533,24 +598,54 @@ pub fn set_alpha(native: Native, alpha: f64) {
 }
 /// Moves the window, and changes its frame.
 pub fn place(native: Native, client: Rect, frame: Frame) {
-    on_main_sync(|| unsafe {
-        let window = native.window as Id;
-        let has_new_frame = send!(window, "styleMask"; usize) != frame.mask();
-        if has_new_frame {
-            send!(window, "setStyleMask:", frame.mask() => usize; ());
-            send!(window, "makeFirstResponder:", native.view as Id => Id; bool);
+    on_main_sync(|| unsafe { place_window(native, client, frame) });
+}
+/// The body of `place`, also used after the user leaves full screen.
+unsafe fn place_window(native: Native, client: Rect, frame: Frame) {
+    let window = native.window as Id;
+    let style = send!(window, "styleMask"; usize);
+    let whole = is_whole_screen(client);
+    if !whole {
+        let mut all = FULL.lock().unwrap();
+        if let Some(state) = all.as_mut().and_then(|m| m.get_mut(&(window as usize))) {
+            state.stays = false;
         }
-        send!(window, "setLevel:", level(client, frame) => isize; ());
-        let f: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
-        let outer = f(window, selector("frameRectForContentRect:\0"), to_cocoa(client));
-        send!(window, "setFrame:display:", outer => CgRect, false => bool; ());
-        if has_new_frame {
-            // Otherwise no movements arrive after a click has changed the frame, until the user goes to another
-            // window and back.
-            watch_mouse(native.view as Id);
+    }
+    if style & STYLE_FULL_SCREEN != 0 {
+        // A borderless full-screen window that asks for a normal window again has to leave full
+        // screen before its new frame can take effect. A window with a title bar belongs to the
+        // user's full-screen choice, and is left alone.
+        if style & STYLE_TITLED == 0 && (frame.caption || !whole) {
+            let mut all = FULL.lock().unwrap();
+            let state = all.get_or_insert_default().entry(window as usize).or_default();
+            let leaving = state.after.is_some();
+            state.after = Some((client, frame));
+            drop(all);
+            if !leaving {
+                send!(window, "toggleFullScreen:", std::ptr::null_mut() => Id; ());
+            }
         }
-        send!(send!(native.view as Id, "layer"), "setContentsScale:", scale().0 => f64; ());
-    });
+        return;
+    }
+    let desired = style_for(frame, client, style);
+    let has_new_frame = style != desired;
+    if has_new_frame {
+        send!(window, "setStyleMask:", desired => usize; ());
+        send!(window, "makeFirstResponder:", native.view as Id => Id; bool);
+    }
+    send!(window, "setLevel:", level(client, frame) => isize; ());
+    let f: unsafe extern "C" fn(Id, Sel, CgRect) -> CgRect = std::mem::transmute(objc_msgSend_stret as *const ());
+    let outer = f(window, selector("frameRectForContentRect:\0"), to_cocoa(client));
+    send!(window, "setFrame:display:", outer => CgRect, false => bool; ());
+    if has_new_frame {
+        // Otherwise no movements arrive after a click has changed the frame, until the user goes to another
+        // window and back.
+        watch_mouse(native.view as Id);
+    }
+    send!(send!(native.view as Id, "layer"), "setContentsScale:", scale().0 => f64; ());
+    if !frame.caption {
+        enter_full_screen_if_asked(window);
+    }
 }
 
 /// Images that wait to be shown. The main thread takes the latest one for each window.
@@ -904,6 +999,8 @@ unsafe fn register_classes() {
     add(view, "windowDidResignKey:\0", on_deactivate as *const (), c"v@:@");
     add(view, "windowDidMiniaturize:\0", on_minimize as *const (), c"v@:@");
     add(view, "windowDidDeminiaturize:\0", on_restore as *const (), c"v@:@");
+    add(view, "windowDidEnterFullScreen:\0", on_enter_fullscreen as *const (), c"v@:@");
+    add(view, "windowDidExitFullScreen:\0", on_exit_fullscreen as *const (), c"v@:@");
     objc_registerClassPair(view);
 }
 
@@ -981,20 +1078,11 @@ unsafe fn client_of(window: Id) -> Rect {
 }
 extern "C" fn on_activate(this: Id, _: Sel, _: Id) {
     unsafe {
-        let window = send!(this, "window");
-        if send!(window, "styleMask"; usize) == 0 && is_whole_screen(client_of(window)) {
-            send!(window, "setLevel:", WHOLE_SCREEN => isize; ());
-        }
+        enter_full_screen_if_asked(send!(this, "window"));
     }
     report(this, Event::Active(true));
 }
 extern "C" fn on_deactivate(this: Id, _: Sel, _: Id) {
-    unsafe {
-        let window = send!(this, "window");
-        if send!(window, "level"; isize) == WHOLE_SCREEN {
-            send!(window, "setLevel:", 0 => isize; ());
-        }
-    }
     report(this, Event::Active(false));
 }
 extern "C" fn on_minimize(this: Id, _: Sel, _: Id) {
@@ -1003,9 +1091,37 @@ extern "C" fn on_minimize(this: Id, _: Sel, _: Id) {
 extern "C" fn on_restore(this: Id, _: Sel, _: Id) {
     report(this, Event::Minimized(false));
 }
+extern "C" fn on_enter_fullscreen(this: Id, _: Sel, _: Id) {
+    unsafe {
+        let window = send!(this, "window");
+        let mut all = FULL.lock().unwrap();
+        if let Some(state) = all.as_mut().and_then(|m| m.get_mut(&(window as usize))) {
+            state.stays = false;
+        }
+    }
+}
+extern "C" fn on_exit_fullscreen(this: Id, _: Sel, _: Id) {
+    unsafe {
+        let window = send!(this, "window");
+        let after = {
+            let mut all = FULL.lock().unwrap();
+            all.as_mut().and_then(|m| m.get_mut(&(window as usize))).and_then(|state| state.after.take())
+        };
+        if let Some((client, frame)) = after {
+            place_window(Native { window: window as usize, view: this as usize }, client, frame);
+        } else {
+            // The user left full screen. Do not put a game straight back while it still asks for
+            // a window of the whole screen.
+            let stays = is_whole_screen(client_of(window));
+            let mut all = FULL.lock().unwrap();
+            all.get_or_insert_default().entry(window as usize).or_default().stays = stays;
+        }
+    }
+}
 
 extern "C" fn on_key(this: Id, _: Sel, event: Id) {
     const KEY_DOWN: usize = 10;
+    const CONTROL: usize = 1 << 18;
     const OPTION: usize = 1 << 19;
     const COMMAND: usize = 1 << 20;
     unsafe {
@@ -1015,6 +1131,33 @@ extern "C" fn on_key(this: Id, _: Sel, event: Id) {
         if send!(event, "keyCode"; u16) == ONE && send!(event, "modifierFlags"; usize) & BOTH == BOTH {
             if send!(event, "type"; usize) == KEY_DOWN && !send!(event, "isARepeat"; bool) {
                 gunnlod::toggle_hud();
+            }
+            return;
+        }
+        // Control+Command+F is the usual shortcut for changing a window's full-screen mode.
+        const F: u16 = 3;
+        if send!(event, "keyCode"; u16) == F
+            && send!(event, "modifierFlags"; usize) & (CONTROL | COMMAND) == CONTROL | COMMAND
+        {
+            if send!(event, "type"; usize) == KEY_DOWN && !send!(event, "isARepeat"; bool) {
+                let window = send!(this, "window");
+                if window.is_null() {
+                    return;
+                }
+                let style = send!(window, "styleMask"; usize);
+                if style & STYLE_RESIZABLE == 0 {
+                    send!(window, "setStyleMask:", style | STYLE_RESIZABLE => usize; ());
+                }
+                let behavior = send!(window, "collectionBehavior"; usize);
+                if behavior & BEHAVIOR_FULL_SCREEN_PRIMARY == 0 {
+                    send!(window, "setCollectionBehavior:", behavior | BEHAVIOR_FULL_SCREEN_PRIMARY => usize; ());
+                }
+                let mut all = FULL.lock().unwrap();
+                if let Some(state) = all.as_mut().and_then(|m| m.get_mut(&(window as usize))) {
+                    state.stays = false;
+                }
+                drop(all);
+                send!(window, "toggleFullScreen:", std::ptr::null_mut() => Id; ());
             }
             return;
         }
@@ -1133,6 +1276,23 @@ mod tests {
         assert!(!tells_density("<dpiAware>false</dpiAware><dpiAwareness>unaware</dpiAwareness>"));
         assert!(!tells_density("<longPathAware>true</longPathAware>"));
         assert!(!tells_density(""));
+    }
+    #[test]
+    fn fullscreen_needs_a_resizable_window() {
+        let screen = Rect::new(0, 0, 100, 100);
+        let small = Rect::new(10, 10, 50, 50);
+        let popup = Frame { caption: false, resizable: false, minimizable: false, topmost: false };
+        assert_eq!(style_for_screen(popup, screen, 0, screen) & STYLE_RESIZABLE, STYLE_RESIZABLE);
+        assert_eq!(style_for_screen(popup, small, 0, screen) & STYLE_RESIZABLE, 0);
+        assert_eq!(style_for_screen(popup, small, STYLE_RESIZABLE, screen) & STYLE_RESIZABLE, STYLE_RESIZABLE);
+        assert_eq!(style_for_screen(popup, small, STYLE_FULL_SCREEN, screen) & STYLE_RESIZABLE, STYLE_RESIZABLE);
+        let titled = Frame { caption: true, ..popup };
+        assert_eq!(style_for_screen(titled, small, 0, screen) & STYLE_RESIZABLE, 0);
+        assert_eq!(style_for_screen(titled, screen, 0, screen) & STYLE_RESIZABLE, 0);
+        assert_eq!(level_for(screen, popup, screen), 0);
+        let topmost = Frame { topmost: true, ..popup };
+        assert_eq!(level_for(small, topmost, screen), 3);
+        assert_eq!(level_for(screen, topmost, screen), 0);
     }
     #[test]
     fn option_command_1_shows_numbers() {

@@ -83,6 +83,8 @@ neither do games that need protection against cheating.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, DirectInput, message boxes,
   thread CBT hooks, dialogs from templates and standard controls (buttons, labels, edit and rich edit fields,
   list boxes, combo boxes and tabs).
+- Game windows are normal windows of macOS, in the Dock and the application switcher. A borderless
+  full-screen window gets native full screen, and Control+Command+F changes the full-screen mode.
 - The main screen and its current resolution, refresh rate and SDR color format through `QueryDisplayConfig`
   and `DisplayConfigGetDeviceInfo`. Programs can choose another resolution: the Mac keeps its own one, and the
   windows of the program are stretched.
