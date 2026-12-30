@@ -1988,6 +1988,48 @@ static void geometry_instances() {
     context->ClearState();
 }
 
+/// A geometry shader from tests/exe/gs_streams.dxbc writes two streams. Only stream 0 reaches the
+/// rasterizer, and its outputs are the first set of entries in the output signature.
+static void geometry_streams() {
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {}, {{"TEXCOORD", 0, 0, 3, 0, 3}, {"SV_Position", 0, 1, 3, 1, 15}}};
+    v.op(103, {to(OUTPUT, 1)}, {1}).op(101, {to(OUTPUT, 0, "xy")}).temps(1);
+    v.op(MOV, {to(OUTPUT, 1), flt(0.375f, 0.375f, 0, 1)});
+    v.op(MOV, {to(OUTPUT, 0, "xy"), flt(0.25f, 0.5f, 0, 0)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 3}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xy"), from(INPUTS, 0, "xy")}).op(MOV, {to(OUTPUT, 0, "z"), flt(0)})
+        .op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    std::string code = file("gs_streams.dxbc");
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateGeometryShader(code.data(), code.size(), nullptr, &gs) == S_OK);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+    context->VSSetShader(vs, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(1, 0);
+    auto out = read(target);
+    auto color = [](uint32_t pixel, int red, int green) {
+        return abs((int)(pixel & 0xff) - red) <= 2 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && (pixel >> 16 & 0xff) == 0 && (pixel >> 24) == 255;
+    };
+    CHECK(color(out[2 * 8 + 5], 64, 128));
+    int lit = 0;
+    for (int i = 0; i < 64; i++) {
+        lit += out[i] != 0;
+    }
+    CHECK(lit == 1);
+    context->ClearState();
+}
+
 /// Draws adjacency topologies without a geometry shader. The instance at index 0 is moved beyond
 /// the viewport, so only the instance at index 1 may cover the target.
 static void adjacency_without_geometry_shader() {
@@ -2101,6 +2143,7 @@ int main(int argc, char **argv) {
     geometry_point_output();
     geometry_adjacency();
     geometry_instances();
+    geometry_streams();
     adjacency_without_geometry_shader();
     depth_and_stencil();
     depth_stencil_readback();

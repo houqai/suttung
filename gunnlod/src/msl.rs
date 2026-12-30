@@ -350,10 +350,8 @@ impl Writer {
     /// Writes the current output registers and an index for the vertex, or ends a strip.
     fn geometry_emit(&mut self, i: &Instruction) -> Result {
         let geometry = self.geometry.ok_or("a geometry shader has no output description")?;
-        for operand in &i.operands {
-            if operand.file == File::Other(16) && operand.register() != 0 {
-                return Err("geometry shader streams other than 0 are not supported".into());
-            }
+        if i.operands.iter().any(|operand| operand.file == File::Other(16) && operand.register() != 0) {
+            return Ok(());
         }
         if i.op == CUT || i.op == CUT_STREAM {
             self.line("gs_strip = 0u;");
@@ -1256,11 +1254,16 @@ pub fn output_vertex(shader: &Shader, vertices_per_instance: Option<u32>) -> Res
     if registers == 0 {
         return Err("a shader has no outputs".into());
     }
+    let outputs: Vec<Element> = if shader.stage == Stage::Geometry && shader.outputs.iter().any(|e| e.stream != 0) {
+        shader.outputs.iter().filter(|e| e.stream == 0).cloned().collect()
+    } else {
+        shader.outputs.clone()
+    };
     let at = match vertices_per_instance {
         Some(count) => format!("(vid + iid * {count}u) * {registers}u"),
         None => format!("vid * {registers}u"),
     };
-    let (fields, finish) = vertex_output_fields(&shader.outputs, |register| {
+    let (fields, finish) = vertex_output_fields(&outputs, |register| {
         format!("((const device uint4*)vertices)[{at} + {register}u]")
     });
     let instance = if vertices_per_instance.is_some() { ", uint iid [[instance_id]]" } else { "" };

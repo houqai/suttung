@@ -45,6 +45,8 @@ pub struct Element {
     pub index: u32,
     pub system: u32,
     pub component: Component,
+    /// The output stream of a geometry shader element.
+    pub stream: u32,
     /// u32::MAX for special ones such as the depth.
     pub register: u32,
     /// One bit for each component of the register.
@@ -259,6 +261,7 @@ fn signature(data: &[u8], size: usize, first: usize) -> Result<Vec<Element>> {
                 2 => Component::Int,
                 _ => Component::Float,
             },
+            stream: if first == 0 { 0 } else { word(data, 8 + i * size)? },
             register: field(4)?,
             mask: field(5)? as u8 & 15,
         })
