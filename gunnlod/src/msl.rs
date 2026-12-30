@@ -1497,7 +1497,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let input_registers = shader.inputs.iter().filter(|e| e.register != u32::MAX).map(|e| e.register + 1).max().unwrap_or(0);
     let geometry_inputs = if shader.stage == Stage::Geometry {
         shader.gs.ok_or("a geometry shader has no declarations")?
-            .input_vertices().ok_or("geometry shader inputs with adjacency are not supported")?
+            .input_vertices().ok_or("this geometry shader input primitive is not supported")?
     } else {
         0
     };
@@ -1616,7 +1616,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         let region = gs.index_region().ok_or("this geometry shader output is not supported")?;
         parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
         let _ = writeln!(start, "    uint gs_primitive = in_grid.y * info[2] + in_grid.x;");
-        let _ = writeln!(start, "    uint gs_first = info[3] == 0u ? in_grid.x * {geometry_inputs}u : in_grid.x;");
+        let _ = writeln!(start, "    uint gs_first = in_grid.x * info[3];");
         let _ = writeln!(start, "    uint gs_captured = in_grid.y * info[1] + gs_first;");
         let _ = writeln!(start, "    uint gs_at = gs_captured * info[0];");
         for r in 0..input_registers {

@@ -1765,6 +1765,64 @@ static void geometry_point_output() {
     context->ClearState();
 }
 
+/// Geometry shaders from tests/exe/gs_tri_adj.dxbc and gs_line_adj.dxbc. Each invocation writes one
+/// point from a vertex that is only present when adjacency is loaded, colored by another one.
+static void geometry_adjacency() {
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}},
+             {{"TEXCOORD", 0, 0, 3, 0, 3}, {"SV_Position", 0, 1, 3, 1, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 1)}, {1}).op(101, {to(OUTPUT, 0, "xy")}).temps(1);
+    v.op(ITOF, {rw(0, "x"), from(INPUTS, 0, "x")});
+    v.op(MAD, {to(OUTPUT, 0, "xy"), r(0, "xxxx"), flt(0.125f, 0, 0, 0), flt(0, 0.5f, 0, 0)});
+    v.op(MAD, {to(OUTPUT, 1, "xy"), r(0, "xxxx"), flt(0.25f, 0, 0, 0), flt(-0.875f, -0.875f, 0, 0)})
+        .op(MOV, {to(OUTPUT, 1, "zw"), flt(0, 0, 0, 1)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 3}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xy"), from(INPUTS, 0, "xy")}).op(MOV, {to(OUTPUT, 0, "z"), flt(0)})
+        .op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    std::string tri_code = file("gs_tri_adj.dxbc"), line_code = file("gs_line_adj.dxbc");
+    Ptr<ID3D11GeometryShader> tri, line;
+    CHECK(device->CreateGeometryShader(tri_code.data(), tri_code.size(), nullptr, &tri) == S_OK);
+    CHECK(device->CreateGeometryShader(line_code.data(), line_code.size(), nullptr, &line) == S_OK);
+    context->VSSetShader(vs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    float zero[4] = {};
+    auto draw = [&](D3D11_PRIMITIVE_TOPOLOGY topology, ID3D11GeometryShader *gs, UINT count) {
+        context->ClearRenderTargetView(rtv, zero);
+        context->IASetPrimitiveTopology(topology);
+        context->GSSetShader(gs, nullptr, 0);
+        context->Draw(count, 0);
+        return read(target);
+    };
+    auto color = [](uint32_t pixel, int red) {
+        return abs((int)(pixel & 0xff) - red) <= 2 && abs((int)(pixel >> 8 & 0xff) - 128) <= 2
+            && (pixel >> 16 & 0xff) == 0 && (pixel >> 24) == 255;
+    };
+    auto lit = [](const std::vector<uint32_t> &pixels) {
+        int count = 0;
+        for (uint32_t pixel : pixels) {
+            count += pixel != 0;
+        }
+        return count;
+    };
+    auto out = draw(D3D11_PRIMITIVE_TOPOLOGY_LINELIST_ADJ, line, 4);
+    CHECK(color(out[7 * 8 + 2], 32) && lit(out) == 1);
+    out = draw(D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ, line, 5);
+    CHECK(color(out[7 * 8 + 2], 32) && color(out[7 * 8 + 3], 64) && lit(out) == 2);
+    out = draw(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ, tri, 6);
+    CHECK(color(out[7 * 8 + 4], 64) && lit(out) == 1);
+    out = draw(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ, tri, 8);
+    CHECK(color(out[7 * 8 + 4], 64) && color(out[7 * 8 + 6], 128) && lit(out) == 2);
+    context->ClearState();
+}
+
 int main(int argc, char **argv) {
     folder = argc > 1 ? argv[1] : ".";
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -1786,6 +1844,7 @@ int main(int argc, char **argv) {
     layers();
     geometry_shaders();
     geometry_point_output();
+    geometry_adjacency();
     depth_and_stencil();
     depth_stencil_readback();
     blending_and_samples();

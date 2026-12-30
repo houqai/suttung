@@ -82,8 +82,8 @@ struct TessState {
 /// The vertices and indices that a geometry shader produced for one draw.
 #[derive(Clone)]
 struct GsState {
-    /// The size of a captured vertex, the vertices of an instance, its primitive count, and whether
-    /// its input is a strip.
+    /// The size of a captured vertex, the vertices of an instance, its primitive count, and how
+    /// many input vertices separate its primitives.
     info: Vec<u32>,
     capture: Memory,
     vertices: Memory,
@@ -2240,19 +2240,23 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
     ) -> Option<()> {
         let gs = geometry_shader.code.geometry()?;
         if gs.input_vertices().is_none() {
-            once("geometry shader inputs with adjacency are not supported".into());
+            once("this geometry shader input primitive is not supported".into());
             return None;
         }
         let region = gs.index_region().filter(|region| *region != 0).or_else(|| {
             once("this geometry shader output is not supported".into());
             None
         })?;
-        let (is_strip, primitives) = match (self.bound.topology, gs.input) {
-            (1, 1) => (false, count),
-            (2, 2) => (false, count / 2),
-            (3, 2) => (true, count.saturating_sub(1)),
-            (4, 3) => (false, count / 3),
-            (5, 3) => (true, count.saturating_sub(2)),
+        let (primitives, step) = match (self.bound.topology, gs.input) {
+            (1, 1) => (count, 1),
+            (2, 2) => (count / 2, 2),
+            (3, 2) => (count.saturating_sub(1), 1),
+            (4, 3) => (count / 3, 3),
+            (5, 3) => (count.saturating_sub(2), 1),
+            (10, 6) => (count / 4, 4),
+            (11, 6) => (count.saturating_sub(3), 1),
+            (12, 7) => (count / 6, 6),
+            (13, 7) => (count.saturating_sub(4) / 2, 2),
             (topology, input) => {
                 once(format!("geometry shader input {input} with topology {topology} is not supported"));
                 return None;
@@ -2305,7 +2309,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             std::ptr::copy_nonoverlapping(far.as_ptr() as *const u8, at, 16);
             indices.contents().write_bytes(0, indices_size);
         }
-        let mut info = vec![capture_stride, count, primitives, is_strip as u32];
+        let mut info = vec![capture_stride, count, primitives, step];
         info.extend_from_slice(&mapping);
         self.tess = None;
         self.gs = Some(GsState { info, capture, vertices, indices, output: gs });

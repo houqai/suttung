@@ -90,12 +90,14 @@ pub struct Gs {
     pub most: u32,
 }
 impl Gs {
-    /// The vertices of one input primitive: 1 for a point, 2 for a line, 3 for a triangle.
+    /// The vertices of one input primitive, including its adjacent vertices.
     pub fn input_vertices(self) -> Option<u32> {
         match self.input {
             1 => Some(1),
             2 => Some(2),
             3 => Some(3),
+            6 => Some(4),
+            7 => Some(6),
             _ => None,
         }
     }
