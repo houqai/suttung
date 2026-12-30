@@ -38,6 +38,7 @@ pub fn init() {
             ((screen.right - screen.left) as u32, (screen.bottom - screen.top) as u32, cocoa::refresh_rate())
         },
         monitor: user32::graphics::MONITOR,
+        hdr: cocoa::hdr_headroom,
         set_event: || sync::new_event(true),
         signal: |event| {
             sync::set_event(event, true);

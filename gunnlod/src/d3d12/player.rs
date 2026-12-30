@@ -1187,12 +1187,12 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
 
     // --- Showing a frame ---
 
-    pub fn show(&mut self, body: &Body, drawable: &crate::screen::Frame) {
+    pub fn show(&mut self, body: &Body, drawable: &crate::screen::Frame, color_space: u32) {
         self.end_encoder();
         self.finish_clears();
         let (Some(texture), Some(desc)) = (body.texture(0), body.desc()) else { return };
         let commands = self.commands();
-        self.show.encode(commands, texture, desc.format, drawable);
+        self.show.encode(commands, texture, desc.format, color_space, drawable);
     }
     /// Copies a frame to memory, for looking into problems. Returns the memory and the length of its rows.
     pub fn save(&mut self, body: &Arc<Body>) -> Option<(Arc<Block>, usize)> {

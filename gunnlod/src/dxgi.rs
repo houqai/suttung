@@ -1,6 +1,6 @@
 //! DXGI: the graphics card, the screen, and swap chains, which show frames in windows.
 use crate::com::*;
-use crate::context::LAYER_FORMAT;
+use crate::context::{layer_format, supports_color_space, COLOR_SPACE_HDR10, COLOR_SPACE_SCRGB, COLOR_SPACE_SRGB};
 use crate::d3d12::{Device as Device12, Queue, Resource as Resource12, ID3D12_COMMAND_QUEUE};
 use crate::device::Device;
 use crate::format;
@@ -11,6 +11,15 @@ use crate::HOST;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    static kCGColorSpaceSRGB: Id;
+    static kCGColorSpaceExtendedLinearSRGB: Id;
+    static kCGColorSpaceITUR_2100_PQ: Id;
+    fn CGColorSpaceCreateWithName(name: Id) -> Id;
+    fn CGColorSpaceRelease(space: Id);
+}
 
 pub const IDXGI_OBJECT: Guid = guid(0xaec22fb8, 0x76f3, 0x4639, 0x9be0_28eb43a67a2e);
 pub const IDXGI_DEVICE_SUB_OBJECT: Guid = guid(0x3d3e0379, 0xf9de, 0x4d58, 0xbb6c_18d62992f1a6);
@@ -316,17 +325,26 @@ struct OutputDesc1 {
     /// The least and the greatest luminance, and the greatest one of the whole screen, in nits.
     luminance: [f32; 3],
 }
-/// Describes a usual screen without HDR, since we cannot show that yet.
+/// Describes the screen, with HDR when the screen can show more than SDR brightness.
 unsafe extern "win64" fn GetOutputDesc1(this: This<Output>, out: *mut OutputDesc1) -> Hresult {
     if out.is_null() {
         return E_INVALIDARG;
     }
     const SRGB: u32 = 0;
+    const HDR10: u32 = 12;
     GetOutputDesc(this, &raw mut (*out).basic);
-    (*out).bits = 8;
-    (*out).color_space = SRGB;
-    (*out).primaries = [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06], [0.3127, 0.329]];
-    (*out).luminance = [0.5, 270.0, 270.0];
+    let headroom = (HOST.get().unwrap().hdr)();
+    if headroom > 1.0 {
+        (*out).bits = 10;
+        (*out).color_space = HDR10;
+        (*out).primaries = [[0.708, 0.292], [0.17, 0.797], [0.131, 0.046], [0.3127, 0.329]];
+        (*out).luminance = [0.005, 100.0, 100.0 * headroom];
+    } else {
+        (*out).bits = 8;
+        (*out).color_space = SRGB;
+        (*out).primaries = [[0.64, 0.33], [0.3, 0.6], [0.15, 0.06], [0.3127, 0.329]];
+        (*out).luminance = [0.5, 270.0, 270.0];
+    }
     S_OK
 }
 unsafe extern "win64" fn SupportsOverlays(_this: This<Output>) -> i32 {
@@ -454,6 +472,7 @@ impl Drop for Chain {
 }
 struct ChainState {
     desc: SwapDesc1,
+    color_space: u32,
     refresh: [u32; 2],
     buffers: Buffers,
     /// The buffer that the program draws to, in Direct3D 12.
@@ -534,6 +553,26 @@ unsafe fn new_buffers(source: &Source, window: usize, desc: &mut SwapDesc1) -> R
     }
 }
 
+/// Tells the layer how the numbers in its pictures should be understood.
+unsafe fn set_layer_color_space(layer: &metal::Obj, format: u32, color_space: u32) {
+    let is_hdr_format = matches!(format, format::R16G16B16A16_FLOAT | format::R10G10B10A2_UNORM);
+    let (name, is_hdr) = if !is_hdr_format {
+        (std::ptr::null_mut(), false)
+    } else {
+        match color_space {
+            COLOR_SPACE_SCRGB => (kCGColorSpaceExtendedLinearSRGB, true),
+            COLOR_SPACE_HDR10 => (kCGColorSpaceITUR_2100_PQ, true),
+            _ => (kCGColorSpaceSRGB, false),
+        }
+    };
+    let space: Id = if name.is_null() { std::ptr::null_mut() } else { CGColorSpaceCreateWithName(name) };
+    msg!(layer.0, "setColorspace:", space => Id; ());
+    msg!(layer.0, "setWantsExtendedDynamicRangeContent:", is_hdr => bool; ());
+    if !space.is_null() {
+        CGColorSpaceRelease(space);
+    }
+}
+
 unsafe fn new_chain(source: Source, window: usize, mut desc: SwapDesc1, refresh: [u32; 2]) -> Result<Ref<Chain>, Hresult> {
     const LAST_EFFECT: u32 = 4;
     let host = HOST.get().unwrap();
@@ -543,14 +582,18 @@ unsafe fn new_chain(source: Source, window: usize, mut desc: SwapDesc1, refresh:
     let _pool = Pool::new();
     let buffers = new_buffers(&source, window, &mut desc)?;
     let layer = if (host.hidden)() { None } else { (host.layer)(window) };
-    if let (Some(layer), Some(device)) = (&layer, metal::device()) {
-        msg!(layer.0, "setDevice:", device => Id; ());
-        msg!(layer.0, "setPixelFormat:", LAYER_FORMAT => usize; ());
+    if let Some(layer) = &layer {
+        if let Some(device) = metal::device() {
+            msg!(layer.0, "setDevice:", device => Id; ());
+        }
+        msg!(layer.0, "setPixelFormat:", layer_format(desc.format) => usize; ());
+        set_layer_color_space(layer, desc.format, COLOR_SPACE_SRGB);
     }
     // Direct3D 11 has a latency for the device, which counts until the program sets another one.
     let latency = if let Source::Twelve(_) = source { 3 } else { 1 };
     let state = ChainState {
-        desc, refresh, buffers, current: 0, fullscreen: false, presents: 0, rotation: 1, latency, background: [0.0; 4],
+        desc, color_space: COLOR_SPACE_SRGB, refresh, buffers, current: 0, fullscreen: false, presents: 0,
+        rotation: 1, latency, background: [0.0; 4],
     };
     Ok(Ref::new(Chain {
         source,
@@ -642,20 +685,24 @@ unsafe extern "win64" fn Present(this: This<Chain>, interval: u32, flags: u32) -
     if flags & TEST != 0 {
         return S_OK;
     }
-    let (buffers, current, latency) = {
+    let (buffers, current, latency, color_space) = {
         let mut state = this.state.lock().unwrap();
         state.presents += 1;
         let current = state.current;
         state.current = (current + 1) % state.desc.count.max(1);
-        (state.buffers.clone(), current as usize, state.latency as usize)
+        (state.buffers.clone(), current as usize, state.latency as usize, state.color_space)
     };
     let screen = this.screen.as_ref();
     if let Some(screen) = screen {
         (HOST.get().unwrap().place_layer)(this.window, &screen.layer, &this.layer_place);
     }
     match (&this.source, &buffers) {
-        (Source::Eleven(device), Buffers::Eleven(buffer)) => device.context().present(buffer, screen, interval),
-        (Source::Twelve(queue), Buffers::Twelve(all)) => queue.present(&all[current], screen, interval, latency),
+        (Source::Eleven(device), Buffers::Eleven(buffer)) => {
+            device.context().present(buffer, screen, interval, color_space)
+        }
+        (Source::Twelve(queue), Buffers::Twelve(all)) => {
+            queue.present(&all[current], screen, interval, latency, color_space)
+        }
         _ => {}
     }
     S_OK
@@ -695,11 +742,19 @@ unsafe extern "win64" fn ResizeBuffers(this: This<Chain>, count: u32, width: u32
         Err(e) => return e,
     };
     let mut state = this.state.lock().unwrap();
+    if !supports_color_space(desc.format, state.color_space) {
+        state.color_space = COLOR_SPACE_SRGB;
+    }
     state.desc = desc;
     state.current = 0;
+    let color_space = state.color_space;
     let old = std::mem::replace(&mut state.buffers, buffers);
     drop(state);
     drop(old);
+    if let Some(screen) = &this.screen {
+        msg!(screen.layer.0, "setPixelFormat:", layer_format(desc.format) => usize; ());
+        set_layer_color_space(&screen.layer, desc.format, color_space);
+    }
     S_OK
 }
 unsafe extern "win64" fn ResizeBuffers1(
@@ -835,13 +890,27 @@ unsafe extern "win64" fn GetCurrentBackBufferIndex(this: This<Chain>) -> u32 {
     }
 }
 unsafe extern "win64" fn CheckColorSpaceSupport(_this: This<Chain>, space: u32, out: *mut u32) -> Hresult {
-    const SRGB: u32 = 0;
     const PRESENT: u32 = 1;
-    *out = if space == SRGB { PRESENT } else { 0 };
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let format = _this.state.lock().unwrap().desc.format;
+    *out = if supports_color_space(format, space) { PRESENT } else { 0 };
     S_OK
 }
-unsafe extern "win64" fn SetColorSpace1(_this: This<Chain>, space: u32) -> Hresult {
-    if space == 0 { S_OK } else { DXGI_ERROR_NOT_CURRENTLY_AVAILABLE }
+unsafe extern "win64" fn SetColorSpace1(this: This<Chain>, space: u32) -> Hresult {
+    let format = {
+        let mut state = this.state.lock().unwrap();
+        if !supports_color_space(state.desc.format, space) {
+            return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+        }
+        state.color_space = space;
+        state.desc.format
+    };
+    if let Some(screen) = &this.screen {
+        set_layer_color_space(&screen.layer, format, space);
+    }
+    S_OK
 }
 /// Only describes pictures in a color space for HDR, and there is none here. So it changes nothing.
 unsafe extern "win64" fn SetHDRMetaData(_this: This<Chain>, kind: u32, size: u32, data: *const u8) -> Hresult {

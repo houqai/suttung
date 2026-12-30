@@ -364,6 +364,17 @@ pub fn work_area() -> Rect {
         from_cocoa(f(send!(screens, "objectAtIndex:", 0 => usize), selector("visibleFrame\0")))
     })
 }
+/// The greatest multiple of SDR brightness that the screen can show.
+pub fn hdr_headroom() -> f32 {
+    on_main_sync(|| unsafe {
+        let screen = send!(class(c"NSScreen"), "mainScreen");
+        if screen.is_null() {
+            1.0
+        } else {
+            send!(screen, "maximumPotentialExtendedDynamicRangeColorComponentValue"; f64) as f32
+        }
+    })
+}
 /// In images per second.
 pub fn refresh_rate() -> u32 {
     let rate = unsafe {

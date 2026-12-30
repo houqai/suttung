@@ -147,7 +147,9 @@ impl Queue {
     }
     /// Shows a texture in a layer. Without a layer it only finishes the frame. The program may
     /// be `latency` frames ahead of the screen.
-    pub fn present(&self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32, latency: usize) {
+    pub fn present(
+        &self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32, latency: usize, color_space: u32,
+    ) {
         let _pool = Pool::new();
         crate::time_frame("Direct3D 12");
         let Some(desc) = source.body.desc() else { return };
@@ -158,7 +160,7 @@ impl Queue {
         {
             let mut player = self.player.lock().unwrap();
             if let Some(drawable) = &drawable {
-                player.show(&source.body, drawable);
+                player.show(&source.body, drawable, color_space);
             }
             player.end_encoder();
             let commands = player.commands();

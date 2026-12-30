@@ -63,6 +63,8 @@ pub struct Host {
     /// Width, height and refresh rate.
     pub screen: fn() -> (u32, u32, u32),
     pub monitor: usize,
+    /// The greatest multiple of SDR brightness that the screen can show.
+    pub hdr: fn() -> f32,
     /// Makes an event object that stays set.
     pub set_event: fn() -> usize,
     /// Sets an event object of the program. May be called on any thread.

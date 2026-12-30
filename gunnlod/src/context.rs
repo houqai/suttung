@@ -625,7 +625,7 @@ impl Context {
     }
 
     /// Shows a texture in a layer. Without a layer it only finishes the frame.
-    pub fn present(&self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32) {
+    pub fn present(&self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32, color_space: u32) {
         let _pool = Pool::new();
         crate::time_frame("Direct3D 11");
         // Let the GPU draw the frame while the window server releases a drawable.
@@ -636,7 +636,7 @@ impl Context {
         let latency = self.owner.device().latency.load(SeqCst) as usize;
         let wait_for = {
             let mut state = self.lock();
-            state.show(source, picture.as_ref());
+            state.show(source, picture.as_ref(), color_space);
             state.patience = PATIENCE;
             state.shown += 1;
             state.passes.clear();
@@ -1773,29 +1773,31 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
 
     // --- Showing a frame ---
 
-    fn show(&mut self, source: &Ref<Resource>, frame: Option<&crate::screen::Frame>) {
+    fn show(&mut self, source: &Ref<Resource>, frame: Option<&crate::screen::Frame>, color_space: u32) {
         self.end_encoder();
         self.finish_clears();
         let Some(frame) = frame else { return };
         let Some(texture) = source.texture(0) else { return };
         let commands = self.commands();
-        self.show.encode(commands, texture, source.desc.format, frame);
+        self.show.encode(commands, texture, source.desc.format, color_space, frame);
     }
 }
 
 /// Shows textures on the screen, with a shader for each kind of texture.
 #[derive(Default)]
 pub struct Show {
-    pipelines: HashMap<(bool, bool), Option<Obj>>,
+    pipelines: HashMap<(bool, bool, usize), Option<Obj>>,
     cursor: crate::hud::Pointer,
 }
 impl Show {
-    pub fn encode(&mut self, commands: Id, texture: Id, format: u32, frame: &crate::screen::Frame) {
+    pub fn encode(&mut self, commands: Id, texture: Id, format: u32, color_space: u32, frame: &crate::screen::Frame) {
         let drawable = frame.picture.0;
         let is_multi = msg!(texture, "sampleCount"; usize) > 1;
-        let is_linear = format == format::R16G16B16A16_FLOAT;
-        let make = || present_pipeline(metal::device().ok_or("no graphics card")?, is_multi, is_linear);
-        let pipeline = self.pipelines.entry((is_multi, is_linear)).or_insert_with(|| make().map_err(once).ok());
+        let target = layer_format(format);
+        let encode_linear = format == format::R16G16B16A16_FLOAT && color_space == COLOR_SPACE_SRGB;
+        let make = || present_pipeline(metal::device().ok_or("no graphics card")?, is_multi, encode_linear, target);
+        let pipeline = self.pipelines.entry((is_multi, encode_linear, target))
+            .or_insert_with(|| make().map_err(once).ok());
         let Some(pipeline) = pipeline else { return };
         // The numbers go to the screen as they are, so they must not be decoded.
         let pixel = msg!(texture, "pixelFormat"; usize);
@@ -1818,9 +1820,9 @@ impl Show {
         msg!(e, "drawPrimitives:vertexStart:vertexCount:", 3 => usize, 0 => usize, 3 => usize; ());
         let shown = msg!(drawable, "texture"; Id);
         let (w, h) = (msg!(shown, "width"; usize), msg!(shown, "height"; usize));
-        crate::hud::draw(e, w, h);
+        crate::hud::draw(e, w, h, target, color_space);
         if let Some(cursor) = &frame.cursor {
-            if let Err(problem) = self.cursor.draw(e, w, h, cursor) {
+            if let Err(problem) = self.cursor.draw(e, w, h, cursor, target, color_space) {
                 crate::hud::CAN_DRAW_POINTER.store(false, SeqCst);
                 once(format!("cannot draw the cursor: {problem}"));
             }
@@ -1901,14 +1903,36 @@ pub fn clear_texture(e: Id, shader: &Obj, texture: Id, values: [u32; 4]) {
 
 /// The format of the layers that frames are shown in.
 pub const LAYER_FORMAT: usize = 80;
-fn present_pipeline(device: Id, is_multi: bool, is_linear: bool) -> Result<Obj, String> {
+/// The layer format for swap chains whose format can carry HDR.
+pub const HDR_LAYER_FORMAT: usize = 115;
+pub const COLOR_SPACE_SRGB: u32 = 0;
+pub const COLOR_SPACE_SCRGB: u32 = 1;
+pub const COLOR_SPACE_HDR10: u32 = 12;
+/// Whether a swap chain of this format can show a color space.
+pub fn supports_color_space(format: u32, color_space: u32) -> bool {
+    match color_space {
+        COLOR_SPACE_SRGB => true,
+        COLOR_SPACE_SCRGB => format == format::R16G16B16A16_FLOAT,
+        COLOR_SPACE_HDR10 => matches!(format, format::R16G16B16A16_FLOAT | format::R10G10B10A2_UNORM),
+        _ => false,
+    }
+}
+/// What a layer needs for the formats that can carry HDR.
+pub fn layer_format(format: u32) -> usize {
+    if matches!(format, format::R16G16B16A16_FLOAT | format::R10G10B10A2_UNORM) {
+        HDR_LAYER_FORMAT
+    } else {
+        LAYER_FORMAT
+    }
+}
+fn present_pipeline(device: Id, is_multi: bool, encode_linear: bool, target: usize) -> Result<Obj, String> {
     let texture = if is_multi { "texture2d_ms" } else { "texture2d" };
     let read = if is_multi {
         "float4 c = 0; for (uint i = 0; i < t.get_num_samples(); i++) c += t.read(uint2(at.xy), i); c /= t.get_num_samples();"
     } else {
         "float4 c = t.read(uint2(at.xy));"
     };
-    let encode = if is_linear {
+    let encode = if encode_linear {
         "c = saturate(c); c = select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c < 0.0031308);"
     } else {
         ""
@@ -1922,7 +1946,7 @@ fn present_pipeline(device: Id, is_multi: bool, is_linear: bool) -> Result<Obj, 
     msg!(d.0, "setVertexFunction:", metal::compile(&source, "corner")?.0 => Id; ());
     msg!(d.0, "setFragmentFunction:", metal::compile(&source, "color")?.0 => Id; ());
     let c = msg!(msg!(d.0, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
-    msg!(c, "setPixelFormat:", LAYER_FORMAT => usize; ());
+    msg!(c, "setPixelFormat:", target => usize; ());
     let mut problem: Id = std::ptr::null_mut();
     Obj::owned(msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id))
         .ok_or_else(|| metal::error(problem))
@@ -2200,5 +2224,12 @@ mod tests {
         assert_eq!(vertex_format(39, Component::Int), 35);  // UInt4 -> Int4
         assert_eq!(vertex_format(50, Component::Uint), 49); // Short -> UShort
         assert_eq!(vertex_format(31, Component::Float), 31); // Float4 unchanged
+    }
+
+    #[test]
+    fn presents_to_an_hdr_layer() {
+        let Some(device) = metal::device() else { return };
+        assert!(present_pipeline(device, false, false, HDR_LAYER_FORMAT).is_ok());
+        assert!(present_pipeline(device, true, false, HDR_LAYER_FORMAT).is_ok());
     }
 }

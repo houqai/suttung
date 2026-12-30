@@ -4,7 +4,7 @@
 //! FPS and the graph measure the game at Present. Metal reports separately which pictures it showed.
 use crate::metal::{self, Id, Obj};
 use crate::once;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -53,7 +53,7 @@ struct State {
     busy_until: f64,
     period: Option<Period>,
     lines: Vec<Line>,
-    pipeline: Option<Option<Obj>>,
+    pipeline: Vec<(usize, u32, Option<Obj>)>,
     letters: Option<Letters>,
 }
 /// What the counters were when the text changed last.
@@ -177,7 +177,7 @@ impl State {
     const fn new() -> State {
         State {
             api: "", last: None, drawn: 0.0, times: VecDeque::new(), watched: VecDeque::new(), busy: Vec::new(), busy_until: 0.0,
-            period: None, lines: Vec::new(), pipeline: None, letters: None,
+            period: None, lines: Vec::new(), pipeline: Vec::new(), letters: None,
         }
     }
     fn note(&mut self, ms: f32) {
@@ -304,15 +304,22 @@ impl State {
         }
         quads
     }
-    fn draw(&mut self, e: Id, width: usize, height: usize) -> Result<(), String> {
+    fn draw(&mut self, e: Id, width: usize, height: usize, format: usize, color_space: u32) -> Result<(), String> {
         let device = metal::device().ok_or("no graphics card")?;
         self.update(width, height, Instant::now());
         let size = (height as f64 / 1080.0 * 20.0).clamp(12.0, 60.0).round();
         if self.letters.as_ref().is_none_or(|l| l.size != size) {
             self.letters = Some(Letters::new(device, size)?);
         }
-        let pipeline = self.pipeline.get_or_insert_with(|| pipeline(device, false).map_err(once).ok());
-        let Some(pipeline) = pipeline.clone() else { return Ok(()) };
+        let pipeline = match self.pipeline.iter().find(|(f, s, _)| *f == format && *s == color_space) {
+            Some((_, _, pipeline)) => pipeline.clone(),
+            None => {
+                let made = pipeline(device, false, format, color_space).map_err(once).ok();
+                self.pipeline.push((format, color_space, made.clone()));
+                made
+            }
+        };
+        let Some(pipeline) = pipeline else { return Ok(()) };
         let letters = self.letters.as_ref().ok_or("no letters")?;
         let quads = self.quads(letters);
         let bytes = std::mem::size_of_val(&quads[..]);
@@ -330,9 +337,9 @@ impl State {
     }
 }
 /// Draws it over a picture of this size, if it is wanted.
-pub fn draw(e: Id, width: usize, height: usize) {
+pub fn draw(e: Id, width: usize, height: usize, format: usize, color_space: u32) {
     if is_on() {
-        if let Err(problem) = state().draw(e, width, height) {
+        if let Err(problem) = state().draw(e, width, height, format, color_space) {
             once(format!("the numbers cannot be shown: {problem}"));
         }
     }
@@ -352,6 +359,14 @@ const SOURCE: &str = "\
 using namespace metal;
 struct Quad { float4 place, from, color; };
 struct Out { float4 position [[position]]; float2 from; float4 color [[flat]]; bool is_letter [[flat]]; };
+static float3 to_linear(float3 c) {
+    c = max(c, 0.0f);
+    return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
+}
+static float3 to_pq(float3 c) {
+    float3 v = pow(to_linear(c) * 0.0203f, float3(0.1593017578125f));
+    return pow((0.8359375f + 18.8515625f * v) / (1.0f + 18.6875f * v), float3(78.84375f));
+}
 vertex Out hud_corner(const device Quad* quads [[buffer(0)]], constant float2& screen [[buffer(1)]],
                       uint i [[vertex_id]], uint n [[instance_id]]) {
     Quad q = quads[n];
@@ -361,21 +376,31 @@ vertex Out hud_corner(const device Quad* quads [[buffer(0)]], constant float2& s
 }
 fragment float4 hud_color(Out in [[stage_in]], texture2d<float> letters [[texture(0)]]) {
     float a = in.is_letter ? letters.read(uint2(in.from)).r : 1;
-    return float4(in.color.rgb, in.color.a * a);
+    float4 c = float4(in.color.rgb, in.color.a * a);
+    c.rgb = __TRANSFORM__;
+    return c;
 }
 fragment float4 pointer_color(Out in [[stage_in]], texture2d<float> image [[texture(0)]]) {
-    return image.read(uint2(in.from));
+    float4 c = image.read(uint2(in.from));
+    c.rgb = __TRANSFORM__;
+    return c;
 }
 ";
-fn pipeline(device: Id, pointer: bool) -> Result<Obj, String> {
+fn pipeline(device: Id, pointer: bool, format: usize, color_space: u32) -> Result<Obj, String> {
     const SOURCE_ALPHA: usize = 4;
     const ONE_MINUS_SOURCE_ALPHA: usize = 5;
+    let transform = match color_space {
+        crate::context::COLOR_SPACE_HDR10 => "to_pq(c.rgb)",
+        crate::context::COLOR_SPACE_SCRGB => "to_linear(c.rgb)",
+        _ => "c.rgb",
+    };
+    let source = SOURCE.replace("__TRANSFORM__", transform);
     let d = metal::new(c"MTLRenderPipelineDescriptor");
-    msg!(d.0, "setVertexFunction:", metal::compile(SOURCE, "hud_corner")?.0 => Id; ());
+    msg!(d.0, "setVertexFunction:", metal::compile(&source, "hud_corner")?.0 => Id; ());
     let function = if pointer { "pointer_color" } else { "hud_color" };
-    msg!(d.0, "setFragmentFunction:", metal::compile(SOURCE, function)?.0 => Id; ());
+    msg!(d.0, "setFragmentFunction:", metal::compile(&source, function)?.0 => Id; ());
     let c = msg!(msg!(d.0, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
-    msg!(c, "setPixelFormat:", crate::context::LAYER_FORMAT => usize; ());
+    msg!(c, "setPixelFormat:", format => usize; ());
     msg!(c, "setBlendingEnabled:", true => bool; ());
     // The cursor already has alpha multiplied into its colors.
     let source = if pointer { 1 } else { SOURCE_ALPHA };
@@ -393,15 +418,17 @@ pub static CAN_DRAW_POINTER: AtomicBool = AtomicBool::new(true);
 /// Only the rectangle changes as the mouse moves. Keep the last image on the GPU.
 #[derive(Default)]
 pub struct Pointer {
-    pipeline: Option<Obj>,
+    pipeline: HashMap<(usize, u32), Option<Obj>>,
     image: Option<(usize, Obj)>,
 }
 impl Pointer {
-    pub fn draw(&mut self, e: Id, width: usize, height: usize, cursor: &crate::Cursor) -> Result<(), String> {
+    pub fn draw(
+        &mut self, e: Id, width: usize, height: usize, cursor: &crate::Cursor, format: usize, color_space: u32,
+    ) -> Result<(), String> {
         let device = metal::device().ok_or("no graphics card")?;
-        if self.pipeline.is_none() {
-            self.pipeline = Some(pipeline(device, true)?);
-        }
+        let pipeline = self.pipeline.entry((format, color_space))
+            .or_insert_with(|| pipeline(device, true, format, color_space).map_err(once).ok());
+        let Some(pipeline) = pipeline.clone() else { return Ok(()) };
         let (w, h) = (cursor.width, cursor.height);
         let key = cursor.pixels.as_ptr() as usize;
         if self.image.as_ref().is_none_or(|(old, _)| *old != key) {
@@ -419,7 +446,7 @@ impl Pointer {
             *value = (*value * screen[i % 2]).round();
         }
         let quad = Quad { place, from: [0.0, 0.0, w as f32, h as f32], color: WHITE };
-        msg!(e, "setRenderPipelineState:", self.pipeline.as_ref().unwrap().0 => Id; ());
+        msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
         msg!(e, "setVertexBytes:length:atIndex:", &quad => *const Quad, size_of::<Quad>() => usize, 0 => usize; ());
         msg!(e, "setVertexBytes:length:atIndex:", screen.as_ptr() => *const f32, 8 => usize, 1 => usize; ());
         msg!(e, "setFragmentTexture:atIndex:", self.image.as_ref().unwrap().1.0 => Id, 0 => usize; ());
@@ -594,16 +621,16 @@ mod tests {
         msg!(c, "setLoadAction:", 2 => usize; ());
         msg!(c, "setStoreAction:", 1 => usize; ());
         let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
-        state.draw(e, W, H).unwrap();
+        state.draw(e, W, H, crate::context::LAYER_FORMAT, crate::context::COLOR_SPACE_SRGB).unwrap();
         // The first pixel is half red, the second is transparent. Move the same image and clip it at the edge.
         let mut pointer = Pointer::default();
         let mut cursor = crate::Cursor {
             width: 2, height: 1, pixels: &[128, 0, 0, 128, 0, 0, 0, 0],
             place: [0.5, 0.5, 4.0 / W as f32, 2.0 / H as f32],
         };
-        pointer.draw(e, W, H, &cursor).unwrap();
+        pointer.draw(e, W, H, &cursor, crate::context::LAYER_FORMAT, crate::context::COLOR_SPACE_SRGB).unwrap();
         cursor.place[0] = 1.0 - 1.0 / W as f32;
-        pointer.draw(e, W, H, &cursor).unwrap();
+        pointer.draw(e, W, H, &cursor, crate::context::LAYER_FORMAT, crate::context::COLOR_SPACE_SRGB).unwrap();
         msg!(e, "endEncoding"; ());
         msg!(commands, "commit"; ());
         msg!(commands, "waitUntilCompleted"; ());
@@ -619,6 +646,16 @@ mod tests {
             let mut out = format!("P6 {W} {H} 255\n").into_bytes();
             out.extend(pixels.chunks(4).flat_map(|p| [p[2], p[1], p[0]]));
             std::fs::write(file, out).unwrap();
+        }
+    }
+
+    #[test]
+    fn pipelines_for_an_hdr_layer() {
+        let _pool = metal::Pool::new();
+        let Some(device) = metal::device() else { return };
+        for color_space in [crate::context::COLOR_SPACE_HDR10, crate::context::COLOR_SPACE_SCRGB] {
+            assert!(pipeline(device, false, crate::context::HDR_LAYER_FORMAT, color_space).is_ok());
+            assert!(pipeline(device, true, crate::context::HDR_LAYER_FORMAT, color_space).is_ok());
         }
     }
 }

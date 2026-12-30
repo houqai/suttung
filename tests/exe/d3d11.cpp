@@ -972,8 +972,10 @@ static void swap_chain() {
     DXGI_OUTPUT_DESC1 desc1;
     UINT flags = 9;
     CHECK(output->QueryInterface(__uuidof(IDXGIOutput6), (void **)&newest) == S_OK && output->GetDesc(&old_desc) == S_OK && newest->GetDesc1(&desc1) == S_OK);
-    CHECK(!wcscmp(old_desc.DeviceName, desc1.DeviceName) && desc1.Monitor == old_desc.Monitor && desc1.BitsPerColor == 8);
-    CHECK(desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 && desc1.MaxLuminance > desc1.MinLuminance);
+    CHECK(!wcscmp(old_desc.DeviceName, desc1.DeviceName) && desc1.Monitor == old_desc.Monitor);
+    CHECK((desc1.BitsPerColor == 8 && desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
+          || (desc1.BitsPerColor == 10 && desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+    CHECK(desc1.MaxLuminance > desc1.MinLuminance);
     CHECK(newest->CheckHardwareCompositionSupport(&flags) == S_OK && !flags && !newest->SupportsOverlays());
 
     DXGI_SWAP_CHAIN_DESC1 d = {};
@@ -1282,6 +1284,47 @@ static void predicates() {
     context->ClearState();
 }
 
+/// The swap chain reports which HDR color spaces it can show.
+static void hdr_swap_chain() {
+    WNDCLASSA wc = {0, DefWindowProcA, 0, 0, GetModuleHandle(NULL), 0, 0, 0, 0, "hdrswap"};
+    RegisterClassA(&wc);
+    HWND window = CreateWindowA("hdrswap", "", WS_POPUP, 10, 10, 320, 200, NULL, NULL, wc.hInstance, NULL);
+    Ptr<IDXGIDevice1> dxgi;
+    Ptr<IDXGIAdapter> adapter;
+    Ptr<IDXGIFactory2> factory;
+    CHECK(device->QueryInterface(__uuidof(IDXGIDevice1), (void **)&dxgi) == S_OK);
+    CHECK(dxgi->GetAdapter(&adapter) == S_OK && adapter->GetParent(__uuidof(IDXGIFactory2), (void **)&factory) == S_OK);
+    auto swap = [&](DXGI_FORMAT format) {
+        DXGI_SWAP_CHAIN_DESC1 d = {};
+        d.Format = format, d.SampleDesc.Count = 1, d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        d.BufferCount = 2, d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        Ptr<IDXGISwapChain1> one;
+        CHECK(factory->CreateSwapChainForHwnd(device, window, &d, nullptr, nullptr, &one) == S_OK);
+        Ptr<IDXGISwapChain3> three;
+        CHECK(one->QueryInterface(__uuidof(IDXGISwapChain3), (void **)&three) == S_OK);
+        return three;
+    };
+    const UINT PRESENT = DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT;
+    const DXGI_COLOR_SPACE_TYPE HDR10 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+    const DXGI_COLOR_SPACE_TYPE SCRGB = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+    const DXGI_COLOR_SPACE_TYPE SRGB = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    UINT support = 0;
+    auto sdr = swap(DXGI_FORMAT_B8G8R8A8_UNORM);
+    CHECK(sdr->CheckColorSpaceSupport(HDR10, &support) == S_OK && !support);
+    CHECK(sdr->SetColorSpace1(HDR10) == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE);
+    auto hdr = swap(DXGI_FORMAT_R10G10B10A2_UNORM);
+    CHECK(hdr->CheckColorSpaceSupport(HDR10, &support) == S_OK && (support & PRESENT));
+    CHECK(hdr->CheckColorSpaceSupport(SCRGB, &support) == S_OK && !support);
+    CHECK(hdr->SetColorSpace1(HDR10) == S_OK && hdr->Present(0, 0) == S_OK);
+    CHECK(hdr->SetColorSpace1(SRGB) == S_OK);
+    auto wide = swap(DXGI_FORMAT_R16G16B16A16_FLOAT);
+    CHECK(wide->CheckColorSpaceSupport(HDR10, &support) == S_OK && (support & PRESENT));
+    CHECK(wide->CheckColorSpaceSupport(SCRGB, &support) == S_OK && (support & PRESENT));
+    CHECK(wide->SetColorSpace1(SCRGB) == S_OK && wide->Present(0, 0) == S_OK);
+    CHECK(wide->SetColorSpace1(SRGB) == S_OK);
+    DestroyWindow(window);
+}
+
 int main() {
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, wanted, 2, D3D11_SDK_VERSION, &device, &level, &context);
@@ -1308,6 +1351,7 @@ int main() {
     deferred();
     predicates();
     swap_chain();
+    hdr_swap_chain();
     CHECK(context->Release() == 0);
     CHECK(device->Release() == 0);
     puts(failures ? "failed" : "done");
