@@ -1104,6 +1104,85 @@ static void deferred() {
     context->ClearState();
 }
 
+static void predicates() {
+    auto vs = vertex_shader(cover());
+    auto ps = pixel_shader(plain());
+    Buffer place = buffer(16, D3D11_BIND_CONSTANT_BUFFER), color = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    Texture target = texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    D3D11_QUERY_DESC qd = {D3D11_QUERY_OCCLUSION_PREDICATE, 0};
+    Ptr<ID3D11Predicate> query;
+    CHECK(device->CreatePredicate(&qd, &query) == S_OK);
+    context->VSSetShader(vs, nullptr, 0), context->PSSetShader(ps, nullptr, 0);
+    context->VSSetConstantBuffers(0, 1, &place.p), context->PSSetConstantBuffers(0, 1, &color.p);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(4, 4);
+    set_color(place, 0, 0, 0, 0);
+    float white[4] = {1, 1, 1, 1};
+    context->ClearRenderTargetView(rtv, white);
+
+    // A query that no pixel passes, because a scissor rectangle keeps them out.
+    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+    rd.DepthClipEnable = rd.ScissorEnable = TRUE;
+    Ptr<ID3D11RasterizerState> scissor;
+    CHECK(device->CreateRasterizerState(&rd, &scissor) == S_OK);
+    D3D11_RECT empty = {0, 0, 0, 0}, full = {0, 0, 4, 4};
+    context->RSSetState(scissor);
+    context->RSSetScissorRects(1, &empty);
+    context->Begin(query);
+    context->Draw(3, 0);
+    context->End(query);
+    context->RSSetScissorRects(1, &full);
+    set_color(color, 1, 0, 0, 1);
+    // The data of the query is FALSE. A value of FALSE skips the draw when they are equal.
+    // Copies are predicated too, so predication goes off before reading the target back.
+    context->SetPredication(query, FALSE);
+    context->Draw(3, 0);
+    context->SetPredication(nullptr, FALSE);
+    CHECK(read(target)[0] == 0xffffffff);
+    // With TRUE they differ, so the draw happens.
+    context->SetPredication(query, TRUE);
+    context->Draw(3, 0);
+    context->SetPredication(nullptr, FALSE);
+    CHECK(read(target)[0] == 0xff0000ff);
+
+    // A query that counts the samples of a draw that covers the whole target.
+    context->ClearRenderTargetView(rtv, white);
+    context->Begin(query);
+    context->Draw(3, 0);
+    context->End(query);
+    set_color(color, 0, 1, 0, 1);
+    context->SetPredication(query, FALSE);
+    context->Draw(3, 0);
+    context->SetPredication(nullptr, FALSE);
+    CHECK(read(target)[0] == 0xff00ff00);
+    set_color(color, 0, 0, 1, 1);
+    context->SetPredication(query, TRUE);
+    context->Draw(3, 0);
+    context->SetPredication(nullptr, FALSE);
+    CHECK(read(target)[0] == 0xff00ff00);
+    // Clears are predicated as well.
+    context->SetPredication(query, TRUE);
+    context->ClearRenderTargetView(rtv, white);
+    context->SetPredication(nullptr, FALSE);
+    CHECK(read(target)[0] == 0xff00ff00);
+    context->SetPredication(query, FALSE);
+    context->ClearRenderTargetView(rtv, white);
+    context->SetPredication(nullptr, FALSE);
+    CHECK(read(target)[0] == 0xffffffff);
+
+    Ptr<ID3D11Predicate> got;
+    BOOL value = FALSE;
+    context->SetPredication(query, TRUE);
+    context->GetPredication(&got.p, &value);
+    CHECK(got == query && value == TRUE);
+    context->SetPredication(nullptr, FALSE);
+    context->RSSetState(nullptr);
+    context->ClearState();
+}
+
 int main() {
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, wanted, 2, D3D11_SDK_VERSION, &device, &level, &context);
@@ -1126,6 +1205,7 @@ int main() {
     order_of_commands();
     objects();
     deferred();
+    predicates();
     swap_chain();
     CHECK(context->Release() == 0);
     CHECK(device->Release() == 0);

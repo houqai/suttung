@@ -13,7 +13,7 @@ use crate::msl::{Kind, Role};
 use crate::once;
 use crate::resource::*;
 use crate::screen::Screen;
-use crate::state::*;
+use crate::state::{query_kind, *};
 use crate::work::Later;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::SeqCst;
@@ -800,6 +800,34 @@ impl State {
             log.push(command);
         }
     }
+    /// Whether the predicate of the state lets a command through. Direct3D skips a command when
+    /// the data of the predicate equals the value that the program gave, so programs pass FALSE
+    /// to draw only when samples passed. Some predicates are only hints in Direct3D; here they
+    /// are followed.
+    fn allowed(&mut self) -> bool {
+        let Some(query) = self.bound.predicate.clone() else { return true };
+        let asked = self.bound.predicate_value != 0;
+        let data = match query.kind {
+            query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE => self.query_has_samples(&query),
+            query_kind::EVENT => true,
+            _ => false,
+        };
+        data != asked
+    }
+    /// Reads how many samples of a query passed the tests. The graphics card may still be at it:
+    /// then everything so far is sent off and waited for.
+    fn query_has_samples(&mut self, query: &Ref<Query>) -> bool {
+        let serial = query.answer.lock().unwrap().serial;
+        if serial == 0 {
+            return false; // the query has not ended
+        }
+        if !self.gpu.is_finished(serial) {
+            self.commit();
+            self.gpu.wait(serial);
+        }
+        let answer = query.answer.lock().unwrap();
+        answer.counts.iter().any(|m| unsafe { (m.contents() as *const u64).read_volatile() } != 0)
+    }
     fn commands(&mut self) -> Id {
         if self.commands.is_none() {
             self.commands = Obj::retain(msg!(self.gpu.queue.0, "commandBuffer"; Id));
@@ -871,6 +899,9 @@ impl State {
     pub fn clear(&mut self, view: Ref<View>, color: [f32; 4], mut depth: Option<f32>, mut stencil: Option<u8>) {
         if self.is_deferred() {
             return self.record(Command::Clear { view, color, depth, stencil });
+        }
+        if !self.allowed() {
+            return;
         }
         // Drawing that came before has to stay before.
         if let Encoder::Render(_) = self.encoder {
@@ -974,6 +1005,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if self.is_deferred() {
             let command = Command::Copy { to: to.clone(), to_sub, corner, from: from.clone(), from_sub, region };
             return self.record(command);
+        }
+        if !self.allowed() {
+            return;
         }
         self.resolved.retain(|r| r.target != to.address());
         let (d, s) = (&to.desc, &from.desc);
@@ -1080,6 +1114,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
             let command = Command::Resolve { to: to.clone(), to_sub, from: from.clone(), from_sub };
             return self.record(command);
         }
+        if !self.allowed() {
+            return;
+        }
         if from.desc.samples == 1 {
             return self.copy(to, to_sub, [0; 3], from, from_sub, None);
         }
@@ -1165,6 +1202,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if self.is_deferred() {
             let command = Command::ClearUav { view: view.clone(), values, is_float };
             return self.record(command);
+        }
+        if !self.allowed() {
+            return;
         }
         let serial = self.gpu.open.load(SeqCst);
         let Some(f) = (match view.bytes {
@@ -1565,6 +1605,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if self.is_deferred() {
             return self.record(Command::Draw { count, first, instances, first_instance });
         }
+        if !self.allowed() {
+            return;
+        }
         let Some((e, primitive)) = self.prepare() else { return };
         msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", primitive => usize,
             first as usize => usize, count as usize => usize, instances as usize => usize, first_instance as usize => usize; ());
@@ -1582,6 +1625,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if self.is_deferred() {
             return self.record(Command::DrawIndexed { count, first, base, instances, first_instance });
         }
+        if !self.allowed() {
+            return;
+        }
         let Some((e, primitive)) = self.prepare() else { return };
         let Some((memory, offset, kind)) = self.indices() else { return };
         let offset = memory.offset + offset + first as usize * (2 << kind);
@@ -1594,6 +1640,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if self.is_deferred() {
             let command = Command::DrawIndirect { arguments: arguments.clone(), at, indexed };
             return self.record(command);
+        }
+        if !self.allowed() {
+            return;
         }
         let Some(source) = arguments.memory() else { return };
         let Some((e, primitive)) = self.prepare() else { return };
@@ -1625,6 +1674,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if self.is_deferred() {
             return self.record(Command::Dispatch { x, y, z });
         }
+        if !self.allowed() {
+            return;
+        }
         let Some((e, threads)) = self.prepare_compute() else { return };
         msg!(e, "dispatchThreadgroups:threadsPerThreadgroup:",
             Size { width: x as usize, height: y as usize, depth: z as usize } => Size, threads => Size; ());
@@ -1633,6 +1685,9 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
         if self.is_deferred() {
             let command = Command::DispatchIndirect { arguments: arguments.clone(), at };
             return self.record(command);
+        }
+        if !self.allowed() {
+            return;
         }
         let Some(source) = arguments.memory() else { return };
         let Some((e, threads)) = self.prepare_compute() else { return };

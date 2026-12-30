@@ -116,7 +116,7 @@ neither do games that need protection against cheating.
 - DLLs of C++/CLI, as long as only their machine code is used. There is no .NET.
 - Direct3D 11 with feature level 11.0: vertex, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, multisampling, queries, swap chains,
-  deferred contexts and command lists.
+  deferred contexts and command lists, and predicates that skip commands.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
   tables, root signatures 1.0 and 1.1, render passes, indirect drawing, queries,
@@ -136,8 +136,8 @@ neither do games that need protection against cheating.
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
   to textures, recording, and cameras.
 - In Direct3D 11: geometry shaders that do more than choose a layer, tessellation, stream output, atomic
-  functions on textures, reading back depth buffers with a stencil, and HDR output. Predicates
-  have no effect. What needs one of these is not drawn, and Gunnlod says so once.
+  functions on textures, reading back depth buffers with a stencil, and HDR output. What needs
+  one of these is not drawn, and Gunnlod says so once.
 - In shaders of model 6: numbers of type `double`, geometry shaders, and atomic functions with 64 bits, except
   for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
 - In ray tracing: storing acceleration structures in files, root signatures and other descriptions
