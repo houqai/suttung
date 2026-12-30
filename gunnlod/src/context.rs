@@ -78,6 +78,10 @@ struct TessState {
     points: Memory,
     patches: Memory,
     factors: Memory,
+    /// Where a domain shader writes its vertices when it runs as a compute kernel.
+    output: Option<Memory>,
+    /// The coordinates that the kernel evaluates, one for each of those vertices.
+    coordinates: Option<Memory>,
 }
 /// The vertices and indices that a geometry shader produced for one draw.
 #[derive(Clone)]
@@ -92,6 +96,8 @@ struct GsState {
     output: Gs,
     /// The vertices of one instance if the buffer holds captured vertex shader outputs.
     from_vertex: Option<u32>,
+    /// The shader that produced the captured vertices when it is not the geometry shader.
+    source: Option<Ref<Shader>>,
 }
 /// Everything that the program can set.
 #[derive(Clone)]
@@ -1607,7 +1613,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let vertex = if tess_active {
             b.stages[DOMAIN].shader.as_ref()?
         } else if gs_active && from_vertex.is_none() {
-            geometry_shader?
+            match self.gs.as_ref().and_then(|state| state.source.as_ref()) {
+                Some(source) => source,
+                None => geometry_shader?,
+            }
         } else {
             b.stages[VERTEX].shader.as_ref()?
         };
@@ -2168,10 +2177,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     }
                     let memory = tess.as_ref().and_then(|t| match which {
                         Shared::Info => None,
+                        Shared::Vertices if role == Role::DomainBuffer => t.output.as_ref(),
                         Shared::Vertices => Some(&t.capture),
                         Shared::Points => Some(&t.points),
                         Shared::Patches => Some(&t.patches),
                         Shared::Factors => Some(&t.factors),
+                        Shared::Coordinates => t.coordinates.as_ref(),
                         Shared::Indices => None,
                         Shared::Counts => None,
                     });
@@ -2202,11 +2213,17 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let hull_shader = self.bound.stages[HULL].shader.clone()?;
         let domain = self.bound.stages[DOMAIN].shader.clone()?;
         let hull = hull_shader.hull.clone()?;
-        if domain.code.compiled(Role::Usual).is_none() {
+        let isoline = hull.tess.domain == 1;
+        let domain_role = if isoline { Role::DomainBuffer } else { Role::Usual };
+        if domain.code.compiled(domain_role).is_none() {
             return None;
         }
         if self.bound.stages[GEOMETRY].shader.is_some() {
             once("geometry shaders with tessellation are not supported".into());
+            return None;
+        }
+        if isoline && !matches!(hull.tess.primitive, 1 | 2) {
+            once("tessellation into triangles is not supported".into());
             return None;
         }
         let input_count = hull.tess.input_count;
@@ -2220,10 +2237,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         }
         let total_patches = patches_per_instance.checked_mul(instances)?;
         let factor_count = match hull.tess.domain {
+            1 => 2,
             2 => 4,
             3 => 6,
-            _ => {
-                once("tessellation of lines and points is not supported".into());
+            other => {
+                once(format!("the tessellation domain {other} is not supported"));
                 return None;
             }
         };
@@ -2254,7 +2272,9 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             factors.contents().write_bytes(0, factors_size);
         }
         let info = [capture_stride, count, 0, patches_per_instance, input_count, output_count, control_stride, patch_stride];
-        self.tess = Some(TessState { info, capture, points, patches, factors });
+        self.tess = Some(TessState {
+            info, capture: capture.clone(), points, patches, factors, output: None, coordinates: None,
+        });
         {
             let e = self.compute();
             self.told = Told::default();
@@ -2273,6 +2293,101 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let threads = Size { width, height: total_patches as usize, depth: 1 };
             let group = Size { width: width.min(32), height: 1, depth: 1 };
             msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+        }
+        if isoline {
+            // Lines have two factors per patch, so their pattern can be made here. The domain
+            // shader then evaluates all the points of that pattern as a compute kernel.
+            let serial = self.gpu.open.load(SeqCst);
+            self.commit();
+            self.gpu.wait(serial);
+            let factors = self.tess.as_ref()?.factors.clone();
+            let halves = factors.contents() as *const u16;
+            let mut coordinates: Vec<f32> = Vec::new();
+            let mut indices: Vec<u32> = Vec::new();
+            for patch in 0..total_patches {
+                let density = half_to_float(unsafe { halves.add(patch as usize * 2).read_volatile() });
+                let detail = half_to_float(unsafe { halves.add(patch as usize * 2 + 1).read_volatile() });
+                if !(density > 0.0) || !(detail > 0.0) {
+                    continue;
+                }
+                let density = (density.ceil().min(64.0) as u32).max(1);
+                let positions = line_positions(detail, hull.tess.partition);
+                let points_per_line = positions.len() as u32;
+                let base = u32::try_from(coordinates.len() / 4).ok()?;
+                for line in 0..density {
+                    let v = line as f32 / density as f32;
+                    for &u in &positions {
+                        coordinates.extend_from_slice(&[u, v, patch as f32, 0.0]);
+                    }
+                }
+                if hull.tess.primitive == 1 {
+                    for i in 0..density.checked_mul(points_per_line)? {
+                        indices.push(base.checked_add(i)?);
+                    }
+                } else {
+                    for line in 0..density {
+                        let start = base.checked_add(line.checked_mul(points_per_line)?)?;
+                        for i in 0..points_per_line.saturating_sub(1) {
+                            indices.push(start.checked_add(i)?);
+                            indices.push(start.checked_add(i + 1)?);
+                        }
+                    }
+                }
+            }
+            if indices.is_empty() {
+                self.tess = None;
+                return Some(());
+            }
+            let compiled = domain.code.compiled(Role::DomainBuffer)?;
+            let pipeline = compiled.pipeline.as_ref()?.0;
+            let stride = compiled.stride as usize;
+            let vertices_count = coordinates.len() / 4;
+            let coordinate_size = coordinates.len().checked_mul(4)?;
+            let index_size = indices.len().checked_mul(4)?;
+            let vertices_size = vertices_count.checked_mul(stride)?.checked_mul(4)?;
+            let coordinates_memory = self.gpu.allocate_short(coordinate_size.max(4))?;
+            let indices_memory = self.gpu.allocate_short(index_size.max(4))?;
+            let vertices = self.gpu.allocate_short(vertices_size.max(4))?;
+            unsafe {
+                std::slice::from_raw_parts_mut(coordinates_memory.contents() as *mut f32, coordinates.len())
+                    .copy_from_slice(&coordinates);
+                std::slice::from_raw_parts_mut(indices_memory.contents() as *mut u32, indices.len())
+                    .copy_from_slice(&indices);
+                vertices.contents().write_bytes(0, vertices_size);
+            }
+            {
+                let state = self.tess.as_mut()?;
+                state.info[0] = stride as u32;
+                state.output = Some(vertices.clone());
+                state.coordinates = Some(coordinates_memory);
+            }
+            let e = self.compute();
+            self.told = Told::default();
+            msg!(e, "setComputePipelineState:", pipeline => Id; ());
+            self.bind_code(e, DOMAIN, COMPUTE, &domain.code, Role::DomainBuffer);
+            let threads = Size { width: vertices_count, height: 1, depth: 1 };
+            let group = Size { width: vertices_count.clamp(1, 32), height: 1, depth: 1 };
+            msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+            self.tess = None;
+            self.gs = Some(GsState {
+                info: Vec::new(),
+                capture,
+                vertices,
+                indices: indices_memory,
+                counts: self.zeros.clone(),
+                output: Gs { output: hull.tess.primitive, ..Gs::default() },
+                from_vertex: None,
+                source: Some(domain),
+            });
+            let (e, primitive) = self.prepare()?;
+            let state = self.gs.clone()?;
+            self.tell_buffer(e, VERTEX, 0, &state.vertices, 0);
+            msg!(e,
+                "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+                primitive => usize, indices.len() => usize, 1 => usize, state.indices.buffer() => Id,
+                state.indices.offset => usize; ());
+            self.changed |= changed::VERTICES;
+            return Some(());
         }
         let (e, _) = self.prepare()?;
         let factors = self.tess.as_ref()?.factors.clone();
@@ -2393,7 +2508,9 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         info.extend_from_slice(&mapping);
         info.push(0);
         self.tess = None;
-        self.gs = Some(GsState { info, capture, vertices, indices, counts, output: gs, from_vertex: None });
+        self.gs = Some(GsState {
+            info, capture, vertices, indices, counts, output: gs, from_vertex: None, source: None,
+        });
         self.dispatch_geometry(geometry_shader, pipeline, primitives, instances, gs.instances);
         if let Some(streams) = geometry_shader.streams.as_ref() {
             let stream0 = self.gs.clone()?;
@@ -2416,6 +2533,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     counts,
                     output: gs,
                     from_vertex: None,
+                    source: None,
                 });
                 self.dispatch_geometry(geometry_shader, pipeline, primitives, instances, gs.instances);
                 self.write_geometry_streams(geometry_shader, total, region, registers, stream)?;
@@ -2580,6 +2698,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             counts: capture,
             output: Gs { output, ..Gs::default() },
             from_vertex: Some(count),
+            source: None,
         });
         let (e, primitive) = self.prepare()?;
         let state = self.gs.clone()?;
@@ -3121,6 +3240,84 @@ fn most_factor(patch: &crate::dxil::Patch) -> usize {
         _ => most,
     }
 }
+/// Reads a number that the tessellator stored as a half.
+fn half_to_float(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exponent = u32::from(bits >> 10 & 31);
+    let fraction = u32::from(bits & 1023);
+    if exponent == 0 {
+        if fraction == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut mantissa = fraction;
+        let mut exponent = -14i32;
+        while mantissa & 0x400 == 0 {
+            mantissa <<= 1;
+            exponent -= 1;
+        }
+        return f32::from_bits(sign | ((exponent + 127) as u32) << 23 | (mantissa & 1023) << 13);
+    }
+    if exponent == 31 {
+        return f32::from_bits(sign | 0x7f800000 | fraction << 13);
+    }
+    f32::from_bits(sign | (exponent + 112) << 23 | fraction << 13)
+}
+/// How many segments a line has under the partitioning mode of its hull shader.
+fn line_segments(factor: f32, partition: u32) -> u32 {
+    match partition {
+        // Powers of two are rounded up after the integer rounding.
+        2 => (factor.ceil().clamp(1.0, 64.0) as u32).next_power_of_two().min(64),
+        // Fractional odd and even modes have no middle in their ranges.
+        3 => {
+            let mut count = factor.clamp(1.0, 63.0).ceil() as u32;
+            if count % 2 == 0 {
+                count += 1;
+            }
+            count.min(63)
+        }
+        4 => {
+            let mut count = factor.clamp(2.0, 64.0).ceil() as u32;
+            if count % 2 == 1 {
+                count += 1;
+            }
+            count.min(64)
+        }
+        _ => factor.ceil().clamp(1.0, 64.0) as u32,
+    }
+}
+/// The points of a line in its U direction, from 0 to 1.
+fn line_positions(factor: f32, partition: u32) -> Vec<f32> {
+    let count = line_segments(factor, partition);
+    if count <= 1 {
+        return vec![0.0, 1.0];
+    }
+    if !matches!(partition, 3 | 4) {
+        return (0..=count).map(|i| i as f32 / count as f32).collect();
+    }
+    if count == 2 {
+        return vec![0.0, 0.5, 1.0];
+    }
+    let factor = match partition {
+        3 => factor.clamp(1.0, 63.0),
+        4 => factor.clamp(2.0, 64.0),
+        _ => factor,
+    };
+    // Two outer pieces grow while the equal middle pieces shrink. At the integer boundaries
+    // this gives the same evenly divided line as integer partitioning.
+    let count_float = count as f32;
+    let outer = (factor - (count_float - 2.0)) / (2.0 * count_float);
+    let middle = (1.0 - 2.0 * outer) / (count_float - 2.0);
+    let mut positions = Vec::with_capacity(count as usize + 1);
+    positions.push(0.0);
+    let mut at = outer;
+    for _ in 0..count - 2 {
+        positions.push(at);
+        at += middle;
+    }
+    positions.push(at);
+    positions.push(1.0);
+    positions
+}
 /// Matches the signedness of an integer MTLVertexFormat to what the shader attribute declares.
 /// Direct3D allows reading e.g. R16G16_SINT into uint4, while Metal rejects signed/unsigned mismatches.
 fn vertex_format(format: u32, component: crate::dxbc::Component) -> u32 {
@@ -3377,5 +3574,31 @@ mod tests {
         let Some(device) = metal::device() else { return };
         assert!(present_pipeline(device, false, false, HDR_LAYER_FORMAT).is_ok());
         assert!(present_pipeline(device, true, false, HDR_LAYER_FORMAT).is_ok());
+    }
+
+    #[test]
+    fn tessellation_factors_are_read_from_halves() {
+        assert_eq!(half_to_float(0x0000), 0.0);
+        assert_eq!(half_to_float(0x3c00), 1.0);
+        assert_eq!(half_to_float(0x3800), 0.5);
+        assert_eq!(half_to_float(0xc200), -3.0);
+        assert_eq!(half_to_float(0x7c00), f32::INFINITY);
+        assert_eq!(half_to_float(0x0001), 2.0f32.powi(-24));
+    }
+
+    #[test]
+    fn tessellation_lines_follow_the_partitioning_mode() {
+        let about = |positions: &[f32], expected: &[f32]| {
+            assert_eq!(positions.len(), expected.len());
+            for (at, want) in positions.iter().zip(expected) {
+                assert!((at - want).abs() < 1e-6, "{at} is not {want}");
+            }
+        };
+        about(&line_positions(3.0, 1), &[0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]);
+        about(&line_positions(3.0, 2), &[0.0, 0.25, 0.5, 0.75, 1.0]);
+        about(&line_positions(3.5, 3), &[0.0, 0.05, 0.35, 0.65, 0.95, 1.0]);
+        about(&line_positions(2.0, 4), &[0.0, 0.5, 1.0]);
+        about(&line_positions(3.0, 4), &[0.0, 0.125, 0.5, 0.875, 1.0]);
+        about(&line_positions(0.0, 3), &[0.0, 1.0]);
     }
 }

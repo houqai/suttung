@@ -1752,6 +1752,130 @@ static void tessellation() {
     context->ClearState();
 }
 
+/// Isoline patches from tests/exe/iso_*hs.dxbc and iso_ds.dxbc. The hull reads the line density
+/// and detail from its constant buffer, the domain shader maps the line coordinates across the
+/// target and reads a patch constant, and the pixel shader writes the coordinates as the color.
+/// Point, line and fractional odd partitioning are separate hull shaders of the same code.
+static void isoline_tessellation() {
+    std::string ds_code = file("iso_ds.dxbc");
+    Ptr<ID3D11DomainShader> ds;
+    CHECK(device->CreateDomainShader(ds_code.data(), ds_code.size(), nullptr, &ds) == S_OK);
+    std::string point_code = file("iso_point_hs.dxbc");
+    std::string line_code = file("iso_line_hs.dxbc");
+    std::string frac_code = file("iso_frac_hs.dxbc");
+    Ptr<ID3D11HullShader> point_hs, line_hs, frac_hs;
+    CHECK(device->CreateHullShader(point_code.data(), point_code.size(), nullptr, &point_hs) == S_OK);
+    CHECK(device->CreateHullShader(line_code.data(), line_code.size(), nullptr, &line_hs) == S_OK);
+    CHECK(device->CreateHullShader(frac_code.data(), frac_code.size(), nullptr, &frac_hs) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}}, {{"SV_Position", 0, 1, 3, 0, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0), flt(0, 0, 0, 1)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    Buffer params = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    context->VSSetShader(vs, nullptr, 0);
+    context->DSSetShader(ds, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->HSSetConstantBuffers(0, 1, &params.p);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST);
+    Texture narrow = texture(9, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Texture wide = texture(64, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> narrow_rtv, wide_rtv;
+    CHECK(device->CreateRenderTargetView(narrow, nullptr, &narrow_rtv) == S_OK);
+    CHECK(device->CreateRenderTargetView(wide, nullptr, &wide_rtv) == S_OK);
+    auto draw = [&](ID3D11HullShader *hull, ID3D11Texture2D *target, ID3D11RenderTargetView *rtv,
+                    float width, float height, float density, float detail) {
+        context->HSSetShader(hull, nullptr, 0);
+        context->OMSetRenderTargets(1, &rtv, nullptr);
+        set_viewport(width, height);
+        set_color(params, density, detail, 0, 0.25f);
+        float zero[4] = {};
+        context->ClearRenderTargetView(rtv, zero);
+        context->Draw(2, 0);
+        return read(target);
+    };
+    auto same = [](uint32_t pixel, int red, int green, int blue) {
+        return abs((int)(pixel & 0xff) - red) <= 2 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && abs((int)(pixel >> 16 & 0xff) - blue) <= 2 && (pixel >> 24) == 255;
+    };
+    auto soft = [](uint32_t pixel, int red, int green, int blue) {
+        return abs((int)(pixel & 0xff) - red) <= 4 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && abs((int)(pixel >> 16 & 0xff) - blue) <= 2 && (pixel >> 24) == 255;
+    };
+    // A density of two draws lines at V=0 and V=0.5. A detail of two splits each line into two
+    // segments. Points land at U=0, 0.5 and 1, and both lines land on pixel centers.
+    auto points = draw(point_hs, narrow, narrow_rtv.p, 9, 8, 2, 2);
+    int lit = 0;
+    for (uint32_t pixel : points) {
+        lit += pixel != 0;
+    }
+    CHECK(lit == 6);
+    CHECK(same(points[0 * 9 + 0], 0, 0, 64) && same(points[0 * 9 + 4], 128, 0, 64)
+          && same(points[0 * 9 + 8], 255, 0, 64));
+    CHECK(same(points[4 * 9 + 0], 0, 128, 64) && same(points[4 * 9 + 4], 128, 128, 64)
+          && same(points[4 * 9 + 8], 255, 128, 64));
+
+    auto lines = draw(line_hs, narrow, narrow_rtv.p, 9, 8, 2, 2);
+    lit = 0;
+    for (int y = 0; y < 8; y++) {
+        int row = 0;
+        for (int x = 0; x < 9; x++) {
+            uint32_t pixel = lines[y * 9 + x];
+            bool inside = y == 0 || y == 4;
+            if (inside) {
+                if (pixel != 0) {
+                    int red = (int)(x * 255.0 / 8.0 + 0.5);
+                    CHECK(soft(pixel, red, y == 0 ? 0 : 128, 64));
+                    row++;
+                }
+            } else {
+                CHECK(pixel == 0);
+            }
+        }
+        lit += row;
+        if (y == 0 || y == 4) {
+            CHECK(row >= 8);
+        }
+    }
+    CHECK(lit >= 16);
+
+    // The fractional odd factor 3.5 makes five segments. Their U values are 0, 0.05, 0.35, 0.65,
+    // 0.95 and 1. Points show those positions as their red color.
+    auto fractional = draw(frac_hs, wide, wide_rtv.p, 64, 8, 1, 3.5f);
+    lit = 0;
+    int expected[6] = {0, 13, 89, 166, 242, 255};
+    bool seen[6] = {};
+    for (uint32_t pixel : fractional) {
+        if (pixel == 0) {
+            continue;
+        }
+        lit++;
+        CHECK(abs((int)(pixel >> 8 & 0xff)) <= 2 && abs((int)(pixel >> 16 & 0xff) - 64) <= 2
+              && (pixel >> 24) == 255);
+        bool known = false;
+        for (int i = 0; i < 6; i++) {
+            if (abs((int)(pixel & 0xff) - expected[i]) <= 2) {
+                seen[i] = known = true;
+            }
+        }
+        CHECK(known);
+    }
+    CHECK(lit == 6);
+    for (bool value : seen) {
+        CHECK(value);
+    }
+    // A density of zero culls the patch.
+    auto none = draw(point_hs, narrow, narrow_rtv.p, 9, 8, 0, 2);
+    for (uint32_t pixel : none) {
+        CHECK(pixel == 0);
+    }
+    context->ClearState();
+}
+
 /// A geometry shader from tests/exe/gs_quad.dxbc, compiled by FXC from a triangle stream that turns
 /// each point into a quad and also writes one vertex after a cut. The vertex shader here puts its
 /// outputs in the opposite registers to the geometry shader's input signature, so they have to be
@@ -2384,6 +2508,7 @@ int main(int argc, char **argv) {
     swap_chain();
     hdr_swap_chain();
     tessellation();
+    isoline_tessellation();
     CHECK(context->Release() == 0);
     CHECK(device->Release() == 0);
     puts(failures ? "failed" : "done");

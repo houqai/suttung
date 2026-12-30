@@ -45,6 +45,8 @@ pub enum Memory {
     Patches,
     /// How finely Metal divides each patch.
     Factors,
+    /// Where a tessellated draw puts its domain coordinates.
+    Coordinates,
 }
 /// What a shader is translated for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +58,8 @@ pub enum Role {
     Capture,
     /// The part of a hull shader that runs once for a patch.
     Patch,
+    /// A domain shader writes to memory, one thread for each tessellated point.
+    DomainBuffer,
 }
 /// The start of a vertex shader that writes to memory.
 pub const CAPTURE_START: &str = "\
@@ -282,6 +286,7 @@ impl Writer {
                 format!("((const device uint4*)patches)[(in_patch * info[7] + ({register}) * 4u) / 4u]")
             }
             File::Other(28) if self.stage == Stage::Domain => match self.domain {
+                1 => "uint4(as_type<uint2>(in_domain), 0u, 0u)".into(),
                 2 => "uint4(as_type<uint3>(in_domain), 0u)".into(),
                 3 => "uint4(as_type<uint2>(in_domain), 0u, 0u)".into(),
                 other => return Err(format!("the tessellation domain {other} is not supported")),
@@ -1290,7 +1295,19 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     if role == Role::Capture && shader.stage != Stage::Vertex {
         return Err("stream output from this stage is not supported".into());
     }
+    if role == Role::DomainBuffer {
+        if shader.stage != Stage::Domain {
+            return Err("only a domain shader evaluates tessellated points".into());
+        }
+        if shader.tess.is_some_and(|t| t.domain != 1) {
+            return Err("tessellated points are only read on lines".into());
+        }
+    }
     let capture = role == Role::Capture;
+    let domain_buffer = role == Role::DomainBuffer;
+    if domain && !domain_buffer && shader.tess.is_some_and(|t| t.domain == 1) {
+        return Err("tessellated lines do not run as a patch".into());
+    }
     let dual_source = role == Role::DualSource;
     let mut w = Writer {
         stage: shader.stage,
@@ -1467,6 +1484,14 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Info, "constant uint* info"),
             (Memory::Vertices, "device uint* vertices"),
             (Memory::Indices, "const device ushort* indices"),
+        ]
+    } else if domain_buffer {
+        &[
+            (Memory::Info, "constant uint* info"),
+            (Memory::Points, "const device uint* points"),
+            (Memory::Patches, "const device uint* patches"),
+            (Memory::Vertices, "device uint* vertices"),
+            (Memory::Coordinates, "const device float4* coordinates"),
         ]
     } else if hull && role == Role::Patch {
         &[
@@ -1691,7 +1716,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         let _ = writeln!(finish, "out.{name} = {value};");
     };
     let mut has_output = false;
-    if capture {
+    if capture || domain_buffer {
         let mut stores = String::new();
         for e in shader.outputs.iter().filter(|e| e.register != u32::MAX) {
             for c in components(e.mask) {
@@ -1716,6 +1741,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                 let register = operand.register();
                 let code = i.rest.first().copied().unwrap_or(0);
                 let slot = match (tess.domain, code) {
+                    (1, 22) => Some(0),
+                    (1, 21) => Some(1),
                     (2, 17) => Some(0),
                     (2, 18) => Some(1),
                     (2, 19) => Some(2),
@@ -1733,7 +1760,11 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                     if bits.len() != 1 {
                         return Err("a tessellation factor is not one component".into());
                     }
-                    let all = if tess.domain == 2 { 4 } else { 6 };
+                    let all = match tess.domain {
+                        1 => 2,
+                        2 => 4,
+                        _ => 6,
+                    };
                     let _ = writeln!(factor_stores,
                         "if (ow[{register}].{}) factors[patch_global * {all}u + {slot}u] = half(as_type<float>(o[{register}].{}));",
                         LETTERS[bits[0]], LETTERS[bits[0]]);
@@ -1807,6 +1838,11 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     if capture {
         start.insert_str(0, CAPTURE_START);
         parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+    } else if domain_buffer {
+        start.insert_str(0, "    uint at = in_grid * info[0];\n");
+        start.insert_str(0, "    uint in_patch = as_type<uint>(coordinates[in_grid].z);\n");
+        start.insert_str(0, "    float2 in_domain = coordinates[in_grid].xy;\n");
+        parameters.push("uint in_grid [[thread_position_in_grid]]".into());
     } else if hull {
         start.insert_str(0, HULL_START);
         parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
@@ -1818,7 +1854,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     for i in &shader.code {
         w.instruction(i)?;
     }
-    let (kind, result) = if capture || hull {
+    let (kind, result) = if capture || hull || domain_buffer {
         ("kernel".to_string(), "void")
     } else {
         match shader.stage {
@@ -1845,7 +1881,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let source = format!(
         "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );
-    let stride = if capture || hull {
+    let stride = if capture || hull || domain_buffer {
         shader.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| (e.register + 1) * 4).max().unwrap_or(4)
     } else {
         0

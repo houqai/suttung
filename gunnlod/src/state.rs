@@ -138,7 +138,7 @@ pub struct Code {
     /// The same shader for other vertices, by those bits.
     others: Mutex<HashMap<u32, Arc<Code>>>,
     /// None if it cannot be used. There is one for each `Role`.
-    compiled: [OnceLock<Option<Compiled>>; 4],
+    compiled: [OnceLock<Option<Compiled>>; 5],
     pub inputs: Vec<Element>,
     pub outputs: Vec<Element>,
 }
@@ -258,7 +258,9 @@ impl Code {
                 }
                 let function = metal::compile(&source, msl::ENTRY)?;
                 let mut pipeline = None;
-                if matches!(self.stage, Stage::Compute | Stage::Hull | Stage::Geometry) {
+                if matches!(self.stage, Stage::Compute | Stage::Hull | Stage::Geometry)
+                    || role == Role::DomainBuffer
+                {
                     let mut problem: Id = std::ptr::null_mut();
                     let device = metal::device().ok_or("no graphics card")?;
                     let made = Obj::owned(msg!(device, "newComputePipelineStateWithFunction:error:",
