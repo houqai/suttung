@@ -1,5 +1,7 @@
 //! Numbers about the running program in a corner of its picture: how fast frames come, and what
 //! they cost. Frames are always counted, so that the numbers are there as soon as it is shown.
+//!
+//! What counts is when frames get to the screen. Programs may draw many more, which nobody sees.
 use crate::metal::{self, Id, Obj};
 use crate::once;
 use std::collections::VecDeque;
@@ -14,6 +16,10 @@ static PASSES: AtomicU64 = AtomicU64::new(0);
 static COMMANDS: AtomicU64 = AtomicU64::new(0);
 /// Nanoseconds that threads have waited for the graphics card.
 static WAITED: AtomicU64 = AtomicU64::new(0);
+/// The sizes of the pictures that are drawn to, and how many draw commands each got.
+static SIZES: Mutex<Vec<((u32, u32), u64)>> = Mutex::new(Vec::new());
+/// The size of the last pass, and the number of draw commands before it.
+static PASS: Mutex<(Option<(u32, u32)>, u64)> = Mutex::new((None, 0));
 static STATE: Mutex<State> = Mutex::new(State::new());
 
 /// How many frames the slowest ones are looked for in: about a minute.
@@ -35,8 +41,12 @@ const BACKGROUND: Color = [0.03, 0.04, 0.06, 0.72];
 
 struct State {
     api: &'static str,
+    /// When the program drew a frame, and how many milliseconds it took.
     last: Option<Instant>,
-    /// Milliseconds of each frame.
+    drawn: f32,
+    /// When a frame got to the screen, in seconds.
+    last_shown: Option<f64>,
+    /// Milliseconds between frames on the screen, or between drawn ones if there is no screen.
     times: VecDeque<f32>,
     /// Commands that the graphics card may still be working on.
     watched: VecDeque<Obj>,
@@ -52,6 +62,7 @@ struct State {
 struct Period {
     start: Instant,
     frames: u32,
+    shown: u32,
     draws: u64,
     cpu: f64,
 }
@@ -71,8 +82,34 @@ pub fn toggle_hud() -> bool {
 pub fn count_draw() {
     DRAWS.fetch_add(1, Relaxed);
 }
-pub fn count_pass() {
+/// With the size of what it draws to, except for shadows and the like.
+pub fn count_pass(size: Option<(u32, u32)>) {
     PASSES.fetch_add(1, Relaxed);
+    if !is_on() && !crate::reports_times() {
+        return;
+    }
+    let draws = DRAWS.load(Relaxed);
+    let (last, before) = std::mem::replace(&mut *PASS.lock().unwrap(), (size, draws));
+    let Some(last) = last else { return };
+    let mut sizes = SIZES.lock().unwrap();
+    match sizes.iter_mut().find(|(s, _)| *s == last) {
+        Some((_, count)) => *count += draws.saturating_sub(before),
+        None => sizes.push((last, draws.saturating_sub(before))),
+    }
+}
+/// The size that most is drawn in. Programs may stretch that to the size of the window.
+fn scene() -> Option<(u32, u32)> {
+    std::mem::take(&mut *SIZES.lock().unwrap()).into_iter().max_by_key(|(_, count)| *count).map(|(size, _)| size)
+}
+/// Called when a frame gets to the screen, with the time of the system in seconds.
+pub fn shown(time: f64) {
+    let mut state = state();
+    if let Some(period) = &mut state.period {
+        period.shown += 1;
+    }
+    if let Some(last) = state.last_shown.replace(time).filter(|last| time > *last && time - last < PAUSE.as_secs_f64()) {
+        state.note(((time - last) * 1000.0) as f32);
+    }
 }
 pub fn count_wait(time: Duration) {
     WAITED.fetch_add(time.as_nanos() as u64, Relaxed);
@@ -100,7 +137,13 @@ pub fn frame(api: &'static str) {
     state.api = api;
     let now = Instant::now();
     if let Some(time) = state.last.replace(now).map(|last| now - last).filter(|t| *t < PAUSE) {
-        state.note(time.as_secs_f32() * 1000.0);
+        state.drawn = time.as_secs_f32() * 1000.0;
+        if state.last_shown.is_none() {
+            state.note(time.as_secs_f32() * 1000.0);
+        }
+    }
+    if let Some(period) = &mut state.period {
+        period.frames += 1;
     }
     if crate::reports_times() && !is_on() {
         state.report();
@@ -109,12 +152,11 @@ pub fn frame(api: &'static str) {
         state.period = None;
     }
 }
-/// How long the last frame took, or nothing if no frames come.
+/// How long the program took for the last frame, or nothing if no frames come.
 pub fn frame_time() -> Duration {
     let state = state();
     let comes = state.last.is_some_and(|last| last.elapsed() < PAUSE);
-    let last = state.times.back().filter(|_| comes);
-    last.map_or(Duration::ZERO, |ms| Duration::from_secs_f32(ms / 1000.0))
+    if comes { Duration::from_secs_f32(state.drawn / 1000.0) } else { Duration::ZERO }
 }
 /// The time until now does not belong to a frame.
 pub fn skip_time() {
@@ -142,7 +184,7 @@ fn covered(intervals: &mut Vec<(f64, f64)>, until: &mut f64) -> f64 {
 impl State {
     const fn new() -> State {
         State {
-            api: "", last: None, times: VecDeque::new(), watched: VecDeque::new(), busy: Vec::new(), busy_until: 0.0,
+            api: "", last: None, drawn: 0.0, last_shown: None, times: VecDeque::new(), watched: VecDeque::new(), busy: Vec::new(), busy_until: 0.0,
             period: None, lines: Vec::new(), pipeline: None, letters: None,
         }
     }
@@ -151,9 +193,6 @@ impl State {
             self.times.pop_front();
         }
         self.times.push_back(ms);
-        if let Some(period) = &mut self.period {
-            period.frames += 1;
-        }
     }
     fn look_at_commands(&mut self) {
         const COMPLETED: usize = 4;
@@ -173,7 +212,7 @@ impl State {
         if self.period.as_ref().is_some_and(|p| now - p.start < PERIOD) {
             return;
         }
-        let next = Period { start: now, frames: 0, draws: DRAWS.load(Relaxed), cpu: processor_seconds() };
+        let next = Period { start: now, frames: 0, shown: 0, draws: DRAWS.load(Relaxed), cpu: processor_seconds() };
         let gpu = covered(&mut self.busy, &mut self.busy_until);
         let last = self.period.replace(next);
 
@@ -189,28 +228,32 @@ impl State {
         let plain = |text: String| (text, WHITE);
 
         line(self.api, plain(format!("{width}x{height}")));
+        line("Drawn in", plain(scene().map_or("-".into(), |(w, h)| format!("{w}x{h}"))));
         // The first text has no period yet.
         let period = last.filter(|p| p.frames > 0).map(|p| {
             let seconds = (now - p.start).as_secs_f64();
-            (seconds, f64::from(p.frames), p.draws, p.cpu)
+            (seconds, f64::from(p.frames), p.draws, p.cpu, p.shown)
         });
-        line("FPS", rate(period.map(|(seconds, frames, ..)| (frames / seconds) as f32)));
+        // Without a screen, what is drawn counts.
+        let has_screen = self.last_shown.is_some();
+        let on_screen = period.map(|(seconds, frames, .., shown)| if has_screen { f64::from(shown) } else { frames } / seconds);
+        line("FPS", rate(on_screen.map(|fps| fps as f32)));
         line("Average", rate(average));
         line("1% low", rate(low(&sorted, 100)));
         line("0.1% low", rate(low(&sorted, 1000)));
         let or_none = |text: Option<String>| plain(text.unwrap_or_else(|| "-".into()));
-        line("Frame", or_none(period.map(|(seconds, frames, ..)| format!("{:.1} ms", seconds * 1000.0 / frames))));
+        line("Drawn", or_none(period.map(|(seconds, frames, ..)| format!("{:.0} per second", frames / seconds))));
         line("GPU", or_none(period.map(|(seconds, frames, ..)| {
             format!("{:.1} ms {:3.0}%", gpu * 1000.0 / frames, (gpu / seconds * 100.0).min(100.0))
         })));
         // More than 100% means more than one core.
-        line("CPU", or_none(period.map(|(seconds, _, _, cpu)| format!("{:.0}%", (processor_seconds() - cpu) / seconds * 100.0))));
+        line("CPU", or_none(period.map(|(seconds, _, _, cpu, _)| format!("{:.0}%", (processor_seconds() - cpu) / seconds * 100.0))));
         let gigabytes = |bytes: u64| format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64);
         line("Memory", plain(gigabytes(memory())));
         let textures = metal::device().map_or(0, |d| msg!(d, "currentAllocatedSize"; usize));
         line("of it GPU", plain(gigabytes(textures as u64)));
         let draws = DRAWS.load(Relaxed);
-        line("Draws", or_none(period.map(|(_, frames, before, _)| format!("{:.0}", (draws - before) as f64 / frames))));
+        line("Draws", or_none(period.map(|(_, frames, before, ..)| format!("{:.0}", (draws - before) as f64 / frames))));
         line("Shaders", plain(SHADERS.load(Relaxed).to_string()));
         self.lines = lines;
     }
@@ -222,15 +265,17 @@ impl State {
         if self.period.as_ref().is_some_and(|p| now - p.start < Duration::from_secs(1)) {
             return;
         }
-        let next = Period { start: now, frames: 0, draws: DRAWS.load(Relaxed), cpu: processor_seconds() };
+        let next = Period { start: now, frames: 0, shown: 0, draws: DRAWS.load(Relaxed), cpu: processor_seconds() };
         let gpu = covered(&mut self.busy, &mut self.busy_until);
         let (passes, commands) = (PASSES.swap(0, Relaxed), COMMANDS.swap(0, Relaxed));
         let waited = WAITED.swap(0, Relaxed);
         let Some(last) = self.period.replace(next).filter(|p| p.frames > 0) else { return };
         let (seconds, frames) = ((now - last.start).as_secs_f64(), f64::from(last.frames));
         eprintln!(
-            "gunnlod: {:.1} fps; each frame: {:.1} ms, GPU {:.1} ms, waiting {:.1} ms, CPU {:.1} ms, {:.0} draws, {:.1} passes, {:.1} command buffers",
+            "gunnlod: {:.1} fps, {} on the screen, drawn in {:?}; each frame: {:.1} ms, GPU {:.1} ms, waiting {:.1} ms, CPU {:.1} ms, {:.0} draws, {:.1} passes, {:.1} command buffers",
             frames / seconds,
+            last.shown,
+            scene().unwrap_or_default(),
             seconds * 1000.0 / frames,
             gpu * 1000.0 / frames,
             waited as f64 / 1e6 / frames,
@@ -483,7 +528,7 @@ mod tests {
         for i in 0..1500 {
             state.note(if i % 40 == 0 { 45.0 } else if i % 9 == 0 { 25.0 } else { 16.6 });
         }
-        state.period = Some(Period { start: Instant::now() - PERIOD, frames: 15, draws: 0, cpu: 0.0 });
+        state.period = Some(Period { start: Instant::now() - PERIOD, frames: 15, shown: 0, draws: 0, cpu: 0.0 });
         let d = msg!(metal::class(c"MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
             crate::context::LAYER_FORMAT => usize, W => usize, H => usize, false => bool; Id);
         const RENDER_TARGET: usize = 4;

@@ -157,7 +157,8 @@ SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.3
 are disabled by SDL, and 3 fail: they need DirectSound, or DirectInput for game controllers.
 
 Option+Command+1 shows numbers about the running program over its picture, and takes them away
-again: frames per second, the same for the slowest 1% and 0.1% of the last 4000 frames, the time
+again: the size of the window and the one that most is drawn in, frames per second that get to the
+screen, the same for the slowest 1% and 0.1% of the last 4000 frames, how many are drawn, the time
 and the load of the graphics card, the load of the processor, memory, draw commands per frame,
 compiled shaders, and a diagram of the last 120 frames. Pauses of more than a second do not count
 as frames. `GUNNLOD_HUD=1` shows them from the start.

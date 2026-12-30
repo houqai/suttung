@@ -888,7 +888,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         }
         let commands = self.commands();
         let e = Obj::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id))?;
-        crate::hud::count_pass();
+        crate::hud::count_pass(targets[..TARGETS].iter().any(Option::is_some).then_some((width, height)));
         let id = e.0;
         self.started(id, true);
         self.encoder = Encoder::Render(e);

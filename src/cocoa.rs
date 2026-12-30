@@ -1048,7 +1048,8 @@ extern "C" fn on_leave(this: Id, _: Sel, _: Id) {
 extern "C" fn on_mouse(this: Id, _: Sel, event: Id) {
     unsafe {
         let cursor = CURSOR.load(SeqCst) as Id;
-        if !cursor.is_null() {
+        // Setting it again for each movement would only give macOS more to do.
+        if !cursor.is_null() && send!(class(c"NSCursor"), "currentCursor") != cursor {
             send!(cursor, "set"; ());
         }
         let (x, y) = pixel_at(CGEventGetLocation(send!(event, "CGEvent"; *const c_void)));

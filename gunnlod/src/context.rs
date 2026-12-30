@@ -1218,7 +1218,7 @@ impl State {
         self.memory_for_counts(pass);
         let commands = self.commands();
         let e = Obj::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id))?;
-        crate::hud::count_pass();
+        crate::hud::count_pass(self.bound.targets.iter().any(Option::is_some).then_some((width, height)));
         let id = e.0;
         name_pass(id, || {
             let targets = self.bound.targets.iter().chain([&self.bound.depth_target]).flatten();
