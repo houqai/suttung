@@ -570,6 +570,49 @@ static void stream_output() {
     wait_data(stats, &statistics, sizeof statistics);
     wait_data(overflow, &spilled, sizeof spilled);
     CHECK(statistics.NumPrimitivesWritten == 1 && statistics.PrimitivesStorageNeeded == 2 && spilled);
+
+    // An offset of -1 continues after what an earlier draw wrote.
+    Buffer appended_colors = buffer(12 * 16, D3D11_BIND_STREAM_OUTPUT);
+    Buffer appended_heights = buffer(12 * 4, D3D11_BIND_STREAM_OUTPUT);
+    ID3D11Buffer *appended_targets[] = {appended_colors, appended_heights};
+    context->SOSetTargets(2, appended_targets, offsets);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    context->IASetVertexBuffers(0, 1, source, source_stride, source_offset);
+    context->Draw(4, 0);
+    UINT append_offsets[] = {~0u, ~0u};
+    context->SOSetTargets(2, appended_targets, append_offsets);
+    context->Draw(4, 0);
+    out = read(appended_colors);
+    height = read(appended_heights);
+    for (int i = 0; i < 12; i++) {
+        const float *p = places[order[i % 6]];
+        CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
+        CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
+    }
+
+    // A deferred context records stream output and plays it later.
+    Ptr<ID3D11DeviceContext> deferred_ctx;
+    CHECK(device->CreateDeferredContext(0, &deferred_ctx) == S_OK);
+    Buffer deferred_colors = buffer(6 * 16, D3D11_BIND_STREAM_OUTPUT);
+    Buffer deferred_heights = buffer(6 * 4, D3D11_BIND_STREAM_OUTPUT);
+    deferred_ctx->IASetInputLayout(layout);
+    deferred_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    deferred_ctx->VSSetShader(vs, nullptr, 0);
+    deferred_ctx->GSSetShader(geometry, nullptr, 0);
+    deferred_ctx->IASetVertexBuffers(0, 1, source, source_stride, source_offset);
+    ID3D11Buffer *deferred_targets[] = {deferred_colors, deferred_heights};
+    deferred_ctx->SOSetTargets(2, deferred_targets, offsets);
+    deferred_ctx->Draw(4, 0);
+    Ptr<ID3D11CommandList> list;
+    CHECK(deferred_ctx->FinishCommandList(FALSE, &list) == S_OK);
+    context->ExecuteCommandList(list, FALSE);
+    out = read(deferred_colors);
+    height = read(deferred_heights);
+    for (int i = 0; i < 6; i++) {
+        const float *p = places[order[i]];
+        CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
+        CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
+    }
     context->ClearState();
 }
 
