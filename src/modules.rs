@@ -1,7 +1,7 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
 use crate::facade::Facade;
 use crate::{exceptions, gdi32, graphics, kernel32, locks, media, mscoree, net, ole32, registry, security, shell, small, steam, sync, thread, ucrt, user32, winmm};
-use crate::{hashes, notices, peb, rare, trace};
+use crate::{gamepad, hashes, notices, peb, rare, trace};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -129,8 +129,8 @@ static BUILTINS: [Builtin; 55] = [
     Builtin { names: &["dsound"], lookup: small::lookup, ordinals: small::DSOUND_ORDINALS },
     Builtin {
         names: &["xinput1_4", "xinput1_3", "xinput1_2", "xinput1_1", "xinput9_1_0"],
-        lookup: small::lookup,
-        ordinals: small::XINPUT_ORDINALS,
+        lookup: gamepad::lookup,
+        ordinals: gamepad::XINPUT_ORDINALS,
     },
 ];
 

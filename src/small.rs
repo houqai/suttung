@@ -1,5 +1,5 @@
 //! System DLLs of which only a few functions exist here: d3d9, dwmapi, uxtheme, uiautomationcore,
-//! shlwapi, dsound, xinput, hid, wininet, avrt, propsys, wtsapi32 and dbghelp.
+//! shlwapi, dsound, hid, wininet, avrt, propsys, wtsapi32 and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
 use crate::loader;
@@ -8,7 +8,6 @@ use gunnlod::com::{guid, Guid, Unknown, IUNKNOWN};
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
-const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
 const DSERR_NODRIVER: u32 = 0x8878_0078;
 
 api! {
@@ -21,8 +20,6 @@ api! {
     PathFileExistsW PathRemoveFileSpecW PathAppendW PathFindFileNameW PathIsRelativeW
     DirectSoundCreate DirectSoundCreate8 DirectSoundEnumerateA DirectSoundEnumerateW DirectSoundCaptureCreate
     DirectSoundCaptureCreate8 DirectSoundCaptureEnumerateA DirectSoundCaptureEnumerateW GetDeviceID
-    XInputGetState XInputSetState XInputGetCapabilities XInputEnable XInputGetBatteryInformation XInputGetKeystroke
-    XInputGetStateEx
     InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
     QISearch HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
@@ -43,15 +40,6 @@ pub const DSOUND_ORDINALS: &[(u16, &str)] = &[
     (9, "GetDeviceID"),
     (11, "DirectSoundCreate8"),
     (12, "DirectSoundCaptureCreate8"),
-];
-pub const XINPUT_ORDINALS: &[(u16, &str)] = &[
-    (2, "XInputGetState"),
-    (3, "XInputSetState"),
-    (4, "XInputGetCapabilities"),
-    (5, "XInputEnable"),
-    (7, "XInputGetBatteryInformation"),
-    (8, "XInputGetKeystroke"),
-    (100, "XInputGetStateEx"),
 ];
 
 // --- d3d9: names for parts of a frame, for debuggers ---
@@ -434,24 +422,3 @@ unsafe extern "win64" fn AvSetMmThreadPriority(_task: usize, _priority: i32) -> 
     1
 }
 
-// --- xinput: no game controller is connected ---
-
-unsafe extern "win64" fn XInputGetState(_user: u32, _out: usize) -> u32 {
-    ERROR_DEVICE_NOT_CONNECTED
-}
-unsafe extern "win64" fn XInputGetStateEx(_user: u32, _out: usize) -> u32 {
-    ERROR_DEVICE_NOT_CONNECTED
-}
-unsafe extern "win64" fn XInputSetState(_user: u32, _vibration: usize) -> u32 {
-    ERROR_DEVICE_NOT_CONNECTED
-}
-unsafe extern "win64" fn XInputGetCapabilities(_user: u32, _flags: u32, _out: usize) -> u32 {
-    ERROR_DEVICE_NOT_CONNECTED
-}
-unsafe extern "win64" fn XInputEnable(_enable: Bool) {}
-unsafe extern "win64" fn XInputGetBatteryInformation(_user: u32, _device: u8, _out: usize) -> u32 {
-    ERROR_DEVICE_NOT_CONNECTED
-}
-unsafe extern "win64" fn XInputGetKeystroke(_user: u32, _reserved: u32, _out: usize) -> u32 {
-    ERROR_DEVICE_NOT_CONNECTED
-}

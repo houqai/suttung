@@ -107,6 +107,10 @@ neither do games that need protection against cheating.
   suspended threads, and heaps with code.
 - Movies through media sessions, sample grabbers and source readers of Media Foundation, decoded
   by macOS.
+- XInput game controllers through the GameController framework of macOS: the buttons, both sticks,
+  both triggers and the directional pad of up to four controllers, the guide button for programs
+  that ask for it by its old number, and vibration where the controller can do it. DirectInput
+  still has no game controllers.
 - Descriptions of compiled shaders (`D3DReflect` and the functions for signatures). There is no compiler for HLSL,
   so programs that need one must bring `d3dcompiler_47.dll` along.
 - DLLs of C++/CLI, as long as only their machine code is used. There is no .NET.
@@ -152,7 +156,7 @@ neither do games that need protection against cheating.
 - Services and the keys that Windows itself has in the registry.
 - Windows data protection (DPAPI) and conversion of security descriptor strings (SDDL).
 - Menus, icons, cursors with a picture that are not in files of their own, global hooks, dropping files,
-  input methods, and game controllers.
+  and input methods.
 - All monitors but the main one. On Retina screens, programs that say they know about dense screens get all pixels.
   For the others one pixel covers several of the screen. `SUTTUNG_RETINA=0` does that for all programs, which is faster.
 - Stack overflow ends the program instead of raising an exception.

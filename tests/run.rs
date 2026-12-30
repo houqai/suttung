@@ -371,6 +371,26 @@ fn direct_input() {
     assert_eq!(run_ok(&exe, 42), "done\n");
 }
 
+/// XInput, with a controller that the test writes into a file.
+#[test]
+fn xinput_gamepad() {
+    let exe = build("xinput", &["-static"]);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("xinput");
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = dir.join("controller");
+    let out = Command::new(env!("CARGO_BIN_EXE_suttung"))
+        .arg(&exe)
+        .arg(&state)
+        .env("SUTTUNG_REGISTRY", dir.join("registry"))
+        .env("SUTTUNG_DRIVE", dir.join("drive_c"))
+        .env("SUTTUNG_HIDDEN", "yes")
+        .env("SUTTUNG_FAKE_GAMEPAD", format!("@{}", state.display()))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(42), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "done\n");
+}
+
 #[test]
 fn clipboard_sound_and_system() {
     let exe = build("system", &[

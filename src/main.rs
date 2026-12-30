@@ -9,6 +9,7 @@ mod drive;
 mod dwrite;
 mod exceptions;
 mod facade;
+mod gamepad;
 mod gdi32;
 mod graphics;
 mod hashes;
