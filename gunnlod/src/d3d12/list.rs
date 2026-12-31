@@ -109,6 +109,10 @@ pub struct List {
     /// The pipeline state and the root signatures, for checks of the debug layer.
     pipeline: Mutex<Option<Ref<Pipeline>>>,
     roots: Mutex<[Option<Ref<RootSignature>>; 2]>,
+    /// Address, size and stride of each vertex buffer.
+    vertices: Mutex<[(u64, u32, u32); VERTEX_BUFFERS]>,
+    /// Address, size and format of the index buffer.
+    indices: Mutex<Option<(u64, u32, u32)>>,
     /// A bundle may change the state in ways that a list cannot see while it records.
     has_bundle: AtomicBool,
 }
@@ -195,6 +199,82 @@ impl List {
             report(&device, STATE_SETTING, ERROR, id, &text);
         }
     }
+    /// Reports a draw whose vertex or index buffers do not fit the pipeline.
+    fn check_buffers(&self, indexed: bool, count: u32, instances: u32, first: u32) {
+        const VERTEX_BUFFER_NOT_SET: u32 = 0xca;
+        const VERTEX_BUFFER_STRIDE_TOO_SMALL: u32 = 0xd1;
+        const INDEX_BUFFER_NOT_SET: u32 = 0xd3;
+        const INDEX_BUFFER_FORMAT_INVALID: u32 = 0xd4;
+        const INDEX_BUFFER_TOO_SMALL: u32 = 0xd5;
+        const STATE_SETTING: u32 = 6;
+        const ERROR: u32 = 1;
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) || count == 0 || instances == 0 {
+            return;
+        }
+        let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
+        let Work::Graphics(graphics) = &pipeline.work else { return };
+        if graphics.is_mesh {
+            return;
+        }
+        let device = self.device.get();
+        // With tessellation, the input layout belongs to the vertex shader before the hull shader.
+        let first_stage = match &graphics.tessellation {
+            Some(tessellation) => &tessellation.capture.part.code,
+            None => &graphics.vertex.code,
+        };
+        let used = graphics.attributes.iter().filter(|a| first_stage.inputs.iter().any(|e| a.is(e)));
+        let mut ends = [0u32; VERTEX_BUFFERS];
+        for attribute in used {
+            let slot = attribute.slot as usize;
+            if slot >= VERTEX_BUFFERS {
+                continue;
+            }
+            ends[slot] = ends[slot].max(attribute.offset.saturating_add(attribute.format.bytes));
+        }
+        let buffers = self.vertices.lock().unwrap();
+        let mut missing = false;
+        let mut narrow = false;
+        for slot in 0..VERTEX_BUFFERS {
+            if ends[slot] == 0 {
+                continue;
+            }
+            let (address, _, stride) = buffers[slot];
+            if address == 0 {
+                missing = true;
+            } else if stride < ends[slot] {
+                narrow = true;
+            }
+        }
+        drop(buffers);
+        if missing {
+            let text = "A vertex buffer that the pipeline uses is not set.";
+            report(&device, STATE_SETTING, ERROR, VERTEX_BUFFER_NOT_SET, text);
+        }
+        if narrow {
+            let text = "A vertex buffer stride is too small for its input layout.";
+            report(&device, STATE_SETTING, ERROR, VERTEX_BUFFER_STRIDE_TOO_SMALL, text);
+        }
+        if !indexed {
+            return;
+        }
+        let Some((_, size, format)) = self.indices.lock().unwrap().filter(|(address, _, _)| *address != 0) else {
+            report(&device, STATE_SETTING, ERROR, INDEX_BUFFER_NOT_SET, "An indexed draw has no index buffer.");
+            return;
+        };
+        let bytes: u64 = match format {
+            57 => 2, // DXGI_FORMAT_R16_UINT
+            42 => 4, // DXGI_FORMAT_R32_UINT
+            _ => {
+                let text = "The index buffer format is not a 16 or 32 bit unsigned integer.";
+                report(&device, STATE_SETTING, ERROR, INDEX_BUFFER_FORMAT_INVALID, text);
+                return;
+            }
+        };
+        let needed = (first as u64 + count as u64) * bytes;
+        if needed > size as u64 {
+            report(&device, STATE_SETTING, ERROR, INDEX_BUFFER_TOO_SMALL, "The index buffer is too small for this draw.");
+        }
+    }
 }
 type L = This<List>;
 
@@ -209,6 +289,7 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
     Ref::new(List {
         device: Back::new(device), kind, commands: Mutex::new(commands), is_open: AtomicBool::new(is_open),
         resolves: Mutex::default(), pipeline: Mutex::new(pipeline), roots: Mutex::new([None, None]),
+        vertices: Mutex::new([(0, 0, 0); VERTEX_BUFFERS]), indices: Mutex::new(None),
         has_bundle: AtomicBool::new(false),
     })
 }
@@ -231,6 +312,8 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     drop(old);
     *this.pipeline.lock().unwrap() = pipeline;
     *this.roots.lock().unwrap() = [None, None];
+    *this.vertices.lock().unwrap() = [(0, 0, 0); VERTEX_BUFFERS];
+    *this.indices.lock().unwrap() = None;
     this.has_bundle.store(false, SeqCst);
     S_OK
 }
@@ -243,10 +326,12 @@ unsafe extern "win64" fn ClearState(this: L, pipeline: This<Pipeline>) {
 
 unsafe extern "win64" fn DrawInstanced(this: L, count: u32, instances: u32, first: u32, first_instance: u32) {
     this.check_root(GRAPHICS, true, "draw");
+    this.check_buffers(false, count, instances, first);
     this.note(Command::Draw { count, instances, first, first_instance });
 }
 unsafe extern "win64" fn DrawIndexedInstanced(this: L, count: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     this.check_root(GRAPHICS, true, "draw");
+    this.check_buffers(true, count, instances, first);
     this.note(Command::DrawIndexed { count, instances, first, base, first_instance });
 }
 unsafe extern "win64" fn Dispatch(this: L, x: u32, y: u32, z: u32) {
@@ -383,7 +468,9 @@ struct IndexView {
     format: u32,
 }
 unsafe extern "win64" fn IASetIndexBuffer(this: L, view: *const IndexView) {
-    this.note(Command::Indices(view.as_ref().map(|v| (v.address, v.size, v.format))));
+    let current = view.as_ref().map(|v| (v.address, v.size, v.format));
+    *this.indices.lock().unwrap() = current;
+    this.note(Command::Indices(current));
 }
 /// D3D12_VERTEX_BUFFER_VIEW
 #[repr(C)]
@@ -394,6 +481,15 @@ struct VertexView {
     stride: u32,
 }
 unsafe extern "win64" fn IASetVertexBuffers(this: L, start: u32, count: u32, views: *const VertexView) {
+    {
+        let mut buffers = this.vertices.lock().unwrap();
+        for i in 0..count as usize {
+            let view = if views.is_null() { VertexView { address: 0, size: 0, stride: 0 } } else { *views.add(i) };
+            if let Some(slot) = buffers.get_mut(start as usize + i) {
+                *slot = (view.address, view.size, view.stride);
+            }
+        }
+    }
     let views = if views.is_null() {
         vec![(0, 0); count as usize]
     } else {

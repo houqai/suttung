@@ -2923,6 +2923,75 @@ static void debug_checks() {
         list->DrawInstanced(3, 1, 0, 0);
     });
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_ROOT_SIGNATURE_MISMATCH));
+
+    // The buffers that a draw uses.
+    Resource vertices = storage(256);
+    D3D12_VERTEX_BUFFER_VIEW good_vertices = {vertices->GetGPUVirtualAddress(), 256, 20};
+    D3D12_VERTEX_BUFFER_VIEW narrow_vertices = {vertices->GetGPUVirtualAddress(), 256, 8};
+    D3D12_INDEX_BUFFER_VIEW short_index = {vertices->GetGPUVirtualAddress(), 2, DXGI_FORMAT_R16_UINT};
+    D3D12_INDEX_BUFFER_VIEW bad_format = {vertices->GetGPUVirtualAddress(), 256, DXGI_FORMAT_R8_UINT};
+    D3D12_INDEX_BUFFER_VIEW good_index = {vertices->GetGPUVirtualAddress(), 256, DXGI_FORMAT_R16_UINT};
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_VERTEX_BUFFER_NOT_SET));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &narrow_vertices);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_VERTEX_BUFFER_STRIDE_TOO_SMALL));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_VERTEX_BUFFER_NOT_SET));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_VERTEX_BUFFER_STRIDE_TOO_SMALL));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_NOT_SET));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetIndexBuffer(&bad_format);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_FORMAT_INVALID));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetIndexBuffer(&short_index);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_TOO_SMALL));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetIndexBuffer(&good_index);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_NOT_SET));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_FORMAT_INVALID));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_TOO_SMALL));
     debug4->DisableDebugLayer();
     queue->ClearStoredMessages();
     record([&](auto *list) { list->Dispatch(1, 1, 1); });

@@ -1,8 +1,8 @@
 //! The debug layer: its switches, the information queue and the debug device.
 //!
 //! The layer checks what the rest of the code checks itself. It keeps messages that programs add,
-//! reports missing or mismatched root signatures at draws and dispatches, and can be asked about
-//! live objects. It does not check resource states or every use of the API.
+//! reports missing or mismatched pipeline and root signature state and bad vertex or index buffers,
+//! and can be asked about live objects. It does not check resource states or every use of the API.
 use super::*;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
