@@ -1615,6 +1615,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             match system {
                 system::VERTEX_ID if capture => set("uint4(in_vertex + info[4])"),
                 system::INSTANCE_ID if capture => set("uint4(in_grid.y + info[3])"),
+                system::INSTANCE_ID if domain_buffer => set("uint4(in_instance)"),
                 system::VERTEX_ID if is_vertex => {
                     // Metal adds the first vertex, Direct3D does not.
                     builtin(&mut parameters, "in_vertex", "uint", "vertex_id");
@@ -1873,6 +1874,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
     } else if domain_buffer {
         start.insert_str(0, "    uint at = in_grid * info[0];\n");
+        start.insert_str(0, "    uint in_instance = as_type<uint>(coordinates[in_grid].w);\n");
         if w.domain == 2 {
             start.insert_str(0, "    float3 in_domain = float3(in_xy, 1.0 - in_xy.x - in_xy.y);\n");
             start.insert_str(0, "    float2 in_xy = as_type<float2>(coordinates[in_grid].xy);\n");

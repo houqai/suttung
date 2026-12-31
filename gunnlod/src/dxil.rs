@@ -1661,6 +1661,7 @@ impl Writer<'_> {
             // Metal adds the first vertex, Direct3D does not.
             VERTEX_ID if self.role == Role::Capture => "in_vertex".into(),
             INSTANCE_ID if self.role == Role::Capture => "in_grid.y".into(),
+            INSTANCE_ID if self.role == Role::DomainBuffer => "in_instance".into(),
             VERTEX_ID if is_vertex => {
                 let all = self.builtin("in_vertex", "uint", "vertex_id");
                 format!("{all} - {}", self.builtin("in_base_vertex", "uint", "base_vertex"))
@@ -1676,6 +1677,7 @@ impl Writer<'_> {
             }
             IS_FRONT_FACE => format!("{} ? ~0u : 0u", self.builtin("in_front", "bool", "front_facing")),
             SAMPLE_INDEX => self.builtin("in_sample", "uint", "sample_id").into(),
+            PRIMITIVE_ID if self.role == Role::DomainBuffer => "in_patch % info[3]".into(),
             PRIMITIVE_ID => self.builtin("in_primitive", "uint", "primitive_id").into(),
             TARGET_ARRAY_INDEX if !is_vertex => self.builtin("in_array_index", "uint", "render_target_array_index").into(),
             VIEWPORT_INDEX if !is_vertex => self.builtin("in_viewport", "uint", "viewport_array_index").into(),
@@ -2587,6 +2589,9 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     if shader.stage == Stage::Geometry {
         return Err("geometry shaders of model 6 are not supported".into());
     }
+    if role == Role::DomainBuffer && shader.stage != Stage::Domain {
+        return Err("only a domain shader evaluates tessellated points".into());
+    }
     let dual_source = role == Role::DualSource;
     let module = &shader.module;
     let patch = match shader.stage {
@@ -2611,7 +2616,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let mut start = String::new();
     // Outputs that go to memory, and how many numbers each vertex, point or patch has there.
     let mut stores = String::new();
-    let to_memory = role == Role::Capture || shader.stage == Stage::Hull;
+    let to_memory = role == Role::Capture || role == Role::DomainBuffer || shader.stage == Stage::Hull;
     let outputs = &shader.signature[if role == Role::Patch { 2 } else { 1 }];
     let stride = outputs.iter().filter(|p| p.register != u32::MAX).map(|p| (p.register + p.indices.len() as u32) * 4).max().unwrap_or(4);
     for p in outputs {
@@ -2621,6 +2626,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             let memory = match role {
                 Role::Capture => "vertices",
                 Role::Patch => "patches",
+                Role::DomainBuffer => "vertices",
                 _ => "points",
             };
             for row in 0..p.indices.len() as u32 {
@@ -2743,6 +2749,11 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Info, "constant uint* info"), (Memory::Vertices, "const device uint* vertices"),
             (Memory::Points, "device uint* points"),
         ],
+        (Stage::Domain, Role::DomainBuffer) => &[
+            (Memory::Info, "constant uint* info"), (Memory::Points, "const device uint* points"),
+            (Memory::Patches, "const device uint* patches"), (Memory::Vertices, "device uint* vertices"),
+            (Memory::Coordinates, "const device uint4* coordinates"),
+        ],
         (Stage::Domain, _) => &[
             (Memory::Info, "constant uint* info"), (Memory::Points, "const device uint* points"),
             (Memory::Patches, "const device uint* patches"),
@@ -2769,6 +2780,18 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             start.insert_str(0, FIRST_VERTEX);
             start.insert_str(0, "    uint in_patch = in_grid.y, at = (in_patch * info[6] + in_grid.x) * info[5];\n");
             parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
+        }
+        (Stage::Domain, Role::DomainBuffer) => {
+            start.insert_str(0, "    uint at = in_grid * info[0];\n");
+            start.insert_str(0, "    uint in_instance = as_type<uint>(coordinates[in_grid].w);\n");
+            if patch.is_some_and(|p| p.domain == 3) {
+                start.insert_str(0, "    float2 in_domain = as_type<float2>(coordinates[in_grid].xy);\n");
+            } else {
+                start.insert_str(0, "    float3 in_domain = float3(in_xy, 1.0 - in_xy.x - in_xy.y);\n");
+                start.insert_str(0, "    float2 in_xy = as_type<float2>(coordinates[in_grid].xy);\n");
+            }
+            start.insert_str(0, "    uint in_patch = coordinates[in_grid].z;\n");
+            parameters.push("uint in_grid [[thread_position_in_grid]]".into());
         }
         (Stage::Domain, _) => {
             let ty = if patch.is_some_and(|p| p.domain == 3) { "float2" } else { "float3" };

@@ -3641,7 +3641,7 @@ fn most_factor(patch: &crate::dxil::Patch) -> usize {
     }
 }
 /// Reads a number that the tessellator stored as a half.
-fn half_to_float(bits: u16) -> f32 {
+pub(crate) fn half_to_float(bits: u16) -> f32 {
     let sign = u32::from(bits >> 15) << 31;
     let exponent = u32::from(bits >> 10 & 31);
     let fraction = u32::from(bits & 1023);

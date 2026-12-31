@@ -1441,6 +1441,63 @@ static void tessellation(const std::string &version) {
     CHECK(is(6, 2, 0, 0, 0) && is(0, 7, 0, 0, 0));
     draw(make("hs_quad", "ds_quad", D3D12_CULL_MODE_FRONT), 4, 1, 1, [](auto *list) { list->DrawInstanced(4, 1, 7, 0); });
     CHECK(is(6, 2, 0.8125, 0.3125, 1) && is(0, 7, 0.0625, 0.9375, 1));
+
+    // The vertices that model 6 tessellation makes also go to stream output buffers.
+    std::string quad_hs = file("hs_quad" + version), quad_ds = file("ds_quad" + version);
+    D3D12_SO_DECLARATION_ENTRY stream_entries[] = {
+        {0, "SV_Position", 0, 0, 4, 0},
+        {0, "COLOR", 0, 0, 3, 0},
+    };
+    UINT stream_strides[] = {32};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC stream_desc = {
+        signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}, {quad_ds.data(), quad_ds.size()},
+        {quad_hs.data(), quad_hs.size()},
+    };
+    stream_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, stream_desc.SampleMask = ~0u;
+    stream_desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, stream_desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    stream_desc.InputLayout = {&element, 1}, stream_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    stream_desc.NumRenderTargets = 1, stream_desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, stream_desc.SampleDesc.Count = 1;
+    stream_desc.StreamOutput = {stream_entries, 2, stream_strides, 1, 0};
+    Pipeline streamed;
+    CHECK(device->CreateGraphicsPipelineState(&stream_desc, OUT(streamed)) == S_OK);
+    Resource vertices_out = storage(4096), filled = storage(4);
+    uint32_t zero[1] = {};
+    Resource zero_buffer = upload(zero, sizeof(zero));
+    run([&](auto *list) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+        float black[4] = {}, factors[2] = {2, 2};
+        list->ClearRenderTargetView(rt, black, 0, nullptr);
+        list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+        list->SetGraphicsRootSignature(signature);
+        list->SetPipelineState(streamed);
+        list->SetGraphicsRoot32BitConstants(0, 2, factors, 0);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
+        D3D12_VERTEX_BUFFER_VIEW vb = {vertices->GetGPUVirtualAddress(), sizeof(places), 12};
+        list->IASetVertexBuffers(0, 1, &vb);
+        D3D12_VIEWPORT viewport = {0, 0, 8, 8, 0, 1};
+        D3D12_RECT rect = {0, 0, 8, 8};
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &rect);
+        list->CopyBufferRegion(filled, 0, zero_buffer, 0, 4);
+        D3D12_STREAM_OUTPUT_BUFFER_VIEW view = {
+            vertices_out->GetGPUVirtualAddress(), 4096, filled->GetGPUVirtualAddress(),
+        };
+        list->SOSetTargets(0, 1, &view);
+        list->DrawInstanced(4, 1, 7, 0);
+    });
+    auto stored = read(vertices_out);
+    uint32_t count = read(filled)[0];
+    CHECK(count == 54 * 32);
+    for (UINT i = 0; i < 54; i++) {
+        const float *v = (const float *)&stored[i * 8];
+        CHECK(v[0] >= -1.01f && v[0] <= 1.01f && v[1] >= -1.01f && v[1] <= 1.01f);
+        CHECK(v[4] >= -0.01f && v[4] <= 1.01f && v[5] >= -0.01f && v[5] <= 1.01f);
+        CHECK(v[6] > 1.99f && v[6] < 2.01f);
+    }
+    pixels = read_texture(target);
+    bool drawn_again = false;
+    for (int i = 0; i < 64; i++) drawn_again |= pixels[i * 4 + 3] != 0;
+    CHECK(drawn_again);
 }
 
 /// Shaders that make their triangles themselves.
@@ -2189,6 +2246,71 @@ static void tessellation_5() {
     uint32_t command[4] = {6, 1, 0, 0};
     Resource command_buffer = upload(command, sizeof(command));
     draw([&](auto *list) { list->ExecuteIndirect(indirect, 1, command_buffer, 0, nullptr, 0); });
+
+    // The vertices that tessellation makes also go to stream output buffers.
+    D3D12_SO_DECLARATION_ENTRY stream_entries[] = {
+        {0, "SV_Position", 0, 0, 4, 0},
+        {0, "PLACE", 0, 0, 3, 0},
+    };
+    UINT stream_strides[] = {32};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC stream_desc = d;
+    stream_desc.StreamOutput = {stream_entries, 2, stream_strides, 1, 0};
+    Pipeline streamed;
+    CHECK(device->CreateGraphicsPipelineState(&stream_desc, OUT(streamed)) == S_OK);
+    Resource vertices_out = storage(4096), filled = storage(4);
+    uint32_t zero[1] = {};
+    Resource zero_buffer = upload(zero, sizeof(zero));
+    run([&](auto *list) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+        float black[4] = {};
+        list->ClearRenderTargetView(rt, black, 0, nullptr);
+        list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+        list->SetGraphicsRootSignature(signature);
+        list->SetPipelineState(streamed);
+        list->SetGraphicsRoot32BitConstants(0, 4, constants, 0);
+        list->IASetPrimitiveTopology((D3D_PRIMITIVE_TOPOLOGY)(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 2));
+        D3D12_VIEWPORT viewport = {0, 0, 8, 8, 0, 1};
+        D3D12_RECT rect = {0, 0, 8, 8};
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &rect);
+        list->CopyBufferRegion(filled, 0, zero_buffer, 0, 4);
+        D3D12_STREAM_OUTPUT_BUFFER_VIEW view = {
+            vertices_out->GetGPUVirtualAddress(), 4096, filled->GetGPUVirtualAddress(),
+        };
+        list->SOSetTargets(0, 1, &view);
+        list->DrawInstanced(6, 2, 0, 0);
+    });
+    auto vertices = read(vertices_out);
+    uint32_t count = read(filled)[0];
+    CHECK(count == 72 * 32);
+    for (UINT i = 0; i < 72; i++) {
+        const float *v = (const float *)&vertices[i * 8];
+        CHECK(v[0] >= -1.01f && v[0] <= 1.01f && v[1] >= -1.01f && v[1] <= 1.01f);
+        CHECK(v[4] > 0.24f && v[4] < 0.26f && v[5] > 0.49f && v[5] < 0.51f);
+        CHECK((v[6] > 0.24f && v[6] < 0.26f) || (v[6] > 0.49f && v[6] < 0.51f));
+    }
+    auto drawn = read_texture(target);
+    auto at_drawn = [&](int x, int y) { return (const float *)&drawn[(y * 8 + x) * 4]; };
+    CHECK(at_drawn(1, 6)[0] > 0.24f && at_drawn(1, 6)[0] < 0.26f && at_drawn(1, 6)[1] > 0.49f && at_drawn(1, 6)[1] < 0.51f);
+    CHECK(at_drawn(5, 2)[0] > 0.24f && at_drawn(5, 2)[0] < 0.26f && at_drawn(5, 2)[1] > 0.49f && at_drawn(5, 2)[1] < 0.51f);
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC no_draw_desc = stream_desc;
+    no_draw_desc.StreamOutput.RasterizedStream = D3D12_SO_NO_RASTERIZED_STREAM;
+    Pipeline streamed_no_draw;
+    CHECK(device->CreateGraphicsPipelineState(&no_draw_desc, OUT(streamed_no_draw)) == S_OK);
+    run([&](auto *list) {
+        list->CopyBufferRegion(filled, 0, zero_buffer, 0, 4);
+        list->SetGraphicsRootSignature(signature);
+        list->SetPipelineState(streamed_no_draw);
+        list->SetGraphicsRoot32BitConstants(0, 4, constants, 0);
+        list->IASetPrimitiveTopology((D3D_PRIMITIVE_TOPOLOGY)(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 2));
+        D3D12_STREAM_OUTPUT_BUFFER_VIEW view = {
+            vertices_out->GetGPUVirtualAddress(), 4096, filled->GetGPUVirtualAddress(),
+        };
+        list->SOSetTargets(0, 1, &view);
+        list->DrawInstanced(6, 2, 0, 0);
+    });
+    CHECK(read(filled)[0] == 72 * 32);
 }
 
 /// Stream output from a vertex shader of model 5, with a gap in the outputs.

@@ -22,6 +22,8 @@ pub struct Vertices {
 pub struct Handed {
     pub info: [u32; 8],
     places: [Option<(Arc<Block>, usize)>; 4],
+    /// The domain coordinates that a domain shader evaluates.
+    coordinates: Option<(Arc<Block>, usize)>,
     /// The Metal buffer and the offset.
     indices: Option<(Id, usize)>,
 }
@@ -35,7 +37,9 @@ impl Handed {
             Memory::Patches => 2,
             Memory::Factors => 3,
             Memory::Counts => return None,
-            Memory::Coordinates => return None,
+            Memory::Coordinates => {
+                return self.coordinates.as_ref().map(|(block, offset)| (block.buffer.0, *offset));
+            }
             Memory::PrimitiveIds => return None,
         };
         self.places[n].as_ref().map(|(block, offset)| (block.buffer.0, *offset))
@@ -117,10 +121,16 @@ impl Player {
         if primitives == 0 {
             return None;
         }
-        if self.order.is_none() && streams.capture.part.chooses() {
-            self.keep_order()?;
+        if let Some(capture) = &streams.capture {
+            if self.order.is_none() && capture.part.chooses() {
+                self.keep_order()?;
+            }
+            self.capture(pipeline, graphics, capture, v)?;
         }
-        self.capture(pipeline, graphics, &streams.capture, v)?;
+        self.write_captured(streams, &v, primitives, corners, is_strip)
+    }
+    /// Writes captured vertices to the buffers of stream output.
+    fn write_captured(&mut self, streams: &Streams, v: &Vertices, primitives: u32, corners: u32, is_strip: bool) -> Option<()> {
         let from = self.handed.at(Memory::Vertices)?;
         for (words, [address, size, used]) in streams.words.iter().zip(self.set.streams) {
             let Some(to) = find(address).filter(|_| !words.is_empty()) else { continue };
@@ -223,12 +233,79 @@ impl Player {
             }
         }
 
+        if graphics.streams.as_ref().is_none_or(|s| s.draws) {
+            self.changed = true;
+            let (e, _) = self.prepare()?;
+            let (buffer, offset) = self.handed.at(Memory::Factors)?;
+            msg!(e, "setTessellationFactorBuffer:offset:instanceStride:", buffer => Id, offset => usize, 0 => usize; ());
+            msg!(e, "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
+                points => usize, 0 => usize, all => usize, std::ptr::null_mut() => Id, 0 => usize, 1 => usize, 0 => usize; ());
+        }
+        if graphics.streams.is_some() {
+            self.write_tessellation_streams(pipeline, graphics, t, v, patches)?;
+        }
+        Some(())
+    }
+    /// Evaluates the domain shader and writes its vertices to stream output buffers.
+    fn write_tessellation_streams(
+        &mut self, pipeline: &Pipeline, graphics: &Graphics, t: &Tessellation, v: Vertices, patches: u32,
+    ) -> Option<()> {
+        let streams = graphics.streams.as_ref()?;
+        let domain = t.domain.as_ref()?;
+        let compiled = domain.compiled()?;
+        let stride = compiled.stride as usize;
+        let state = compiled.pipeline.as_ref()?.0;
+        let factor_count = if t.patch.domain == 3 { 6 } else { 4 };
+        let (factors, factor_at) = self.handed.places[3].clone()?;
+        // The hull shader wrote the factors. They are read on the processor here.
+        self.wait_for_indirect();
+        let halves = (factors.contents + factor_at) as *const u16;
+        for instance in 0..v.instances {
+            let mut coordinates: Vec<f32> = Vec::new();
+            let mut triangles = 0u32;
+            for local in 0..patches {
+                let patch = instance * patches + local;
+                let mut values = [0.0f32; 6];
+                for (i, value) in values.iter_mut().take(factor_count).enumerate() {
+                    *value = crate::context::half_to_float(unsafe {
+                        halves.add(patch as usize * factor_count + i).read_volatile()
+                    });
+                }
+                let mesh = crate::tessellation::mesh(
+                    t.patch.domain, t.patch.partition, t.patch.primitive, &values[..factor_count],
+                )?;
+                for triangle in mesh.indices.chunks_exact(3) {
+                    for &corner in triangle {
+                        let point = mesh.points[corner as usize];
+                        coordinates.extend_from_slice(&[
+                            point[0], point[1], f32::from_bits(patch), f32::from_bits(instance),
+                        ]);
+                    }
+                    triangles = triangles.checked_add(1)?;
+                }
+            }
+            if coordinates.is_empty() {
+                continue;
+            }
+            let vertex_count = u32::try_from(coordinates.len() / 4).ok()?;
+            let (coordinates_block, coordinates_at) = self.scratch(coordinates.len() * 4)?;
+            unsafe {
+                std::slice::from_raw_parts_mut((coordinates_block.contents + coordinates_at) as *mut f32, coordinates.len())
+                    .copy_from_slice(&coordinates);
+            }
+            let size = vertex_count as usize * stride * 4;
+            let (vertices, vertices_at) = self.scratch(size)?;
+            unsafe { std::ptr::write_bytes((vertices.contents + vertices_at) as *mut u8, 0, size) };
+            self.handed.places[0] = Some((vertices.clone(), vertices_at));
+            self.handed.coordinates = Some((coordinates_block, coordinates_at));
+            self.handed.info[0] = stride as u32;
+            self.run_part(pipeline, domain, state, [vertex_count as usize, 1])?;
+            let one = Vertices {
+                count: vertex_count, instances: 1, first: 0, base: 0, first_instance: 0, is_indexed: false,
+            };
+            self.write_captured(streams, &one, triangles, 3, false)?;
+        }
         self.changed = true;
-        let (e, _) = self.prepare()?;
-        let (buffer, offset) = self.handed.at(Memory::Factors)?;
-        msg!(e, "setTessellationFactorBuffer:offset:instanceStride:", buffer => Id, offset => usize, 0 => usize; ());
-        msg!(e, "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
-            points => usize, 0 => usize, all => usize, std::ptr::null_mut() => Id, 0 => usize, 1 => usize, 0 => usize; ());
         Some(())
     }
 }

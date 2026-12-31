@@ -172,9 +172,10 @@ neither do games that need protection against cheating.
   tables, root signatures 1.0 and 1.1, render passes, predication, clearing parts of targets,
   indirect drawing that can change arguments, pipeline libraries, the debug layer's message queue,
   queries, resources in tiles.
-  Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and tessellation
-  of triangles and quads. From macOS 15 on also shaders up to model 6.6 (DXIL), with descriptors chosen by
-  the shader, waves, numbers of 16 bits, mesh and amplification shaders, and ray tracing of tier 1.1
+  Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and of
+  tessellated vertices, and tessellation of triangles and quads. From macOS 15 on also shaders up to
+  model 6.6 (DXIL), with descriptors chosen by the shader, waves, numbers of 16 bits, mesh and
+  amplification shaders, and ray tracing of tier 1.1
   with static samplers in local root signatures and acceleration structures that can be stored in files.
 
 ## What is missing
@@ -190,7 +191,7 @@ neither do games that need protection against cheating.
   for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
 - In ray tracing: root signatures and other descriptions inside of libraries, and libraries with
   functions that are not inlined.
-- In Direct3D 12: tessellation into lines or points, and stream output after tessellation.
+- In Direct3D 12: tessellation into lines or points.
   Textures in a heap do not share its memory, and neither do its tiles. Reserved resources need
   macOS 26.4, only have two dimensions, and shaders always see them as fully mapped. The debug layer
   does not check resource states or most misuse of the API.

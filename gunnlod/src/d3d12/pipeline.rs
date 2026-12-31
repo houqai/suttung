@@ -78,6 +78,8 @@ pub struct Tessellation {
     pub capture: Capture,
     /// Runs once for each point of a patch.
     pub hull: Part,
+    /// Runs the domain shader for each point of a patch, for vertices written to memory.
+    pub domain: Option<Part>,
     /// Runs once for each patch, in model 6.
     pub constants: Option<Part>,
     /// Patch constant phases of a hull shader before model 6, with their instance counts.
@@ -86,7 +88,8 @@ pub struct Tessellation {
 }
 /// Buffers that get the vertices.
 pub struct Streams {
-    pub capture: Capture,
+    /// The vertex shader whose outputs are written, when it is not a domain shader.
+    pub capture: Option<Capture>,
     /// For each buffer: the place in a captured vertex of each number, or `GAP`.
     pub words: [Vec<u32>; 4],
     /// Whether the vertices are drawn too.
@@ -94,7 +97,7 @@ pub struct Streams {
 }
 impl Streams {
     pub const GAP: u32 = u32::MAX;
-    unsafe fn read(d: &StreamDesc, vertex: Arc<Code>) -> Result<Streams, String> {
+    unsafe fn read(d: &StreamDesc, vertex: Arc<Code>, capture: bool) -> Result<Streams, String> {
         const NOT_DRAWN: u32 = u32::MAX;
         let mut words: [Vec<u32>; 4] = Default::default();
         for i in 0..d.count as usize {
@@ -117,7 +120,7 @@ impl Streams {
         for (buffer, stride) in words.iter_mut().zip(strides).filter(|(b, _)| !b.is_empty()) {
             buffer.resize(buffer.len().max(*stride as usize / 4), Streams::GAP);
         }
-        Ok(Streams { capture: Capture::new(vertex), words, draws: d.stream != NOT_DRAWN })
+        Ok(Streams { capture: capture.then(|| Capture::new(vertex)), words, draws: d.stream != NOT_DRAWN })
     }
 }
 /// A vertex shader that writes to memory.
@@ -475,9 +478,16 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
                 parts.tess.input_count, parts.tess.output_count, parts.tess.domain,
                 parts.tess.partition, parts.tess.primitive, parts.tess.most,
             );
+            let domain = if d.streams.count != 0 {
+                let code = vertex.clone().ok_or(E_INVALIDARG)?;
+                Some(Part::new(code, Role::DomainBuffer, root::DOMAIN))
+            } else {
+                None
+            };
             tessellation = Some(Tessellation {
                 capture: Capture::new(original),
                 hull: Part::new(parts.control, Role::Usual, root::HULL),
+                domain,
                 constants: None,
                 phases: parts.forks.into_iter().chain(parts.joins)
                     .map(|(code, count)| (Part::new(code, Role::Patch, root::HULL), count))
@@ -489,9 +499,16 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
                 once("a hull shader before model 6 has no tessellation description".into());
                 return Err(E_NOTIMPL);
             };
+            let domain = if d.streams.count != 0 {
+                let code = vertex.clone().ok_or(E_INVALIDARG)?;
+                Some(Part::new(code, Role::DomainBuffer, root::DOMAIN))
+            } else {
+                None
+            };
             tessellation = Some(Tessellation {
                 capture: Capture::new(original),
                 hull: Part::new(hull.clone(), Role::Usual, root::HULL),
+                domain,
                 constants: Some(Part::new(hull, Role::Patch, root::HULL)),
                 phases: Vec::new(),
                 patch,
@@ -500,10 +517,14 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     }
     let mut streams = None;
     if d.streams.count != 0 {
-        // Only vertex shaders can write to buffers so far.
-        let writer = vertex.clone().filter(|_| tessellation.is_none() && geometry.is_none());
-        let read = writer.ok_or("tessellation and geometry shaders cannot write to buffers yet".into());
-        streams = read.and_then(|v| Streams::read(&d.streams, v)).map_err(|e| once(format!("vertices are not written: {e}"))).ok();
+        let writer = match &tessellation {
+            Some(t) if geometry.is_none() => t.domain.as_ref().map(|p| p.code.clone()),
+            Some(_) => None,
+            None => vertex.clone().filter(|_| geometry.is_none()),
+        };
+        let read = writer.ok_or("stream output from this stage is not supported".into());
+        streams = read.and_then(|v| Streams::read(&d.streams, v, tessellation.is_none()))
+            .map_err(|e| once(format!("vertices are not written: {e}"))).ok();
     }
     let visibility = match tessellation {
         Some(_) => root::DOMAIN,
