@@ -9,6 +9,7 @@
 use crate::bitcode::*;
 use crate::dxbc::{self, Element, Stage};
 use crate::msl::{link_text, Binding, Kind, Memory, Role, Shape, Translated, ENTRY, HELPERS};
+use crate::once;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -233,6 +234,123 @@ fn read_ranges(module: &Module, resources: Option<usize>) -> Result<Vec<Range>> 
         }
     }
     Ok(ranges)
+}
+/// A description that a library of ray tracing shaders carries.
+pub enum Subobject {
+    State { name: Option<String>, _flags: u32 },
+    GlobalRoot { name: Option<String>, bytes: Vec<u8> },
+    LocalRoot { name: Option<String>, bytes: Vec<u8> },
+    Association { name: Option<String>, subobject: Option<String>, exports: Vec<String> },
+    ShaderConfig { name: Option<String>, _payload: u32, _attribute: u32 },
+    PipelineConfig { name: Option<String>, depth: u32, flags: u32 },
+    HitGroup {
+        name: Option<String>,
+        _kind: u32,
+        any: Option<String>,
+        closest: Option<String>,
+        intersection: Option<String>,
+    },
+}
+impl Subobject {
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Subobject::State { name, .. } | Subobject::GlobalRoot { name, .. }
+            | Subobject::LocalRoot { name, .. } | Subobject::Association { name, .. }
+            | Subobject::ShaderConfig { name, .. } | Subobject::PipelineConfig { name, .. }
+            | Subobject::HitGroup { name, .. } => name.as_deref(),
+        }
+    }
+}
+fn rdat_word(data: &[u8], at: usize) -> Result<u32> {
+    data.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes)
+        .ok_or("a description in the library is cut off".into())
+}
+fn rdat_part<'a>(rdat: &'a [u8], wanted: u32) -> Result<Option<&'a [u8]>> {
+    if rdat.is_empty() {
+        return Ok(None);
+    }
+    if rdat_word(rdat, 0)? != 0x10 {
+        return Err("the descriptions in the library have another form".into());
+    }
+    for k in 0..rdat_word(rdat, 4)? {
+        let at = 8 + k as usize * 4;
+        let offset = rdat_word(rdat, at)? as usize;
+        if rdat_word(rdat, offset)? != wanted {
+            continue;
+        }
+        let size = rdat_word(rdat, offset + 4)? as usize;
+        let start = offset + 8;
+        return rdat.get(start..start + size).map(Some).ok_or("a part of the descriptions is cut off".into());
+    }
+    Ok(None)
+}
+fn rdat_string(strings: &[u8], offset: u32) -> Result<Option<String>> {
+    if offset == u32::MAX {
+        return Ok(None);
+    }
+    let rest = strings.get(offset as usize..).ok_or("a string of the descriptions is missing")?;
+    let end = rest.iter().position(|b| *b == 0).ok_or("a string of the descriptions has no end")?;
+    let text = String::from_utf8_lossy(&rest[..end]);
+    Ok((!text.is_empty()).then(|| text.into_owned()))
+}
+/// The descriptions inside a library of ray tracing shaders.
+pub fn subobjects(container: &[u8]) -> Result<Vec<Subobject>> {
+    let Some(rdat) = dxbc::part(container, b"RDAT") else { return Ok(Vec::new()) };
+    let Some(table) = rdat_part(rdat, 6)? else { return Ok(Vec::new()) };
+    let strings = rdat_part(rdat, 1)?.unwrap_or(&[]);
+    let arrays = rdat_part(rdat, 2)?.unwrap_or(&[]);
+    let raw = rdat_part(rdat, 5)?.unwrap_or(&[]);
+    let count = rdat_word(table, 0)? as usize;
+    let stride = rdat_word(table, 4)? as usize;
+    if stride < 8 {
+        return Err("the descriptions of the library have a bad size".into());
+    }
+    let mut all = Vec::new();
+    for k in 0..count {
+        let at = 8 + k * stride;
+        let record = table.get(at..at + stride).ok_or("the descriptions of the library are cut off")?;
+        let field = |n: usize| rdat_word(record, n * 4);
+        let kind = field(0)?;
+        let name = rdat_string(strings, field(1)?)?;
+        let item = match kind {
+            0 => Subobject::State { name, _flags: field(2)? },
+            1 | 2 => {
+                let start = field(2)? as usize;
+                let len = field(3)? as usize;
+                let bytes = raw.get(start..start + len).ok_or("a root signature in the library is cut off")?.to_vec();
+                if kind == 1 { Subobject::GlobalRoot { name, bytes } } else { Subobject::LocalRoot { name, bytes } }
+            }
+            8 => {
+                let subobject = rdat_string(strings, field(2)?)?;
+                let first = field(3)? as usize;
+                let n = rdat_word(arrays, first * 4)? as usize;
+                let mut exports = Vec::new();
+                for i in 0..n {
+                    let offset = (first + 1 + i) * 4;
+                    if let Some(name) = rdat_string(strings, rdat_word(arrays, offset)?)? {
+                        exports.push(name);
+                    }
+                }
+                Subobject::Association { name, subobject, exports }
+            }
+            9 => Subobject::ShaderConfig { name, _payload: field(2)?, _attribute: field(3)? },
+            10 => Subobject::PipelineConfig { name, depth: field(2)?, flags: 0 },
+            11 => Subobject::HitGroup {
+                name,
+                _kind: field(2)?,
+                any: rdat_string(strings, field(3)?)?,
+                closest: rdat_string(strings, field(4)?)?,
+                intersection: rdat_string(strings, field(5)?)?,
+            },
+            12 => Subobject::PipelineConfig { name, depth: field(2)?, flags: field(3)? },
+            other => {
+                once(format!("a description of kind {other} inside a library is not supported"));
+                continue;
+            }
+        };
+        all.push(item);
+    }
+    Ok(all)
 }
 /// The shaders for ray tracing in a library, with their names.
 pub fn parse_library(container: &[u8]) -> Result<Vec<(String, Shader)>> {
@@ -3312,9 +3430,10 @@ mod tests {
             let path = file.unwrap().path();
             let container = std::fs::read(&path).unwrap();
             count += 1;
-            if path.file_name().unwrap().to_string_lossy().starts_with("lib_") {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if name.starts_with("lib_") {
                 match compile_library(&container) {
-                    Ok(shaders) => assert_eq!(shaders, 8),
+                    Ok(shaders) => assert_eq!(shaders, if name.contains("subobjects") { 2 } else { 8 }),
                     Err(e) => problems.push(format!("{path:?}: {e}")),
                 }
                 continue;

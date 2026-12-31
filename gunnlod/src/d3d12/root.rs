@@ -262,6 +262,10 @@ impl Layout {
     /// Reads it from a container, which may be a shader.
     pub fn read(container: &[u8]) -> Option<Layout> {
         let body = dxbc::part(container, b"RTS0")?;
+        Layout::read_raw(body)
+    }
+    /// Reads the serialized root signature itself, without its container.
+    pub fn read_raw(body: &[u8]) -> Option<Layout> {
         let word = |at: usize| Some(u32::from_le_bytes(body.get(at..at.checked_add(4)?)?.try_into().unwrap()));
         let words = |at: usize, n: usize| (0..n).map(|i| word(at + i * 4)).collect::<Option<Vec<u32>>>();
         let [version, count, parameters, sampler_count, samplers, flags] = words(0, 6)?[..] else { return None };
@@ -437,6 +441,12 @@ impl Class for RootSignature {
 }
 pub fn new_root_signature(device: &Ref<Device>, container: &[u8]) -> Option<Ref<RootSignature>> {
     Some(Ref::new(RootSignature { device: Back::new(device), layout: Layout::read(container)?, sampler_ids: OnceLock::new() }))
+}
+/// The same for the bytes of a root signature that a library carries.
+pub fn new_root_signature_raw(device: &Ref<Device>, body: &[u8]) -> Option<Ref<RootSignature>> {
+    Some(Ref::new(RootSignature {
+        device: Back::new(device), layout: Layout::read_raw(body)?, sampler_ids: OnceLock::new(),
+    }))
 }
 pub unsafe extern "win64" fn CreateRootSignature(
     this: This<Device>, _nodes: u32, data: *const u8, len: usize, id: *const Guid, out: *mut usize,

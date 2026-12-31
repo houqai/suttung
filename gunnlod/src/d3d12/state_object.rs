@@ -169,6 +169,8 @@ struct Association {
     signature: Ref<RootSignature>,
     is_local: bool,
     names: Vec<String>,
+    /// What a library says is lower in priority than what the state object itself says.
+    library: bool,
 }
 
 unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: Option<Ref<StateObject>>) -> Result<Ref<StateObject>, String> {
@@ -190,7 +192,9 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
         groups.extend(base.groups.iter().cloned());
     }
     let mut associations = Vec::new();
+    let mut library_associations = Vec::new();
     let (mut depth, mut flags) = (1, 0);
+    let (mut has_config, mut library_config) = (false, None);
     let parts = all(desc.parts, desc.count);
     for part in parts.iter().filter(|p| !p.desc.is_null()) {
         match part.kind {
@@ -210,25 +214,121 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
                     }
                 }
                 if is_default && !names.is_empty() {
-                    associations.push(Association { signature: signature.clone(), is_local: part.kind == LOCAL_ROOT_SIGNATURE, names: Vec::new() });
+                    associations.push(Association {
+                        signature: signature.clone(), is_local: part.kind == LOCAL_ROOT_SIGNATURE, names: Vec::new(),
+                        library: false,
+                    });
                 }
-                associations.push(Association { signature, is_local: part.kind == LOCAL_ROOT_SIGNATURE, names });
+                associations.push(Association {
+                    signature, is_local: part.kind == LOCAL_ROOT_SIGNATURE, names, library: false,
+                });
             }
             LIBRARY => {
                 let d = &*(part.desc as *const LibraryDesc);
-                let shaders = dxil::parse_library(all(d.code, d.len as u32))?;
-                let shaders = shaders.into_iter().map(|(name, shader)| (plain_name(&name).to_string(), Arc::new(shader)));
-                let shaders: Vec<(String, Arc<Shader>)> = shaders.collect();
+                let code = all(d.code, d.len as u32);
+                let shaders = dxil::parse_library(code)?;
+                let shaders: Vec<(String, Arc<Shader>)> = shaders.into_iter()
+                    .map(|(name, shader)| (plain_name(&name).to_string(), Arc::new(shader))).collect();
+                let subs = dxil::subobjects(code)?;
+                let sub_name = |s: &dxil::Subobject| s.name().map(|n| plain_name(n).to_string());
                 let new = |name: String, shader: &Arc<Shader>| Export { name, shader: shader.clone(), global: None, local: None };
+                let (mut shader_names, mut subobject_names) = (HashMap::new(), HashMap::new());
                 if d.count == 0 {
-                    exports.extend(shaders.iter().map(|(name, shader)| new(name.clone(), shader)));
-                }
-                for (name, old) in all(d.exports, d.count).iter().filter_map(|e| e.names()) {
-                    // Other exports are descriptions, like root signatures.
-                    match shaders.iter().find(|s| s.0 == old) {
-                        Some((_, shader)) => exports.push(new(name, shader)),
-                        None => once(format!("a library for ray tracing has no shader {old}")),
+                    for (name, shader) in &shaders {
+                        exports.push(new(name.clone(), shader));
+                        shader_names.insert(name.clone(), name.clone());
                     }
+                    for s in &subs {
+                        if let Some(name) = sub_name(s) {
+                            subobject_names.insert(name.clone(), name);
+                        }
+                    }
+                } else {
+                    for (name, old) in all(d.exports, d.count).iter().filter_map(|e| e.names()) {
+                        if let Some((_, shader)) = shaders.iter().find(|(n, _)| *n == old) {
+                            exports.push(new(name.clone(), shader));
+                            shader_names.insert(old, name);
+                        } else if subs.iter().any(|s| sub_name(s).as_deref() == Some(old.as_str())) {
+                            subobject_names.insert(old, name);
+                        } else {
+                            once(format!("a library for ray tracing has no shader or description {old}"));
+                        }
+                    }
+                }
+                let included = |s: &dxil::Subobject| -> Option<Option<String>> {
+                    match sub_name(s) {
+                        Some(original) => subobject_names.get(&original).cloned().map(Some),
+                        None => (d.count == 0).then_some(None),
+                    }
+                };
+                let all_shaders: Vec<String> = shader_names.values().cloned().collect();
+                let mut roots: Vec<(Option<String>, Option<String>, bool, Ref<RootSignature>)> = Vec::new();
+                let mut group_names = HashMap::new();
+                let mut pending = Vec::new();
+                for s in &subs {
+                    let Some(new_name) = included(s) else { continue };
+                    let original = sub_name(s);
+                    match s {
+                        dxil::Subobject::GlobalRoot { bytes, .. } | dxil::Subobject::LocalRoot { bytes, .. } => {
+                            let is_local = matches!(s, dxil::Subobject::LocalRoot { .. });
+                            match super::root::new_root_signature_raw(device, bytes) {
+                                Some(signature) => roots.push((new_name, original, is_local, signature)),
+                                None => once("a root signature inside a library cannot be read".into()),
+                            }
+                        }
+                        dxil::Subobject::HitGroup { any, closest, intersection, .. } => {
+                            let Some(name) = new_name else { continue };
+                            let shader = |p: &Option<String>| {
+                                p.as_deref().and_then(|old| shader_names.get(old).cloned()).or_else(|| p.clone())
+                            };
+                            groups.push(Group {
+                                name: name.clone(),
+                                shaders: [shader(closest), shader(any), shader(intersection)],
+                            });
+                            if let Some(old) = original {
+                                group_names.insert(old, name);
+                            }
+                        }
+                        dxil::Subobject::Association { subobject, exports: associated, .. } => {
+                            if let Some(target) = subobject {
+                                pending.push((target.clone(), associated.clone()));
+                            }
+                        }
+                        dxil::Subobject::PipelineConfig { depth, flags, .. } => {
+                            if new_name.is_some() {
+                                library_config = Some((*depth, *flags));
+                            }
+                        }
+                        dxil::Subobject::State { .. } | dxil::Subobject::ShaderConfig { .. } => {}
+                    }
+                }
+                let mut associated = Vec::new();
+                for (target, names) in pending {
+                    let Some((_, original, is_local, signature)) = roots.iter().find(|(new_name, old_name, _, _)| {
+                        old_name.as_deref() == Some(target.as_str()) || new_name.as_deref() == Some(target.as_str())
+                    }) else { continue };
+                    if let Some(old) = original {
+                        associated.push(old.clone());
+                    }
+                    let names: Vec<String> = if names.is_empty() {
+                        all_shaders.clone()
+                    } else {
+                        names.iter().map(|n| {
+                            shader_names.get(n).cloned().or_else(|| group_names.get(n).cloned()).unwrap_or_else(|| n.clone())
+                        }).collect()
+                    };
+                    library_associations.push(Association {
+                        signature: signature.clone(), is_local: *is_local, names, library: true,
+                    });
+                }
+                for (_, original, is_local, signature) in &roots {
+                    let count = roots.iter().filter(|(_, _, local, _)| local == is_local).count();
+                    if count != 1 || original.as_ref().is_some_and(|name| associated.contains(name)) {
+                        continue;
+                    }
+                    library_associations.push(Association {
+                        signature: signature.clone(), is_local: *is_local, names: all_shaders.clone(), library: true,
+                    });
                 }
             }
             COLLECTION => {
@@ -252,8 +352,14 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
                 }
             }
             NAMED_ASSOCIATION => once("descriptions for ray tracing inside of libraries are not supported".into()),
-            PIPELINE_CONFIG => depth = *(part.desc as *const u32),
-            PIPELINE_CONFIG_1 => [depth, flags] = *(part.desc as *const [u32; 2]),
+            PIPELINE_CONFIG => {
+                depth = *(part.desc as *const u32);
+                has_config = true;
+            }
+            PIPELINE_CONFIG_1 => {
+                [depth, flags] = *(part.desc as *const [u32; 2]);
+                has_config = true;
+            }
             GROUP => {
                 let d = &*(part.desc as *const GroupDesc);
                 let Some(name) = text(d.name) else { return Err("a hit group has no name".into()) };
@@ -264,13 +370,24 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
         }
     }
 
+    associations.extend(library_associations);
+    if !has_config {
+        if let Some((library_depth, library_flags)) = library_config {
+            depth = library_depth;
+            flags = library_flags;
+        }
+    }
     // A shader gets the signature that names it or its hit group, or else the one for all.
     for e in &mut exports {
         let owners: Vec<&str> = groups.iter().filter(|g| g.shaders.iter().flatten().any(|s| *s == e.name)).map(|g| &g.name[..]).collect();
         let find = |is_local: bool| {
             let mut own = associations.iter().filter(|a| a.is_local == is_local);
             let is_named = |a: &&Association| a.names.iter().any(|n| *n == e.name || owners.contains(&&n[..]));
-            own.clone().find(is_named).or_else(|| own.find(|a| a.names.is_empty())).map(|a| a.signature.clone())
+            own.clone().find(|a| !a.library && is_named(a))
+                .or_else(|| own.clone().find(|a| !a.library && a.names.is_empty()))
+                .or_else(|| own.clone().find(|a| a.library && is_named(a)))
+                .or_else(|| own.find(|a| a.library && a.names.is_empty()))
+                .map(|a| a.signature.clone())
         };
         let (global, local) = (find(false), find(true));
         e.global = e.global.take().or(global);
