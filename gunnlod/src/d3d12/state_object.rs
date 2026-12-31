@@ -7,7 +7,7 @@ use super::memory::Reached;
 use super::rays::has_rays;
 use super::root::RootSignature;
 use super::*;
-use crate::dxil::{self, Shader};
+use crate::dxil::{self, Found, How, Shader};
 use crate::metal::{self, Id, Obj};
 use crate::once;
 use std::collections::HashMap;
@@ -48,6 +48,8 @@ pub struct StateObject {
     exports: Vec<Export>,
     groups: Vec<Group>,
     identifiers: HashMap<String, Box<Identifier>>,
+    /// The local root signatures whose static samplers follow the global arguments of a dispatch.
+    pub local_samplers: Vec<Ref<RootSignature>>,
     pub pipeline: Option<RayPipeline>,
     stack: AtomicU64,
 }
@@ -275,9 +277,10 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
         e.local = e.local.take().or(local);
     }
 
+    let local_samplers = local_samplers(&exports);
     let (mut identifiers, mut pipeline) = (HashMap::new(), None);
     if desc.kind == IS_PIPELINE {
-        let functions = crate::timed("shaders for ray tracing", || compile_all(&exports));
+        let functions = crate::timed("shaders for ray tracing", || compile_all(&exports, &local_samplers));
         // From 1 on, and 0 for those that do not exist.
         let mut places = HashMap::new();
         let mut table = Vec::new();
@@ -307,8 +310,18 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
         pipeline = Some(crate::timed("a pipeline for ray tracing", || new_pipeline(&table, depth, flags))?);
     }
     Ok(Ref::new(StateObject {
-        device: Back::new(device), exports, groups, identifiers, pipeline, stack: AtomicU64::new(0),
+        device: Back::new(device), exports, groups, identifiers, local_samplers, pipeline, stack: AtomicU64::new(0),
     }))
+}
+/// The local root signatures in the order that their samplers come after the global ones.
+fn local_samplers(exports: &[Export]) -> Vec<Ref<RootSignature>> {
+    let mut all = Vec::new();
+    for local in exports.iter().filter_map(|e| e.local.as_ref()) {
+        if !all.contains(local) {
+            all.push(local.clone());
+        }
+    }
+    all
 }
 /// Compiles a shader, unless another pipeline has done so already. The name comes from the code,
 /// since functions of one pipeline must not have the same name.
@@ -332,7 +345,7 @@ fn compile_function(name: &str, source: &str) -> Option<Obj> {
 const NAME: &str = "ray_shader";
 
 /// Compiles all shaders, with several threads.
-fn compile_all(exports: &[Export]) -> Vec<Option<Obj>> {
+fn compile_all(exports: &[Export], locals: &[Ref<RootSignature>]) -> Vec<Option<Obj>> {
     let next = AtomicUsize::new(0);
     let done: Vec<OnceLock<Obj>> = exports.iter().map(|_| OnceLock::new()).collect();
     let translate = |e: &Export| -> Result<String, String> {
@@ -340,7 +353,22 @@ fn compile_all(exports: &[Export]) -> Vec<Option<Obj>> {
         let (global, local) = (layout(&e.global), layout(&e.local));
         let source = dxil::translate_ray(&e.shader, NAME, &|class, register, space| {
             let find = |l: &Option<super::root::Layout>, is_local| l.as_ref()?.found(class, register, space, is_local);
-            find(&local, true).or_else(|| find(&global, false))
+            if let Some(found) = find(&local, true) {
+                return Some(found);
+            }
+            // Static samplers belong to their local root signature, but the dispatch carries them
+            // after the arguments and samplers of the global one.
+            if let (Some(own), Some(signature)) = (local.as_ref(), e.local.as_ref()) {
+                if let Some(index) = own.static_sampler_index(class, register, space) {
+                    let at = locals.iter().position(|s| s == signature)?;
+                    let before: usize = locals[..at].iter().map(|s| s.layout.sampler_count()).sum();
+                    let global_end = global.as_ref().map_or(0, |g| g.offsets().1) as usize;
+                    let global_samplers = global.as_ref().map_or(0, |g| g.sampler_count());
+                    let offset = global_end + (global_samplers + before + index) * 8;
+                    return Some(Found { is_local: false, offset: offset as u32, how: How::Sampler });
+                }
+            }
+            find(&global, false)
         })?;
         if std::env::var_os("GUNNLOD_DUMP").is_some() {
             eprintln!("--- {}\n{source}", e.name);

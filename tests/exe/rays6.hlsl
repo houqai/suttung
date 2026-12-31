@@ -4,6 +4,7 @@ RaytracingAccelerationStructure scene : register(t0);
 RWStructuredBuffer<float4> image : register(u0);
 Texture2D<float4> pictures[] : register(t0, space1);
 SamplerState nearest : register(s0);
+SamplerState own_nearest : register(s0, space3);
 cbuffer Settings : register(b0) {
     uint flags, mask, add, times;
 };
@@ -82,5 +83,5 @@ void ch_ball(inout Payload p, in Ball ball) {
 }
 [shader("callable")]
 void ca_sum(inout Sum sum) {
-    sum.a = sum.a + sum.b * 100 + tint.x;
+    sum.a = sum.a + sum.b * 100 + tint.x + pictures[1].SampleLevel(own_nearest, 0.5, 0).x - 2;
 }

@@ -1695,7 +1695,14 @@ static void ray_pipelines(const std::string &version) {
         ? root({numbers(0, 4), table(both, 2), table(&pictures, 1)}, &sampler)
         : root({numbers(0, 4), address(D3D12_ROOT_PARAMETER_TYPE_SRV, 0), table(&pictures, 1), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)}, &sampler);
     D3D12_ROOT_PARAMETER own[] = {numbers(0, 4, 3), address(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 3)};
-    D3D12_ROOT_SIGNATURE_DESC local_desc = {2, own, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE};
+    D3D12_STATIC_SAMPLER_DESC own_sampler = {
+        D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    };
+    own_sampler.MaxLOD = 100;
+    own_sampler.ShaderRegister = 0;
+    own_sampler.RegisterSpace = 3;
+    D3D12_ROOT_SIGNATURE_DESC local_desc = {2, own, 1, &own_sampler, D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE};
     Ptr<ID3DBlob> blob, error;
     CHECK(D3D12SerializeRootSignature(&local_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error) == S_OK);
     RootSignature local;

@@ -181,6 +181,10 @@ impl Layout {
     pub fn parameters(&self) -> usize {
         self.parameters.len()
     }
+    /// How many static samplers the root signature has.
+    pub fn sampler_count(&self) -> usize {
+        self.samplers.len()
+    }
     /// How many 32-bit values a parameter takes directly, if that is what it is.
     pub fn constants(&self, parameter: u32) -> Option<u32> {
         match &self.parameters.get(parameter as usize)?.kind {
@@ -194,6 +198,10 @@ impl Layout {
             self.parameters.get(parameter as usize).map(|p| &p.kind),
             Some(Kind::Address { kind: own, .. }) if *own == kind
         )
+    }
+    /// The number of a static sampler of this kind, if there is one.
+    pub fn static_sampler_index(&self, class: Chosen, register: u32, space: u32) -> Option<usize> {
+        (class == Chosen::Sampler).then(|| self.static_sampler(ALL, Register::Sampler, register, space)).flatten()
     }
 
     // --- The form with bytes, which starts with a header and has offsets from its start ---

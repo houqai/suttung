@@ -32,7 +32,7 @@ impl Player {
                 heaps[h.is_for_samplers() as usize] = [msg!(entries, "gpuAddress"; u64), h.first() as u64];
             }
         }
-        let arguments = self.ray_arguments(heaps);
+        let arguments = self.ray_arguments(heaps, &object.local_samplers);
         let (block, at) = self.scratch(size_of::<Dispatch>() + arguments.len() * 4)?;
         let desc = if let Rays::Here(desc) = rays { *desc } else { RaysDesc::default() };
         unsafe {
@@ -67,28 +67,33 @@ impl Player {
         Some(())
     }
     /// The root arguments as words, in the order of `Layout::offsets`.
-    fn ray_arguments(&self, heaps: [[u64; 2]; 2]) -> Vec<u32> {
+    fn ray_arguments(&self, heaps: [[u64; 2]; 2], locals: &[Ref<RootSignature>]) -> Vec<u32> {
         let root = &self.set.roots[COMPUTE];
-        let Some(signature) = &root.signature else { return Vec::new() };
-        let (offsets, end) = signature.layout.offsets();
-        let mut words = vec![0; end as usize / 4];
-        for (offset, argument) in offsets.iter().zip(&root.arguments) {
-            let to = &mut words[*offset as usize / 4..];
-            let long = match argument {
-                Bound::Numbers(numbers) => {
-                    let n = numbers.len().min(to.len());
-                    to[..n].copy_from_slice(&numbers[..n]);
-                    continue;
-                }
-                Bound::Table(first) => *first as u64,
-                Bound::Address(Some(place)) => place.body.address + place.offset as u64,
-                // Shaders must not read from anywhere.
-                Bound::Address(None) => msg!(self.zeros.buffer.0, "gpuAddress"; u64),
-                Bound::None => heaps[0][1],
-            };
-            to[..2].copy_from_slice(&[long as u32, (long >> 32) as u32]);
+        let mut words = Vec::new();
+        if let Some(signature) = &root.signature {
+            let (offsets, end) = signature.layout.offsets();
+            words.resize(end as usize / 4, 0);
+            for (offset, argument) in offsets.iter().zip(&root.arguments) {
+                let to = &mut words[*offset as usize / 4..];
+                let long = match argument {
+                    Bound::Numbers(numbers) => {
+                        let n = numbers.len().min(to.len());
+                        to[..n].copy_from_slice(&numbers[..n]);
+                        continue;
+                    }
+                    Bound::Table(first) => *first as u64,
+                    Bound::Address(Some(place)) => place.body.address + place.offset as u64,
+                    // Shaders must not read from anywhere.
+                    Bound::Address(None) => msg!(self.zeros.buffer.0, "gpuAddress"; u64),
+                    Bound::None => heaps[0][1],
+                };
+                to[..2].copy_from_slice(&[long as u32, (long >> 32) as u32]);
+            }
+            words.extend(signature.sampler_ids().iter().flat_map(|id| [*id as u32, (id >> 32) as u32]));
         }
-        words.extend(signature.sampler_ids().iter().flat_map(|id| [*id as u32, (id >> 32) as u32]));
+        for local in locals {
+            words.extend(local.sampler_ids().iter().flat_map(|id| [*id as u32, (id >> 32) as u32]));
+        }
         words
     }
 
