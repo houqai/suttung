@@ -2258,7 +2258,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         }
         let geometry_shader = self.bound.stages[GEOMETRY].shader.clone();
         if let Some(shader) = &geometry_shader {
-            if !isoline {
+            if !isoline && hull.tess.primitive != 1 {
                 once("geometry shaders after triangle or quad tessellation are not supported".into());
                 return None;
             }
@@ -2550,6 +2550,30 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             if unique.is_empty() {
                 self.tess = None;
                 return Some(());
+            }
+            if let Some(shader) = geometry_shader.as_ref() {
+                let Some(gs) = shader.code.geometry() else { return None; };
+                if gs.input != 1 || gs.input_vertices() != Some(1) {
+                    once("the geometry shader input does not match the tessellation output".into());
+                    return None;
+                }
+                let compact_size = unique.len().checked_mul(stride)?.checked_mul(4)?;
+                let Some(compact) = self.gpu.allocate_short(compact_size) else {
+                    once("the tessellated point buffer is too large".into());
+                    return None;
+                };
+                unsafe {
+                    let source = vertices.contents() as *const u32;
+                    let target = compact.contents() as *mut u32;
+                    for (i, &slot) in unique.iter().enumerate() {
+                        std::ptr::copy_nonoverlapping(source.add(slot as usize * stride),
+                            target.add(i * stride), stride);
+                    }
+                }
+                let mapping = geometry_mapping(shader, &domain.code.outputs);
+                let count = u32::try_from(unique.len()).ok()?;
+                self.tess = None;
+                return self.run_geometry(shader, gs, compact, stride as u32, count, count, 1, &mapping, 1);
             }
             let indices = self.gpu.allocate_short(unique.len() * 4)?;
             unsafe {
