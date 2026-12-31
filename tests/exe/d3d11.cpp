@@ -1876,6 +1876,131 @@ static void isoline_tessellation() {
     context->ClearState();
 }
 
+/// A geometry shader after isoline tessellation. The hull makes two line segments at V=0, and the
+/// geometry shader gives each a thickness by turning it into a triangle strip. A thin line would
+/// light about one row, while the strips light several.
+static void geometry_after_isoline() {
+    Texture target = texture(64, 32, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}}, {{"SV_Position", 0, 1, 3, 0, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0), flt(0, 0, 0, 1)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    Buffer params = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    set_color(params, 1, 2, 0, 0.25f);
+    std::string hs_code = file("iso_line_hs.dxbc"), ds_code = file("iso_ds.dxbc"), gs_code = file("gs_iso_line.dxbc");
+    Ptr<ID3D11HullShader> hs;
+    Ptr<ID3D11DomainShader> ds;
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateHullShader(hs_code.data(), hs_code.size(), nullptr, &hs) == S_OK);
+    CHECK(device->CreateDomainShader(ds_code.data(), ds_code.size(), nullptr, &ds) == S_OK);
+    CHECK(device->CreateGeometryShader(gs_code.data(), gs_code.size(), nullptr, &gs) == S_OK);
+    context->VSSetShader(vs, nullptr, 0);
+    context->HSSetConstantBuffers(0, 1, &params.p);
+    context->HSSetShader(hs, nullptr, 0);
+    context->DSSetShader(ds, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(64, 32);
+    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+    Ptr<ID3D11RasterizerState> raster;
+    CHECK(device->CreateRasterizerState(&rd, &raster) == S_OK);
+    context->RSSetState(raster);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(2, 0);
+    auto out = read(target);
+    int lit = 0, above = 0, below = 0;
+    for (int y = 0; y < 32; y++) {
+        for (int x = 0; x < 64; x++) {
+            uint32_t pixel = out[y * 64 + x];
+            if (pixel == 0) {
+                continue;
+            }
+            lit++;
+            above += y <= 1;
+            below += y >= 3;
+            CHECK(abs((int)(pixel >> 8 & 0xff)) <= 2 && abs((int)(pixel >> 16 & 0xff) - 64) <= 2
+                  && (pixel >> 24) == 255);
+        }
+    }
+    CHECK(lit > 100 && above > 40 && below > 40);
+    context->ClearState();
+}
+
+/// A geometry shader after isoline tessellation with point output. Each of the six points becomes
+/// a quad with the point's color, which shows that every point reached the geometry shader once.
+static void geometry_after_isoline_points() {
+    Texture target = texture(64, 32, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}}, {{"SV_Position", 0, 1, 3, 0, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0), flt(0, 0, 0, 1)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    Buffer params = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    set_color(params, 2, 2, 0, 0.25f);
+    std::string hs_code = file("iso_point_hs.dxbc"), ds_code = file("iso_ds.dxbc"), gs_code = file("gs_iso_point.dxbc");
+    Ptr<ID3D11HullShader> hs;
+    Ptr<ID3D11DomainShader> ds;
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateHullShader(hs_code.data(), hs_code.size(), nullptr, &hs) == S_OK);
+    CHECK(device->CreateDomainShader(ds_code.data(), ds_code.size(), nullptr, &ds) == S_OK);
+    CHECK(device->CreateGeometryShader(gs_code.data(), gs_code.size(), nullptr, &gs) == S_OK);
+    context->VSSetShader(vs, nullptr, 0);
+    context->HSSetConstantBuffers(0, 1, &params.p);
+    context->HSSetShader(hs, nullptr, 0);
+    context->DSSetShader(ds, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(64, 32);
+    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+    Ptr<ID3D11RasterizerState> raster;
+    CHECK(device->CreateRasterizerState(&rd, &raster) == S_OK);
+    context->RSSetState(raster);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(2, 0);
+    auto out = read(target);
+    const int expected[6][2] = {{0, 0}, {128, 0}, {255, 0}, {0, 128}, {128, 128}, {255, 128}};
+    bool seen[6] = {};
+    int lit = 0;
+    for (uint32_t pixel : out) {
+        if (pixel == 0) {
+            continue;
+        }
+        lit++;
+        CHECK(abs((int)(pixel >> 16 & 0xff) - 64) <= 2 && (pixel >> 24) == 255);
+        bool known = false;
+        for (int i = 0; i < 6; i++) {
+            if (abs((int)(pixel & 0xff) - expected[i][0]) <= 2 && abs((int)(pixel >> 8 & 0xff) - expected[i][1]) <= 2) {
+                seen[i] = known = true;
+            }
+        }
+        CHECK(known);
+    }
+    CHECK(lit > 20);
+    for (bool value : seen) {
+        CHECK(value);
+    }
+    context->ClearState();
+}
+
 /// Triangle and quad patches with point output, from tests/exe/tess_point_*. All factors are two,
 /// so a triangle gives seven points and a quad nine. Each point adds its domain coordinate to the
 /// target, which shows whether the tessellator made a point once or several times.
@@ -2620,6 +2745,8 @@ int main(int argc, char **argv) {
     hdr_swap_chain();
     tessellation();
     isoline_tessellation();
+    geometry_after_isoline();
+    geometry_after_isoline_points();
     tessellation_points();
     CHECK(context->Release() == 0);
     CHECK(device->Release() == 0);

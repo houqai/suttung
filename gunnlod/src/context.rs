@@ -2256,9 +2256,16 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if domain.code.compiled(domain_role).is_none() {
             return None;
         }
-        if self.bound.stages[GEOMETRY].shader.is_some() {
-            once("geometry shaders with tessellation are not supported".into());
-            return None;
+        let geometry_shader = self.bound.stages[GEOMETRY].shader.clone();
+        if let Some(shader) = &geometry_shader {
+            if !isoline {
+                once("geometry shaders after triangle or quad tessellation are not supported".into());
+                return None;
+            }
+            if shader.code.geometry().is_none() {
+                once("stream output from a domain shader is not supported".into());
+                return None;
+            }
         }
         if isoline && !matches!(hull.tess.primitive, 1 | 2) {
             once("tessellation into triangles is not supported".into());
@@ -2376,6 +2383,25 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 self.tess = None;
                 return Some(());
             }
+            let geometry = geometry_shader.as_ref();
+            let step = if hull.tess.primitive == 1 { 1u32 } else { 2u32 };
+            if let Some(shader) = geometry {
+                let Some(gs) = shader.code.geometry() else { return None; };
+                if gs.input != step || gs.input_vertices() != Some(step) {
+                    once("the geometry shader input does not match the tessellation output".into());
+                    return None;
+                }
+            }
+            let coordinates = if geometry.is_some() {
+                let mut expanded = Vec::with_capacity(indices.len().checked_mul(4)?);
+                for &index in &indices {
+                    let at = index as usize * 4;
+                    expanded.extend_from_slice(&coordinates[at..at + 4]);
+                }
+                expanded
+            } else {
+                coordinates
+            };
             let compiled = domain.code.compiled(Role::DomainBuffer)?;
             let pipeline = compiled.pipeline.as_ref()?.0;
             let stride = compiled.stride as usize;
@@ -2407,6 +2433,14 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let group = Size { width: vertices_count.clamp(1, 32), height: 1, depth: 1 };
             msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
             self.tess = None;
+            if let Some(shader) = geometry {
+                let Some(gs) = shader.code.geometry() else { return None; };
+                let mapping = geometry_mapping(shader, &domain.code.outputs);
+                let count = u32::try_from(indices.len()).ok()?;
+                return self.run_geometry(
+                    shader, gs, vertices, stride as u32, count, count / step, step, &mapping, 1,
+                );
+            }
             self.gs = Some(GsState {
                 info: Vec::new(),
                 capture,
@@ -2603,10 +2637,6 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             once("this geometry shader instance count is not supported".into());
             return None;
         }
-        let region = gs.index_region().filter(|region| *region != 0).or_else(|| {
-            once("this geometry shader output is not supported".into());
-            None
-        })?;
         let (primitives, step) = match (self.bound.topology, gs.input) {
             (1, 1) => (count, 1),
             (2, 2) => (count / 2, 2),
@@ -2625,9 +2655,27 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if primitives == 0 || instances == 0 {
             return Some(());
         }
-        let total = primitives.checked_mul(instances)?.checked_mul(gs.instances)?;
         let vertex = self.bound.stages[VERTEX].shader.clone()?;
         let (capture, capture_stride) = self.capture_vertices(count, first, base, instances, first_instance, indexed)?;
+        let mapping = geometry_mapping(geometry_shader, &vertex.code.outputs);
+        self.run_geometry(
+            geometry_shader, gs, capture, capture_stride, count, primitives, step, &mapping, instances,
+        )
+    }
+    /// Runs a geometry shader over input vertices that are already in memory.
+    fn run_geometry(
+        &mut self, geometry_shader: &Ref<Shader>, gs: Gs, capture: Memory, capture_stride: u32,
+        count: u32, primitives: u32, step: u32, mapping: &[u32], instances: u32,
+    ) -> Option<()> {
+        if gs.instances == 0 || gs.instances > 32 {
+            once("this geometry shader instance count is not supported".into());
+            return None;
+        }
+        let region = gs.index_region().filter(|region| *region != 0).or_else(|| {
+            once("this geometry shader output is not supported".into());
+            None
+        })?;
+        let total = primitives.checked_mul(instances)?.checked_mul(gs.instances)?;
         let compiled = geometry_shader.code.compiled(Role::Usual)?;
         let pipeline = compiled.pipeline.as_ref()?.0;
         let registers = geometry_shader.code.outputs.iter().filter(|e| e.register != u32::MAX)
@@ -2640,25 +2688,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             once("geometry shaders without a position output are not supported".into());
             return None;
         };
-        let input_registers = geometry_shader.code.inputs.iter().filter(|e| e.register != u32::MAX)
-            .map(|e| e.register as usize + 1).max().unwrap_or(0);
-        let mut mapping = vec![u32::MAX; input_registers * 4];
-        for input in geometry_shader.code.inputs.iter().filter(|e| e.register != u32::MAX) {
-            let Some(output) = vertex.code.outputs.iter()
-                .find(|o| o.name.eq_ignore_ascii_case(&input.name) && o.index == input.index)
-            else {
-                continue;
-            };
-            for c in (0..4).filter(|c| input.mask >> c & 1 != 0 && output.mask >> c & 1 != 0) {
-                mapping[input.register as usize * 4 + c as usize] = output.register * 4 + c;
-            }
-        }
         let stride = registers as usize * 16;
         let index_count = total.checked_mul(region)? as usize;
         let (vertices, indices, counts) =
             self.allocate_geometry_output(total, gs.most, stride, region, position.register)?;
         let mut info = vec![capture_stride, count, primitives, step];
-        info.extend_from_slice(&mapping);
+        info.extend_from_slice(mapping);
         info.push(0);
         self.tess = None;
         self.gs = Some(GsState {
@@ -3373,6 +3408,23 @@ fn adjacency_sources(topology: u32, count: u32) -> Option<(u32, Vec<u32>)> {
         }
         _ => None,
     }
+}
+/// Where a geometry shader finds each input in the vertices of the stage before it.
+fn geometry_mapping(geometry_shader: &Ref<Shader>, source: &[crate::dxbc::Element]) -> Vec<u32> {
+    let input_registers = geometry_shader.code.inputs.iter().filter(|e| e.register != u32::MAX)
+        .map(|e| e.register as usize + 1).max().unwrap_or(0);
+    let mut mapping = vec![u32::MAX; input_registers * 4];
+    for input in geometry_shader.code.inputs.iter().filter(|e| e.register != u32::MAX) {
+        let Some(output) = source.iter()
+            .find(|o| o.name.eq_ignore_ascii_case(&input.name) && o.index == input.index)
+        else {
+            continue;
+        };
+        for c in (0..4).filter(|c| input.mask >> c & 1 != 0 && output.mask >> c & 1 != 0) {
+            mapping[input.register as usize * 4 + c as usize] = output.register * 4 + c;
+        }
+    }
+    mapping
 }
 pub fn set_layers(pass: Id, slices: u32) {
     if slices != u32::MAX {
