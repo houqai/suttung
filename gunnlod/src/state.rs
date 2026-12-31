@@ -175,11 +175,21 @@ impl Class for Shader {
     }
 }
 impl Code {
-    /// Where an output is when the shader writes to memory, and how many numbers it has.
-    pub fn place(&self, name: &str, index: u32) -> Option<(u32, u32)> {
+    /// Where one component of a named output is in captured memory.
+    pub fn place_component(&self, name: &str, index: u32, component: u32) -> Option<u32> {
         match &**self.parsed.as_ref()? {
-            Program::Tokens(_) => None,
-            Program::Bitcode(shader) => shader.place(name, index),
+            Program::Tokens(shader) => {
+                let output = shader.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(name) && o.index == index)?;
+                if output.register == u32::MAX {
+                    return None;
+                }
+                let c = (0..4).filter(|c| output.mask >> c & 1 != 0).nth(component as usize)?;
+                Some(output.register * 4 + c)
+            }
+            Program::Bitcode(shader) => {
+                let (place, columns) = shader.place(name, index)?;
+                (component < columns).then_some(place + component)
+            }
         }
     }
     /// How a hull shader divides surfaces.

@@ -105,9 +105,11 @@ impl Streams {
                 continue;
             }
             let name = std::ffi::CStr::from_ptr(e.name).to_string_lossy();
-            let (place, _) = vertex.place(&name, e.index)
-                .ok_or_else(|| format!("{name}{} is not an output of a vertex shader of model 6", e.index))?;
-            buffer.extend((first..first + count).map(|n| place + n));
+            for component in first..first + count {
+                let place = vertex.place_component(&name, e.index, component)
+                    .ok_or_else(|| format!("{name}{} component {component} is not an output of the vertex shader", e.index))?;
+                buffer.push(place);
+            }
         }
         let strides = if d.strides.is_null() { &[] } else { std::slice::from_raw_parts(d.strides, d.stride_count.min(4) as usize) };
         for (buffer, stride) in words.iter_mut().zip(strides).filter(|(b, _)| !b.is_empty()) {

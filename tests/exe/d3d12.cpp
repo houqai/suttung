@@ -2028,6 +2028,65 @@ static void swap_chain() {
     DestroyWindow(window);
 }
 
+/// Stream output from a vertex shader of model 5, with a gap in the outputs.
+static void stream_output_5() {
+    Shader v{VERTEX, {{"PLACE", 0, 0, 3, 0, 0xf0f}, {"PARTS", 0, 0, 1, 1, 0xf0f}},
+            {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
+    v.op(95, {to(INPUTS, 0)}).op(95, {to(INPUTS, 1)}).op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1)});
+    v.op(MOV, {to(OUTPUT, 0), from(INPUTS, 0)}).op(86, {to(OUTPUT, 1), from(INPUTS, 1)}).op(RET);
+    std::string vs = v.build();
+    RootSignature signature = root({numbers(0, 4)});
+    D3D12_INPUT_ELEMENT_DESC elements[] = {
+        {"PLACE", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0},
+        {"PARTS", 0, DXGI_FORMAT_R10G10B10A2_UINT, 0, D3D12_APPEND_ALIGNED_ELEMENT},
+    };
+    D3D12_SO_DECLARATION_ENTRY entries[] = {
+        {0, "COLOR", 0, 1, 2, 0},
+        {0, "SV_Position", 0, 0, 4, 1},
+    };
+    UINT strides[] = {8, 16};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}};
+    d.StreamOutput = {entries, 2, strides, 2, D3D12_SO_NO_RASTERIZED_STREAM};
+    d.SampleMask = ~0u;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    d.InputLayout = {elements, 2};
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.SampleDesc.Count = 1;
+    Pipeline pipeline;
+    CHECK(device->CreateGraphicsPipelineState(&d, OUT(pipeline)) == S_OK);
+    struct Vertex { float place[4]; uint32_t parts; };
+    Vertex vertices[3] = {};
+    float places[3][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {0, -1, 0, 1}};
+    for (int i = 0; i < 3; i++) {
+        memcpy(vertices[i].place, places[i], sizeof(places[i]));
+        vertices[i].parts = 1 | 2u << 10 | 3u << 20 | 4u << 30;
+    }
+    Resource input = upload(vertices, sizeof(vertices));
+    Resource colors = storage(64), positions = storage(128), counts = storage(16);
+    uint32_t zero[4] = {};
+    Resource zero_buffer = upload(zero, sizeof(zero));
+    run([&](auto *list) {
+        list->CopyBufferRegion(counts, 0, zero_buffer, 0, 16);
+        list->SetGraphicsRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        D3D12_VERTEX_BUFFER_VIEW vb = {input->GetGPUVirtualAddress(), sizeof(vertices), sizeof(Vertex)};
+        list->IASetVertexBuffers(0, 1, &vb);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        UINT64 at = counts->GetGPUVirtualAddress();
+        D3D12_STREAM_OUTPUT_BUFFER_VIEW views[] = {
+            {colors->GetGPUVirtualAddress(), 64, at},
+            {positions->GetGPUVirtualAddress(), 128, at + 4},
+        };
+        list->SOSetTargets(0, 2, views);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    auto c = read(colors), p = read(positions), filled = read(counts);
+    for (int i = 0; i < 3; i++) CHECK(c[i * 2] == bits(2.0f) && c[i * 2 + 1] == bits(3.0f));
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) CHECK(p[i * 4 + j] == bits(places[i][j]));
+    CHECK(filled[0] == 3 * 8 && filled[1] == 3 * 16);
+}
+
 /// Pipeline libraries keep pipelines by name and a serialized cache.
 static void pipeline_libraries() {
     Ptr<ID3D12Device1> d1;
@@ -2134,6 +2193,7 @@ int main(int argc, char **argv) {
     predication();
     partial_clears();
     indirect_arguments();
+    stream_output_5();
     drawing();
     D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_6};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);
