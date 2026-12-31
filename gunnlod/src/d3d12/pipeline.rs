@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ID3D12_PIPELINE_STATE: Guid = guid(0x765a30f3, 0xf624, 0x4c6f, 0xa828_ace948622445);
+const ID3D12_PIPELINE_LIBRARY: Guid = guid(0xc64226a8, 0x9201, 0x46af, 0xb4cc_53fb9ff7414f);
+const ID3D12_PIPELINE_LIBRARY1: Guid = guid(0x80eabf42, 0x2568, 0x4e5e, 0xbd82_c37f86961dc3);
 
 /// A shader, and where it finds each of its bindings.
 pub struct Part {
@@ -214,6 +216,84 @@ unsafe extern "win64" fn GetCachedBlob(this: This<Pipeline>, out: *mut usize) ->
     bytes.extend(this.id.to_le_bytes());
     Ref::new(Blob(bytes)).give_to(out);
     S_OK
+}
+
+/// Pipeline libraries are caches of compiled pipelines for a particular graphics card. The card
+/// here compiles its own pipelines, so the bytes of another cache are left alone and a pipeline
+/// is always made from the description that the program gives when it loads it.
+pub struct Library {
+    device: Back<Device>,
+}
+impl Child for Library {
+    fn device(&self) -> &Back<Device> {
+        &self.device
+    }
+}
+impl Class for Library {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Library, "ID3D12PipelineLibrary";
+            [ID3D12_PIPELINE_LIBRARY, ID3D12_PIPELINE_LIBRARY1, ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
+                (get_private::<Library>) (set_private::<Library>) (set_private_interface::<Library>)
+                (SetName::<Library>) (GetDevice::<Library>) StorePipeline LoadGraphicsPipeline LoadComputePipeline
+                GetSerializedSize Serialize LoadPipeline
+            })
+    }
+    fn used(&self, yes: bool) {
+        self.device.used(yes);
+    }
+}
+unsafe extern "win64" fn StorePipeline(_this: This<Library>, name: *const u16, pipeline: This<Pipeline>) -> Hresult {
+    if name.is_null() || pipeline.get().is_none() {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+unsafe extern "win64" fn LoadGraphicsPipeline(
+    this: This<Library>, name: *const u16, desc: *const GraphicsDesc, id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if name.is_null() || desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let device = this.device.get();
+    give_pipeline(graphics(&device, &*desc, [Bytes::NONE; 2]), id, out)
+}
+unsafe extern "win64" fn LoadComputePipeline(
+    this: This<Library>, name: *const u16, desc: *const ComputeDesc, id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if name.is_null() || desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let device = this.device.get();
+    give_pipeline(compute(&device, (*desc).root, (*desc).shader), id, out)
+}
+unsafe extern "win64" fn LoadPipeline(
+    this: This<Library>, name: *const u16, desc: *const Stream, id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if name.is_null() || desc.is_null() {
+        return E_INVALIDARG;
+    }
+    let device = this.device.get();
+    give_pipeline(from_stream(&device, &*desc), id, out)
+}
+const LIBRARY_BYTES: usize = 16;
+unsafe extern "win64" fn GetSerializedSize(_this: This<Library>) -> usize {
+    LIBRARY_BYTES
+}
+unsafe extern "win64" fn Serialize(_this: This<Library>, data: *mut u8, size: usize) -> Hresult {
+    if data.is_null() || size < LIBRARY_BYTES {
+        return E_INVALIDARG;
+    }
+    let header = *b"gunnlodlibrary\0\0";
+    std::ptr::copy_nonoverlapping(header.as_ptr(), data, LIBRARY_BYTES);
+    S_OK
+}
+pub unsafe extern "win64" fn CreatePipelineLibrary(
+    this: This<Device>, data: *const u8, len: usize, id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if out.is_null() || (len != 0 && data.is_null()) {
+        return E_INVALIDARG;
+    }
+    give(Ref::new(Library { device: Back::new(&this.object()) }), id, out)
 }
 
 impl Graphics {

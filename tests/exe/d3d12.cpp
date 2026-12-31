@@ -2028,6 +2028,93 @@ static void swap_chain() {
     DestroyWindow(window);
 }
 
+/// Pipeline libraries keep pipelines by name and a serialized cache.
+static void pipeline_libraries() {
+    Ptr<ID3D12Device1> d1;
+    CHECK(device->QueryInterface(OUT(d1)) == S_OK);
+
+    // A compute pipeline and a graphics pipeline to store and load.
+    Shader c{COMPUTE};
+    c.raw_uav(0).temps(1).threads(1, 1, 1);
+    c.op(STORE_RAW, {to(UAV, 0), imm(0), imm(1)}).op(RET);
+    std::string cc = c.build();
+    RootSignature compute_root = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    D3D12_COMPUTE_PIPELINE_STATE_DESC cd = {compute_root, {cc.data(), cc.size()}};
+    Pipeline compute_original;
+    CHECK(device->CreateComputePipelineState(&cd, OUT(compute_original)) == S_OK);
+    Shader v{VERTEX, {{"PLACE", 0, 0, 3, 0, 0xf0f}, {"PARTS", 0, 0, 1, 1, 0xf0f}},
+            {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
+    v.op(95, {to(INPUTS, 0)}).op(95, {to(INPUTS, 1)}).op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1)});
+    v.op(MOV, {to(OUTPUT, 0), from(INPUTS, 0)}).op(86, {to(OUTPUT, 1), from(INPUTS, 1)}).op(RET);
+    Shader p{PIXEL, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 0xf0f}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 1)}).op(101, {to(OUTPUT, 0)}).op(MOV, {to(OUTPUT, 0), from(INPUTS, 1)}).op(RET);
+    std::string vs = v.build(), ps = p.build();
+    RootSignature graphics_root = root({numbers(0, 4)});
+    D3D12_INPUT_ELEMENT_DESC elements[] = {
+        {"PLACE", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0},
+        {"PARTS", 0, DXGI_FORMAT_R10G10B10A2_UINT, 0, D3D12_APPEND_ALIGNED_ELEMENT},
+    };
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = {graphics_root, {vs.data(), vs.size()}, {ps.data(), ps.size()}};
+    gd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, gd.SampleMask = ~0u;
+    gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    gd.InputLayout = {elements, 2};
+    gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    gd.NumRenderTargets = 1, gd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, gd.SampleDesc.Count = 1;
+    Pipeline graphics_original;
+    CHECK(device->CreateGraphicsPipelineState(&gd, OUT(graphics_original)) == S_OK);
+
+    Ptr<ID3D12PipelineLibrary> library;
+    CHECK(d1->CreatePipelineLibrary(nullptr, 0, OUT(library)) == S_OK);
+    Ptr<ID3D12PipelineLibrary1> library1;
+    CHECK(library->QueryInterface(OUT(library1)) == S_OK);
+    CHECK(library->StorePipeline(L"compute", compute_original) == S_OK);
+    CHECK(library->StorePipeline(L"graphics", graphics_original) == S_OK);
+    CHECK(library->StorePipeline(nullptr, compute_original) == E_INVALIDARG);
+    CHECK(library->StorePipeline(L"empty", nullptr) == E_INVALIDARG);
+
+    Ptr<ID3D12PipelineState> loaded;
+    CHECK(library->LoadComputePipeline(L"compute", &cd, OUT(loaded)) == S_OK && loaded.p);
+    CHECK(library->LoadComputePipeline(nullptr, &cd, OUT(loaded)) == E_INVALIDARG);
+    CHECK(library->LoadComputePipeline(L"compute", nullptr, OUT(loaded)) == E_INVALIDARG);
+    uint32_t zero_words[4] = {};
+    Resource zeros = upload(zero_words, sizeof(zero_words)), output = storage(16);
+    run([&](auto *list) {
+        list->CopyBufferRegion(output, 0, zeros, 0, 16);
+        list->SetComputeRootSignature(compute_root);
+        list->SetPipelineState(loaded);
+        list->SetComputeRootUnorderedAccessView(0, output->GetGPUVirtualAddress());
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(read(output)[0] == 1);
+
+    Ptr<ID3D12PipelineState> graphics_loaded;
+    CHECK(library->LoadGraphicsPipeline(L"graphics", &gd, OUT(graphics_loaded)) == S_OK && graphics_loaded.p);
+    CHECK(library->LoadGraphicsPipeline(nullptr, &gd, OUT(graphics_loaded)) == E_INVALIDARG);
+    CHECK(library->LoadGraphicsPipeline(L"graphics", nullptr, OUT(graphics_loaded)) == E_INVALIDARG);
+    struct {
+        Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> root;
+        Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS, D3D12_SHADER_BYTECODE> cs;
+    } parts;
+    parts.root.value = compute_root, parts.cs.value = {cc.data(), cc.size()};
+    D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(parts), &parts};
+    Ptr<ID3D12PipelineState> stream_loaded;
+    CHECK(library1->LoadPipeline(L"stream", &stream, OUT(stream_loaded)) == S_OK && stream_loaded.p);
+
+    SIZE_T size = library->GetSerializedSize();
+    CHECK(size >= 8 && size < 1u << 20);
+    std::vector<uint8_t> blob(size);
+    CHECK(library->Serialize(blob.data(), blob.size()) == S_OK);
+    CHECK(library->Serialize(blob.data(), 4) == E_INVALIDARG);
+    CHECK(library->Serialize(nullptr, size) == E_INVALIDARG);
+    Ptr<ID3D12PipelineLibrary> restored;
+    CHECK(d1->CreatePipelineLibrary(blob.data(), blob.size(), OUT(restored)) == S_OK);
+    CHECK(restored->LoadComputePipeline(L"compute", &cd, OUT(loaded)) == S_OK);
+    uint8_t foreign[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    Ptr<ID3D12PipelineLibrary> other;
+    CHECK(d1->CreatePipelineLibrary(foreign, sizeof(foreign), OUT(other)) == S_OK);
+    CHECK(other->LoadComputePipeline(L"compute", &cd, OUT(loaded)) == S_OK);
+}
+
 int main(int argc, char **argv) {
     folder = argc > 1 ? argv[1] : ".";
     HRESULT result = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&device);
@@ -2065,6 +2152,7 @@ int main(int argc, char **argv) {
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)) == S_OK);
     if (options5.RaytracingTier == D3D12_RAYTRACING_TIER_1_1) ray_queries(""), ray_queries("_66"), ray_pipelines(""), ray_pipelines("_66");
     else puts("no ray tracing");
+    pipeline_libraries();
     queues();
     tiles();
     swap_chain();

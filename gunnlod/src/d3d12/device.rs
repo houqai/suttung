@@ -130,16 +130,6 @@ unsafe extern "win64" fn GetAdapterLuid(_this: This<Device>, out: *mut u64) -> *
     *out = LUID;
     out
 }
-/// This is what graphics cards without such libraries answer.
-unsafe extern "win64" fn CreatePipelineLibrary(
-    _this: This<Device>, _data: *const u8, _len: usize, _id: *const Guid, out: *mut usize,
-) -> Hresult {
-    if !out.is_null() {
-        *out = 0;
-    }
-    DXGI_ERROR_UNSUPPORTED
-}
-
 unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, out: *mut u32, len: u32) -> Hresult {
     let Some(gpu) = metal::device() else { return E_FAIL };
     if out.is_null() {
