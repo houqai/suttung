@@ -181,6 +181,20 @@ impl Layout {
     pub fn parameters(&self) -> usize {
         self.parameters.len()
     }
+    /// How many 32-bit values a parameter takes directly, if that is what it is.
+    pub fn constants(&self, parameter: u32) -> Option<u32> {
+        match &self.parameters.get(parameter as usize)?.kind {
+            Kind::Numbers { count, .. } => Some(*count),
+            _ => None,
+        }
+    }
+    /// Whether a parameter is the address of a buffer of this kind.
+    pub fn is_address(&self, parameter: u32, kind: Register) -> bool {
+        matches!(
+            self.parameters.get(parameter as usize).map(|p| &p.kind),
+            Some(Kind::Address { kind: own, .. }) if *own == kind
+        )
+    }
 
     // --- The form with bytes, which starts with a header and has offsets from its start ---
 

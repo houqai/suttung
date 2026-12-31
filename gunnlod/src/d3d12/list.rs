@@ -4,10 +4,10 @@ use super::memory::{Block, Body, Footprint, Resource, Sub};
 use super::pipeline::Pipeline;
 use super::rays::*;
 use super::state_object::StateObject;
-use super::root::RootSignature;
+use super::root::{Register, RootSignature};
 use super::tiles::CopyTiles;
 use super::*;
-use crate::context::Region;
+use crate::context::{Region, VERTEX_BUFFERS};
 use crate::once;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -758,12 +758,50 @@ pub enum Indirect {
     Dispatch,
     DispatchMesh,
     DispatchRays,
+    VertexBuffer(u32),
+    IndexBuffer,
+    Constant(u32, u32, u32),
+    ConstantBufferView(u32),
+    ShaderResourceView(u32),
+    UnorderedAccessView(u32),
+    Incrementing(u32, u32),
+}
+impl Indirect {
+    /// A draw or dispatch, which is the work that the other arguments change.
+    pub fn is_command(self) -> bool {
+        matches!(
+            self,
+            Indirect::Draw | Indirect::DrawIndexed | Indirect::Dispatch | Indirect::DispatchMesh | Indirect::DispatchRays
+        )
+    }
+    fn root_parameter(self) -> Option<u32> {
+        match self {
+            Indirect::Constant(parameter, _, _)
+            | Indirect::ConstantBufferView(parameter)
+            | Indirect::ShaderResourceView(parameter)
+            | Indirect::UnorderedAccessView(parameter)
+            | Indirect::Incrementing(parameter, _) => Some(parameter),
+            _ => None,
+        }
+    }
+}
+/// One argument of a command signature, and where it is in the command.
+pub struct Step {
+    pub kind: Indirect,
+    pub offset: u32,
 }
 pub struct Signature {
     device: Back<Device>,
+    /// The work of each command.
     pub kind: Indirect,
+    /// Where the work arguments are in each command.
+    pub command_offset: u32,
+    /// All arguments in the order that the program gave them.
+    pub steps: Vec<Step>,
     /// The distance between two commands.
     pub stride: u32,
+    /// The signature of the arguments, when some of them change it.
+    pub root: Option<Ref<RootSignature>>,
 }
 impl Child for Signature {
     fn device(&self) -> &Back<Device> {
@@ -792,22 +830,135 @@ pub struct SignatureDesc {
     nodes: u32,
 }
 pub unsafe extern "win64" fn CreateCommandSignature(
-    this: This<Device>, desc: *const SignatureDesc, _root: usize, id: *const Guid, out: *mut usize,
+    this: This<Device>, desc: *const SignatureDesc, root: This<RootSignature>, id: *const Guid, out: *mut usize,
 ) -> Hresult {
     if desc.is_null() || (*desc).count == 0 || (*desc).arguments.is_null() {
         return E_INVALIDARG;
     }
     let desc = &*desc;
-    let kind = match (desc.count, (*desc.arguments)[0]) {
-        (1, 0) => Indirect::Draw,
-        (1, 1) => Indirect::DrawIndexed,
-        (1, 2) => Indirect::Dispatch,
-        (1, 9) => Indirect::DispatchRays,
-        (1, 10) => Indirect::DispatchMesh,
-        _ => {
-            once("indirect commands that also change arguments are not supported".into());
-            return E_NOTIMPL;
+    let root = root.get();
+    let mut steps = Vec::new();
+    let mut command = None;
+    let mut offset = 0u32;
+    let mut slots = Vec::new();
+    let mut vertex_slots = Vec::new();
+    let mut last_root = None;
+    let mut has_index = false;
+    let mut incrementing = false;
+    let mut changes_root = false;
+    for i in 0..desc.count as usize {
+        let a = *desc.arguments.add(i);
+        let (kind, size) = match a[0] {
+            0 => (Indirect::Draw, 16),
+            1 => (Indirect::DrawIndexed, 20),
+            2 => (Indirect::Dispatch, 12),
+            3 => {
+                if a[1] >= VERTEX_BUFFERS as u32 {
+                    return E_INVALIDARG;
+                }
+                (Indirect::VertexBuffer(a[1]), 16)
+            }
+            4 => (Indirect::IndexBuffer, 16),
+            5 => {
+                let Some(layout) = root.as_ref().map(|r| &r.layout) else { return E_INVALIDARG };
+                let (parameter, destination, count) = (a[1], a[2], a[3]);
+                let Some(total) = layout.constants(parameter) else { return E_INVALIDARG };
+                if count == 0 || destination.checked_add(count).is_none_or(|end| end > total) {
+                    return E_INVALIDARG;
+                }
+                if slots.contains(&parameter) {
+                    return E_INVALIDARG;
+                }
+                slots.push(parameter);
+                changes_root = true;
+                let Some(bytes) = count.checked_mul(4) else { return E_INVALIDARG };
+                (Indirect::Constant(parameter, destination, count), bytes)
+            }
+            6 | 7 | 8 => {
+                let Some(layout) = root.as_ref().map(|r| &r.layout) else { return E_INVALIDARG };
+                let parameter = a[1];
+                let (register, kind) = match a[0] {
+                    6 => (Register::Constants, Indirect::ConstantBufferView(parameter)),
+                    7 => (Register::Resource, Indirect::ShaderResourceView(parameter)),
+                    _ => (Register::Access, Indirect::UnorderedAccessView(parameter)),
+                };
+                if !layout.is_address(parameter, register) || slots.contains(&parameter) {
+                    return E_INVALIDARG;
+                }
+                slots.push(parameter);
+                changes_root = true;
+                (kind, 8)
+            }
+            9 => (Indirect::DispatchRays, 100),
+            10 => (Indirect::DispatchMesh, 12),
+            11 => {
+                let Some(layout) = root.as_ref().map(|r| &r.layout) else { return E_INVALIDARG };
+                let (parameter, destination) = (a[1], a[2]);
+                let Some(total) = layout.constants(parameter) else { return E_INVALIDARG };
+                if destination >= total || slots.contains(&parameter) || incrementing {
+                    return E_INVALIDARG;
+                }
+                incrementing = true;
+                slots.push(parameter);
+                changes_root = true;
+                (Indirect::Incrementing(parameter, destination), 0)
+            }
+            other => {
+                once(format!("indirect arguments of type {other} are not supported"));
+                return E_NOTIMPL;
+            }
+        };
+        if let Some(parameter) = kind.root_parameter() {
+            if last_root.is_some_and(|last| parameter <= last) {
+                return E_INVALIDARG;
+            }
+            last_root = Some(parameter);
         }
-    };
-    give(Ref::new(Signature { device: Back::new(&this.object()), kind, stride: desc.stride }), id, out)
+        if let Indirect::VertexBuffer(slot) = kind {
+            if vertex_slots.contains(&slot) {
+                return E_INVALIDARG;
+            }
+            vertex_slots.push(slot);
+        }
+        if matches!(kind, Indirect::IndexBuffer) {
+            if has_index {
+                return E_INVALIDARG;
+            }
+            has_index = true;
+        }
+        if kind.is_command() {
+            // Only one command, and it comes after all that it uses.
+            if command.is_some() || i + 1 != desc.count as usize {
+                return E_INVALIDARG;
+            }
+            command = Some((kind, offset));
+        }
+        steps.push(Step { kind, offset });
+        let Some(next) = offset.checked_add(size) else { return E_INVALIDARG };
+        offset = next;
+    }
+    let Some((kind, command_offset)) = command else { return E_INVALIDARG };
+    if steps.iter().any(|s| matches!(s.kind, Indirect::IndexBuffer)) && !matches!(kind, Indirect::DrawIndexed) {
+        return E_INVALIDARG;
+    }
+    if matches!(kind, Indirect::Dispatch | Indirect::DispatchRays)
+        && steps.iter().any(|s| matches!(s.kind, Indirect::VertexBuffer(_) | Indirect::IndexBuffer))
+    {
+        return E_INVALIDARG;
+    }
+    if desc.stride % 4 != 0 || desc.stride < offset {
+        return E_INVALIDARG;
+    }
+    if root.is_some() != changes_root {
+        return E_INVALIDARG;
+    }
+    let root = if changes_root { root } else { None };
+    give(Ref::new(Signature {
+        device: Back::new(&this.object()),
+        kind,
+        command_offset,
+        steps,
+        stride: desc.stride,
+        root,
+    }), id, out)
 }

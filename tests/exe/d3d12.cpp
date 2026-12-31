@@ -551,6 +551,243 @@ static void partial_clears() {
     }
 }
 
+/// Indirect commands that also change root arguments, vertex buffers and index buffers.
+static void indirect_arguments() {
+    // --- Root constants and a number that grows with each command ---
+    Shader add{COMPUTE};
+    add.constants(0, 1).constants(1, 1).raw_uav(0).temps(1).threads(1, 1, 1);
+    add.op(STORE_RAW, {to(UAV, 0, "x"), cb(0, 0, "x"), cb(0, 0, "y")});
+    add.op(STORE_RAW, {to(UAV, 0, "x"), cb(0, 0, "z"), cb(1, 0, "x")});
+    add.op(RET);
+    RootSignature signature = root({numbers(0, 3), numbers(1, 1), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    Pipeline pipeline = compute(signature, add);
+    uint32_t zero_words[4] = {};
+    Resource zero = upload(zero_words, sizeof(zero_words));
+    struct AddCommand { uint32_t offset, value, other, dims[3]; };
+    AddCommand commands[2] = {{0, 11, 8, {1, 1, 1}}, {4, 22, 12, {1, 1, 1}}};
+    Resource command_buffer = upload(commands, sizeof(commands));
+    // Type 11 is D3D12_INDIRECT_ARGUMENT_TYPE_INCREMENTING_CONSTANT, which the headers here lack.
+    uint32_t raw_arguments[3][4] = {};
+    raw_arguments[0][0] = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    raw_arguments[0][1] = 0, raw_arguments[0][2] = 0, raw_arguments[0][3] = 3;
+    raw_arguments[1][0] = 11, raw_arguments[1][1] = 1, raw_arguments[1][2] = 0;
+    raw_arguments[2][0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC description = {
+        sizeof(AddCommand), 3, (const D3D12_INDIRECT_ARGUMENT_DESC *)raw_arguments
+    };
+    Ptr<ID3D12CommandSignature> changing;
+    CHECK(device->CreateCommandSignature(&description, signature, OUT(changing)) == S_OK);
+    Resource output = storage(16);
+    run([&](auto *list) {
+        list->CopyBufferRegion(output, 0, zero, 0, 16);
+        list->SetComputeRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        list->SetComputeRootUnorderedAccessView(2, output->GetGPUVirtualAddress());
+        list->ExecuteIndirect(changing, 2, command_buffer, 0, nullptr, 0);
+    });
+    auto values = read(output);
+    CHECK(values[0] == 11 && values[1] == 22 && values[2] == 0 && values[3] == 1);
+    // The constants and the incrementing constant are cleared after the command.
+    run([&](auto *list) {
+        list->CopyBufferRegion(output, 0, zero, 0, 16);
+        list->SetComputeRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        list->SetComputeRootUnorderedAccessView(2, output->GetGPUVirtualAddress());
+        list->ExecuteIndirect(changing, 2, command_buffer, 0, nullptr, 0);
+        list->Dispatch(1, 1, 1);
+    });
+    values = read(output);
+    CHECK(values[0] == 0 && values[1] == 22 && values[2] == 0 && values[3] == 1);
+
+    // A count in a buffer in a default heap, written by the command list itself, stops the second command.
+    uint32_t counted_arguments[2][4] = {};
+    counted_arguments[0][0] = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    counted_arguments[0][1] = 0, counted_arguments[0][2] = 0, counted_arguments[0][3] = 3;
+    counted_arguments[1][0] = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC counted_description = {
+        sizeof(AddCommand), 2, (const D3D12_INDIRECT_ARGUMENT_DESC *)counted_arguments
+    };
+    Ptr<ID3D12CommandSignature> limited;
+    CHECK(device->CreateCommandSignature(&counted_description, signature, OUT(limited)) == S_OK);
+    uint32_t one = 1;
+    Resource one_buffer = upload(&one, 4), number = storage(4), second_output = storage(16);
+    run([&](auto *list) {
+        list->CopyBufferRegion(second_output, 0, zero, 0, 16);
+        list->CopyBufferRegion(number, 0, one_buffer, 0, 4);
+        list->SetComputeRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        list->SetComputeRootUnorderedAccessView(2, second_output->GetGPUVirtualAddress());
+        list->ExecuteIndirect(limited, 2, command_buffer, 0, number, 0);
+    });
+    values = read(second_output);
+    CHECK(values[0] == 11 && values[1] == 0 && values[2] == 0 && values[3] == 0);
+
+    // --- Vertex buffers and index buffers from commands ---
+    Shader v{VERTEX, {{"PLACE", 0, 0, 3, 0, 0xf0f}, {"PARTS", 0, 0, 1, 1, 0xf0f}},
+            {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
+    v.op(95, {to(INPUTS, 0)}).op(95, {to(INPUTS, 1)}).op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1)});
+    v.op(MOV, {to(OUTPUT, 0), from(INPUTS, 0)}).op(86, {to(OUTPUT, 1), from(INPUTS, 1)}).op(RET);
+    Shader p{PIXEL, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 0xf0f}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 1)}).op(101, {to(OUTPUT, 0)}).op(MOV, {to(OUTPUT, 0), from(INPUTS, 1)}).op(RET);
+    std::string vs = v.build(), ps = p.build();
+    RootSignature graphics = root({numbers(0, 4)});
+    D3D12_INPUT_ELEMENT_DESC elements[] = {
+        {"PLACE", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0},
+        {"PARTS", 0, DXGI_FORMAT_R10G10B10A2_UINT, 0, D3D12_APPEND_ALIGNED_ELEMENT},
+    };
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = {graphics, {vs.data(), vs.size()}, {ps.data(), ps.size()}};
+    gd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, gd.SampleMask = ~0u;
+    gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    gd.InputLayout = {elements, 2};
+    gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    gd.NumRenderTargets = 1, gd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, gd.SampleDesc.Count = 1;
+    Pipeline drawing;
+    CHECK(device->CreateGraphicsPipelineState(&gd, OUT(drawing)) == S_OK);
+    struct Vertex { float place[4]; uint32_t parts; };
+    Vertex vertices[6] = {};
+    float corners[3][2] = {{-1, 1}, {3, 1}, {-1, -3}};
+    for (int i = 0; i < 3; i++) {
+        float place[4] = {corners[i][0], corners[i][1], 0, 1};
+        memcpy(vertices[i].place, place, sizeof(place));
+        vertices[i].parts = 1 | 1u << 30;
+        place[0] += 5;
+        memcpy(vertices[i + 3].place, place, sizeof(place));
+    }
+    Resource everything = upload(vertices, sizeof(vertices));
+    uint16_t forward[3] = {0, 1, 2}, backward[3] = {3, 4, 5};
+    Resource good = upload(forward, sizeof(forward)), bad = upload(backward, sizeof(backward));
+    Resource target = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    D3D12_VERTEX_BUFFER_VIEW full_view = {everything->GetGPUVirtualAddress(), 3 * sizeof(Vertex), sizeof(Vertex)};
+    D3D12_VERTEX_BUFFER_VIEW off_view = {everything->GetGPUVirtualAddress() + 3 * sizeof(Vertex), 3 * sizeof(Vertex), sizeof(Vertex)};
+    D3D12_VERTEX_BUFFER_VIEW all_view = {everything->GetGPUVirtualAddress(), sizeof(vertices), sizeof(Vertex)};
+    D3D12_INDEX_BUFFER_VIEW good_view = {good->GetGPUVirtualAddress(), sizeof(forward), DXGI_FORMAT_R16_UINT};
+    D3D12_INDEX_BUFFER_VIEW bad_view = {bad->GetGPUVirtualAddress(), sizeof(backward), DXGI_FORMAT_R16_UINT};
+    float black[4] = {};
+    auto begin = [&](ID3D12GraphicsCommandList *list, const D3D12_VERTEX_BUFFER_VIEW &view, const D3D12_INDEX_BUFFER_VIEW *index) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+        list->ClearRenderTargetView(rt, black, 0, nullptr);
+        list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+        list->SetGraphicsRootSignature(graphics);
+        list->SetPipelineState(drawing);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->IASetVertexBuffers(0, 1, &view);
+        if (index) list->IASetIndexBuffer(index);
+        D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+        D3D12_RECT rect = {0, 0, 4, 4};
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &rect);
+    };
+    auto red = [&](const std::vector<uint32_t> &image) {
+        return image[0] == bits(1.0f) && image[1] == 0 && image[2] == 0 && image[3] == bits(1.0f);
+    };
+    struct VertexCommand {
+        D3D12_VERTEX_BUFFER_VIEW view;
+        UINT index_count, instance_count, start_index, base_vertex, start_instance;
+    };
+    static_assert(sizeof(VertexCommand) == 40, "the stride must match the packed arguments");
+    VertexCommand vertex_commands[2] = {};
+    vertex_commands[0].view = off_view, vertex_commands[1].view = full_view;
+    for (auto &command : vertex_commands) command.index_count = 3, command.instance_count = 1;
+    Resource vertex_source = upload(vertex_commands, sizeof(vertex_commands));
+    D3D12_INDIRECT_ARGUMENT_DESC vertex_arguments[2] = {};
+    vertex_arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+    vertex_arguments[0].VertexBuffer.Slot = 0;
+    vertex_arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    D3D12_COMMAND_SIGNATURE_DESC vertex_description = {sizeof(VertexCommand), 2, vertex_arguments};
+    Ptr<ID3D12CommandSignature> vertex_change;
+    CHECK(device->CreateCommandSignature(&vertex_description, nullptr, OUT(vertex_change)) == S_OK);
+    run([&](auto *list) {
+        begin(list, off_view, &good_view);
+        list->ExecuteIndirect(vertex_change, 2, vertex_source, 0, nullptr, 0);
+    });
+    CHECK(red(read_texture(target)));
+    run([&](auto *list) {
+        begin(list, off_view, &good_view);
+        list->ExecuteIndirect(vertex_change, 2, vertex_source, 0, nullptr, 0);
+        list->ClearRenderTargetView(start(rtv), black, 0, nullptr);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    auto image = read_texture(target);
+    CHECK(!red(image));
+
+    struct IndexCommand {
+        D3D12_INDEX_BUFFER_VIEW view;
+        UINT index_count, instance_count, start_index, base_vertex, start_instance;
+    };
+    static_assert(sizeof(IndexCommand) == 40, "the stride must match the packed arguments");
+    IndexCommand index_commands[2] = {};
+    index_commands[0].view = bad_view, index_commands[1].view = good_view;
+    for (auto &command : index_commands) command.index_count = 3, command.instance_count = 1;
+    Resource index_source = upload(index_commands, sizeof(index_commands));
+    D3D12_INDIRECT_ARGUMENT_DESC index_arguments[2] = {};
+    index_arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW;
+    index_arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    D3D12_COMMAND_SIGNATURE_DESC index_description = {sizeof(IndexCommand), 2, index_arguments};
+    Ptr<ID3D12CommandSignature> index_change;
+    CHECK(device->CreateCommandSignature(&index_description, nullptr, OUT(index_change)) == S_OK);
+    run([&](auto *list) {
+        begin(list, all_view, &bad_view);
+        list->ExecuteIndirect(index_change, 2, index_source, 0, nullptr, 0);
+    });
+    CHECK(red(read_texture(target)));
+    run([&](auto *list) {
+        begin(list, all_view, &bad_view);
+        list->ExecuteIndirect(index_change, 2, index_source, 0, nullptr, 0);
+        list->ClearRenderTargetView(start(rtv), black, 0, nullptr);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    image = read_texture(target);
+    CHECK(!red(image));
+
+    // --- Root shader resource and unordered access views from commands ---
+    Shader reader{COMPUTE};
+    reader.structured(0, 4).raw_uav(0).temps(1).threads(1, 1, 1);
+    reader.op(LD_STRUCTURED, {rw(0), imm(0), imm(0), from(TEXTURE, 0)});
+    reader.op(STORE_RAW, {to(UAV, 0), imm(0), r(0)}).op(RET);
+    RootSignature views = root({address(D3D12_ROOT_PARAMETER_TYPE_SRV, 0), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    Pipeline loading = compute(views, reader);
+    uint32_t eleven = 11, twenty_two = 22;
+    Resource input0 = upload(&eleven, 4), input1 = upload(&twenty_two, 4);
+    Resource output0 = storage(16), output1 = storage(16);
+    struct ViewCommand { uint64_t srv, uav; uint32_t dims[3]; uint32_t padding; };
+    static_assert(sizeof(ViewCommand) == 32, "the stride must leave room for the arguments");
+    ViewCommand view_commands[2] = {};
+    view_commands[0].srv = input0->GetGPUVirtualAddress(), view_commands[0].uav = output0->GetGPUVirtualAddress();
+    view_commands[1].srv = input1->GetGPUVirtualAddress(), view_commands[1].uav = output1->GetGPUVirtualAddress();
+    for (auto &command : view_commands) command.dims[0] = command.dims[1] = command.dims[2] = 1;
+    Resource view_source = upload(view_commands, sizeof(view_commands));
+    D3D12_INDIRECT_ARGUMENT_DESC view_arguments[3] = {};
+    view_arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW;
+    view_arguments[0].ShaderResourceView.RootParameterIndex = 0;
+    view_arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW;
+    view_arguments[1].UnorderedAccessView.RootParameterIndex = 1;
+    view_arguments[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+    D3D12_COMMAND_SIGNATURE_DESC view_description = {sizeof(ViewCommand), 3, view_arguments};
+    Ptr<ID3D12CommandSignature> view_change;
+    CHECK(device->CreateCommandSignature(&view_description, views, OUT(view_change)) == S_OK);
+    run([&](auto *list) {
+        list->CopyBufferRegion(output0, 0, zero, 0, 16);
+        list->CopyBufferRegion(output1, 0, zero, 0, 16);
+        list->SetComputeRootSignature(views);
+        list->SetPipelineState(loading);
+        list->ExecuteIndirect(view_change, 2, view_source, 0, nullptr, 0);
+    });
+    CHECK(read(output0)[0] == 11 && read(output1)[0] == 22);
+    // The views are null after the command; a new dispatch may still use the buffers it binds itself.
+    run([&](auto *list) {
+        list->CopyBufferRegion(output0, 0, zero, 0, 16);
+        list->CopyBufferRegion(output1, 0, zero, 0, 16);
+        list->SetComputeRootSignature(views);
+        list->SetPipelineState(loading);
+        list->ExecuteIndirect(view_change, 2, view_source, 0, nullptr, 0);
+        list->SetComputeRootUnorderedAccessView(1, output0->GetGPUVirtualAddress());
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(read(output0)[0] == 0 && read(output1)[0] == 22);
+}
+
 /// Triangles that cover everything, with a color from the vertices and a texture.
 static void drawing() {
     Shader v{VERTEX, {{"POSITION", 0, 0, 3, 0, 0xf0f}, {"COLOR", 0, 0, 3, 1, 0xf0f}}, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
@@ -1809,6 +2046,7 @@ int main(int argc, char **argv) {
     copies();
     predication();
     partial_clears();
+    indirect_arguments();
     drawing();
     D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_6};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);

@@ -472,24 +472,7 @@ impl Player {
                     *root = Root { signature: Some(signature.clone()), arguments };
                 }
             }),
-            Command::Argument(which, parameter, argument) => self.change(|s| {
-                let Some(bound) = s.roots[*which].arguments.get_mut(*parameter as usize) else { return };
-                match argument {
-                    Argument::Table(first) => *bound = Bound::Table(*first),
-                    Argument::Address(address) => *bound = Bound::Address(find(*address)),
-                    Argument::Numbers(at, new) => {
-                        if !matches!(bound, Bound::Numbers(_)) {
-                            *bound = Bound::Numbers(Vec::new());
-                        }
-                        let Bound::Numbers(numbers) = bound else { return };
-                        let (start, end) = (*at as usize, *at as usize + new.len());
-                        if numbers.len() < end {
-                            numbers.resize(end, 0);
-                        }
-                        numbers[start..end].copy_from_slice(new);
-                    }
-                }
-            }),
+            Command::Argument(which, parameter, argument) => self.apply_argument(*which, *parameter, argument),
             Command::Indices(view) => self.change(|s| {
                 s.indices = view.and_then(|(address, _, dxgi)| Some((find(address)?, (dxgi == format::R32_UINT) as usize)));
             }),
@@ -557,6 +540,26 @@ impl Player {
     fn change(&mut self, f: impl FnOnce(&mut Set)) {
         self.changed = true;
         f(&mut self.set);
+    }
+    /// Sets one argument of a root signature, as a command of the program does.
+    fn apply_argument(&mut self, which: usize, parameter: u32, argument: &Argument) {
+        self.changed = true;
+        let Some(bound) = self.set.roots[which].arguments.get_mut(parameter as usize) else { return };
+        match argument {
+            Argument::Table(first) => *bound = Bound::Table(*first),
+            Argument::Address(address) => *bound = Bound::Address(find(*address)),
+            Argument::Numbers(at, new) => {
+                if !matches!(bound, Bound::Numbers(_)) {
+                    *bound = Bound::Numbers(Vec::new());
+                }
+                let Bound::Numbers(numbers) = bound else { return };
+                let (start, end) = (*at as usize, *at as usize + new.len());
+                if numbers.len() < end {
+                    numbers.resize(end, 0);
+                }
+                numbers[start..end].copy_from_slice(new);
+            }
+        }
     }
 
     // --- Clearing ---
@@ -1340,6 +1343,10 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         if draws && self.has_mesh() != (signature.kind == Indirect::DispatchMesh) {
             return;
         }
+        if signature.steps.iter().any(|s| !s.kind.is_command()) {
+            self.indirect_changes(signature, most, arguments, count);
+            return;
+        }
         let Some((mut buffer, start)) = arguments.0.buffer() else { return };
         let mut at = start + arguments.1 as usize;
         let stride = signature.stride as usize;
@@ -1354,7 +1361,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
             _limited = Some(block);
         }
         for i in 0..most as usize {
-            let at = at + i * stride;
+            let at = at + i * stride + signature.command_offset as usize;
             match signature.kind {
                 Indirect::Draw => {
                     let Some((e, primitive)) = self.prepare() else { return };
@@ -1380,7 +1387,178 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                     msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
                         buffer => Id, at => usize, threads => Size; ());
                 }
+                _ => {}
             }
+        }
+    }
+    /// Finishes what the graphics card was given so that its memory can be read here.
+    fn wait_for_indirect(&mut self) {
+        self.end_encoder();
+        self.finish_clears();
+        self.commit();
+        if let Some(last) = &self.last {
+            msg!(last.0, "waitUntilCompleted"; ());
+        }
+    }
+    /// Runs an indirect command whose signature also changes arguments. Metal can change only the
+    /// draw or dispatch arguments on the card, so the other values are read and set here.
+    fn indirect_changes(
+        &mut self, signature: &Signature, most: u32, arguments: &(Arc<Body>, u64), count: Option<&(Arc<Body>, u64)>,
+    ) {
+        let which = if matches!(signature.kind, Indirect::Dispatch | Indirect::DispatchRays) { COMPUTE } else { GRAPHICS };
+        if let Some(root) = &signature.root {
+            if self.set.roots[which].signature.as_ref() != Some(root) {
+                return once("indirect arguments need the root signature that they change".into());
+            }
+        }
+        let Some(arguments_at) = usize::try_from(arguments.1).ok() else { return };
+        let Some((buffer, start)) = arguments.0.buffer() else { return };
+        let body = &arguments.0;
+        let stride = signature.stride as usize;
+        let mut total = most as usize;
+        let mut synced = false;
+        if let Some(counter) = count {
+            self.wait_for_indirect();
+            synced = true;
+            let Some(at) = usize::try_from(counter.1).ok() else { return };
+            let Some(value) = indirect_u32(&counter.0, at) else {
+                return once("the number of indirect commands could not be read".into());
+            };
+            total = total.min(value as usize);
+        }
+        let mut failed = false;
+        'commands: for i in 0..total {
+            let Some(record) = i.checked_mul(stride).and_then(|n| arguments_at.checked_add(n)) else { break };
+            if record.checked_add(stride).is_none_or(|end| end > body.size()) {
+                break;
+            }
+            for step in &signature.steps {
+                let Some(at) = record.checked_add(step.offset as usize) else { failed = true; break 'commands };
+                match step.kind {
+                    Indirect::VertexBuffer(slot) => {
+                        if !synced {
+                            self.wait_for_indirect();
+                            synced = true;
+                        }
+                        let address = indirect_u64(body, at);
+                        let stride = indirect_u32(body, at.saturating_add(12));
+                        let (Some(address), Some(stride)) = (address, stride) else { failed = true; break 'commands };
+                        if let Some(place) = find(address) {
+                            if let Some(entry) = self.set.vertices.get_mut(slot as usize) {
+                                *entry = Some((place, stride));
+                            }
+                        }
+                        self.changed = true;
+                    }
+                    Indirect::IndexBuffer => {
+                        if !synced {
+                            self.wait_for_indirect();
+                            synced = true;
+                        }
+                        let address = indirect_u64(body, at);
+                        let format = indirect_u32(body, at.saturating_add(12));
+                        let (Some(address), Some(format)) = (address, format) else { failed = true; break 'commands };
+                        self.set.indices = find(address).map(|place| (place, (format == format::R32_UINT) as usize));
+                        self.changed = true;
+                    }
+                    Indirect::Constant(parameter, destination, number) => {
+                        if !synced {
+                            self.wait_for_indirect();
+                            synced = true;
+                        }
+                        let Some(words) = indirect_words(body, at, number as usize) else {
+                            failed = true;
+                            break 'commands;
+                        };
+                        self.apply_argument(which, parameter, &Argument::Numbers(destination, words));
+                    }
+                    Indirect::ConstantBufferView(parameter)
+                    | Indirect::ShaderResourceView(parameter)
+                    | Indirect::UnorderedAccessView(parameter) => {
+                        if !synced {
+                            self.wait_for_indirect();
+                            synced = true;
+                        }
+                        let Some(address) = indirect_u64(body, at) else { failed = true; break 'commands };
+                        self.apply_argument(which, parameter, &Argument::Address(address));
+                    }
+                    Indirect::Incrementing(parameter, destination) => {
+                        self.apply_argument(which, parameter, &Argument::Numbers(destination, vec![i as u32]));
+                    }
+                    Indirect::Draw
+                    | Indirect::DrawIndexed
+                    | Indirect::Dispatch
+                    | Indirect::DispatchMesh
+                    | Indirect::DispatchRays => {
+                        let Some(at) = start.checked_add(record).and_then(|n| n.checked_add(step.offset as usize)) else {
+                            failed = true;
+                            break 'commands;
+                        };
+                        match step.kind {
+                            Indirect::Draw => {
+                                let Some((e, primitive)) = self.prepare() else { break 'commands };
+                                msg!(e, "drawPrimitives:indirectBuffer:indirectBufferOffset:",
+                                    primitive => usize, buffer => Id, at => usize; ());
+                            }
+                            Indirect::DrawIndexed => {
+                                let Some((e, primitive)) = self.prepare() else { break 'commands };
+                                let Some((indices, offset, kind)) = self.indices() else { break 'commands };
+                                msg!(e, "drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:",
+                                    primitive => usize, kind => usize, indices => Id, offset => usize, buffer => Id, at => usize; ());
+                            }
+                            Indirect::DispatchMesh => {
+                                let Some((e, [object, mesh])) = self.prepare_mesh() else { break 'commands };
+                                msg!(e, "drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:",
+                                    buffer => Id, at => usize, object => Size, mesh => Size; ());
+                            }
+                            Indirect::DispatchRays => {
+                                let Some(object) = self.set.rays.clone() else { break 'commands };
+                                self.dispatch_rays(&object, Rays::There(buffer, at));
+                            }
+                            Indirect::Dispatch => {
+                                let Some((e, threads)) = self.prepare_compute() else { break 'commands };
+                                msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+                                    buffer => Id, at => usize, threads => Size; ());
+                            }
+                            _ => {}
+                        }
+                        // What was just given to the card may write the arguments for the next command.
+                        synced = false;
+                    }
+                }
+            }
+        }
+        self.reset_indirect(signature, which);
+        if failed {
+            once("an indirect command did not fit in its buffer".into());
+        }
+    }
+    /// Takes back the bindings that an indirect command signature sets, as Direct3D 12 requires.
+    fn reset_indirect(&mut self, signature: &Signature, which: usize) {
+        for step in &signature.steps {
+            match step.kind {
+                Indirect::VertexBuffer(slot) => {
+                    if let Some(entry) = self.set.vertices.get_mut(slot as usize) {
+                        *entry = None;
+                    }
+                }
+                Indirect::IndexBuffer => self.set.indices = None,
+                Indirect::Constant(parameter, destination, number) => {
+                    self.apply_argument(which, parameter, &Argument::Numbers(destination, vec![0; number as usize]));
+                }
+                Indirect::Incrementing(parameter, destination) => {
+                    self.apply_argument(which, parameter, &Argument::Numbers(destination, vec![0]));
+                }
+                Indirect::ConstantBufferView(parameter)
+                | Indirect::ShaderResourceView(parameter)
+                | Indirect::UnorderedAccessView(parameter) => {
+                    if let Some(entry) = self.set.roots[which].arguments.get_mut(parameter as usize) {
+                        *entry = Bound::Address(None);
+                    }
+                }
+                _ => {}
+            }
+            self.changed = true;
         }
     }
 
@@ -1412,6 +1590,32 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
 /// Whether both draw to the same place. Only one of them may say that it does not write.
 fn is_same(a: &Target, b: &Target) -> bool {
     a.attachment == b.attachment && a.slices == b.slices
+}
+/// Reads one number of a buffer that an indirect command changes. The caller has already waited
+/// for the card, so the memory is current.
+fn indirect_u32(body: &Body, at: usize) -> Option<u32> {
+    let mut bytes = [0; 4];
+    indirect_bytes(body, at, &mut bytes)?;
+    Some(u32::from_le_bytes(bytes))
+}
+fn indirect_u64(body: &Body, at: usize) -> Option<u64> {
+    let mut bytes = [0; 8];
+    indirect_bytes(body, at, &mut bytes)?;
+    Some(u64::from_le_bytes(bytes))
+}
+fn indirect_words(body: &Body, at: usize, count: usize) -> Option<Vec<u32>> {
+    (0..count).map(|i| indirect_u32(body, at.checked_add(i * 4)?)).collect()
+}
+fn indirect_bytes(body: &Body, at: usize, bytes: &mut [u8]) -> Option<()> {
+    if at.checked_add(bytes.len())? > body.size() {
+        return None;
+    }
+    let contents = body.contents();
+    if contents.is_null() {
+        return None;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(contents.add(at), bytes.as_mut_ptr(), bytes.len()) };
+    Some(())
 }
 /// A pipeline that paints one value into a target. The shader's triangle covers the viewport,
 /// and a scissor rectangle keeps only the part that the clear names.

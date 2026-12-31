@@ -170,7 +170,7 @@ neither do games that need protection against cheating.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
   tables, root signatures 1.0 and 1.1, render passes, predication, clearing parts of targets,
-  indirect drawing, queries, resources in tiles. Vertex, pixel
+  indirect drawing that can change arguments, queries, resources in tiles. Vertex, pixel
   and compute shaders up to model 5.1. From macOS 15 on also shaders up to model 6.6 (DXIL), with
   descriptors chosen by the shader, waves, numbers of 16 bits, tessellation of triangles and
   quads, stream output of vertex shaders, mesh and amplification shaders, and ray tracing of
@@ -190,9 +190,8 @@ neither do games that need protection against cheating.
 - In ray tracing: storing acceleration structures in files, root signatures and other descriptions
   inside of libraries, static samplers in local root signatures, and libraries with functions that
   are not inlined.
-- In Direct3D 12: indirect commands that change arguments, and pipeline libraries. Tessellation and
-  stream output with shaders before model 6 or with indirect
-  drawing, tessellation into lines or points, and stream output after tessellation.
+- In Direct3D 12: pipeline libraries. Tessellation and stream output with shaders before model 6 or
+  with indirect drawing, tessellation into lines or points, and stream output after tessellation.
   Textures in a heap do not share its memory, and neither do its tiles. Reserved resources need
   macOS 26.4, only have two dimensions, and shaders always see them as fully mapped. The debug layer does not exist.
 - OpenGL, and all other versions of Direct3D.
