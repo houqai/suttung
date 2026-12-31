@@ -596,19 +596,42 @@ impl List {
         let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
         let Work::Graphics(graphics) = &pipeline.work else { return };
         let targets = self.targets.lock().unwrap().clone();
-        for (i, target) in targets.into_iter().take(graphics.target_count).enumerate() {
-            let Some(target) = target else { continue };
-            self.check_target_use(&target, STATE_RENDER_TARGET, "render target");
-            let format = graphics.target_formats.get(i).copied()
-                .and_then(crate::format::format).map(|f| f.pixel);
-            self.check_target_format(&target, format, "render target", 0x265);
-            self.check_target_samples(&target, graphics.sample_count, "render target", 0x266);
-        }
-        if let Some(target) = self.depth_target.lock().unwrap().clone() {
-            if graphics.has_depth {
-                self.check_target_use_any(&target, STATE_DEPTH_WRITE | STATE_DEPTH_READ, "depth stencil");
+        for i in 0..graphics.target_count {
+            let dxgi = graphics.target_formats.get(i).copied().unwrap_or(0);
+            match targets.get(i).cloned().flatten() {
+                Some(target) => {
+                    self.check_target_use(&target, STATE_RENDER_TARGET, "render target");
+                    let format = crate::format::format(dxgi).map(|f| f.pixel);
+                    self.check_target_format(&target, format, "render target", 0x265);
+                    self.check_target_samples(&target, graphics.sample_count, "render target", 0x266);
+                }
+                None if dxgi != 0 => {
+                    let device = self.device.get();
+                    const RENDER_TARGET_FORMAT_MISMATCH_PIPELINE_STATE: u32 = 0x265;
+                    report(&device, 6, 1, RENDER_TARGET_FORMAT_MISMATCH_PIPELINE_STATE,
+                        "A render target that the pipeline state names is not set.");
+                }
+                None => {}
             }
-            if graphics.depth_format != 0 {
+        }
+        match (graphics.depth_format, self.depth_target.lock().unwrap().clone()) {
+            (0, Some(_)) => {
+                let device = self.device.get();
+                const DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE: u32 = 0x267;
+                report(&device, 6, 1, DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE,
+                    "A depth stencil view is set but the pipeline state does not name a depth stencil format.");
+            }
+            (0, None) => {}
+            (_, None) => {
+                let device = self.device.get();
+                const DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE: u32 = 0x267;
+                report(&device, 6, 1, DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE,
+                    "The pipeline state names a depth stencil format but no depth stencil view is set.");
+            }
+            (_, Some(target)) => {
+                if graphics.has_depth {
+                    self.check_target_use_any(&target, STATE_DEPTH_WRITE | STATE_DEPTH_READ, "depth stencil");
+                }
                 self.check_target_format(&target, crate::format::depth(graphics.depth_format), "depth stencil", 0x267);
                 self.check_target_samples(&target, graphics.sample_count, "depth stencil", 0x268);
             }

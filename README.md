@@ -173,7 +173,7 @@ neither do games that need protection against cheating.
   indirect drawing that can change arguments, pipeline libraries, the debug layer's checks of
   pipeline state, primitive topology, root signatures and their arguments, descriptor heaps,
   vertex and index buffers and their states at draws, color and depth stencil states at draws and
-  clears, target formats and sample counts at draws, buffer and texture transitions, copy resource
+  clears, target formats, sample counts and bindings at draws, buffer and texture transitions, copy resource
   states and unordered access clear checks, shader resource and constant buffer states at draws and
   dispatches, and its message queue, queries, resources in tiles that shaders can check for missing
   memory, and memory shared by the resources of a heap.

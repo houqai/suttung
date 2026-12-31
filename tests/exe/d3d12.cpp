@@ -3106,6 +3106,8 @@ static void debug_checks() {
     device->CreateDepthStencilView(depth_target, nullptr, dsv);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC gdd = gd;
     gdd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    gdd.NumRenderTargets = 0;
+    gdd.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
     gdd.DepthStencilState.DepthEnable = TRUE;
     gdd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
     gdd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
@@ -3536,13 +3538,32 @@ static void debug_checks() {
     // The primitive topology has to match the kind that the pipeline state names.
     queue->ClearStoredMessages();
     record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
         list->SetPipelineState(drawing);
         list->SetGraphicsRootSignature(same_graphics);
         list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
         list->DrawInstanced(3, 1, 0, 0);
     });
     CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE));
+
+    // Targets that the pipeline state names have to be bound.
     queue->ClearStoredMessages();
     record([&](auto *list) {
         list->SetPipelineState(drawing);
@@ -3551,7 +3572,36 @@ static void debug_checks() {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
     });
-    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE));
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_RENDER_TARGET_FORMAT_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(depth_drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        D3D12_RESOURCE_BARRIER b = transition(depth_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE));
 
     // Copies with resources in the states that they need.
     queue->ClearStoredMessages();
