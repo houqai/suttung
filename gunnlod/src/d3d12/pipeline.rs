@@ -190,6 +190,8 @@ pub struct Graphics {
     pub target_formats: [u32; 8],
     pub depth_format: u32,
     pub sample_count: u32,
+    /// D3D12_PRIMITIVE_TOPOLOGY_TYPE of the pipeline state.
+    pub topology_type: u32,
     /// Whether drawing uses the depth or the stencil.
     pub has_depth: bool,
     pub raster: RasterDesc,
@@ -588,6 +590,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         target_formats: d.targets,
         depth_format: d.depth_format,
         sample_count: d.samples[0].max(1),
+        topology_type: d.topology,
         has_depth: depth.uses_depth(),
         raster,
         depth: depth.object(gpu).ok_or(E_FAIL)?,

@@ -157,6 +157,8 @@ pub struct List {
     targets: Mutex<Vec<Option<Arc<Descriptor>>>>,
     /// The depth stencil target that the program last bound.
     depth_target: Mutex<Option<Arc<Descriptor>>>,
+    /// D3D_PRIMITIVE_TOPOLOGY of the input assembler.
+    topology: Mutex<u32>,
     /// A bundle may change the state in ways that a list cannot see while it records.
     has_bundle: AtomicBool,
 }
@@ -243,6 +245,28 @@ impl List {
             let id = if is_graphics { DRAW_ROOT_SIGNATURE_MISMATCH } else { DISPATCH_ROOT_SIGNATURE_MISMATCH };
             let text = format!("The root signature of the {what} does not match the pipeline state.");
             report(&device, STATE_SETTING, ERROR, id, &text);
+        }
+    }
+    /// Reports a draw whose topology is not of the kind that the pipeline state names.
+    fn check_topology(&self) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
+        let Work::Graphics(graphics) = &pipeline.work else { return };
+        let topology = *self.topology.lock().unwrap();
+        let fits = match graphics.topology_type {
+            1 => topology == 1,
+            2 => matches!(topology, 2 | 3 | 10 | 11),
+            3 => matches!(topology, 4 | 5 | 12 | 13),
+            4 => (33..=64).contains(&topology),
+            _ => true,
+        };
+        if !fits {
+            let device = self.device.get();
+            const PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE: u32 = 0x263;
+            report(&device, 6, 1, PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE,
+                "The primitive topology does not match the pipeline state.");
         }
     }
     /// Reports a draw whose vertex or index buffers do not fit the pipeline.
@@ -709,6 +733,7 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
         states: Mutex::default(), textures: Mutex::default(),
         targets: Mutex::default(),
         depth_target: Mutex::default(),
+        topology: Mutex::default(),
         has_bundle: AtomicBool::new(false),
     })
 }
@@ -740,6 +765,7 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     this.textures.lock().unwrap().clear();
     this.targets.lock().unwrap().clear();
     *this.depth_target.lock().unwrap() = None;
+    *this.topology.lock().unwrap() = 0;
     this.has_bundle.store(false, SeqCst);
     S_OK
 }
@@ -752,6 +778,7 @@ unsafe extern "win64" fn ClearState(this: L, pipeline: This<Pipeline>) {
 
 unsafe extern "win64" fn DrawInstanced(this: L, count: u32, instances: u32, first: u32, first_instance: u32) {
     this.check_root(GRAPHICS, true, "draw");
+    this.check_topology();
     this.check_buffers(false, count, instances, first);
     if count != 0 && instances != 0 {
         this.check_targets();
@@ -761,6 +788,7 @@ unsafe extern "win64" fn DrawInstanced(this: L, count: u32, instances: u32, firs
 }
 unsafe extern "win64" fn DrawIndexedInstanced(this: L, count: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     this.check_root(GRAPHICS, true, "draw");
+    this.check_topology();
     this.check_buffers(true, count, instances, first);
     if count != 0 && instances != 0 {
         this.check_targets();
@@ -887,6 +915,7 @@ unsafe extern "win64" fn WriteBufferImmediate(this: L, count: u32, all: *const I
 // --- What drawing depends on ---
 
 unsafe extern "win64" fn IASetPrimitiveTopology(this: L, topology: u32) {
+    *this.topology.lock().unwrap() = topology;
     this.note(Command::Topology(topology));
 }
 unsafe fn numbers<T: Copy>(p: *const T, count: u32) -> Vec<T> {

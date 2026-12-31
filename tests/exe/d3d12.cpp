@@ -3533,6 +3533,26 @@ static void debug_checks() {
     });
     CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE));
 
+    // The primitive topology has to match the kind that the pipeline state names.
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE));
+
     // Copies with resources in the states that they need.
     queue->ClearStoredMessages();
     record([&](auto *list) {

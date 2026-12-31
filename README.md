@@ -171,12 +171,12 @@ neither do games that need protection against cheating.
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
   tables, root signatures 1.0 and 1.1, render passes, predication, clearing parts of targets,
   indirect drawing that can change arguments, pipeline libraries, the debug layer's checks of
-  pipeline state, root signatures and their arguments, descriptor heaps, vertex and index buffers
-  and their states at draws, color and depth stencil states at draws and clears, target formats
-  and sample counts at draws, buffer and texture transitions, copy resource states and unordered
-  access clear states, shader resource and constant buffer states at draws and dispatches, and its
-  message queue, queries, resources in tiles that shaders can check for missing memory, and memory
-  shared by the resources of a heap.
+  pipeline state, primitive topology, root signatures and their arguments, descriptor heaps,
+  vertex and index buffers and their states at draws, color and depth stencil states at draws and
+  clears, target formats and sample counts at draws, buffer and texture transitions, copy resource
+  states and unordered access clear states, shader resource and constant buffer states at draws and
+  dispatches, and its message queue, queries, resources in tiles that shaders can check for missing
+  memory, and memory shared by the resources of a heap.
   Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and of
   tessellated vertices, and tessellation of patches into triangles, points and lines. From macOS 15
   on also shaders up to model 6.6 (DXIL), with descriptors chosen by the shader, waves, numbers of
