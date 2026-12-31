@@ -718,7 +718,7 @@ impl Context {
     /// Shows a texture in a layer. Without a layer it only finishes the frame.
     pub fn present(&self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32, color_space: u32) {
         let _pool = Pool::new();
-        crate::time_frame("Direct3D 11");
+        crate::time_frame();
         // Let the GPU draw the frame while the window server releases a drawable.
         if interval == 0 && screen.is_some() {
             self.lock().flush();

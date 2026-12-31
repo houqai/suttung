@@ -1319,6 +1319,19 @@ static void swap_chain() {
     CHECK(adapter->EnumOutputs(0, &output) == S_OK && adapter->EnumOutputs(1, &second) == DXGI_ERROR_NOT_FOUND);
     UINT modes = 0;
     CHECK(output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &modes, nullptr) == S_OK && modes);
+    // A smaller size of the screen does not take the larger ones away.
+    DEVMODEA small = {};
+    small.dmSize = sizeof small;
+    CHECK(EnumDisplaySettingsA(nullptr, 0, &small) && ChangeDisplaySettingsA(&small, CDS_FULLSCREEN) == DISP_CHANGE_SUCCESSFUL);
+    Sleep(2100);
+    DXGI_MODE_DESC sizes[100];
+    UINT now = 100, widest = 0;
+    CHECK(output->GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, 0, &now, sizes) == S_OK && now == modes);
+    CHECK(ChangeDisplaySettingsA(nullptr, 0) == DISP_CHANGE_SUCCESSFUL);
+    for (UINT i = 0; i < now; ++i) {
+        widest = std::max(widest, sizes[i].Width);
+    }
+    CHECK(widest >= UINT(GetSystemMetrics(SM_CXSCREEN)));
     Ptr<IDXGIOutput6> newest;
     DXGI_OUTPUT_DESC old_desc;
     DXGI_OUTPUT_DESC1 desc1;

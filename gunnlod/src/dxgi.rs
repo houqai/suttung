@@ -273,17 +273,26 @@ fn screen() -> (u32, u32, u32) {
         _ => last.insert((Instant::now(), (HOST.get().unwrap().screen)())).1,
     }
 }
+/// All sizes that the screen can have, and common ones that fit. A smaller size that the program has chosen must not
+/// take the larger ones from this list, or it could never go back.
 fn modes() -> Vec<(u32, u32)> {
     const COMMON: [(u32, u32); 14] = [
         (640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 720), (1280, 800), (1280, 1024), (1366, 768), (1440, 900),
         (1600, 900), (1680, 1050), (1920, 1080), (1920, 1200), (2560, 1440),
     ];
-    let (width, height, _) = screen();
-    let mut all: Vec<_> = COMMON.into_iter().filter(|(w, h)| *w <= width && *h <= height).collect();
-    if !all.contains(&(width, height)) {
-        all.push((width, height));
+    static LAST: Mutex<Option<(Instant, Vec<(u32, u32)>)>> = Mutex::new(None);
+    const MOMENT: Duration = Duration::from_secs(2);
+    let mut last = LAST.lock().unwrap();
+    if let Some((_, all)) = last.as_ref().filter(|(time, _)| time.elapsed() < MOMENT) {
+        return all.clone();
     }
-    all
+    let mut all = (HOST.get().unwrap().screen_sizes)();
+    let widest = all.iter().map(|m| m.0).max().unwrap_or(0);
+    let highest = all.iter().map(|m| m.1).max().unwrap_or(0);
+    all.extend(COMMON.into_iter().filter(|(w, h)| *w <= widest && *h <= highest));
+    all.sort();
+    all.dedup();
+    last.insert((Instant::now(), all)).1.clone()
 }
 fn mode<const N: usize>(width: u32, height: u32, format: u32) -> Mode<N> {
     const PROGRESSIVE: u32 = 1;

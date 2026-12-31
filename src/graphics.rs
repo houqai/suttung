@@ -37,6 +37,7 @@ pub fn init() {
             let screen = cocoa::screen();
             ((screen.right - screen.left) as u32, (screen.bottom - screen.top) as u32, cocoa::refresh_rate())
         },
+        screen_sizes: || cocoa::screen_sizes().into_iter().map(|(w, h)| (w as u32, h as u32)).collect(),
         monitor: user32::graphics::MONITOR,
         hdr: cocoa::hdr_headroom,
         set_event: || sync::new_event(true),

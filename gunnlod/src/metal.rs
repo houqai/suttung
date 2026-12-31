@@ -284,7 +284,5 @@ fn compile_library(source: &str) -> Result<Obj, String> {
     let mut problem: Id = std::ptr::null_mut();
     let library = Obj::owned(msg!(device, "newLibraryWithSource:options:error:",
         string(source) => Id, options.0 => Id, &mut problem => *mut Id; Id));
-    let library = library.ok_or_else(|| error(problem))?;
-    crate::hud::count_shader();
-    Ok(library)
+    library.ok_or_else(|| error(problem))
 }

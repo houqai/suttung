@@ -19,6 +19,7 @@ mod dxbc;
 mod dxgi;
 mod dxil;
 mod format;
+mod heat;
 mod hud;
 mod memory;
 mod msl;
@@ -65,6 +66,8 @@ pub struct Host {
     pub set_fullscreen: fn(window: usize, on: bool),
     /// Width, height and refresh rate.
     pub screen: fn() -> (u32, u32, u32),
+    /// All sizes that the screen can have, no matter which one the program has chosen.
+    pub screen_sizes: fn() -> Vec<(u32, u32)>,
     pub monitor: usize,
     /// The greatest multiple of SDR brightness that the screen can show.
     pub hdr: fn() -> f32,
@@ -123,8 +126,8 @@ fn restart_frame_time() {
     *LAST_FRAME.lock().unwrap() = Some(std::time::Instant::now());
 }
 /// Called for each frame. Reports those that come late.
-fn time_frame(api: &'static str) {
-    hud::frame(api);
+fn time_frame() {
+    hud::frame();
     if !reports_times() {
         return;
     }

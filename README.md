@@ -253,13 +253,14 @@ SDL2 has a test suite too. Of the 308 tests of `testautomation.exe` from SDL 2.3
 are disabled by SDL, and 3 fail: they need DirectSound, or DirectInput for game controllers.
 
 Option+Command+1 toggles the performance overlay. `FPS` counts frames the game submits with
-`Present`. `Shown` counts frames per second that Metal reports as displayed. With VSync off,
-the game can submit frames faster than macOS displays them. The average, the slowest 1% and
-0.1% of the last 4000 frames and the graph of the last 120 frames use the game's frame times.
-Pauses of a second or more do not count as frames.
+`Present`. With VSync off, the game can submit frames faster than macOS displays them. `1% low`
+is the frame rate of the slowest 1% of the last 4000 frames, and the graph shows the times of the
+last 90 frames. Pauses of a second or more do not count as frames.
 
-The overlay also shows the window and rendering sizes, GPU time and load, CPU load, memory,
-draw commands per frame and compiled shaders. `GUNNLOD_HUD=1` shows it from the start.
+Below that are the load and the temperature of the GPU and the CPU, and the memory of the game.
+The CPU load is the share of all cores that the game uses. Its temperature is that of the hottest
+core where the Mac reports one, or else the mean of all cores. `GUNNLOD_HUD=1` shows the overlay
+from the start.
 
 In full screen with VSync off, Suttung draws custom cursors loaded from `.cur` files directly
 in the game frame by default. This keeps the macOS pointer still while the mouse moves.

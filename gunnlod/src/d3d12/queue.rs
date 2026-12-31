@@ -153,7 +153,7 @@ impl Queue {
         &self, source: &Ref<Resource>, screen: Option<&Screen>, interval: u32, latency: usize, color_space: u32,
     ) {
         let _pool = Pool::new();
-        crate::time_frame("Direct3D 12");
+        crate::time_frame();
         let Some(desc) = source.body.desc() else { return };
         let drawable = screen.and_then(|s| s.next(desc.width, desc.height, interval));
         let frame = SHOWN.fetch_add(1, SeqCst) + 1;
