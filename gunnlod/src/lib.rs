@@ -76,6 +76,8 @@ pub struct Host {
     pub clock: fn() -> u64,
     /// The start and the size of the memory that the program has allocated around an address.
     pub allocation: fn(address: usize) -> Option<(usize, usize)>,
+    /// Makes all of a file mapping visible in memory.
+    pub view: fn(mapping: usize) -> Option<usize>,
     /// Runs something that waits.
     pub blocking: fn(&mut dyn FnMut()),
     /// Temporarily restores macOS's gs:0x20 QoS slot while a fiber calls macOS frameworks.

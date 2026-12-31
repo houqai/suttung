@@ -890,7 +890,8 @@ pub unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, 
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     let len = if size == 0 { section.size - offset } else { size };
-    let copy = access & FILE_MAP_COPY != 0;
+    // FILE_MAP_ALL_ACCESS has both bits, and means the memory itself.
+    let copy = access & (FILE_MAP_COPY | FILE_MAP_WRITE) == FILE_MAP_COPY;
     let mut protection = sys::PROT_READ;
     if copy || access & FILE_MAP_WRITE != 0 && section.writable {
         protection |= sys::PROT_WRITE;
@@ -906,9 +907,24 @@ pub unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, 
         return view;
     }
     let flags = if copy { sys::MAP_PRIVATE } else { MAP_SHARED };
-    let at = sys::mmap(std::ptr::null_mut(), len, protection, flags, section.fd, offset as i64);
+    // Programs expect a multiple of 64 KiB, but macOS only looks at pages. So the view takes the place of empty pages.
+    const GRANULARITY: usize = 0x1_0000;
+    const MAP_FIXED: c_int = 0x0010;
+    let all = len.next_multiple_of(GRANULARITY);
+    let Some(raw) = sys::map_anon(0, all + GRANULARITY, sys::PROT_READ) else { return fail(super::ERROR_NOT_ENOUGH_MEMORY, 0) };
+    let start = raw.next_multiple_of(GRANULARITY);
+    let at = sys::mmap(start as *mut c_void, len, protection, flags | MAP_FIXED, section.fd, offset as i64);
     if at as isize == -1 {
-        return fail_errno(0);
+        let result = fail_errno(0);
+        sys::munmap(raw as *mut c_void, all + GRANULARITY);
+        return result;
+    }
+    const PAGE: usize = 0x1000;
+    let end = start + len.next_multiple_of(PAGE);
+    for (from, to) in [(raw, start), (end, raw + all + GRANULARITY)] {
+        if from < to {
+            sys::munmap(from as *mut c_void, to - from);
+        }
     }
     VIEWS.lock().unwrap().insert(at as usize, len);
     at as usize

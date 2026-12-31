@@ -45,6 +45,10 @@ pub fn init() {
         },
         clock: kernel32::performance_counter,
         allocation: kernel32::allocation,
+        view: |mapping| {
+            const READ_AND_WRITE: u32 = 2 | 4;
+            Some(unsafe { kernel32::files::MapViewOfFileEx(mapping, READ_AND_WRITE, 0, 0, 0, 0) }).filter(|at| *at != 0)
+        },
         blocking: |f| {
             let _blocking = Blocking::enter();
             f();

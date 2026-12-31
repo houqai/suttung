@@ -87,9 +87,10 @@ int main(int argc, char **argv) {
     CHECK(!OpenFileMappingA(FILE_MAP_WRITE, FALSE, "test memory") && GetLastError() == ERROR_FILE_NOT_FOUND);
     section = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x400, "test memory");
     HANDLE same = OpenFileMappingW(FILE_MAP_WRITE, FALSE, L"test memory");
-    a = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 0);
+    a = MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, 0);
     b = MapViewOfFile(same, FILE_MAP_WRITE, 0, 0, 0);
     CHECK(same && a && b && !*b && (*a = 42) == *b);
+    CHECK((UINT_PTR)a % 0x10000 == 0 && (UINT_PTR)b % 0x10000 == 0);
     HANDLE event = CreateEventA(NULL, FALSE, FALSE, "test event");
     CHECK(event && !OpenFileMappingA(FILE_MAP_WRITE, FALSE, "test event") && CloseHandle(event));
     CHECK(UnmapViewOfFile(a) && UnmapViewOfFile(b) && CloseHandle(section) && CloseHandle(same));

@@ -190,7 +190,9 @@ neither do games that need protection against cheating.
   triangles, points and lines, and ray tracing of tier 1.1 with static samplers in local root
   signatures, descriptions inside libraries and their named associations, and acceleration
   structures that can be stored in files even after releasing their build inputs.
-  Geometry shaders work without tessellation and without stream output after them.
+  Geometry shaders also work after tessellation, and their vertices can go to buffers. Sample masks, resolving
+  a part of a texture or the least or greatest sample, textures that the program writes itself, and heaps in memory
+  of the program or in file mappings.
   Numbers of type `double` work in all models, although Metal has none. They are slow.
   The GPU generates isolines for drawing and stream output. Shader model 6 also supports
   64-bit integer wave products and exclusive prefix products.
@@ -210,8 +212,10 @@ neither do games that need protection against cheating.
 - In Direct3D 12: reserved resources need macOS 26.4 and only have two dimensions. Shaders see
   whether all accessed tiles of a reserved texture are mapped, but always see those of a buffer as
   mapped. Pipeline libraries save names and description fingerprints. Metal compiles pipelines
-  again on first use after loading a library. Some stream output and point tessellation paths
-  read factors back on the CPU. The debug layer does not instrument shaders for GPU validation.
+  again on first use after loading a library. Geometry shaders and stream output after tessellation, and
+  tessellation into points, read factors back on the CPU. Depth bounds need a graphics card newer than Apple M4 or A18.
+  Resolving a stencil, shared handles, several views at once, own places for samples, sampler feedback, variable
+  shading rates, conservative rasterization and ordered views are missing, and programs are told so. The debug layer does not instrument shaders for GPU validation.
   It reports missing or mismatched pipeline and root signature state, invalid
   or missing root arguments, missing or invalid vertex and index buffers, inconsistent buffer and
   texture transitions within a command list, and copies of resources in the wrong state. It does

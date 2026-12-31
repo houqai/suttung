@@ -596,8 +596,11 @@ pub struct MemoryBasicInformation {
     protect: u32,
     kind: u32,
 }
-/// The start and the size of the memory from `VirtualAlloc` around an address.
+/// The start and the size of the memory from `VirtualAlloc` or a file mapping around an address.
 pub fn allocation(address: usize) -> Option<(usize, usize)> {
+    if let Some(start) = files::view_containing(address) {
+        return Some((start, files::view_len(start)));
+    }
     let (start, size) = REGIONS.lock().unwrap().range(..=address).next_back().map(|(b, n)| (*b, *n))?;
     (address < start + size).then_some((start, size))
 }

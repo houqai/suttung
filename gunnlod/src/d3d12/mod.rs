@@ -5,6 +5,7 @@
 mod descriptors;
 mod debug;
 mod device;
+mod direct;
 mod fence;
 mod list;
 mod memory;

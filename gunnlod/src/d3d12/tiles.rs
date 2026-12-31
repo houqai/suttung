@@ -10,6 +10,7 @@ use crate::context::Region;
 use crate::format::format;
 use crate::metal::{self, Id, Obj, Pool};
 use crate::once;
+use crate::resource::Desc;
 use std::sync::{Arc, OnceLock};
 
 pub const TILE: usize = 0x1_0000;
@@ -280,7 +281,10 @@ pub unsafe extern "win64" fn CopyTiles(
             continue;
         };
         if spot.level as usize >= layout.levels.len() {
-            once("copying the packed levels of a texture as tiles is not supported".into());
+            // Programs do not know the order inside of these tiles, so it can be a simple one. The first tile stands for all.
+            if spot.x == 0 {
+                copy_packed(&this, &layout, &resource.body, desc, spot.slice, (&buffer.body, offset), is_reading);
+            }
             continue;
         }
         let Some(f) = format(desc.format) else { continue };
@@ -299,6 +303,28 @@ pub unsafe extern "win64" fn CopyTiles(
         } else {
             Command::CopyTexture { to: texture, corner: [x, y, 0], from: memory, region: None }
         });
+    }
+}
+
+/// Copies the levels that share tiles, one after the other.
+fn copy_packed(
+    list: &List, layout: &Layout, body: &Arc<Body>, desc: &Desc, slice: u32, (buffer, mut offset): (&Arc<Body>, u64), is_reading: bool,
+) {
+    let Some(f) = format(desc.format) else { return };
+    let end = offset + u64::from(layout.packed_tiles) * TILE as u64;
+    for level in layout.levels.len() as u32..desc.mips {
+        let (width, height, _) = desc.size(level);
+        let [width, height] = [width, height].map(|n| n.next_multiple_of(f.block));
+        let row = width / f.block * f.bytes;
+        let len = u64::from(row * (height / f.block));
+        if offset + len > end {
+            return once("the packed levels of a texture need more memory than their tiles have".into());
+        }
+        let texture = Location::Texture(body.clone(), Sub { level, slice, plane: 0 });
+        let memory = Location::Buffer(buffer.clone(), Footprint { offset, format: desc.format, width, height, depth: 1, row });
+        let (to, from) = if is_reading { (memory, texture) } else { (texture, memory) };
+        list.note(Command::CopyTexture { to, corner: [0; 3], from, region: None });
+        offset += len.next_multiple_of(16);
     }
 }
 

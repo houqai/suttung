@@ -2028,7 +2028,7 @@ fn place(p: &Footprint, f: &format::Format, [x, y, z]: [u32; 3]) -> usize {
     p.offset as usize + (z as usize * rows + (y / f.block) as usize) * row + (x / f.block * f.bytes) as usize
 }
 /// MTLBlitOption: depth and stencil share a texture, but are copied one by one.
-fn plane_option(texture: Id, plane: usize) -> usize {
+pub fn plane_option(texture: Id, plane: usize) -> usize {
     if format::has_stencil(msg!(texture, "pixelFormat"; usize) as u32) { 1 << plane } else { 0 }
 }
 fn is_empty(r: &Region) -> bool {

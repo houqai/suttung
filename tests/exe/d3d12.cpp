@@ -1771,8 +1771,30 @@ static void rarer() {
     CHECK(there[0] == 1 && there[1] == 2 && there[2] == 10 && there[4] == 20 && there[5] == 21);
     CHECK(rows[2 * 128] == 0 && rows[2 * 128 + 1] == 64 + 3 && rows[2 * 128 + 2] == 64 + 4 && rows[2 * 128 + 3] == 0);
     CHECK(rows[3 * 128 + 1] == 128 + 3 && rows[4 * 128 + 1] == 0);
-    Resource gone;
-    std::swap(gone.p, inside.p);
+
+    // --- A heap in a file mapping ---
+    HANDLE mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 1 << 16, nullptr);
+    auto *view = (uint32_t *)MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    Ptr<ID3D12Heap> mapped;
+    Resource in_file;
+    CHECK(third->OpenExistingHeapFromFileMapping(mapping, OUT(mapped)) == S_OK);
+    CHECK(device->CreatePlacedResource(mapped, 0, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, OUT(in_file)) == S_OK);
+    run([&](auto *list) { list->CopyBufferRegion(in_file, 0, source, 4, 8); });
+    CHECK(view[0] == 1 && view[1] == 2);
+
+    // --- A texture that the program writes itself ---
+    D3D12_HEAP_PROPERTIES own_heap = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0};
+    D3D12_RESOURCE_DESC own_desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 8, 8, 1, 2, DXGI_FORMAT_R32_UINT, {1, 0}};
+    Resource direct;
+    CHECK(device->CreateCommittedResource(&own_heap, D3D12_HEAP_FLAG_NONE, &own_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(direct)) == S_OK);
+    D3D12_BOX middle = {1, 1, 0, 3, 3, 1};
+    CHECK(direct->WriteToSubresource(1, nullptr, data, 64, 0) == S_OK);
+    CHECK(direct->WriteToSubresource(1, &middle, data + 100, 40, 0) == S_OK);
+    uint32_t texels[4 * 4] = {};
+    CHECK(direct->ReadFromSubresource(texels, 16, 0, 1, nullptr) == S_OK);
+    CHECK(texels[0] == 0 && texels[4] == 16 && texels[5] == 100 && texels[6] == 101 && texels[9] == 110 && texels[15] == 51);
+    CHECK(read_texture(direct, 1)[5] == 100);
+    CHECK(whole->WriteToSubresource(0, nullptr, data, 64, 0) == E_INVALIDARG);
 }
 
 /// What the newer interfaces add.
@@ -3013,6 +3035,20 @@ static void tiles() {
     auto got = read(back);
     const UINT words = TILE / 4;
     CHECK(got[0] == 1 && got[words - 1] == words && got[words] == 0 && got[2 * words] == 2 * words + 1 && got[4 * words - 1] == 4 * words);
+    // The packed levels go to a buffer and come back.
+    start = {0, 0, 0, packed.NumStandardMips}, size = {packed.NumTilesForPackedMips, FALSE};
+    run([&](auto *list) {
+        list->CopyTiles(picture, &start, &size, back, 0, D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER);
+        // Something else in level 6 for a moment.
+        D3D12_TEXTURE_COPY_LOCATION a = {picture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, b = {from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        a.SubresourceIndex = 6, b.PlacedFootprint = {4096, {DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 256}};
+        list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
+        list->CopyTiles(picture, &start, &size, back, 0, D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+        D3D12_TEXTURE_COPY_LOCATION to = {tail, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        to.SubresourceIndex = 0;
+        list->CopyTextureRegion(&to, 0, 0, 0, &a, nullptr);
+    });
+    CHECK(read_texture(tail)[5] == 66);
 }
 
 static void swap_chain() {

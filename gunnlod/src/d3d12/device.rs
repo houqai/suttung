@@ -8,6 +8,7 @@ use crate::state::{Code, SamplerDesc};
 use crate::{device, once};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 const ID3D12_DEVICE: Guid = guid(0x189819f1, 0x1db6, 0x4b57, 0xbe54_1821339b85f7);
@@ -33,6 +34,7 @@ pub struct Device {
     /// What descriptors of samplers refer to, since they have no resource.
     pub nothing: Arc<Body>,
     pub(crate) debug: Mutex<DebugState>,
+    is_removed: AtomicBool,
 }
 impl Class for Device {
     fn interfaces(&self) -> &'static [Interface] {
@@ -49,16 +51,16 @@ impl Class for Device {
             GetResourceTiling GetAdapterLuid
             CreatePipelineLibrary SetEventOnMultipleFenceCompletion SetResidencyPriority
             CreatePipelineState
-            OpenExistingHeapFromAddress "OpenExistingHeapFromFileMapping" EnqueueMakeResident
+            OpenExistingHeapFromAddress OpenExistingHeapFromFileMapping EnqueueMakeResident
             CreateCommandList1 "CreateProtectedResourceSession" CreateCommittedResource1 CreateHeap1 CreateReservedResource1
             GetResourceAllocationInfo1
-            "CreateLifetimeTracker" "RemoveDevice" EnumerateMetaCommands "EnumerateMetaCommandParameters" "CreateMetaCommand"
+            "CreateLifetimeTracker" RemoveDevice EnumerateMetaCommands "EnumerateMetaCommandParameters" "CreateMetaCommand"
             CreateStateObject GetRaytracingAccelerationStructurePrebuildInfo CheckDriverMatchingIdentifier
             SetBackgroundProcessingMode
             AddToStateObject "CreateProtectedResourceSession1"
             GetResourceAllocationInfo2 CreateCommittedResource2 CreatePlacedResource1
             "CreateSamplerFeedbackUnorderedAccessView" GetCopyableFootprints1
-            CreateShaderCacheSession "ShaderCacheControl" CreateCommandQueue1
+            CreateShaderCacheSession ShaderCacheControl CreateCommandQueue1
             CreateCommittedResource3 CreatePlacedResource2 CreateReservedResource2
         }
         [ID3D12_DEBUG_DEVICE, ID3D12_DEBUG_DEVICE2] {
@@ -145,7 +147,16 @@ unsafe extern "win64" fn Evict(_this: This<Device>, _count: u32, _objects: usize
 unsafe extern "win64" fn SetResidencyPriority(_this: This<Device>, _count: u32, _objects: usize, _priorities: usize) -> Hresult {
     S_OK
 }
-unsafe extern "win64" fn GetDeviceRemovedReason(_this: This<Device>) -> Hresult {
+unsafe extern "win64" fn GetDeviceRemovedReason(this: This<Device>) -> Hresult {
+    const DXGI_ERROR_DEVICE_REMOVED: Hresult = 0x887a_0005_u32 as Hresult;
+    if this.is_removed.load(SeqCst) { DXGI_ERROR_DEVICE_REMOVED } else { S_OK }
+}
+/// Programs test with this what they do about a lost graphics card. Ours goes on working.
+unsafe extern "win64" fn RemoveDevice(this: This<Device>) {
+    this.is_removed.store(true, SeqCst);
+}
+/// macOS looks after its cache of shaders itself.
+unsafe extern "win64" fn ShaderCacheControl(_this: This<Device>, _kinds: u32, _control: u32) -> Hresult {
     S_OK
 }
 unsafe extern "win64" fn SetStablePowerState(_this: This<Device>, _on: i32) -> Hresult {
@@ -218,7 +229,8 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
             *supported = 1;
             return S_OK;
         }
-        (21, _) => &[0, 0, 0, 0, 0],
+        // WriteBufferImmediate works in lists for drawing, computing and copying.
+        (21, _) => &[0, 0, 1 | 4 | 8, 0, 0],
         (22, _) => &[1], // heaps in memory of the program
         // The last one: numbers of 16 bits.
         (23, _) => if has_reachable() { &[0, 0, 1] } else { &[0, 0, 0] },
@@ -275,6 +287,7 @@ pub unsafe extern "win64" fn D3D12CreateDevice(
         samplers: Mutex::default(),
         nothing,
         debug: Mutex::new(DebugState::default()),
+        is_removed: AtomicBool::new(false),
     };
     give(Ref::new(device), id, out)
 }

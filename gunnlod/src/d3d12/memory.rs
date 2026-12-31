@@ -1,4 +1,5 @@
 //! Heaps, buffers and textures, and where they are in the address space of the graphics card.
+use super::direct::{ReadFromSubresource, WriteToSubresource};
 use super::newer::{GetProtectedResourceSession, ResourceDesc1};
 use super::*;
 use crate::format::{self, format};
@@ -423,6 +424,16 @@ pub unsafe extern "win64" fn OpenExistingHeapFromAddress(
     let desc = HeapDesc { size: size as u64, properties: WRITE_BACK, alignment: 0x1_0000, flags: SHARED_BUFFERS };
     give(Ref::new(Heap { device: Back::new(&this.object()), desc, memory: OnceLock::from(Some(memory)), tiles: OnceLock::new() }), id, out)
 }
+/// The same for a file mapping, whose memory stays as long as the program.
+pub unsafe extern "win64" fn OpenExistingHeapFromFileMapping(
+    this: This<Device>, mapping: usize, id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if !out.is_null() {
+        *out = 0;
+    }
+    let Some(address) = HOST.get().and_then(|host| (host.view)(mapping)) else { return E_INVALIDARG };
+    OpenExistingHeapFromAddress(this, address, id, out)
+}
 impl Heap {
     /// All of its memory, which exists only if something is placed in it.
     fn memory(&self) -> Option<&Arc<HeapMemory>> {
@@ -469,7 +480,7 @@ impl Heap {
 pub struct Resource {
     device: Back<Device>,
     pub desc: ResourceDesc,
-    properties: [u32; 5],
+    pub properties: [u32; 5],
     heap_flags: u32,
     pub body: Arc<Body>,
 }
@@ -483,7 +494,7 @@ impl Class for Resource {
         interfaces!(Resource, "ID3D12Resource"; [ID3D12_RESOURCE, ID3D12_RESOURCE1, ID3D12_RESOURCE2, ID3D12_PAGEABLE,
             ID3D12_DEVICE_CHILD, ID3D12_OBJECT] {
             (get_private::<Resource>) (set_private::<Resource>) (set_private_interface::<Resource>) (SetName::<Resource>)
-            (GetDevice::<Resource>) Map Unmap GetDesc GetGPUVirtualAddress "WriteToSubresource" "ReadFromSubresource"
+            (GetDevice::<Resource>) Map Unmap GetDesc GetGPUVirtualAddress WriteToSubresource ReadFromSubresource
             GetHeapProperties (GetProtectedResourceSession::<Resource>) GetDesc1
         })
     }
