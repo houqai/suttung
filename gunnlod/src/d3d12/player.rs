@@ -125,6 +125,10 @@ pub struct Player {
     default_sampler: Obj,
     no_depth: Obj,
     clear_shaders: HashMap<(usize, u8), Option<Obj>>,
+    /// Shaders for the same, at an offset inside the texture.
+    clear_rect_shaders: HashMap<(usize, u8), Option<Obj>>,
+    /// Pipelines that paint one value into a part of a target.
+    fill_pipelines: HashMap<(u32, u32, u8, bool, bool), Option<(Obj, Option<Obj>)>>,
     helpers: HashMap<&'static str, Option<Obj>>,
     show: Show,
     /// An MTLFence that every encoder passes on to the next one. It exists as soon as a shader
@@ -165,6 +169,8 @@ impl Player {
             default_sampler: SamplerDesc::DEFAULT.object(device)?,
             no_depth: DepthDesc::OFF.object(device)?,
             clear_shaders: HashMap::new(),
+            clear_rect_shaders: HashMap::new(),
+            fill_pipelines: HashMap::new(),
             helpers: HashMap::new(),
             show: Show::default(),
             order: None,
@@ -508,16 +514,23 @@ impl Player {
                 }
             }),
 
-            Command::Clear { target, color, depth, stencil, predicated } => {
+            Command::Clear { target, color, depth, stencil, rects, predicated } => {
                 if *predicated && !self.set.predicate_allows {
                     return;
                 }
                 let (Some(body), Some(target)) = (target.body(), target.target) else { return };
-                self.clear(Clear { _body: body, target, color: *color, depth: *depth, stencil: *stencil });
+                if rects.is_empty() {
+                    self.clear(Clear { _body: body, target, color: *color, depth: *depth, stencil: *stencil });
+                } else {
+                    // The whole-target clears before this one would otherwise run after it.
+                    self.end_encoder();
+                    self.finish_clears();
+                    self.fill_rects(&target, *color, *depth, *stencil, rects);
+                }
             }
-            Command::ClearAccess { view, values, is_float } => {
+            Command::ClearAccess { view, values, is_float, rects } => {
                 if self.set.predicate_allows {
-                    self.clear_access(view, *values, *is_float);
+                    self.clear_access(view, *values, *is_float, rects);
                 }
             }
 
@@ -577,7 +590,71 @@ impl Player {
             self.end(e, true);
         }
     }
-    fn clear_access(&mut self, view: &Descriptor, mut values: [u32; 4], is_float: bool) {
+    /// Clears parts of a target by drawing one value into each rectangle. A load action can only
+    /// replace the whole attachment, so the contents outside the rectangles have to stay loaded.
+    fn fill_rects(&mut self, target: &Target, color: [f32; 4], depth: Option<f32>, stencil: Option<u8>, rects: &[[i32; 4]]) {
+        let pixel = target.attachment.pixel;
+        let is_depth = format::is_depth(pixel);
+        let (write_depth, write_stencil) = if is_depth { (depth.is_some(), stencil.is_some()) } else { (false, false) };
+        if is_depth && !write_depth && !write_stencil {
+            return;
+        }
+        let key = (pixel, target.samples, target.kind as u8, write_depth, write_stencil);
+        let Some((shader, depth_state)) = self
+            .fill_pipelines
+            .entry(key)
+            .or_insert_with(|| fill_pipeline(pixel, target.samples, target.kind, write_depth, write_stencil))
+            .clone()
+        else {
+            return;
+        };
+        for slice in 0..target.slices {
+            let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+            let mut attachment = target.attachment;
+            attachment.slice += slice;
+            if is_depth {
+                attachment.depth(pass, None, None);
+            } else {
+                attachment.color(pass, 0, None);
+            }
+            msg!(pass, "setDefaultRasterSampleCount:", target.samples as usize => usize; ());
+            let commands = self.commands();
+            let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+            self.started(e, true);
+            msg!(e, "setRenderPipelineState:", shader.0 => Id; ());
+            let view = metal::Viewport {
+                x: 0.0, y: 0.0, width: target.size.0.into(), height: target.size.1.into(), near: 0.0, far: 1.0,
+            };
+            msg!(e, "setViewport:", view => metal::Viewport; ());
+            if let Some(state) = &depth_state {
+                msg!(e, "setDepthStencilState:", state.0 => Id; ());
+            }
+            let z = if is_depth { depth.unwrap_or(0.0) } else { 0.0 };
+            msg!(e, "setVertexBytes:length:atIndex:", &z => *const f32, 4 => usize, 0 => usize; ());
+            if is_depth {
+                if let Some(value) = stencil {
+                    msg!(e, "setStencilReferenceValue:", value as u32 => u32; ());
+                }
+            } else {
+                let values = color.map(f32::to_bits);
+                msg!(e, "setFragmentBytes:length:atIndex:", values.as_ptr() => *const u32, 16 => usize, 0 => usize; ());
+            }
+            for r in rects {
+                let (left, top) = (r[0].max(0) as usize, r[1].max(0) as usize);
+                let (right, bottom) = (r[2].min(target.size.0 as i32).max(0) as usize, r[3].min(target.size.1 as i32).max(0) as usize);
+                if left >= right || top >= bottom {
+                    continue;
+                }
+                let scissor = metal::ScissorRect { x: left, y: top, width: right - left, height: bottom - top };
+                msg!(e, "setScissorRect:", scissor => metal::ScissorRect; ());
+                // A triangle that covers the viewport, of which the scissor keeps the rectangle.
+                msg!(e, "drawPrimitives:vertexStart:vertexCount:", 3 => usize, 0 => usize, 3 => usize; ());
+            }
+            self.end(e, true);
+        }
+        self.changed = true;
+    }
+    fn clear_access(&mut self, view: &Descriptor, mut values: [u32; 4], is_float: bool, rects: &[[i32; 4]]) {
         let Some(_body) = view.body() else { return };
         if let (true, Some((buffer, start, len))) = (view.is_raw, view.buffer) {
             let len = len & !3;
@@ -599,11 +676,54 @@ impl Player {
         let Some(f) = format(view.format).filter(|_| view.texture != 0) else { return };
         let texture = view.texture as Id;
         let metal_type = msg!(texture, "textureType"; usize);
-        let shader = self.clear_shaders.entry((metal_type, f.kind as u8)).or_insert_with(|| clear_shader(metal_type, f.kind));
-        let Some(shader) = shader.clone() else { return };
         if is_float && f.kind != Numbers::Float {
             values = values.map(|v| f32::from_bits(v) as i32 as u32);
         }
+        if !rects.is_empty() && matches!(metal_type, 2 | 3 | 7) {
+            let (width, height) = (msg!(texture, "width"; usize), msg!(texture, "height"; usize));
+            let layers = if metal_type == 3 {
+                msg!(texture, "arrayLength"; usize)
+            } else if metal_type == 7 {
+                msg!(texture, "depth"; usize)
+            } else {
+                1
+            };
+            let parts: Vec<[i32; 4]> = rects
+                .iter()
+                .filter_map(|r| {
+                    let (left, top) = (r[0].max(0), r[1].max(0));
+                    let (right, bottom) = (r[2].min(width as i32), r[3].min(height as i32));
+                    (left < right && top < bottom).then_some([left, top, right, bottom])
+                })
+                .collect();
+            if parts.is_empty() {
+                return;
+            }
+            let Some(shader) = self
+                .clear_rect_shaders
+                .entry((metal_type, f.kind as u8))
+                .or_insert_with(|| clear_rect_shader(metal_type, f.kind))
+                .clone()
+            else {
+                return;
+            };
+            let e = self.compute();
+            msg!(e, "setComputePipelineState:", shader.0 => Id; ());
+            msg!(e, "setTexture:atIndex:", texture => Id, 0 => usize; ());
+            msg!(e, "setBytes:length:atIndex:", values.as_ptr() => *const u32, 16 => usize, 0 => usize; ());
+            for r in parts {
+                let offset = [r[0] as u32, r[1] as u32];
+                msg!(e, "setBytes:length:atIndex:", offset.as_ptr() => *const u32, 8 => usize, 1 => usize; ());
+                let size = Size { width: (r[2] - r[0]) as usize, height: (r[3] - r[1]) as usize, depth: layers };
+                msg!(e, "dispatchThreads:threadsPerThreadgroup:", size => Size,
+                    Size { width: 32, height: 1, depth: 1 } => Size; ());
+            }
+            self.told = Told::default();
+            self.changed = true;
+            return;
+        }
+        let shader = self.clear_shaders.entry((metal_type, f.kind as u8)).or_insert_with(|| clear_shader(metal_type, f.kind));
+        let Some(shader) = shader.clone() else { return };
         let e = self.compute();
         clear_texture(e, &shader, texture, values);
         self.told = Told::default();
@@ -1292,6 +1412,80 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
 /// Whether both draw to the same place. Only one of them may say that it does not write.
 fn is_same(a: &Target, b: &Target) -> bool {
     a.attachment == b.attachment && a.slices == b.slices
+}
+/// A pipeline that paints one value into a target. The shader's triangle covers the viewport,
+/// and a scissor rectangle keeps only the part that the clear names.
+fn fill_pipeline(
+    pixel: u32, samples: u32, kind: Numbers, write_depth: bool, write_stencil: bool,
+) -> Option<(Obj, Option<Obj>)> {
+    const SOURCE: &str = "\
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 corner(uint i [[vertex_id]], constant float& z [[buffer(0)]]) {
+    return float4(i == 1u ? 3.0 : -1.0, i == 2u ? 3.0 : -1.0, z, 1.0);
+}
+fragment float4 fill_float(constant float4& value [[buffer(0)]]) { return value; }
+fragment uint4 fill_uint(constant uint4& value [[buffer(0)]]) { return value; }
+fragment int4 fill_sint(constant int4& value [[buffer(0)]]) { return value; }
+fragment float4 fill_depth() { return float4(0.0); }
+";
+    let device = metal::device()?;
+    let name = if write_depth || write_stencil {
+        "fill_depth"
+    } else {
+        match kind {
+            Numbers::Float => "fill_float",
+            Numbers::Uint => "fill_uint",
+            Numbers::Sint => "fill_sint",
+        }
+    };
+    let vertex = metal::compile(SOURCE, "corner").map_err(once).ok()?;
+    let fragment = metal::compile(SOURCE, name).map_err(once).ok()?;
+    let d = metal::new(c"MTLRenderPipelineDescriptor");
+    msg!(d.0, "setVertexFunction:", vertex.0 => Id; ());
+    msg!(d.0, "setFragmentFunction:", fragment.0 => Id; ());
+    let mut depth_state = None;
+    if write_depth || write_stencil {
+        msg!(d.0, "setDepthAttachmentPixelFormat:", pixel as usize => usize; ());
+        if format::has_stencil(pixel) {
+            msg!(d.0, "setStencilAttachmentPixelFormat:", pixel as usize => usize; ());
+        }
+        let ds = metal::new(c"MTLDepthStencilDescriptor");
+        const ALWAYS: usize = 7;
+        msg!(ds.0, "setDepthCompareFunction:", ALWAYS => usize; ());
+        msg!(ds.0, "setDepthWriteEnabled:", write_depth => bool; ());
+        if write_stencil || format::has_stencil(pixel) {
+            let s = metal::new(c"MTLStencilDescriptor");
+            const KEEP: usize = 0;
+            const REPLACE: usize = 2;
+            msg!(s.0, "setStencilCompareFunction:", ALWAYS => usize; ());
+            msg!(s.0, "setStencilFailureOperation:", KEEP => usize; ());
+            msg!(s.0, "setDepthFailureOperation:", KEEP => usize; ());
+            msg!(s.0, "setDepthStencilPassOperation:", if write_stencil { REPLACE } else { KEEP } => usize; ());
+            msg!(s.0, "setReadMask:", 0xff => u32; ());
+            msg!(s.0, "setWriteMask:", if write_stencil { 0xff } else { 0 } => u32; ());
+            msg!(ds.0, "setFrontFaceStencil:", s.0 => Id; ());
+            msg!(ds.0, "setBackFaceStencil:", s.0 => Id; ());
+        }
+        depth_state = Obj::owned(msg!(device, "newDepthStencilStateWithDescriptor:", ds.0 => Id; Id));
+        if depth_state.is_none() {
+            once("Metal cannot make a depth state for a clear".into());
+            return None;
+        }
+    } else {
+        let colors = msg!(d.0, "colorAttachments"; Id);
+        let c = msg!(colors, "objectAtIndexedSubscript:", 0 => usize; Id);
+        msg!(c, "setPixelFormat:", pixel as usize => usize; ());
+        msg!(c, "setWriteMask:", 0xf => usize; ());
+    }
+    msg!(d.0, "setRasterSampleCount:", samples as usize => usize; ());
+    let mut problem: Id = std::ptr::null_mut();
+    let made = msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id);
+    if made.is_null() {
+        once(format!("Metal cannot make a fill pipeline: {}", metal::error(problem)));
+        return None;
+    }
+    Some((Obj::owned(made)?, depth_state))
 }
 fn copy_buffer(blit: Id, from: (Id, usize), to: (Id, usize), len: usize) {
     msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",

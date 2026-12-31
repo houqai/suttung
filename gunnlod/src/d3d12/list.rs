@@ -78,8 +78,16 @@ pub enum Command {
     /// The first buffer that gets vertices. Of each: address, size, and where the number of bytes is.
     Streams(u32, Vec<[u64; 3]>),
     Targets(Vec<Option<Arc<Descriptor>>>, Option<Arc<Descriptor>>),
-    Clear { target: Arc<Descriptor>, color: [f32; 4], depth: Option<f32>, stencil: Option<u8>, predicated: bool },
-    ClearAccess { view: Arc<Descriptor>, values: [u32; 4], is_float: bool },
+    Clear {
+        target: Arc<Descriptor>,
+        color: [f32; 4],
+        depth: Option<f32>,
+        stencil: Option<u8>,
+        /// Empty for the whole target, otherwise the parts to change.
+        rects: Vec<[i32; 4]>,
+        predicated: bool,
+    },
+    ClearAccess { view: Arc<Descriptor>, values: [u32; 4], is_float: bool, rects: Vec<[i32; 4]> },
     BeginQuery(Ref<QueryHeap>, u32),
     EndQuery(Ref<QueryHeap>, u32),
     ResolveQueries { heap: Ref<QueryHeap>, first: u32, count: u32, to: (Arc<Body>, u64) },
@@ -382,14 +390,33 @@ unsafe fn covers_all(target: &Descriptor, count: u32, rects: *const [i32; 4]) ->
     let is_whole = |r: &[i32; 4]| r[0] <= 0 && r[1] <= 0 && r[2] >= t.size.0 as i32 && r[3] >= t.size.1 as i32;
     count == 0 || rects.is_null() || std::slice::from_raw_parts(rects, count as usize).iter().any(is_whole)
 }
+/// The parts of a target that a clear changes, cut to its size. None if that leaves nothing.
+unsafe fn clear_rects(target: &Descriptor, count: u32, rects: *const [i32; 4]) -> Option<Vec<[i32; 4]>> {
+    let t = target.target.as_ref()?;
+    let (width, height) = (t.size.0 as i32, t.size.1 as i32);
+    let mut kept = Vec::new();
+    for r in std::slice::from_raw_parts(rects, count as usize) {
+        let (left, top) = (r[0].max(0), r[1].max(0));
+        let (right, bottom) = (r[2].min(width), r[3].min(height));
+        if left < right && top < bottom {
+            kept.push([left, top, right, bottom]);
+        }
+    }
+    Some(kept)
+}
 unsafe fn clear(
     this: L, handle: usize, color: [f32; 4], depth: Option<f32>, stencil: Option<u8>, count: u32, rects: *const [i32; 4],
 ) {
     let Some(target) = read(handle) else { return };
+    let mut chosen = Vec::new();
     if !covers_all(&target, count, rects) {
-        return once("clearing a part of a target is not supported".into());
+        let Some(rects) = clear_rects(&target, count, rects) else { return };
+        if rects.is_empty() {
+            return;
+        }
+        chosen = rects;
     }
-    this.note(Command::Clear { target, color, depth, stencil, predicated: true });
+    this.note(Command::Clear { target, color, depth, stencil, rects: chosen, predicated: true });
 }
 unsafe extern "win64" fn ClearRenderTargetView(this: L, handle: usize, color: *const [f32; 4], count: u32, rects: *const [i32; 4]) {
     clear(this, handle, *color, None, None, count, rects);
@@ -400,20 +427,25 @@ unsafe extern "win64" fn ClearDepthStencilView(
     let (depth, stencil) = ((flags & 1 != 0).then_some(depth), (flags & 2 != 0).then_some(stencil));
     clear(this, handle, [0.0; 4], depth, stencil, count, rects);
 }
-unsafe fn clear_access(this: L, handle: usize, values: *const [u32; 4], is_float: bool) {
+unsafe fn clear_access(
+    this: L, handle: usize, values: *const [u32; 4], is_float: bool, count: u32, rects: *const [i32; 4],
+) {
     if let Some(view) = read(handle) {
-        this.note(Command::ClearAccess { view, values: *values, is_float });
+        let rects = if count == 0 || rects.is_null() { Vec::new() } else {
+            std::slice::from_raw_parts(rects, count as usize).to_vec()
+        };
+        this.note(Command::ClearAccess { view, values: *values, is_float, rects });
     }
 }
 unsafe extern "win64" fn ClearUnorderedAccessViewUint(
-    this: L, _gpu: usize, handle: usize, _resource: usize, values: *const [u32; 4], _count: u32, _rects: usize,
+    this: L, _gpu: usize, handle: usize, _resource: usize, values: *const [u32; 4], count: u32, rects: *const [i32; 4],
 ) {
-    clear_access(this, handle, values, false);
+    clear_access(this, handle, values, false, count, rects);
 }
 unsafe extern "win64" fn ClearUnorderedAccessViewFloat(
-    this: L, _gpu: usize, handle: usize, _resource: usize, values: *const [u32; 4], _count: u32, _rects: usize,
+    this: L, _gpu: usize, handle: usize, _resource: usize, values: *const [u32; 4], count: u32, rects: *const [i32; 4],
 ) {
-    clear_access(this, handle, values, true);
+    clear_access(this, handle, values, true, count, rects);
 }
 unsafe extern "win64" fn DiscardResource(_this: L, _resource: usize, _region: usize) {}
 
@@ -483,7 +515,9 @@ unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const Pa
     resolves.clear();
     for t in targets {
         if let Some(target) = read(t.handle).filter(|_| t.beginning.clears()) {
-            this.note(Command::Clear { target, color: t.beginning.values, depth: None, stencil: None, predicated: false });
+            this.note(Command::Clear {
+                target, color: t.beginning.values, depth: None, stencil: None, rects: Vec::new(), predicated: false,
+            });
         }
         resolves.extend(t.ending.resolves());
     }
@@ -494,7 +528,9 @@ unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const Pa
         let depth = first.clears().then_some(first.values[0]);
         let stencil = second.clears().then_some(second.values[1].to_bits() as u8);
         if let Some(target) = depth_target.clone().filter(|_| depth.is_some() || stencil.is_some()) {
-            this.note(Command::Clear { target, color: [0.0; 4], depth, stencil, predicated: false });
+            this.note(Command::Clear {
+                target, color: [0.0; 4], depth, stencil, rects: Vec::new(), predicated: false,
+            });
         }
         resolves.extend(d.endings[0].resolves());
     }

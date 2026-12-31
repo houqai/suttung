@@ -38,6 +38,8 @@ pub struct Target {
     pub slices: u32,
     pub size: (u32, u32),
     pub samples: u32,
+    /// Numbers of the view, for shaders that write one value.
+    pub kind: format::Kind,
     /// Neither the depth nor the stencil is written.
     pub read_only: bool,
 }
@@ -487,7 +489,8 @@ fn target(body: &Arc<Body>, dxgi: u32, sub: Sub, count: u32, read_only: bool) ->
     let desc: &Desc = body.desc()?;
     let texture = body.texture(sub.plane)?;
     let base = msg!(texture, "pixelFormat"; usize) as u32;
-    let mut pixel = format(if dxgi == 0 { desc.format } else { dxgi })?.pixel;
+    let shape = format(if dxgi == 0 { desc.format } else { dxgi })?;
+    let mut pixel = shape.pixel;
     if format::is_depth(base) {
         pixel = base;
     }
@@ -509,6 +512,7 @@ fn target(body: &Arc<Body>, dxgi: u32, sub: Sub, count: u32, read_only: bool) ->
         slices,
         size: (width, height),
         samples: desc.samples,
+        kind: shape.kind,
         read_only,
     });
     (sub.level < desc.mips && slices > 0).then_some(view)

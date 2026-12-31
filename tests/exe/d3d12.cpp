@@ -443,6 +443,114 @@ static void predication() {
     CHECK(dispatch(on, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == 0);
 }
 
+/// Clears of part of a target only change the rectangles that are named.
+static void partial_clears() {
+    float white[4] = {1, 1, 1, 1}, red[4] = {1, 0, 0, 1};
+    Resource colour = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(colour, nullptr, start(rtv));
+    D3D12_RECT parts[] = {{1, 1, 3, 3}, {0, 0, 1, 1}};
+    run([&](auto *list) {
+        list->ClearRenderTargetView(start(rtv), white, 0, nullptr);
+        list->ClearRenderTargetView(start(rtv), red, 2, parts);
+        // Rectangles outside or empty change nothing.
+        D3D12_RECT nothing[] = {{-4, -4, 0, 0}, {4, 4, 8, 8}, {2, 2, 2, 2}};
+        list->ClearRenderTargetView(start(rtv), red, 3, nothing);
+    });
+    auto t = read_texture(colour);
+    auto texel = [&](int x, int y) { return &t[(y * 4 + x) * 4]; };
+    CHECK(texel(0, 0)[0] == bits(1.0f) && texel(0, 0)[1] == 0 && texel(0, 0)[3] == bits(1.0f));
+    CHECK(texel(2, 2)[0] == bits(1.0f) && texel(2, 2)[1] == 0);
+    CHECK(texel(3, 0)[0] == bits(1.0f) && texel(3, 0)[1] == bits(1.0f));
+    CHECK(texel(3, 3)[0] == bits(1.0f) && texel(3, 3)[1] == bits(1.0f));
+    CHECK(texel(0, 3)[1] == bits(1.0f));
+
+    Resource plain = texture(4, 4, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    auto pdsv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+    device->CreateDepthStencilView(plain, nullptr, start(pdsv));
+    D3D12_RECT middle[] = {{1, 1, 3, 3}};
+    run([&](auto *list) {
+        list->ClearDepthStencilView(start(pdsv), D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+        list->ClearDepthStencilView(start(pdsv), D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 1, middle);
+    });
+    auto pd = read_texture(plain);
+    CHECK(pd[0] == bits(0.5f) && pd[5] == bits(0.25f) && pd[10] == bits(0.25f) && pd[15] == bits(0.5f));
+
+    // Depth and stencil can be cleared in different parts, one without the other.
+    Resource depth = texture(4, 4, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    auto dsv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+    device->CreateDepthStencilView(depth, nullptr, start(dsv));
+    run([&](auto *list) {
+        list->ClearDepthStencilView(start(dsv), D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0, 0, nullptr);
+        list->ClearDepthStencilView(start(dsv), D3D12_CLEAR_FLAG_STENCIL, 0, 3, 0, nullptr);
+        list->ClearDepthStencilView(start(dsv), D3D12_CLEAR_FLAG_STENCIL, 0, 7, 1, middle);
+        list->ClearDepthStencilView(start(dsv), D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 1, middle);
+    });
+    auto d = read_texture(depth, 0), s = read_texture(depth, 1);
+    CHECK(d[0] == bits(0.5f) && d[5] == bits(0.25f) && d[10] == bits(0.25f) && d[15] == bits(0.5f));
+    CHECK(s[0] == 0x03030303 && s[1] == 0x03070703 && s[2] == 0x03070703 && s[3] == 0x03030303);
+
+    // Every slice of an array gets the same part cleared.
+    Resource layers = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, 2);
+    D3D12_RENDER_TARGET_VIEW_DESC ad = {};
+    ad.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    ad.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    ad.Texture2DArray = {0, 0, 2, 0};
+    auto lrtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(layers, &ad, start(lrtv));
+    run([&](auto *list) {
+        list->ClearRenderTargetView(start(lrtv), white, 0, nullptr);
+        list->ClearRenderTargetView(start(lrtv), red, 1, middle);
+    });
+    for (UINT slice = 0; slice < 2; slice++) {
+        auto v = read_texture(layers, slice);
+        CHECK(v[0] == bits(1.0f) && v[4] == bits(1.0f) && v[(1 * 4 + 1) * 4] == bits(1.0f) && v[(1 * 4 + 1) * 4 + 1] == 0);
+        CHECK(v[(1 * 4 + 3) * 4 + 1] == bits(1.0f));
+    }
+
+    // Multisampled targets keep their samples, and the result resolves as usual.
+    Resource mixed = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, 1, 4);
+    Resource resolved = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    auto mrtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(mixed, nullptr, start(mrtv));
+    run([&](auto *list) {
+        list->ClearRenderTargetView(start(mrtv), white, 0, nullptr);
+        list->ClearRenderTargetView(start(mrtv), red, 1, middle);
+        list->ResolveSubresource(resolved, 0, mixed, 0, DXGI_FORMAT_R32G32B32A32_FLOAT);
+    });
+    auto m = read_texture(resolved);
+    CHECK(m[0] == bits(1.0f) && m[1] == bits(1.0f) && m[(1 * 4 + 1) * 4] == bits(1.0f) && m[(1 * 4 + 1) * 4 + 1] == 0);
+    CHECK(m[(2 * 4 + 2) * 4 + 1] == 0 && m[(3 * 4 + 3) * 4 + 1] == bits(1.0f));
+
+    // Clearing an unordered access texture also takes rectangles.
+    Resource values = texture(4, 4, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    device->CreateUnorderedAccessView(values, nullptr, nullptr, cpu(60));
+    run([&](auto *list) {
+        uint32_t zero[4] = {}, nine[4] = {9, 9, 9, 9};
+        list->ClearUnorderedAccessViewUint(gpu(60), cpu(60), values, zero, 0, nullptr);
+        list->ClearUnorderedAccessViewUint(gpu(60), cpu(60), values, nine, 2, parts);
+    });
+    auto u = read_texture(values);
+    CHECK(u[0] == 9 && u[5] == 9 && u[10] == 9 && u[15] == 0 && u[3] == 0 && u[12] == 0);
+
+    // Every slice of an array gets the same part.
+    Resource arrays = texture(4, 4, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 1, 2);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
+    ud.Format = DXGI_FORMAT_R32_UINT;
+    ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    ud.Texture2DArray = {0, 0, 2, 0};
+    device->CreateUnorderedAccessView(arrays, nullptr, &ud, cpu(61));
+    run([&](auto *list) {
+        uint32_t zero[4] = {}, five[4] = {5, 5, 5, 5};
+        list->ClearUnorderedAccessViewUint(gpu(61), cpu(61), arrays, zero, 0, nullptr);
+        list->ClearUnorderedAccessViewUint(gpu(61), cpu(61), arrays, five, 1, middle);
+    });
+    for (UINT slice = 0; slice < 2; slice++) {
+        auto v = read_texture(arrays, slice);
+        CHECK(v[0] == 0 && v[5] == 5 && v[10] == 5 && v[15] == 0);
+    }
+}
+
 /// Triangles that cover everything, with a color from the vertices and a texture.
 static void drawing() {
     Shader v{VERTEX, {{"POSITION", 0, 0, 3, 0, 0xf0f}, {"COLOR", 0, 0, 3, 1, 0xf0f}}, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
@@ -1700,6 +1808,7 @@ int main(int argc, char **argv) {
     spaces();
     copies();
     predication();
+    partial_clears();
     drawing();
     D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_6};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);

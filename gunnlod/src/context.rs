@@ -3379,6 +3379,28 @@ pub fn clear_shader(metal_type: usize, kind: Numbers) -> Option<Obj> {
     );
     compute_pipeline(&source, "clear")
 }
+/// Fills a rectangle of a texture, at an offset that the caller gives. The threads cover only
+/// that rectangle; the array or the depth of a 3D texture is passed to the shader as usual.
+pub fn clear_rect_shader(metal_type: usize, kind: Numbers) -> Option<Obj> {
+    let ty = match kind {
+        Numbers::Float => "float",
+        Numbers::Uint => "uint",
+        Numbers::Sint => "int",
+    };
+    let (name, place) = match metal_type {
+        2 => ("2d", "at.xy + offset"),
+        3 => ("2d_array", "at.xy + offset, at.z"),
+        7 => ("3d", "at + uint3(offset.x, offset.y, 0)"),
+        9 => ("_buffer", "at.x + offset.x"),
+        _ => return None,
+    };
+    let source = format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n\
+         kernel void clear(texture{name}<{ty}, access::write> t [[texture(0)]], constant {ty}4& value [[buffer(0)]], \
+         constant uint2& offset [[buffer(1)]], uint3 at [[thread_position_in_grid]]) {{ t.write(value, {place}); }}"
+    );
+    compute_pipeline(&source, "clear")
+}
 /// Runs such a shader.
 pub fn clear_texture(e: Id, shader: &Obj, texture: Id, values: [u32; 4]) {
     let width = msg!(texture, "width"; usize);
