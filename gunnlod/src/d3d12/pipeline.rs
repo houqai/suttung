@@ -554,9 +554,14 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         None if is_mesh => root::MESH,
         None => root::VERTEX,
     };
+    let vertex_role = if tessellation.as_ref().is_some_and(|t| !matches!(t.patch.primitive, 3 | 4)) {
+        Role::DomainBuffer
+    } else {
+        Role::Usual
+    };
     let colors = if dual_source { Role::DualSource } else { Role::Usual };
     let work = Graphics {
-        vertex: Part::new(vertex.ok_or(E_INVALIDARG)?, Role::Usual, visibility),
+        vertex: Part::new(vertex.ok_or(E_INVALIDARG)?, vertex_role, visibility),
         tessellation,
         is_mesh,
         amplification: amplification.map(|a| Part::new(a, Role::Usual, root::AMPLIFICATION)),

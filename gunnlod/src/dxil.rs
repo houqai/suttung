@@ -2598,8 +2598,14 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         Stage::Hull | Stage::Domain => Some(shader.patch.ok_or("the shader does not describe its patches")?),
         _ => None,
     };
-    if patch.is_some_and(|p| !matches!(p.domain, 2 | 3)) {
-        return Err("tessellation of lines is not supported".into());
+    if let Some(p) = patch {
+        if p.domain == 1 {
+            if shader.stage != Stage::Hull && role != Role::DomainBuffer {
+                return Err("tessellated lines do not run as a patch".into());
+            }
+        } else if !matches!(p.domain, 2 | 3) {
+            return Err(format!("the tessellation domain {} is not supported", p.domain).into());
+        }
     }
     let main = match (role, patch) {
         (Role::Patch, Some(p)) => p.function.ok_or("the shader has no function for patches")?,
@@ -2634,13 +2640,21 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                     let place = (p.register + row) * 4 + p.first_column + column;
                     let _ = write!(stores, "{memory}[at + {place}u] = as_type<uint>(o{}[{row}].{}); ", p.id, LETTERS[column as usize]);
                 }
-                let edges = if patch.is_some_and(|p| p.domain == 3) { 4 } else { 3 };
+                let edges = match patch.map(|p| p.domain) {
+                    Some(3) => 4,
+                    Some(1) => 2,
+                    _ => 3,
+                };
                 let first = match p.system {
                     semantic::EDGE_FACTOR => 0,
                     semantic::INSIDE_FACTOR => edges,
                     _ => continue,
                 };
-                let all = if edges == 4 { 6 } else { 4 };
+                let all = match edges {
+                    4 => 6,
+                    2 => 2,
+                    _ => 4,
+                };
                 let _ = write!(stores, "factors[in_patch * {all}u + {}u] = half(o{}[{row}].x); ", first + row, p.id);
             }
         }
@@ -2784,11 +2798,14 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         (Stage::Domain, Role::DomainBuffer) => {
             start.insert_str(0, "    uint at = in_grid * info[0];\n");
             start.insert_str(0, "    uint in_instance = as_type<uint>(coordinates[in_grid].w);\n");
-            if patch.is_some_and(|p| p.domain == 3) {
+            let domain = patch.map_or(0, |p| p.domain);
+            if domain == 3 {
                 start.insert_str(0, "    float2 in_domain = as_type<float2>(coordinates[in_grid].xy);\n");
-            } else {
+            } else if domain == 2 {
                 start.insert_str(0, "    float3 in_domain = float3(in_xy, 1.0 - in_xy.x - in_xy.y);\n");
                 start.insert_str(0, "    float2 in_xy = as_type<float2>(coordinates[in_grid].xy);\n");
+            } else {
+                start.insert_str(0, "    float2 in_domain = as_type<float2>(coordinates[in_grid].xy);\n");
             }
             start.insert_str(0, "    uint in_patch = coordinates[in_grid].z;\n");
             parameters.push("uint in_grid [[thread_position_in_grid]]".into());
@@ -3306,6 +3323,7 @@ mod tests {
             let roles: &[Role] = match shader.stage {
                 Stage::Vertex => &[Role::Usual, Role::Capture],
                 Stage::Hull => &[Role::Usual, Role::Patch],
+                Stage::Domain if shader.patch.is_some_and(|p| p.domain == 1) => &[Role::DomainBuffer],
                 _ => &[Role::Usual],
             };
             for role in roles {

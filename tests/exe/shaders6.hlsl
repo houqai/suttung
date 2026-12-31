@@ -159,6 +159,27 @@ Corner ds_point(Factors f, float3 at : SV_DomainLocation, const OutputPatch<Poin
     c.color = float3(f.bump, points[0].color.x, points[2].color.z);
     return c;
 }
+struct LineFactors { float edges[2] : SV_TessFactor; };
+LineFactors line_constants(InputPatch<Corner, 2> patch) {
+    LineFactors f;
+    f.edges[0] = edge_factor;
+    f.edges[1] = inside_factor;
+    return f;
+}
+[domain("isoline")] [partitioning("integer")] [outputtopology("line")] [outputcontrolpoints(2)] [patchconstantfunc("line_constants")]
+Point hs_line(InputPatch<Corner, 2> patch, uint i : SV_OutputControlPointID) {
+    Point p;
+    p.position = patch[i].position.xyz;
+    p.color = patch[i].color;
+    return p;
+}
+[domain("isoline")]
+Corner ds_line(LineFactors f, float2 at : SV_DomainLocation, const OutputPatch<Point, 2> points) {
+    Corner c;
+    c.position = float4(lerp(points[0].position, points[1].position, at.x), 1);
+    c.color = float3(at.x, at.y, f.edges[1]);
+    return c;
+}
 QuadFactors quad_constants(InputPatch<Corner, 4> patch) {
     QuadFactors f;
     for (uint i = 0; i < 4; i++) f.edges[i] = edge_factor;

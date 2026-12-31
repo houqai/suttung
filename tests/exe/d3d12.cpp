@@ -1506,6 +1506,12 @@ static void tessellation(const std::string &version) {
     bool drew_points = false;
     for (int i = 0; i < 64; i++) drew_points |= pixels[i * 4 + 3] != 0;
     CHECK(drew_points);
+
+    Pipeline line_patch = make("hs_line", "ds_line", D3D12_CULL_MODE_NONE);
+    draw(line_patch, 2, 2, 2, [](auto *list) { list->DrawInstanced(2, 1, 2, 0); });
+    bool drew_line = false;
+    for (int i = 0; i < 64; i++) drew_line |= pixels[i * 4 + 3] != 0;
+    CHECK(drew_line);
 }
 
 /// Shaders that make their triangles themselves.
