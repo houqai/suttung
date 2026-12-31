@@ -33,6 +33,7 @@ const STATE_RESOLVE_DEST: u32 = 0x1000;
 const STATE_RESOLVE_SOURCE: u32 = 0x2000;
 const STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
 const STATE_INDEX_BUFFER: u32 = 0x2;
+const STATE_RENDER_TARGET: u32 = 0x4;
 
 pub const GRAPHICS: usize = 0;
 pub const COMPUTE: usize = 1;
@@ -132,6 +133,8 @@ pub struct List {
     states: Mutex<HashMap<usize, (Arc<Body>, u32)>>,
     /// The same for the subresources of textures.
     textures: Mutex<HashMap<usize, TextureStates>>,
+    /// The color render targets that the program last bound.
+    targets: Mutex<Vec<Option<Arc<Descriptor>>>>,
     /// A bundle may change the state in ways that a list cannot see while it records.
     has_bundle: AtomicBool,
 }
@@ -465,6 +468,40 @@ impl List {
             }
         }
     }
+    /// Reports a render target whose resource is in a state other than the one the operation needs.
+    fn check_target_use(&self, target: &Descriptor, required: u32, what: &str) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(view) = target.target else { return };
+        let Some(body) = target.body() else { return };
+        let Some(desc) = body.desc() else { return };
+        if view.attachment.is_3d {
+            self.check_use(what, required, self.texture_state(&body, view.attachment.level));
+            return;
+        }
+        let mips = desc.mips.max(1);
+        let first = view.attachment.slice;
+        let end = first.saturating_add(view.slices);
+        for slice in first..end {
+            self.check_use(what, required, self.texture_state(&body, view.attachment.level + slice * mips));
+        }
+    }
+    /// Reports the bound color render targets that the current pipeline uses in the wrong state.
+    fn check_targets(&self) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
+        let Work::Graphics(graphics) = &pipeline.work else { return };
+        if graphics.target_count == 0 {
+            return;
+        }
+        let targets = self.targets.lock().unwrap().clone();
+        for target in targets.into_iter().take(graphics.target_count).flatten() {
+            self.check_target_use(&target, STATE_RENDER_TARGET, "render target");
+        }
+    }
 }
 type L = This<List>;
 
@@ -481,6 +518,7 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
         resolves: Mutex::default(), pipeline: Mutex::new(pipeline), roots: Mutex::new([None, None]),
         vertices: Mutex::new([(0, 0, 0); VERTEX_BUFFERS]), indices: Mutex::new(None),
         states: Mutex::default(), textures: Mutex::default(),
+        targets: Mutex::default(),
         has_bundle: AtomicBool::new(false),
     })
 }
@@ -507,6 +545,7 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     *this.indices.lock().unwrap() = None;
     this.states.lock().unwrap().clear();
     this.textures.lock().unwrap().clear();
+    this.targets.lock().unwrap().clear();
     this.has_bundle.store(false, SeqCst);
     S_OK
 }
@@ -520,11 +559,17 @@ unsafe extern "win64" fn ClearState(this: L, pipeline: This<Pipeline>) {
 unsafe extern "win64" fn DrawInstanced(this: L, count: u32, instances: u32, first: u32, first_instance: u32) {
     this.check_root(GRAPHICS, true, "draw");
     this.check_buffers(false, count, instances, first);
+    if count != 0 && instances != 0 {
+        this.check_targets();
+    }
     this.note(Command::Draw { count, instances, first, first_instance });
 }
 unsafe extern "win64" fn DrawIndexedInstanced(this: L, count: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     this.check_root(GRAPHICS, true, "draw");
     this.check_buffers(true, count, instances, first);
+    if count != 0 && instances != 0 {
+        this.check_targets();
+    }
     this.note(Command::DrawIndexed { count, instances, first, base, first_instance });
 }
 unsafe extern "win64" fn Dispatch(this: L, x: u32, y: u32, z: u32) {
@@ -533,6 +578,9 @@ unsafe extern "win64" fn Dispatch(this: L, x: u32, y: u32, z: u32) {
 }
 unsafe extern "win64" fn DispatchMesh(this: L, x: u32, y: u32, z: u32) {
     this.check_root(GRAPHICS, true, "draw");
+    if x != 0 && y != 0 && z != 0 {
+        this.check_targets();
+    }
     this.note(Command::DispatchMesh([x, y, z]));
 }
 unsafe extern "win64" fn ExecuteIndirect(
@@ -772,7 +820,8 @@ unsafe extern "win64" fn SetRootUnorderedAccess<const W: usize>(this: L, paramet
 
 unsafe extern "win64" fn OMSetRenderTargets(this: L, count: u32, targets: *const usize, is_range: i32, depth: *const usize) {
     let handle = |i: usize| if is_range != 0 { *targets + i * super::descriptors::STEP } else { *targets.add(i) };
-    let targets = (0..count as usize).map(|i| read(handle(i))).collect();
+    let targets: Vec<Option<Arc<Descriptor>>> = (0..count as usize).map(|i| read(handle(i))).collect();
+    *this.targets.lock().unwrap() = targets.clone();
     this.note(Command::Targets(targets, depth.as_ref().and_then(|d| read(*d))));
 }
 unsafe fn covers_all(target: &Descriptor, count: u32, rects: *const [i32; 4]) -> bool {
@@ -809,6 +858,9 @@ unsafe fn clear(
     this.note(Command::Clear { target, color, depth, stencil, rects: chosen, predicated: true });
 }
 unsafe extern "win64" fn ClearRenderTargetView(this: L, handle: usize, color: *const [f32; 4], count: u32, rects: *const [i32; 4]) {
+    if let Some(target) = read(handle) {
+        this.check_target_use(&target, STATE_RENDER_TARGET, "render target clear");
+    }
     clear(this, handle, *color, None, None, count, rects);
 }
 unsafe extern "win64" fn ClearDepthStencilView(
@@ -905,6 +957,7 @@ unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const Pa
     resolves.clear();
     for t in targets {
         if let Some(target) = read(t.handle).filter(|_| t.beginning.clears()) {
+            this.check_target_use(&target, STATE_RENDER_TARGET, "render target clear");
             this.note(Command::Clear {
                 target, color: t.beginning.values, depth: None, stencil: None, rects: Vec::new(), predicated: false,
             });
@@ -924,9 +977,12 @@ unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const Pa
         }
         resolves.extend(d.endings[0].resolves());
     }
-    this.note(Command::Targets(targets.iter().map(|t| read(t.handle)).collect(), depth_target));
+    let bound: Vec<Option<Arc<Descriptor>>> = targets.iter().map(|t| read(t.handle)).collect();
+    *this.targets.lock().unwrap() = bound.clone();
+    this.note(Command::Targets(bound, depth_target));
 }
 unsafe extern "win64" fn EndRenderPass(this: L) {
+    this.targets.lock().unwrap().clear();
     let resolves = std::mem::take(&mut *this.resolves.lock().unwrap());
     this.commands().extend(resolves);
 }

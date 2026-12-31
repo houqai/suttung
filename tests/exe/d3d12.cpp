@@ -2942,6 +2942,10 @@ static void debug_checks() {
     D3D12_INDEX_BUFFER_VIEW short_index = {vertices->GetGPUVirtualAddress(), 2, DXGI_FORMAT_R16_UINT};
     D3D12_INDEX_BUFFER_VIEW bad_format = {vertices->GetGPUVirtualAddress(), 256, DXGI_FORMAT_R8_UINT};
     D3D12_INDEX_BUFFER_VIEW good_index = {vertices->GetGPUVirtualAddress(), 256, DXGI_FORMAT_R16_UINT};
+    Resource render_target = texture(8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto render_targets = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv = start(render_targets);
+    device->CreateRenderTargetView(render_target, nullptr, rtv);
     queue->ClearStoredMessages();
     record([&](auto *list) {
         list->SetPipelineState(drawing);
@@ -3167,6 +3171,49 @@ static void debug_checks() {
         list->IASetVertexBuffers(0, 1, &good_vertices);
         list->IASetIndexBuffer(&good_index);
         list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
+    // The states of render targets used by drawing and clearing.
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    float clear_color[4] = {0, 0, 0, 1};
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+        list->ClearRenderTargetView(rtv, clear_color, 0, nullptr);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        list->ClearRenderTargetView(rtv, clear_color, 0, nullptr);
     });
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
 
