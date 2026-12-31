@@ -1337,13 +1337,10 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
 
     fn indirect(&mut self, signature: &Signature, most: u32, arguments: &(Arc<Body>, u64), count: Option<&(Arc<Body>, u64)>) {
         let draws = !matches!(signature.kind, Indirect::Dispatch | Indirect::DispatchRays);
-        if draws && self.captures() {
-            return once("indirect drawing with tessellation, or that writes vertices, is not supported".into());
-        }
         if draws && self.has_mesh() != (signature.kind == Indirect::DispatchMesh) {
             return;
         }
-        if signature.steps.iter().any(|s| !s.kind.is_command()) {
+        if (draws && self.captures()) || signature.steps.iter().any(|s| !s.kind.is_command()) {
             self.indirect_changes(signature, most, arguments, count);
             return;
         }
@@ -1490,6 +1487,32 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                     | Indirect::Dispatch
                     | Indirect::DispatchMesh
                     | Indirect::DispatchRays => {
+                        if self.captures() && matches!(step.kind, Indirect::Draw | Indirect::DrawIndexed) {
+                            if !synced {
+                                self.wait_for_indirect();
+                            }
+                            let Some(cpu_at) = record.checked_add(step.offset as usize) else {
+                                failed = true;
+                                break 'commands;
+                            };
+                            let number = if matches!(step.kind, Indirect::Draw) { 4 } else { 5 };
+                            let Some(words) = indirect_words(body, cpu_at, number) else {
+                                failed = true;
+                                break 'commands;
+                            };
+                            if step.kind == Indirect::Draw {
+                                self.command(&Command::Draw {
+                                    count: words[0], instances: words[1], first: words[2], first_instance: words[3],
+                                });
+                            } else {
+                                self.command(&Command::DrawIndexed {
+                                    count: words[0], instances: words[1], first: words[2],
+                                    base: words[3] as i32, first_instance: words[4],
+                                });
+                            }
+                            synced = false;
+                            continue;
+                        }
                         let Some(at) = start.checked_add(record).and_then(|n| n.checked_add(step.offset as usize)) else {
                             failed = true;
                             break 'commands;

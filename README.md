@@ -189,8 +189,7 @@ neither do games that need protection against cheating.
 - In ray tracing: storing acceleration structures in files, root signatures and other descriptions
   inside of libraries, static samplers in local root signatures, and libraries with functions that
   are not inlined.
-- In Direct3D 12: tessellation and stream output with indirect drawing, tessellation into lines or points,
-  and stream output after tessellation.
+- In Direct3D 12: tessellation into lines or points, and stream output after tessellation.
   Textures in a heap do not share its memory, and neither do its tiles. Reserved resources need
   macOS 26.4, only have two dimensions, and shaders always see them as fully mapped. The debug layer does not exist.
 - OpenGL, and all other versions of Direct3D.

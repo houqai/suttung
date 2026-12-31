@@ -2078,7 +2078,7 @@ static void tessellation_5() {
     auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
     device->CreateRenderTargetView(target, nullptr, start(rtv));
     uint32_t constants[4] = {bits(2.0f), bits(2.0f), 0, 0};
-    auto draw = [&](UINT instances) {
+    auto draw = [&](const std::function<void(ID3D12GraphicsCommandList *)> &how) {
         run([&](auto *list) {
             D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
             float black[4] = {};
@@ -2092,7 +2092,7 @@ static void tessellation_5() {
             D3D12_RECT rect = {0, 0, 8, 8};
             list->RSSetViewports(1, &viewport);
             list->RSSetScissorRects(1, &rect);
-            list->DrawInstanced(6, instances, 0, 0);
+            how(list);
         });
         auto t = read_texture(target);
         auto at = [&](int x, int y) { return (const float *)&t[(y * 8 + x) * 4]; };
@@ -2101,8 +2101,15 @@ static void tessellation_5() {
         CHECK(close(at(5, 2)[0], 0.25f) && close(at(5, 2)[1], 0.5f) && close(at(5, 2)[2], 0.5f));
         CHECK(at(1, 1)[0] == 0 && at(1, 1)[1] == 0 && at(1, 1)[2] == 0);
     };
-    draw(1);
-    draw(2);
+    draw([](auto *list) { list->DrawInstanced(6, 1, 0, 0); });
+    draw([](auto *list) { list->DrawInstanced(6, 2, 0, 0); });
+    D3D12_INDIRECT_ARGUMENT_DESC indirect_argument = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
+    D3D12_COMMAND_SIGNATURE_DESC description = {16, 1, &indirect_argument};
+    Ptr<ID3D12CommandSignature> indirect;
+    CHECK(device->CreateCommandSignature(&description, nullptr, OUT(indirect)) == S_OK);
+    uint32_t command[4] = {6, 1, 0, 0};
+    Resource command_buffer = upload(command, sizeof(command));
+    draw([&](auto *list) { list->ExecuteIndirect(indirect, 1, command_buffer, 0, nullptr, 0); });
 }
 
 /// Stream output from a vertex shader of model 5, with a gap in the outputs.
@@ -2143,25 +2150,35 @@ static void stream_output_5() {
     Resource colors = storage(64), positions = storage(128), counts = storage(16);
     uint32_t zero[4] = {};
     Resource zero_buffer = upload(zero, sizeof(zero));
-    run([&](auto *list) {
-        list->CopyBufferRegion(counts, 0, zero_buffer, 0, 16);
-        list->SetGraphicsRootSignature(signature);
-        list->SetPipelineState(pipeline);
-        D3D12_VERTEX_BUFFER_VIEW vb = {input->GetGPUVirtualAddress(), sizeof(vertices), sizeof(Vertex)};
-        list->IASetVertexBuffers(0, 1, &vb);
-        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        UINT64 at = counts->GetGPUVirtualAddress();
-        D3D12_STREAM_OUTPUT_BUFFER_VIEW views[] = {
-            {colors->GetGPUVirtualAddress(), 64, at},
-            {positions->GetGPUVirtualAddress(), 128, at + 4},
-        };
-        list->SOSetTargets(0, 2, views);
-        list->DrawInstanced(3, 1, 0, 0);
-    });
-    auto c = read(colors), p = read(positions), filled = read(counts);
-    for (int i = 0; i < 3; i++) CHECK(c[i * 2] == bits(2.0f) && c[i * 2 + 1] == bits(3.0f));
-    for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) CHECK(p[i * 4 + j] == bits(places[i][j]));
-    CHECK(filled[0] == 3 * 8 && filled[1] == 3 * 16);
+    auto draw = [&](const std::function<void(ID3D12GraphicsCommandList *)> &how) {
+        run([&](auto *list) {
+            list->CopyBufferRegion(counts, 0, zero_buffer, 0, 16);
+            list->SetGraphicsRootSignature(signature);
+            list->SetPipelineState(pipeline);
+            D3D12_VERTEX_BUFFER_VIEW vb = {input->GetGPUVirtualAddress(), sizeof(vertices), sizeof(Vertex)};
+            list->IASetVertexBuffers(0, 1, &vb);
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            UINT64 at = counts->GetGPUVirtualAddress();
+            D3D12_STREAM_OUTPUT_BUFFER_VIEW views[] = {
+                {colors->GetGPUVirtualAddress(), 64, at},
+                {positions->GetGPUVirtualAddress(), 128, at + 4},
+            };
+            list->SOSetTargets(0, 2, views);
+            how(list);
+        });
+        auto c = read(colors), p = read(positions), filled = read(counts);
+        for (int i = 0; i < 3; i++) CHECK(c[i * 2] == bits(2.0f) && c[i * 2 + 1] == bits(3.0f));
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) CHECK(p[i * 4 + j] == bits(places[i][j]));
+        CHECK(filled[0] == 3 * 8 && filled[1] == 3 * 16);
+    };
+    draw([](auto *list) { list->DrawInstanced(3, 1, 0, 0); });
+    D3D12_INDIRECT_ARGUMENT_DESC indirect_argument = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
+    D3D12_COMMAND_SIGNATURE_DESC description = {16, 1, &indirect_argument};
+    Ptr<ID3D12CommandSignature> indirect;
+    CHECK(device->CreateCommandSignature(&description, nullptr, OUT(indirect)) == S_OK);
+    uint32_t command[4] = {3, 1, 0, 0};
+    Resource command_buffer = upload(command, sizeof(command));
+    draw([&](auto *list) { list->ExecuteIndirect(indirect, 1, command_buffer, 0, nullptr, 0); });
 }
 
 /// Pipeline libraries keep pipelines by name and a serialized cache.
