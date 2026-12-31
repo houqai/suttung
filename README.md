@@ -147,6 +147,7 @@ neither do games that need protection against cheating.
   macOS checks the certificates for HTTPS, and programs that check them on their own find the authorities of
   macOS in the store `ROOT`. Programs can add encoded certificates to private memory stores.
   `CertGetCertificateChain` checks a certificate with macOS: its authority, dates, usages and, on request, revocation.
+  `CertVerifyCertificateChainPolicy` also compares the name of the server.
   This leaves the macOS keychain and the authorities trusted by Schannel unchanged.
 - SSPI package discovery, credential queries and Schannel client streams. TLS 1.2 works with
   Secure Transport. Clients that allow TLS 1.3 use the system LibreSSL when its x86-64

@@ -507,7 +507,7 @@ unsafe extern "win64" fn EvtSubscribe(
 
 api! {
     lookup_certificates: CertFindExtension CryptStringToBinaryA CryptStringToBinaryW CertFreeCRLContext CertFreeCTLContext
-    CertFreeCertificateChainEngine CertCreateCertificateChainEngine CertVerifyCertificateChainPolicy CertGetNameStringA CertGetNameStringW PFXImportCertStore
+    CertFreeCertificateChainEngine CertCreateCertificateChainEngine CertGetNameStringA CertGetNameStringW PFXImportCertStore
 }
 /// CERT_EXTENSION: the name, whether it is critical, and the value.
 #[repr(C)]
@@ -618,7 +618,7 @@ macro_rules! no_certificates {
 }
 // Whether a certificate is good is never answered without a real check, so there is an error.
 no_certificates! {
-    CertCreateCertificateChainEngine CertVerifyCertificateChainPolicy PFXImportCertStore
+    CertCreateCertificateChainEngine PFXImportCertStore
 }
 /// The answer for a name that is not there: an empty text.
 unsafe extern "win64" fn CertGetNameStringA(

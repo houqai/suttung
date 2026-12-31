@@ -13,7 +13,7 @@ pub const REVOCATION_UNKNOWN: u32 = 0x40;
 pub const PARTIAL_CHAIN: u32 = 0x1_0000;
 pub const OFFLINE_REVOCATION: u32 = 0x100_0000;
 
-const SERVER: &str = "1.3.6.1.5.5.7.3.1";
+pub const SERVER: &str = "1.3.6.1.5.5.7.3.1";
 const ANY_USAGE: &str = "2.5.29.37.0";
 const USAGES: &[u8] = &[85, 29, 37];
 
@@ -30,6 +30,7 @@ extern "C" {
     fn SecTrustSetVerifyDate(trust: Ref, date: Ref) -> i32;
 }
 
+#[derive(Default)]
 pub struct Wanted {
     /// Seconds since 2001, or none for now.
     pub time: Option<f64>,
@@ -145,6 +146,50 @@ fn validity(certificate: &[u8]) -> Option<(f64, f64)> {
     let times = crate::wintrust::items(fields.get(3)?.body)?;
     Some((crypt32::time(times.first()?)?, crypt32::time(times.get(1)?)?))
 }
+/// Whether a server with this name or address may use the certificate (RFC 6125).
+pub fn is_for_host(certificate: &[u8], host: &str) -> bool {
+    use crate::wintrust::{fields, item, items};
+    const OTHER_NAMES: &[u8] = &[85, 29, 17];
+    const COMMON_NAME: &[u8] = &[85, 4, 3];
+    const DNS: u8 = 0x82;
+    const ADDRESS: u8 = 0x87;
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let address = match host.trim_start_matches('[').trim_end_matches(']').parse() {
+        Ok(std::net::IpAddr::V4(a)) => Some(a.octets().to_vec()),
+        Ok(std::net::IpAddr::V6(a)) => Some(a.octets().to_vec()),
+        Err(_) => None,
+    };
+    let Some(found) = revocation::extension(certificate, OTHER_NAMES) else { return false };
+    if let Some(value) = found {
+        let Some(names) = item(value).and_then(|i| items(i.body)) else { return false };
+        return names.iter().any(|n| match &address {
+            Some(address) => n.tag == ADDRESS && n.body == address,
+            None => n.tag == DNS && matches_host(n.body, host),
+        });
+    }
+    // Only old certificates name the server in the subject.
+    let subject = (|| {
+        let fields = fields(certificate)?;
+        items(fields.get(4)?.body)?.iter().rev().find_map(|set| {
+            let parts = items(item(set.body)?.body)?;
+            (parts.first()?.body == COMMON_NAME).then(|| parts.get(1).map(|p| p.body)).flatten()
+        })
+    })();
+    address.is_none() && subject.is_some_and(|name| matches_host(name, host))
+}
+/// A star stands for the whole first part of a name, and nothing else.
+fn matches_host(name: &[u8], host: &str) -> bool {
+    let host = host.as_bytes();
+    if host.is_empty() { return false }
+    let Some(rest) = name.strip_prefix(b"*") else { return name.eq_ignore_ascii_case(host) };
+    let dots = rest.iter().filter(|b| **b == b'.').count();
+    let Some(at) = host.iter().position(|b| *b == b'.') else { return false };
+    rest.starts_with(b".") && dots >= 2 && at > 0 && host[at..].eq_ignore_ascii_case(rest)
+}
+/// Whether a certificate allows one usage.
+pub fn allows(certificate: &[u8], usage: &str) -> bool {
+    is_for(certificate, &Wanted { usages: vec![usage.into()], ..Wanted::default() })
+}
 /// A certificate that names no usages is good for all.
 fn is_for(certificate: &[u8], wanted: &Wanted) -> bool {
     use crate::wintrust::{item, items};
@@ -161,6 +206,18 @@ fn is_for(certificate: &[u8], wanted: &Wanted) -> bool {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn hosts() {
+        for (name, host, fits) in [
+            ("a.test", "A.test", true), ("a.test", "b.a.test", false), ("*.a.test", "b.a.test", true),
+            ("*.a.test", "a.test", false), ("*.a.test", "c.b.a.test", false), ("*.test", "a.test", false),
+            ("b*.a.test", "bc.a.test", false), ("*", "a", false), ("*.a.test", ".a.test", false), ("", "", false),
+            ("a.test\0.b.test", "a.test", false),
+        ] {
+            assert_eq!(matches_host(name.as_bytes(), host), fits, "{name} {host}");
+        }
+    }
 
     #[test]
     fn unknown_authority() {

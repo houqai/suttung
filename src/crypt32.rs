@@ -18,6 +18,7 @@ api! {
     CertFreeCertificateContext CertDuplicateCertificateContext CertGetCertificateContextProperty
     CertAddEncodedCertificateToStore CertAddCertificateContextToStore
     CertGetCertificateChain CertDuplicateCertificateChain CertFreeCertificateChain
+    CertVerifyCertificateChainPolicy
     CertNameToStrA CertNameToStrW
     CryptQueryObject CryptMsgOpenToDecode CryptMsgUpdate CryptMsgGetParam CryptMsgClose CryptDecodeObjectEx
     CryptMemAlloc CryptMemRealloc CryptMemFree CryptProtectData CryptUnprotectData
@@ -557,6 +558,100 @@ unsafe extern "win64" fn CertGetCertificateChain(
         _chain: chain,
         _chain_place: chain_place,
     }));
+    1
+}
+/// CERT_CHAIN_POLICY_PARA
+#[repr(C)]
+struct PolicyWishes {
+    size: u32,
+    flags: u32,
+    more: *const ServerWishes,
+}
+/// SSL_EXTRA_CERT_CHAIN_POLICY_PARA
+#[repr(C)]
+struct ServerWishes {
+    size: u32,
+    side: u32,
+    ignored: u32,
+    host: *const u16,
+}
+/// CERT_CHAIN_POLICY_STATUS
+#[repr(C)]
+struct PolicyStatus {
+    size: u32,
+    error: u32,
+    chain: i32,
+    element: i32,
+    more: usize,
+}
+/// Says whether a chain is good enough for a purpose. Programs may name problems to overlook.
+unsafe extern "win64" fn CertVerifyCertificateChainPolicy(
+    policy: usize, chain: *const ChainContext, wishes: *const PolicyWishes, status: *mut PolicyStatus,
+) -> Bool {
+    use crate::schannel::chain::*;
+    const BASE: usize = 1;
+    const PROGRAMS: usize = 2;
+    const SERVERS: usize = 4;
+    const FOR_PROGRAMS: &str = "1.3.6.1.5.5.7.3.3";
+    const FOR_CLIENTS: &str = "1.3.6.1.5.5.7.3.2";
+    // In the flags of all policies, and in those for servers.
+    const ANY_TIME: (u32, u32) = (1, 0x2000);
+    const ANY_AUTHORITY: (u32, u32) = (0x10, 0x100);
+    const ANY_USAGE: (u32, u32) = (0x20, 0x200);
+    const ANY_NAME: (u32, u32) = (0x40, 0x1000);
+    const ANY_REVOCATION: (u32, u32) = (0x100, 0x80);
+    const CLIENT: u32 = 1;
+    if chain.is_null() || status.is_null() {
+        return fail(crate::kernel32::ERROR_INVALID_PARAMETER, 0);
+    }
+    if !matches!(policy, BASE | PROGRAMS | SERVERS) {
+        eprintln!("suttung: the policy {policy:#x} for certificates is not supported");
+        return fail(ERROR_FILE_NOT_FOUND, 0);
+    }
+    let flags = wishes.as_ref().map_or(0, |w| w.flags);
+    let server = wishes.as_ref().filter(|_| policy == SERVERS).and_then(|w| w.more.as_ref());
+    let overlooks = |(general, for_servers): (u32, u32)| {
+        flags & general != 0 || server.is_some_and(|s| s.ignored & for_servers != 0)
+    };
+    let elements = &(*chain).elements;
+    let leaf = &(*elements[0].certificate).bytes;
+    let usage = match policy {
+        PROGRAMS => Some(FOR_PROGRAMS),
+        SERVERS if server.is_some_and(|s| s.side == CLIENT) => Some(FOR_CLIENTS),
+        SERVERS => Some(SERVER),
+        _ => None,
+    };
+    let errors = (*chain).errors;
+    let has = |error: u32| errors & error != 0;
+    let is_wrong_usage = has(NOT_VALID_FOR_USAGE) || usage.is_some_and(|u| !allows(leaf, u));
+    let is_wrong_host = server.is_some_and(|s| {
+        s.side != CLIENT && !s.host.is_null() && !is_for_host(leaf, &str_w(s.host))
+    });
+    let at = |error: u32| elements.iter().position(|e| e.errors & error != 0).map_or(-1, |i| i as i32);
+    // The worst comes first.
+    let (error, element) = if has(IS_REVOKED) {
+        (0x8009_2010, at(IS_REVOKED))
+    } else if has(PARTIAL_CHAIN) {
+        (0x800b_010a, -1)
+    } else if has(UNTRUSTED_ROOT) && !overlooks(ANY_AUTHORITY) {
+        (0x800b_0109, at(UNTRUSTED_ROOT))
+    } else if has(NOT_TIME_VALID) && !overlooks(ANY_TIME) {
+        (0x800b_0101, at(NOT_TIME_VALID))
+    } else if is_wrong_usage && !overlooks(ANY_USAGE) {
+        (0x800b_0110, at(NOT_VALID_FOR_USAGE).max(0))
+    } else if is_wrong_host && !overlooks(ANY_NAME) {
+        (0x800b_010f, 0)
+    } else if has(OFFLINE_REVOCATION) && !overlooks(ANY_REVOCATION) {
+        (0x8009_2013, 0)
+    } else if has(REVOCATION_UNKNOWN) && !overlooks(ANY_REVOCATION) {
+        (0x8009_2012, 0)
+    } else {
+        (0, -1)
+    };
+    (*status).error = error;
+    (*status).chain = if error == 0 { -1 } else { 0 };
+    (*status).element = element;
+    // A result, even a bad one, counts as success of the call.
     1
 }
 unsafe extern "win64" fn CertDuplicateCertificateChain(chain: *mut ChainContext) -> *mut ChainContext {
