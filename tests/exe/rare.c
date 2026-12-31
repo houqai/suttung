@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <rpc.h>
 #include <shlwapi.h>
+#include <shlobj.h>
 #include <aclapi.h>
 #include <sddl.h>
 
@@ -27,6 +28,31 @@ static void more_functions(void) {
     CHECK(QueryDosDeviceA("C:", text, sizeof text) && !strncmp(text, "\\Device\\", 8));
     WCHAR wide[1024];
     CHECK(QueryDosDeviceW(L"C:", wide, 1024) && !wcsncmp(wide, L"\\Device\\", 8));
+    CHECK(wsprintfA(text, "%s %d %d", "one", 2, 3) == 7 && !strcmp(text, "one 2 3"));
+    CHECK(GetLongPathNameA("C:\\Windows", text, sizeof text) == 10 && !GetLongPathNameA("C:\\nothing here", text, sizeof text));
+    DWORD name_len = 1;
+    CHECK(!GetComputerNameExA(ComputerNameNetBIOS, text, &name_len) && GetLastError() == ERROR_MORE_DATA && name_len > 1);
+    CHECK(GetComputerNameExA(ComputerNameNetBIOS, text, &name_len) && strlen(text) == name_len);
+    // A folder as a list of items, and as a path.
+    LPITEMIDLIST list = NULL;
+    char from_list[MAX_PATH], as_path[MAX_PATH];
+    CHECK(SHGetSpecialFolderLocation(NULL, CSIDL_APPDATA, &list) == S_OK && list && SHGetPathFromIDListA(list, from_list));
+    CHECK(SHGetSpecialFolderPathA(NULL, as_path, CSIDL_APPDATA, FALSE) && !strcmp(as_path, from_list));
+    CoTaskMemFree(list);
+    // Which file some memory comes from.
+    DWORD (WINAPI *mapped_name)(HANDLE, void *, WCHAR *, DWORD) =
+        (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetMappedFileNameW");
+    WCHAR own[1024], device[64];
+    CHECK(mapped_name && GetModuleFileNameW(NULL, own, 1024) && mapped_name(GetCurrentProcess(), GetModuleHandleW(NULL), wide, 1024));
+    own[2] = 0;
+    CHECK(QueryDosDeviceW(own, device, 64) && !wcsncmp(wide, device, wcslen(device)) && !wcscmp(wide + wcslen(device) + 1, own + 3));
+    own[2] = '\\';
+    HANDLE mapped = CreateFileW(own, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE section = CreateFileMappingW(mapped, NULL, PAGE_READONLY, 0, 0, NULL);
+    void *view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+    CHECK(view && mapped_name(GetCurrentProcess(), view, wide, 1024) && !wcscmp(wide + wcslen(device) + 1, own + 3));
+    CHECK(!mapped_name(GetCurrentProcess(), wide, wide, 1024));
+    UnmapViewOfFile(view), CloseHandle(section), CloseHandle(mapped);
     HMODULE native = GetModuleHandleA("ntdll.dll");
     void *(WINAPI *allocate)(HANDLE, ULONG, SIZE_T) = (void *)GetProcAddress(native, "RtlAllocateHeap");
     void *(WINAPI *resize)(HANDLE, ULONG, void *, SIZE_T) = (void *)GetProcAddress(native, "RtlReAllocateHeap");
@@ -315,6 +341,28 @@ int main(void) {
     int (*put)(const char *, void *) = (void *)GetProcAddress(crt, "fputs");
     lock(8), lock(8), unlock(8), unlock(8);
     CHECK(put("", streams() + 48) >= 0);
+    int (*print)(char *, size_t, const char *, ...) = (void *)GetProcAddress(crt, "sprintf_s");
+    int (*print_wide)(WCHAR *, size_t, const WCHAR *, ...) = (void *)GetProcAddress(crt, "swprintf_s");
+    int (*print_most)(WCHAR *, size_t, size_t, const WCHAR *, ...) = (void *)GetProcAddress(crt, "_snwprintf_s");
+    int (*scan)(const char *, const char *, ...) = (void *)GetProcAddress(crt, "sscanf_s");
+    int (*scan_plain)(const char *, const char *, ...) = (void *)GetProcAddress(crt, "sscanf");
+    int plain[3];
+    CHECK(scan_plain("1 2 3", "%d %d %d", &plain[0], &plain[1], &plain[2]) == 3 && plain[0] == 1 && plain[2] == 3);
+    LONG (WINAPI *ask_system)(ULONG, void *, ULONG, ULONG *) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    LONGLONG times[6], now;
+    CHECK(!ask_system(3, times, sizeof times, NULL));
+    GetSystemTimeAsFileTime((FILETIME *)&now);
+    CHECK(times[0] < times[1] && now - times[1] >= 0 && now - times[1] < 50000000);
+    int (*is_ascii)(int) = (void *)GetProcAddress(crt, "__isascii");
+    char printed[32], word[8];
+    WCHAR printed_wide[32];
+    int before = 0, after = 0;
+    CHECK(print(printed, 32, "%d %s %.1f %d", 1, "two", 3.5, 4) == 11 && !strcmp(printed, "1 two 3.5 4"));
+    CHECK(print_wide(printed_wide, 32, L"%s %d %d", L"one", 2, 3) == 7 && !wcscmp(printed_wide, L"one 2 3"));
+    CHECK(print_most(printed_wide, 32, _TRUNCATE, L"%s %d %d", L"one", 2, 3) == 7 && !wcscmp(printed_wide, L"one 2 3"));
+    CHECK(scan("12 word 34", "%d %s %d", &before, word, 8, &after) == 3 && before == 12 && after == 34 && !strcmp(word, "word"));
+    CHECK(is_ascii('a') && !is_ascii(200));
     void *(*resize)(void *, size_t, size_t) = (void *)GetProcAddress(crt, "_aligned_realloc");
     void (*release)(void *) = (void *)GetProcAddress(crt, "_aligned_free");
     char *p = resize(NULL, 100, 64);

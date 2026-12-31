@@ -184,6 +184,9 @@ int main(void) {
         (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
     ULONG_PTR basic[6] = {0};
     CHECK(query_thread && !query_thread(s, 0, basic, sizeof basic, NULL));
+    void *start = NULL;
+    CHECK(!query_thread(s, 9, &start, sizeof start, NULL) && start == (void *)returns_id);
+    CHECK(!query_thread(GetCurrentThread(), 9, &start, sizeof start, NULL) && start);
     CHECK(basic[1] && basic[3] == id && ((NT_TIB *)basic[1])->Self == (NT_TIB *)basic[1]);
     CHECK(WaitForSingleObject(s, 30) == WAIT_TIMEOUT && GetThreadId(s) == id && ResumeThread(s) == 1 && join(s) == id);
     int result = 0;

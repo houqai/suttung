@@ -194,6 +194,7 @@ fn process_list(at: u64) -> Vec<u8> {
 }
 unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, room: u32, needed: *mut u32) -> u32 {
     const BASIC: u32 = 0;
+    const TIME_OF_DAY: u32 = 3;
     const PROCESSES: u32 = 5;
     const KERNEL_DEBUGGER: u32 = 35;
     match class {
@@ -206,6 +207,15 @@ unsafe extern "win64" fn NtQuerySystemInformation(class: u32, out: *mut u8, room
             data.extend(addresses.map(u64::to_le_bytes).concat());
             data.extend(u64::from(super::process::processors()).to_le_bytes());
             answer(&data, out, room, needed)
+        }
+        TIME_OF_DAY => {
+            // When the computer was started, the time now, the distance to UTC, the number of the time zone, and two
+            // corrections of the first one.
+            let mut now = 0u64;
+            super::GetSystemTimeAsFileTime(&mut now);
+            let running = super::GetTickCount64() * 10_000;
+            let data = [now - running, now, 0, 0, 0, 0];
+            answer(&data.map(u64::to_le_bytes).concat(), out, room, needed)
         }
         PROCESSES => answer(&process_list(out as u64), out, room, needed),
         KERNEL_DEBUGGER => answer(&[0, 1], out, room, needed), // not enabled, and not present
@@ -349,6 +359,7 @@ unsafe extern "win64" fn NtQueryInformationThread(
     handle: Handle, class: u32, out: *mut u8, room: u32, needed: *mut u32,
 ) -> u32 {
     const BASIC: u32 = 0;
+    const START_ADDRESS: u32 = 9;
     const IS_LAST: u32 = 12;
     const HIDE_FROM_DEBUGGER: u32 = 17;
     let mut exit_code = 0;
@@ -363,6 +374,7 @@ unsafe extern "win64" fn NtQueryInformationThread(
             let data = [exit_code.into(), teb, std::process::id().into(), id.into(), all_processors() as u64, 8 << 32 | 8];
             answer(&data.map(u64::to_le_bytes).concat(), out, room, needed)
         }
+        START_ADDRESS => answer(&thread::start_of(id).unwrap_or(0).to_le_bytes(), out, room, needed),
         IS_LAST => answer(&u32::from(thread::all_ids().len() == 1).to_le_bytes(), out, room, needed),
         HIDE_FROM_DEBUGGER => answer(&[thread::is_hidden(id) as u8], out, room, needed),
         _ => {
@@ -831,6 +843,11 @@ unsafe extern "win64" fn GetVolumeNameForVolumeMountPointA(_path: *const i8, out
 unsafe extern "win64" fn GetVolumeNameForVolumeMountPointW(_path: *const u16, out: *mut u16, room: u32) -> Bool {
     let name = wide(&volume_name());
     (copy_or_size(&name, out, room) as usize == name.len()) as Bool
+}
+/// The name that the kernel uses for a path that starts with the letter of a drive.
+pub fn device_path(path: &str) -> Option<String> {
+    let device = dos_device(path.get(..2)?)?.trim_end_matches('\0');
+    Some(format!("{device}{}", &path[2..]))
 }
 fn dos_device(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("z:") {

@@ -18,7 +18,8 @@ const STILL_ACTIVE: u32 = 259;
 const ERROR_RESOURCE_TYPE_NOT_FOUND: u32 = 1813;
 
 api! {
-    HeapCreate HeapDestroy HeapReAlloc HeapSize RtlReAllocateHeap RtlSizeHeap HeapValidate HeapCompact HeapSetInformation HeapQueryInformation
+    HeapCreate HeapDestroy HeapReAlloc HeapSize RtlReAllocateHeap RtlSizeHeap HeapValidate HeapCompact HeapLock HeapUnlock HeapSetInformation HeapQueryInformation
+    GetProcessPriorityBoost SetProcessPriorityBoost
     EncodePointer DecodePointer EncodeSystemPointer DecodeSystemPointer ReadProcessMemory
     IsBadReadPtr IsBadWritePtr IsBadCodePtr IsBadStringPtrA IsBadStringPtrW VirtualLock VirtualUnlock GetLargePageMinimum
     InitializeSListHead InterlockedPushEntrySList InterlockedPopEntrySList InterlockedFlushSList QueryDepthSList RtlInterlockedFlushSList
@@ -35,6 +36,8 @@ api! {
     SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost
     EnumProcesses K32EnumProcesses K32EnumProcessModules K32EnumProcessModulesEx K32GetModuleFileNameExA K32GetModuleFileNameExW
     K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleInformation K32GetProcessMemoryInfo
+    K32EnumPageFilesA K32EnumPageFilesW EnumPageFilesA EnumPageFilesW
+    K32GetMappedFileNameA K32GetMappedFileNameW GetMappedFileNameA GetMappedFileNameW
     K32GetProcessImageFileNameA K32GetProcessImageFileNameW GetProcessImageFileNameA GetProcessImageFileNameW
     EnumProcessModules GetModuleFileNameExA GetModuleFileNameExW GetModuleBaseNameA GetModuleBaseNameW
     GetModuleInformation GetProcessMemoryInfo QueryFullProcessImageNameA QueryFullProcessImageNameW
@@ -43,7 +46,7 @@ api! {
     CreatePipe InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
     SetThreadContext FindResourceExA EnumResourceLanguagesA EnumResourceTypesA
     FindResourceA FindResourceW FindResourceExW LoadResource LockResource SizeofResource FreeResource
-    GetComputerNameA GetComputerNameW SetDllDirectoryA SetDllDirectoryW GetDllDirectoryW SetDefaultDllDirectories
+    GetComputerNameA GetComputerNameW GetComputerNameExA GetComputerNameExW WTSGetActiveConsoleSessionId GetProductInfo SetDllDirectoryA SetDllDirectoryW GetDllDirectoryW SetDefaultDllDirectories
     AddDllDirectory SetHandleInformation GetHandleInformation SetHandleCount SetStdHandle
     ExpandEnvironmentStringsA ExpandEnvironmentStringsW GetEnvironmentStrings GetEnvironmentStringsW
     FreeEnvironmentStringsA FreeEnvironmentStringsW DebugBreak
@@ -122,6 +125,20 @@ unsafe extern "win64" fn HeapValidate(_heap: Handle, _flags: u32, _p: usize) -> 
 }
 unsafe extern "win64" fn HeapCompact(_heap: Handle, _flags: u32) -> usize {
     1 << 24
+}
+/// Every call to a heap is safe on its own, and nothing can be read from its inside, so there is nothing to lock.
+unsafe extern "win64" fn HeapLock(_heap: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn HeapUnlock(_heap: Handle) -> Bool {
+    1
+}
+unsafe extern "win64" fn GetProcessPriorityBoost(_process: Handle, is_disabled: *mut Bool) -> Bool {
+    *is_disabled = 0;
+    1
+}
+unsafe extern "win64" fn SetProcessPriorityBoost(_process: Handle, _disable: Bool) -> Bool {
+    1
 }
 unsafe extern "win64" fn HeapSetInformation(_heap: Handle, _what: u32, _value: usize, _len: usize) -> Bool {
     1
@@ -821,6 +838,56 @@ unsafe extern "win64" fn GetProcessImageFileNameA(process: Handle, out: *mut u8,
 unsafe extern "win64" fn GetProcessImageFileNameW(process: Handle, out: *mut u16, room: u32) -> u32 {
     K32GetProcessImageFileNameW(process, out, room)
 }
+/// macOS makes files for swapping as it needs them, so there are none with a fixed size that could be listed.
+unsafe extern "win64" fn K32EnumPageFilesA(_call: usize, _context: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn K32EnumPageFilesW(_call: usize, _context: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn EnumPageFilesA(_call: usize, _context: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn EnumPageFilesW(_call: usize, _context: usize) -> Bool {
+    1
+}
+/// The file that the memory at an address comes from, with the name of the device in front as on Windows.
+fn mapped_file(process: Handle, at: usize) -> Option<String> {
+    const ERROR_UNEXP_NET_ERR: u32 = 59;
+    if parent::by_handle(process).is_some() {
+        return fail(super::ERROR_ACCESS_DENIED, None);
+    }
+    let module = loader::containing(at).map(|l| l.image.base).or_else(|| crate::modules::Module::containing(at));
+    let path = match module {
+        Some(module) => loader::path_of(module),
+        None => super::files::view_containing(at).and_then(|_| view_file(at)).map(|path| super::windows_path(&path)),
+    };
+    path.and_then(|path| super::native::device_path(&path)).or_else(|| fail(ERROR_UNEXP_NET_ERR, None))
+}
+/// The file of a view. Views of memory without a file have none.
+fn view_file(at: usize) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn proc_regionfilename(process: i32, at: u64, out: *mut u8, room: u32) -> i32;
+    }
+    let mut name = [0; 4096];
+    let len = unsafe { proc_regionfilename(std::process::id() as i32, at as u64, name.as_mut_ptr(), name.len() as u32) };
+    let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&name[..usize::try_from(len).ok()?]));
+    // Our own files for memory without a name are deleted at once.
+    path.is_file().then_some(path)
+}
+unsafe extern "win64" fn K32GetMappedFileNameA(process: Handle, at: usize, out: *mut u8, room: u32) -> u32 {
+    mapped_file(process, at).map_or(0, |path| super::copy_cut(path.as_bytes(), out, room))
+}
+unsafe extern "win64" fn K32GetMappedFileNameW(process: Handle, at: usize, out: *mut u16, room: u32) -> u32 {
+    mapped_file(process, at).map_or(0, |path| super::copy_cut(&wide(&path), out, room))
+}
+unsafe extern "win64" fn GetMappedFileNameA(process: Handle, at: usize, out: *mut u8, room: u32) -> u32 {
+    K32GetMappedFileNameA(process, at, out, room)
+}
+unsafe extern "win64" fn GetMappedFileNameW(process: Handle, at: usize, out: *mut u16, room: u32) -> u32 {
+    K32GetMappedFileNameW(process, at, out, room)
+}
 fn base_name(process: Handle, module: Handle) -> Option<String> {
     if let Some(parent) = parent::by_handle(process) {
         return Some(parent.name().to_owned());
@@ -955,6 +1022,31 @@ unsafe extern "win64" fn GetComputerNameA(out: *mut u8, len: *mut u32) -> Bool {
 }
 unsafe extern "win64" fn GetComputerNameW(out: *mut u16, len: *mut u32) -> Bool {
     computer_name(&wide(COMPUTER), out, len)
+}
+/// The computer is in no domain, so of all kinds of names only those for it alone have a text.
+fn name_of_kind(kind: u32) -> &'static str {
+    const DOMAINS: [u32; 2] = [2, 6];
+    if DOMAINS.contains(&kind) { "" } else { COMPUTER }
+}
+unsafe extern "win64" fn GetComputerNameExA(kind: u32, out: *mut u8, len: *mut u32) -> Bool {
+    computer_name_ex(name_of_kind(kind).as_bytes(), out, len)
+}
+unsafe extern "win64" fn GetComputerNameExW(kind: u32, out: *mut u16, len: *mut u32) -> Bool {
+    computer_name_ex(&wide(name_of_kind(kind)), out, len)
+}
+/// Unlike the older function, this one fails with ERROR_MORE_DATA.
+unsafe fn computer_name_ex<T: Copy + Default>(name: &[T], out: *mut T, len: *mut u32) -> Bool {
+    const ERROR_MORE_DATA: u32 = 234;
+    if computer_name(name, out, len) != 0 { 1 } else { fail(ERROR_MORE_DATA, 0) }
+}
+/// The same number as in ProcessIdToSessionId.
+unsafe extern "win64" fn WTSGetActiveConsoleSessionId() -> u32 {
+    1
+}
+unsafe extern "win64" fn GetProductInfo(_major: u32, _minor: u32, _pack: u32, _pack_minor: u32, out: *mut u32) -> Bool {
+    const PRODUCT_CORE: u32 = 0x65;
+    *out = PRODUCT_CORE;
+    1
 }
 unsafe extern "win64" fn SetDllDirectoryA(path: *const i8) -> Bool {
     loader::set_directory((!path.is_null()).then(|| str_a(path)));

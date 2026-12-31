@@ -6,12 +6,16 @@ api! {
     GetWindowDisplayAffinity SetWindowDisplayAffinity DisableProcessWindowsGhosting
     GetTouchInputInfo CloseTouchInputHandle RegisterTouchWindow UnregisterTouchWindow IsTouchWindow
     RegisterHotKey UnregisterHotKey
-    GetKeyboardLayoutNameW
+    GetKeyboardLayoutNameA GetKeyboardLayoutNameW
     DrawStateW LoadStringA LoadStringW
 }
 
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
 
+unsafe extern "win64" fn GetKeyboardLayoutNameA(out: *mut u8) -> Bool {
+    std::ptr::copy_nonoverlapping(c"00000409".as_ptr() as *const u8, out, 9);
+    1
+}
 unsafe extern "win64" fn GetKeyboardLayoutNameW(out: *mut u16) -> Bool {
     "00000409\0".encode_utf16().enumerate().for_each(|(i, c)| *out.add(i) = c);
     1

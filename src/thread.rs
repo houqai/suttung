@@ -129,18 +129,25 @@ static THREADS: Mutex<Vec<(u32, Weak<Object>)>> = Mutex::new(Vec::new());
 pub fn all_ids() -> Vec<u32> {
     THREADS.lock().unwrap().iter().filter(|(_, object)| object.strong_count() > 0).map(|(id, _)| *id).collect()
 }
-/// By thread id: the address of the TEB, and whether the thread asked to be hidden from debuggers.
-static BLOCKS: Mutex<BTreeMap<u32, (usize, bool)>> = Mutex::new(BTreeMap::new());
+/// By thread id: the address of the TEB, whether the thread asked to be hidden from debuggers, and where it started.
+static BLOCKS: Mutex<BTreeMap<u32, (usize, bool, usize)>> = Mutex::new(BTreeMap::new());
 pub fn teb_of(id: u32) -> Option<usize> {
-    BLOCKS.lock().unwrap().get(&id).map(|(teb, _)| *teb)
+    BLOCKS.lock().unwrap().get(&id).map(|b| b.0)
 }
 pub fn hide(id: u32) {
-    if let Some((_, hidden)) = BLOCKS.lock().unwrap().get_mut(&id) {
+    if let Some((_, hidden, _)) = BLOCKS.lock().unwrap().get_mut(&id) {
         *hidden = true;
     }
 }
 pub fn is_hidden(id: u32) -> bool {
-    BLOCKS.lock().unwrap().get(&id).is_some_and(|(_, hidden)| *hidden)
+    BLOCKS.lock().unwrap().get(&id).is_some_and(|(_, hidden, _)| *hidden)
+}
+/// The function that a thread was started with. For the first one it is the entry point of the program.
+pub fn start_of(id: u32) -> Option<usize> {
+    if id == MAIN_THREAD {
+        return Some(loader::program().entry());
+    }
+    BLOCKS.lock().unwrap().get(&id).map(|b| b.2)
 }
 /// The address of the process environment block.
 pub fn peb() -> usize {
@@ -167,7 +174,7 @@ fn new_object(suspended: bool) -> (u32, Arc<Object>, Arc<Control>) {
 
 /// Prepares the current macOS thread to run Windows code.
 /// Waits until nothing suspends it.
-fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
+fn attach(id: u32, object: Arc<Object>, control: Arc<Control>, start: usize) {
     ID.set(id);
     OBJECT.set(Some(object));
     CONTROL.set(Some(control.clone()));
@@ -193,7 +200,7 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>) {
     TEB.set(Some(teb_block));
     // The second page is written at every call, see `returns`.
     watch::add("TEB", teb, 0x1000);
-    BLOCKS.lock().unwrap().insert(id, (teb, false));
+    BLOCKS.lock().unwrap().insert(id, (teb, false, start));
     unsafe {
         asm!("mov gs:[0x30], {}", in(reg) teb, options(nostack, preserves_flags));
         asm!("mov gs:[0x58], {}", in(reg) tls, options(nostack, preserves_flags));
@@ -319,7 +326,7 @@ pub fn spawn(stack_size: usize, start: Start, argument: usize, flags: u32) -> Op
 
 extern "C" fn run(new: *mut c_void) -> *mut c_void {
     let NewThread { id, object, control, start, argument } = *unsafe { Box::from_raw(new as *mut NewThread) };
-    attach(id, object, control);
+    attach(id, object, control, start as usize);
     if id != MAIN_THREAD {
         loader::notify_thread(loader::THREAD_ATTACH);
         crate::sync::make_calls();
@@ -683,7 +690,7 @@ pub unsafe extern "win64" fn TlsFree(index: u32) -> Bool {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     // The next owner of the slot must not see old values.
-    for (teb, _) in BLOCKS.lock().unwrap().values() {
+    for (teb, ..) in BLOCKS.lock().unwrap().values() {
         (*tls_value(*teb, index)).store(0, SeqCst);
     }
     USED[index].store(false, SeqCst);

@@ -29,7 +29,8 @@ api! {
     InitCommonControls InitCommonControlsEx InitNetworkAddressControl TaskDialogIndirect DllGetVersion
     ImageList_Create ImageList_Destroy ImageList_GetIconSize ImageList_GetImageCount
     ImageList_AddMasked ImageList_ReplaceIcon ImageList_Remove ImageList_GetIcon ImageList_DrawEx
-    SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
+    SHGetSpecialFolderLocation SHGetFolderLocation SHGetPathFromIDListA SHGetPathFromIDListW ILFree
+    SHGetSpecialFolderPathA SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
     GetUserNameA GetUserNameW CheckTokenMembership OpenProcessToken OpenThreadToken DuplicateToken DuplicateTokenEx
     LookupPrivilegeValueA LookupPrivilegeValueW
     AdjustTokenPrivileges AllocateLocallyUniqueId RegisterEventSourceW DeregisterEventSource ReportEventW
@@ -40,7 +41,7 @@ api! {
     OpenSCManagerA OpenSCManagerW OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx
     StartServiceA StartServiceW ControlService EnumServicesStatusW
     SetupDiGetClassDevsExW SetupDiGetDevicePropertyW SetupDiOpenDevRegKey SetupGetInfDriverStoreLocationW CM_Get_Device_IDW
-    ImmCreateContext ImmDestroyContext ImmGetDescriptionW ImmGetIMEFileNameW ImmGetProperty
+    ImmCreateContext ImmDestroyContext ImmGetDescriptionW ImmGetIMEFileNameW ImmGetOpenStatus ImmSetOpenStatus ImmGetVirtualKey ImmIsUIMessageA ImmIsUIMessageW ImmGetProperty
     CM_Get_Device_ID_ListW CM_Get_Device_ID_List_SizeW CM_Get_DevNode_PropertyW CM_Locate_DevNodeW CM_MapCrToWin32Err
     SetupDiGetDeviceInstanceIdW SetupDiGetDeviceRegistryPropertyW ImmGetDefaultIMEWnd PrivilegeCheck
     GetCurrentProcessExplicitAppUserModelID SetCurrentProcessExplicitAppUserModelID
@@ -105,6 +106,49 @@ unsafe extern "win64" fn SHGetFolderPathA(_owner: usize, id: u32, _token: Handle
     std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
     *out.add(text.len()) = 0;
     0
+}
+unsafe extern "win64" fn SHGetSpecialFolderPathA(owner: usize, out: *mut u8, id: u32, _create: Bool) -> Bool {
+    (SHGetFolderPathA(owner, id, 0, 0, out) == 0) as Bool
+}
+/// Programs only pass these lists on. Ours have one item: its size in bytes, and the path with a NUL. A size of 0 ends
+/// the list.
+unsafe extern "win64" fn SHGetFolderLocation(_owner: usize, id: u32, _token: Handle, _flags: u32, out: *mut *mut u16) -> u32 {
+    const E_OUTOFMEMORY: u32 = 0x8007_000e;
+    *out = std::ptr::null_mut();
+    let Some(path) = folder(id) else { return E_INVALIDARG };
+    let text: Vec<u16> = windows_path(&path).encode_utf16().chain([0]).collect();
+    let size = (text.len() + 1) * 2;
+    let list = sys::malloc(size + 2) as *mut u16; // freed with CoTaskMemFree
+    if list.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    list.write(size as u16);
+    std::ptr::copy_nonoverlapping(text.as_ptr(), list.add(1), text.len());
+    list.add(1 + text.len()).write(0);
+    *out = list;
+    0
+}
+unsafe extern "win64" fn SHGetSpecialFolderLocation(owner: usize, id: u32, out: *mut *mut u16) -> u32 {
+    SHGetFolderLocation(owner, id, 0, 0, out)
+}
+unsafe extern "win64" fn SHGetPathFromIDListW(list: *const u16, out: *mut u16) -> Bool {
+    if list.is_null() || *list < 4 {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(list.add(1), out, usize::from(*list) / 2 - 1);
+    1
+}
+unsafe extern "win64" fn SHGetPathFromIDListA(list: *const u16, out: *mut u8) -> Bool {
+    if list.is_null() || *list < 4 {
+        return 0;
+    }
+    let path = crate::kernel32::str_w(list.add(1));
+    std::ptr::copy_nonoverlapping(path.as_ptr(), out, path.len());
+    *out.add(path.len()) = 0;
+    1
+}
+unsafe extern "win64" fn ILFree(list: *mut u16) {
+    sys::free(list as _)
 }
 unsafe extern "win64" fn SHGetSpecialFolderPathW(owner: usize, out: *mut u16, id: u32, _create: Bool) -> Bool {
     (SHGetFolderPathW(owner, id, 0, 0, out) == 0) as Bool
@@ -748,6 +792,23 @@ unsafe extern "win64" fn ImmGetDescriptionW(_layout: Handle, _out: usize, _len: 
     0
 }
 unsafe extern "win64" fn ImmGetIMEFileNameW(_layout: Handle, _out: usize, _len: u32) -> u32 {
+    0
+}
+/// No input method is ever open.
+unsafe extern "win64" fn ImmGetOpenStatus(_context: Handle) -> Bool {
+    0
+}
+unsafe extern "win64" fn ImmSetOpenStatus(_context: Handle, _is_open: Bool) -> Bool {
+    0
+}
+unsafe extern "win64" fn ImmGetVirtualKey(_hwnd: usize) -> u32 {
+    const VK_PROCESSKEY: u32 = 0xe5;
+    VK_PROCESSKEY
+}
+unsafe extern "win64" fn ImmIsUIMessageA(_window: usize, _message: u32, _w: usize, _l: isize) -> Bool {
+    0
+}
+unsafe extern "win64" fn ImmIsUIMessageW(_window: usize, _message: u32, _w: usize, _l: isize) -> Bool {
     0
 }
 unsafe extern "win64" fn ImmGetProperty(_layout: Handle, _what: u32) -> u32 {

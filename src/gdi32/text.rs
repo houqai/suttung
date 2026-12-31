@@ -3,7 +3,7 @@
 //! As in GDI, each character has a width in whole pixels, and there is no kerning.
 use super::bitmap::View;
 use super::region::{Rect, Region};
-use crate::cocoa::{CFRelease, CgPoint};
+use crate::cocoa::{CFRelease, CgPoint, CgRect};
 use std::ffi::c_void;
 
 type Ref = *const c_void;
@@ -17,12 +17,21 @@ struct CgSize {
 #[link(name = "CoreText", kind = "framework")]
 #[link(name = "CoreGraphics", kind = "framework")]
 #[link(name = "CoreFoundation", kind = "framework")]
+#[allow(clashing_extern_declarations)] // `dwrite` has a rectangle of its own, with the same fields
 extern "C" {
     fn CFStringCreateWithCharacters(allocator: Ref, text: *const u16, len: isize) -> Ref;
     fn CTFontCreateWithName(name: Ref, size: f64, matrix: Ref) -> Ref;
     fn CTFontCreateCopyWithSymbolicTraits(font: Ref, size: f64, matrix: Ref, value: u32, mask: u32) -> Ref;
     fn CTFontCreateForString(font: Ref, text: Ref, range: CfRange) -> Ref;
     fn CTFontGetAscent(font: Ref) -> f64;
+    fn CTFontGetBoundingRectsForGlyphs(
+        font: Ref, orientation: u32, glyphs: *const u16, boxes: *mut CgRect, count: isize,
+    ) -> CgRect;
+    fn CTFontManagerRegisterGraphicsFont(font: Ref, error: *mut Ref) -> bool;
+    fn CTFontManagerUnregisterGraphicsFont(font: Ref, error: *mut Ref) -> bool;
+    fn CFDataCreate(allocator: Ref, bytes: *const u8, len: isize) -> Ref;
+    fn CGDataProviderCreateWithCFData(data: Ref) -> Ref;
+    fn CGFontCreateWithDataProvider(provider: Ref) -> Ref;
     fn CTFontGetDescent(font: Ref) -> f64;
     fn CTFontGetLeading(font: Ref) -> f64;
     fn CTFontGetSymbolicTraits(font: Ref) -> u32;
@@ -46,6 +55,40 @@ struct CfRange {
 const ITALIC: u32 = 1;
 const BOLD: u32 = 2;
 const MONOSPACE: u32 = 1 << 10;
+
+/// A font that the program has brought along. Only this process can use it, by its name.
+pub struct OwnFont(Ref);
+// These never change.
+unsafe impl Send for OwnFont {}
+impl OwnFont {
+    /// Copies the contents of a font file. Returns None if macOS cannot read it.
+    pub fn new(data: &[u8]) -> Option<OwnFont> {
+        unsafe {
+            let data = CFDataCreate(std::ptr::null(), data.as_ptr(), data.len() as isize);
+            let provider = CGDataProviderCreateWithCFData(data);
+            CFRelease(data);
+            if provider.is_null() {
+                return None;
+            }
+            let font = CGFontCreateWithDataProvider(provider);
+            CFRelease(provider);
+            if font.is_null() {
+                return None;
+            }
+            // This fails if a font of the same name is there already, which then serves as well.
+            CTFontManagerRegisterGraphicsFont(font, std::ptr::null_mut());
+            Some(OwnFont(font))
+        }
+    }
+}
+impl Drop for OwnFont {
+    fn drop(&mut self) {
+        unsafe {
+            CTFontManagerUnregisterGraphicsFont(self.0, std::ptr::null_mut());
+            CFRelease(self.0);
+        }
+    }
+}
 
 /// A font as the program asked for it.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +129,16 @@ impl Description {
             _ => &self.face,
         }
     }
+}
+
+/// The picture of one character. One byte for each pixel tells how much of it is covered.
+pub struct Ink {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub advance: i32,
+    pub coverage: Vec<u8>,
 }
 
 pub struct Font {
@@ -195,6 +248,47 @@ impl Font {
             list.push(glyph);
         }
         list
+    }
+
+    /// Where the ink of a character is, in whole pixels: from the pen to its left, from the line up to its top,
+    /// its width and its height, and how far the pen moves. `is_glyph` means that it is the number of a glyph.
+    pub fn ink(&self, unit: u16, is_glyph: bool) -> Ink {
+        let glyph = if is_glyph { self.glyph_by_number(unit) } else { self.glyphs(&[unit]).remove(0) };
+        let mut ink = CgRect::default();
+        unsafe {
+            if glyph.glyph != 0 {
+                CTFontGetBoundingRectsForGlyphs(glyph.fallback.unwrap_or(self.native), 0, &glyph.glyph, &mut ink, 1);
+            }
+        }
+        let CgRect { x, y, width, height } = ink;
+        let mut result = Ink { left: 0, top: 0, width: 0, height: 0, advance: glyph.advance, coverage: Vec::new() };
+        if width > 0.0 && height > 0.0 {
+            let (left, bottom) = (x.floor() as i32, y.floor() as i32);
+            result.left = left;
+            result.top = (y + height).ceil() as i32;
+            result.width = (x + width).ceil() as i32 - left;
+            result.height = result.top - bottom;
+            result.coverage = vec![0; (result.width * result.height) as usize];
+            unsafe {
+                let space = CGColorSpaceCreateDeviceGray();
+                let (w, h) = (result.width as usize, result.height as usize);
+                let context = CGBitmapContextCreate(result.coverage.as_mut_ptr(), w, h, 8, w, space, 0);
+                CGContextSetGrayFillColor(context, 1.0, 1.0);
+                let at = CgPoint { x: f64::from(-left), y: f64::from(-bottom) };
+                CTFontDrawGlyphs(glyph.fallback.unwrap_or(self.native), &glyph.glyph, &at, 1, context);
+                CFRelease(context);
+                CFRelease(space);
+            }
+        }
+        if let Some(font) = glyph.fallback {
+            unsafe { CFRelease(font) };
+        }
+        result
+    }
+    fn glyph_by_number(&self, glyph: u16) -> Glyph {
+        let mut advance = CgSize::default();
+        unsafe { CTFontGetAdvancesForGlyphs(self.native, 0, &glyph, &mut advance, 1) };
+        Glyph { fallback: None, glyph, advance: advance.width.round() as i32 }
     }
 
     /// The width of each character.

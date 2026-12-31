@@ -146,7 +146,7 @@ unsafe extern "win64" fn QueryIdleProcessorCycleTime(len: *mut u32, out: *mut u6
 
 // --- user32 ---
 
-api! { lookup_user: wsprintfW LoadAcceleratorsW DestroyAcceleratorTable AddClipboardFormatListener
+api! { lookup_user: wsprintfA wsprintfW LoadAcceleratorsW DestroyAcceleratorTable AddClipboardFormatListener
     RemoveClipboardFormatListener ActivateKeyboardLayout }
 /// Keys for menus, which do not exist here.
 unsafe extern "win64" fn LoadAcceleratorsW(_module: Handle, _name: usize) -> Handle {
@@ -176,6 +176,21 @@ unsafe extern "win64" fn wide_format(out: *mut u16, format: *const u16, args: *c
     text[n] = 0;
     std::ptr::copy_nonoverlapping(text.as_ptr(), out, n + 1);
     n as c_int
+}
+unsafe extern "win64" fn narrow_format(out: *mut u8, format: *const u8, args: *const u64) -> c_int {
+    const MOST: usize = 1024;
+    let mut text = [0u8; MOST];
+    let n = crate::ucrt::more::_vsnprintf(text.as_mut_ptr(), MOST - 1, format, args);
+    let n = if n < 0 { MOST - 1 } else { n as usize };
+    text[n] = 0;
+    std::ptr::copy_nonoverlapping(text.as_ptr(), out, n + 1);
+    n as c_int
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn wsprintfA(_out: *mut u8, _format: *const u8) -> c_int {
+    std::arch::naked_asm!(
+        "mov [rsp + 24], r8", "mov [rsp + 32], r9", "lea r8, [rsp + 24]", "jmp {format}", format = sym narrow_format
+    )
 }
 /// Puts the arguments that came in registers before the others, which makes a list of them all.
 #[unsafe(naked)]

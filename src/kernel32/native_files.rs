@@ -59,7 +59,9 @@ unsafe fn path(attributes: *const Attributes) -> String {
     }
     let prefixes = ["\\??\\", "\\DosDevices\\", "\\\\?\\"];
     let name = prefixes.iter().find_map(|p| name.strip_prefix(p)).unwrap_or(&name);
-    name.strip_prefix("\\Device\\HarddiskVolume1").map_or(name.to_owned(), |rest| format!("Z:{rest}"))
+    let devices = [("\\Device\\HarddiskVolume1\\", "Z:"), ("\\Device\\HarddiskVolume2\\", "C:")];
+    let found = devices.iter().find_map(|(device, drive)| Some(format!("{drive}\\{}", name.strip_prefix(device)?)));
+    found.unwrap_or(name.to_owned())
 }
 
 unsafe extern "win64" fn NtCreateFile(

@@ -40,6 +40,7 @@ api! {
     GetKeyState GetAsyncKeyState GetKeyboardState SetKeyboardState SendInput keybd_event mouse_event
     MapVirtualKeyA MapVirtualKeyW MapVirtualKeyExA MapVirtualKeyExW VkKeyScanA VkKeyScanW GetKeyNameTextA GetKeyNameTextW
     ToUnicode ToUnicodeEx ToAscii ToAsciiEx GetKeyboardLayout GetKeyboardType GetKeyboardLayoutList
+    LoadKeyboardLayoutA LoadKeyboardLayoutW UnloadKeyboardLayout VkKeyScanExA VkKeyScanExW
     SetCapture ReleaseCapture GetCapture TrackMouseEvent GetDoubleClickTime SwapMouseButton
     GetCursorPos SetCursorPos ClipCursor GetClipCursor SetCursor GetCursor ShowCursor GetCursorInfo
     LoadCursorA LoadCursorW CreateCursor DestroyCursor
@@ -754,6 +755,23 @@ unsafe extern "win64" fn GetKeyboardLayoutList(room: i32, out: *mut usize) -> i3
         *out = US_LAYOUT;
     }
     1
+}
+/// There is only one layout. Windows also answers with the usual one if it does not have the wanted one.
+unsafe extern "win64" fn LoadKeyboardLayoutA(_name: *const u8, _flags: u32) -> usize {
+    US_LAYOUT
+}
+unsafe extern "win64" fn LoadKeyboardLayoutW(_name: *const u16, _flags: u32) -> usize {
+    US_LAYOUT
+}
+/// The last layout cannot be unloaded.
+unsafe extern "win64" fn UnloadKeyboardLayout(_layout: usize) -> Bool {
+    0
+}
+unsafe extern "win64" fn VkKeyScanExA(c: u8, _layout: usize) -> i16 {
+    VkKeyScanA(c)
+}
+unsafe extern "win64" fn VkKeyScanExW(c: u16, _layout: usize) -> i16 {
+    VkKeyScanW(c)
 }
 unsafe extern "win64" fn GetKeyboardType(what: i32) -> i32 {
     match what {

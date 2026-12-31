@@ -233,6 +233,42 @@ int main(void) {
     WORD ascii = 0;
     CHECK(ToAsciiEx('A', 0, keys, &ascii, 0, GetKeyboardLayout(0)) == 1 && (ascii & 0xff) == 'a');
 
+    // The room around letters, and their pictures.
+    HDC paper = CreateCompatibleDC(NULL);
+    SelectObject(paper, CreateFontA(-40, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Arial"));
+    ABC abc[2];
+    INT widths[2];
+    CHECK(GetCharABCWidthsW(paper, 'H', 'I', abc) && GetCharWidth32W(paper, 'H', 'I', widths));
+    CHECK(abc[0].abcA > 0 && abc[0].abcA + (int)abc[0].abcB + abc[0].abcC == widths[0] && abc[1].abcB < abc[0].abcB);
+    GLYPHMETRICS glyph;
+    MAT2 same = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
+    static BYTE ink[10000];
+    DWORD ink_size = GetGlyphOutlineW(paper, 'I', GGO_GRAY8_BITMAP, &glyph, 0, NULL, &same);
+    CHECK(glyph.gmBlackBoxX == abc[1].abcB && glyph.gmptGlyphOrigin.y == (int)glyph.gmBlackBoxY && glyph.gmCellIncX == widths[1]);
+    DWORD ink_row = (glyph.gmBlackBoxX + 3) & ~3u;
+    CHECK(ink_size == ink_row * glyph.gmBlackBoxY && GetGlyphOutlineW(paper, 'I', GGO_GRAY8_BITMAP, &glyph, ink_size, ink, &same) == ink_size);
+    CHECK(ink[ink_row * (glyph.gmBlackBoxY / 2) + glyph.gmBlackBoxX / 2] == 64);
+    CHECK(GetGlyphOutlineW(paper, ' ', GGO_BITMAP, &glyph, 0, NULL, &same) == 0 && glyph.gmCellIncX > 0);
+    DeleteDC(paper);
+
+    // Fonts that the program has in memory or in a file.
+    const char *file = "Z:\\System\\Library\\Fonts\\Supplemental\\Arial.ttf";
+    static BYTE font_data[4 << 20];
+    DWORD font_size = 0, fonts = 0;
+    HANDLE opened = CreateFileA(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(ReadFile(opened, font_data, sizeof font_data, &font_size, NULL) && font_size > 1000);
+    CloseHandle(opened);
+    HANDLE added = AddFontMemResourceEx(font_data, font_size, NULL, &fonts);
+    CHECK(added && fonts == 1 && RemoveFontMemResourceEx(added) && !RemoveFontMemResourceEx(added));
+    CHECK(!AddFontMemResourceEx("not a font", 10, NULL, &fonts));
+    CHECK(AddFontResourceExA(file, FR_PRIVATE, NULL) == 1 && RemoveFontResourceExA(file, FR_PRIVATE, NULL));
+    CHECK(!AddFontResourceExA("C:\\nothing.ttf", FR_PRIVATE, NULL));
+
+    HKL layout = LoadKeyboardLayoutA("00000409", KLF_ACTIVATE);
+    char name[KL_NAMELENGTH];
+    CHECK(layout == GetKeyboardLayout(0) && ActivateKeyboardLayout(layout, 0) == layout);
+    CHECK(GetKeyboardLayoutNameA(name) && !strcmp(name, "00000409") && VkKeyScanExA('a', layout) == 'A');
+
     if (!failures) puts("done");
     return failures ? 1 : 42;
 }

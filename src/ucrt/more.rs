@@ -15,7 +15,7 @@ api! {
     _mbspbrk _mbschr _mbsnbcmp _mbsnbcpy
     strerror_s wcstombs_s mbstowcs_s wcstombs mbstowcs btowc wctob _itoa_s _itow_s _i64toa_s _ui64toa_s _ltoa_s
     _wtoi _wtol _wtoi64 _wtof wcstol wcstoul wcstoll wcstoull _wcstoi64 _wcstoui64 wcstod wcstof
-    iswascii iswalnum iswalpha iswdigit iswlower iswspace iswupper iswxdigit iswprint iswpunct iswcntrl iswgraph
+    __isascii __toascii iswascii iswalnum iswalpha iswdigit iswlower iswspace iswupper iswxdigit iswprint iswpunct iswcntrl iswgraph
     __pctype_func ___lc_locale_name_func ___lc_collate_cp_func _lock_locales _unlock_locales
     _i64tow_s _ui64tow_s _wcstod_l _strtod_l _strtof_l _strtol_l lgamma lgammaf lgammal _ldclass _mkgmtime64
     _dsign _fdsign _dtest _fdtest _finite _isnan _fpclass _fpclassf lrint lrintf llrint llrintf rint rintf nearbyint
@@ -27,7 +27,7 @@ api! {
     _XcptFilter _amsg_exit _purecall _crt_at_quick_exit quick_exit _set_new_handler _callnewh _get_heap_handle _heapchk
     _get_narrow_winmain_command_line _get_wide_winmain_command_line _calloc_base _malloc_base _free_base _recalloc
     __stdio_common_vfprintf_s __stdio_common_vfwprintf_s __stdio_common_vswprintf_s __stdio_common_vsprintf_p __stdio_common_vswprintf_p _cputs _vsnprintf _vsnwprintf
-    sprintf vsprintf vfprintf vprintf
+    sprintf fprintf printf sscanf sprintf_s swprintf_s _snwprintf_s sscanf_s vsprintf vfprintf vprintf
     _wfsopen _fsopen _wfopen_s _get_stream_buffer_pointers fgetpos fsetpos
     _dclass _fdclass _putenv _wputenv _wgetenv _wgetenv_s getenv_s _putenv_s _wdupenv_s _dupenv_s _getcwd _wgetcwd _chdir _wchdir _mkdir _wmkdir _rmdir _wrmdir
     _wremove _wrename _wunlink _access _waccess _fullpath _wfullpath
@@ -406,6 +406,12 @@ macro_rules! wide_classes {
             iswctype(ch, wctype($class.as_ptr()))
         })*
     };
+}
+unsafe extern "win64" fn __isascii(ch: c_int) -> c_int {
+    (0..128).contains(&ch) as c_int
+}
+unsafe extern "win64" fn __toascii(ch: c_int) -> c_int {
+    ch & 0x7f
 }
 unsafe extern "win64" fn iswascii(ch: u16) -> c_int {
     (ch < 128) as c_int
@@ -793,12 +799,12 @@ unsafe extern "win64" fn __stdio_common_vswprintf_s(
 }
 /// The old functions of msvcrt.dll: no NUL if the text does not fit, and -1.
 const LEGACY: u64 = 1;
-unsafe extern "win64" fn _vsnprintf(buf: *mut u8, size: usize, fmt: *const u8, args: *const u64) -> c_int {
+/// In wide formats of these, %s stands for wide text too.
+const WIDE_SPECIFIERS: u64 = 4;
+pub unsafe extern "win64" fn _vsnprintf(buf: *mut u8, size: usize, fmt: *const u8, args: *const u64) -> c_int {
     __stdio_common_vsprintf(LEGACY, buf, size, fmt, 0, args)
 }
 pub unsafe extern "win64" fn _vsnwprintf(buf: *mut u16, size: usize, fmt: *const u16, args: *const u64) -> c_int {
-    // In wide formats of these, %s stands for wide text too.
-    const WIDE_SPECIFIERS: u64 = 4;
     __stdio_common_vswprintf(LEGACY | WIDE_SPECIFIERS, buf, size, fmt, 0, args)
 }
 /// Newer programs have these inside, and call the functions above. Those of msvcrt.dll look for them there.
@@ -816,6 +822,64 @@ unsafe extern "win64" fn vprintf(fmt: *const u8, args: *const u64) -> c_int {
 unsafe extern "win64" fn sprintf(_buf: *mut u8, _fmt: *const u8) -> c_int {
     std::arch::naked_asm!(
         "mov [rsp + 24], r8", "mov [rsp + 32], r9", "lea r8, [rsp + 24]", "jmp {vsprintf}", vsprintf = sym vsprintf
+    )
+}
+unsafe extern "win64" fn checked_format(buf: *mut u8, size: usize, fmt: *const u8, args: *const u64) -> c_int {
+    __stdio_common_vsprintf_s(0, buf, size, fmt, 0, args)
+}
+unsafe extern "win64" fn checked_format_wide(buf: *mut u16, size: usize, fmt: *const u16, args: *const u64) -> c_int {
+    __stdio_common_vsnwprintf_s(WIDE_SPECIFIERS, buf, size, usize::MAX - 1, fmt, 0, args)
+}
+unsafe extern "win64" fn checked_format_most(
+    buf: *mut u16, size: usize, most: usize, fmt: *const u16, args: *const u64,
+) -> c_int {
+    __stdio_common_vsnwprintf_s(WIDE_SPECIFIERS, buf, size, most, fmt, 0, args)
+}
+unsafe extern "win64" fn checked_scan(text: *const u8, fmt: Str, args: *const u64) -> c_int {
+    const SIZES_FOLLOW: u64 = 1;
+    __stdio_common_vsscanf(SIZES_FOLLOW, text, usize::MAX, fmt, 0, args)
+}
+unsafe extern "win64" fn plain_scan(text: *const u8, fmt: Str, args: *const u64) -> c_int {
+    __stdio_common_vsscanf(0, text, usize::MAX, fmt, 0, args)
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn sscanf(_text: *const u8, _fmt: Str) -> c_int {
+    std::arch::naked_asm!(
+        "mov [rsp + 24], r8", "mov [rsp + 32], r9", "lea r8, [rsp + 24]", "jmp {f}", f = sym plain_scan
+    )
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn fprintf(_f: Ptr, _fmt: *const u8) -> c_int {
+    std::arch::naked_asm!(
+        "mov [rsp + 24], r8", "mov [rsp + 32], r9", "lea r8, [rsp + 24]", "jmp {f}", f = sym vfprintf
+    )
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn printf(_fmt: *const u8) -> c_int {
+    std::arch::naked_asm!(
+        "mov [rsp + 16], rdx", "mov [rsp + 24], r8", "mov [rsp + 32], r9", "lea rdx, [rsp + 16]", "jmp {f}", f = sym vprintf
+    )
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn sprintf_s(_buf: *mut u8, _size: usize, _fmt: *const u8) -> c_int {
+    std::arch::naked_asm!("mov [rsp + 32], r9", "lea r9, [rsp + 32]", "jmp {f}", f = sym checked_format)
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn swprintf_s(_buf: *mut u16, _size: usize, _fmt: *const u16) -> c_int {
+    std::arch::naked_asm!("mov [rsp + 32], r9", "lea r9, [rsp + 32]", "jmp {f}", f = sym checked_format_wide)
+}
+/// The list becomes the fifth argument, which has its place on the stack.
+#[unsafe(naked)]
+unsafe extern "win64" fn _snwprintf_s(_buf: *mut u16, _size: usize, _most: usize, _fmt: *const u16) -> c_int {
+    std::arch::naked_asm!(
+        "lea rax, [rsp + 40]", "sub rsp, 56", "mov [rsp + 32], rax", "call {f}", "add rsp, 56", "ret",
+        f = sym checked_format_most
+    )
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn sscanf_s(_text: *const u8, _fmt: Str) -> c_int {
+    std::arch::naked_asm!(
+        "mov [rsp + 24], r8", "mov [rsp + 32], r9", "lea r8, [rsp + 24]", "jmp {f}", f = sym checked_scan
     )
 }
 unsafe extern "win64" fn _cputs(s: Str) -> c_int {

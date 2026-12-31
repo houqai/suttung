@@ -12,6 +12,7 @@ use crate::user32::{self, Hwnd};
 use bitmap::{combine, stride_of, Bitmap, Copy, View};
 use region::{Rect, Region};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, LazyLock, Mutex};
 use text::{mix, Description, Font};
 
@@ -46,6 +47,7 @@ api! {
     EnumFontFamiliesA EnumFontFamiliesW EnumFontFamiliesExA EnumFontFamiliesExW
     TextOutA TextOutW ExtTextOutA ExtTextOutW GetTextMetricsA GetTextMetricsW GetTextFaceA GetTextFaceW
     GetTextExtentPoint32A GetTextExtentPoint32W GetTextExtentPointA GetTextExtentPointW GetTextExtentExPointW
+    GetCharABCWidthsA GetCharABCWidthsW GetCharABCWidthsI GetGlyphOutlineA GetGlyphOutlineW
     GetCharWidth32A GetCharWidth32W GetCharWidthA GetCharWidthW
     SetTextColor GetTextColor SetBkColor GetBkColor SetBkMode GetBkMode SetTextAlign GetTextAlign
     SetTextCharacterExtra SetDCBrushColor SetDCPenColor
@@ -55,6 +57,8 @@ api! {
     SetViewportExtEx SetWindowExtEx DPtoLP LPtoDP
     CreateRectRgn CreateRoundRectRgn CreateRectRgnIndirect SetRectRgn CombineRgn OffsetRgn EqualRgn GetRgnBox PtInRegion FillRgn
     SelectClipRgn ExtSelectClipRgn IntersectClipRect ExcludeClipRect GetClipBox GetClipRgn PtVisible RectVisible
+    AddFontMemResourceEx RemoveFontMemResourceEx AddFontResourceA AddFontResourceW AddFontResourceExA AddFontResourceExW
+    RemoveFontResourceA RemoveFontResourceW RemoveFontResourceExA RemoveFontResourceExW
     GdiEntry13 GetRandomRgn GetRegionData RectInRegion SetLayout GetLayout GetTextCharset GetTextCharsetInfo CreateICW
     CreatePalette SelectPalette RealizePalette GetSystemPaletteEntries
     ChoosePixelFormat SetPixelFormat GetPixelFormat DescribePixelFormat SwapBuffers
@@ -521,6 +525,64 @@ unsafe extern "win64" fn SetLayout(dc: Handle, _layout: u32) -> u32 {
 unsafe extern "win64" fn GetLayout(dc: Handle) -> u32 {
     const GDI_ERROR: u32 = u32::MAX;
     with(dc, GDI_ERROR, |_| 0)
+}
+/// The fonts that the program has added: from memory by handle, and from files by path.
+static OWN_FONTS: Mutex<Vec<(FontKey, text::OwnFont)>> = Mutex::new(Vec::new());
+#[derive(PartialEq)]
+enum FontKey {
+    Handle(usize),
+    Path(String),
+}
+unsafe extern "win64" fn AddFontMemResourceEx(data: *const u8, size: u32, _reserved: usize, count: *mut u32) -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    if data.is_null() || size == 0 || count.is_null() {
+        return 0;
+    }
+    let Some(font) = text::OwnFont::new(std::slice::from_raw_parts(data, size as usize)) else { return 0 };
+    let handle = NEXT.fetch_add(1, SeqCst);
+    OWN_FONTS.lock().unwrap().push((FontKey::Handle(handle), font));
+    *count = 1;
+    handle
+}
+fn remove_font(key: FontKey) -> i32 {
+    let mut all = OWN_FONTS.lock().unwrap();
+    let Some(at) = all.iter().position(|(k, _)| *k == key) else { return 0 };
+    all.remove(at);
+    1
+}
+unsafe extern "win64" fn RemoveFontMemResourceEx(handle: usize) -> i32 {
+    remove_font(FontKey::Handle(handle))
+}
+/// Returns the number of fonts that were added.
+fn add_font_file(path: String) -> i32 {
+    let Some(data) = crate::kernel32::files::std_path(&path).and_then(|unix| std::fs::read(unix).ok()) else { return 0 };
+    let Some(font) = text::OwnFont::new(&data) else { return 0 };
+    OWN_FONTS.lock().unwrap().push((FontKey::Path(path), font));
+    1
+}
+unsafe extern "win64" fn AddFontResourceA(path: *const i8) -> i32 {
+    add_font_file(str_a(path))
+}
+unsafe extern "win64" fn AddFontResourceW(path: *const u16) -> i32 {
+    add_font_file(str_w(path))
+}
+unsafe extern "win64" fn AddFontResourceExA(path: *const i8, _flags: u32, _reserved: usize) -> i32 {
+    add_font_file(str_a(path))
+}
+unsafe extern "win64" fn AddFontResourceExW(path: *const u16, _flags: u32, _reserved: usize) -> i32 {
+    add_font_file(str_w(path))
+}
+unsafe extern "win64" fn RemoveFontResourceA(path: *const i8) -> i32 {
+    remove_font(FontKey::Path(str_a(path)))
+}
+unsafe extern "win64" fn RemoveFontResourceW(path: *const u16) -> i32 {
+    remove_font(FontKey::Path(str_w(path)))
+}
+unsafe extern "win64" fn RemoveFontResourceExA(path: *const i8, _flags: u32, _reserved: usize) -> i32 {
+    remove_font(FontKey::Path(str_a(path)))
+}
+unsafe extern "win64" fn RemoveFontResourceExW(path: *const u16, _flags: u32, _reserved: usize) -> i32 {
+    remove_font(FontKey::Path(str_w(path)))
 }
 unsafe extern "win64" fn GetTextCharset(dc: Handle) -> i32 {
     GetTextCharsetInfo(dc, std::ptr::null_mut(), 0)
@@ -1624,6 +1686,96 @@ unsafe extern "win64" fn GetTextExtentExPointW(
         *fits = count;
     }
     give_size(text_size(dc, &text), out)
+}
+/// For each character: the room on the left of its ink, the width of that, and the room on the right.
+unsafe fn abc_widths(dc: Handle, all: impl Iterator<Item = u16>, is_glyph: bool, out: *mut [i32; 3]) -> Bool {
+    let widths = with(dc, Vec::new(), |dc| {
+        let font = &dc.state.font.1;
+        all.map(|c| font.ink(c, is_glyph)).map(|i| [i.left, i.width, i.advance - i.left - i.width]).collect()
+    });
+    std::ptr::copy_nonoverlapping(widths.as_ptr(), out, widths.len());
+    !widths.is_empty() as Bool
+}
+unsafe extern "win64" fn GetCharABCWidthsW(dc: Handle, first: u32, last: u32, out: *mut [i32; 3]) -> Bool {
+    abc_widths(dc, (first..=last).map(|c| c as u16), false, out)
+}
+unsafe extern "win64" fn GetCharABCWidthsA(dc: Handle, first: u32, last: u32, out: *mut [i32; 3]) -> Bool {
+    GetCharABCWidthsW(dc, first, last, out)
+}
+/// By the numbers of glyphs: `count` of them after `first`, or those of a list.
+unsafe extern "win64" fn GetCharABCWidthsI(dc: Handle, first: u32, count: u32, list: *const u16, out: *mut [i32; 3]) -> Bool {
+    if list.is_null() {
+        abc_widths(dc, (first..first + count).map(|c| c as u16), true, out)
+    } else {
+        abc_widths(dc, (0..count as usize).map(|i| *list.add(i)), true, out)
+    }
+}
+#[repr(C)]
+struct GlyphMetrics {
+    width: u32,
+    height: u32,
+    origin: [i32; 2],
+    advance: [i16; 2],
+}
+/// Returns the size of the picture. The matrix is taken for the one that changes nothing.
+unsafe extern "win64" fn GetGlyphOutlineW(
+    dc: Handle, unit: u32, format: u32, metrics: *mut GlyphMetrics, room: u32, out: *mut u8, matrix: *const [u16; 8],
+) -> u32 {
+    const GDI_ERROR: u32 = u32::MAX;
+    const METRICS: u32 = 0;
+    const BITMAP: u32 = 1;
+    const GLYPH_INDEX: u32 = 0x80;
+    // Each number is a fraction and a whole part.
+    const NO_CHANGE: [u16; 8] = [0, 1, 0, 0, 0, 0, 0, 1];
+    if !matrix.is_null() && *matrix != NO_CHANGE {
+        gunnlod::once("GetGlyphOutline cannot turn or stretch letters".into());
+    }
+    let Some(ink) = with(dc, None, |dc| Some(dc.state.font.1.ink(unit as u16, format & GLYPH_INDEX != 0))) else {
+        return GDI_ERROR;
+    };
+    // The number of the steps between nothing and covered.
+    let steps = match format & 0x7f {
+        METRICS | BITMAP => 1,
+        4 => 4,
+        5 => 16,
+        6 => 64,
+        other => {
+            gunnlod::once(format!("GetGlyphOutline: format {other} is missing"));
+            return GDI_ERROR;
+        }
+    };
+    if !metrics.is_null() {
+        let (width, height) = (ink.width.max(1) as u32, ink.height.max(1) as u32);
+        metrics.write(GlyphMetrics { width, height, origin: [ink.left, ink.top], advance: [ink.advance as i16, 0] });
+    }
+    if format & 0x7f == METRICS {
+        return 0;
+    }
+    let (width, height) = (ink.width as usize, ink.height as usize);
+    let row = if steps == 1 { width.div_ceil(32) * 4 } else { width.next_multiple_of(4) };
+    let size = row * height;
+    if out.is_null() || room == 0 {
+        return size as u32;
+    }
+    if (room as usize) < size {
+        return GDI_ERROR;
+    }
+    let picture = std::slice::from_raw_parts_mut(out, size);
+    picture.fill(0);
+    for (i, covered) in ink.coverage.iter().enumerate() {
+        let (x, y) = (i % width, i / width);
+        if steps > 1 {
+            picture[y * row + x] = ((u32::from(*covered) * steps + 127) / 255) as u8;
+        } else if *covered >= 128 {
+            picture[y * row + x / 8] |= 0x80 >> (x % 8);
+        }
+    }
+    size as u32
+}
+unsafe extern "win64" fn GetGlyphOutlineA(
+    dc: Handle, unit: u32, format: u32, metrics: *mut GlyphMetrics, room: u32, out: *mut u8, matrix: *const [u16; 8],
+) -> u32 {
+    GetGlyphOutlineW(dc, unit, format, metrics, room, out, matrix)
 }
 unsafe extern "win64" fn GetCharWidth32W(dc: Handle, first: u32, last: u32, out: *mut i32) -> Bool {
     let text: Vec<u16> = (first..=last).map(|c| c as u16).collect();

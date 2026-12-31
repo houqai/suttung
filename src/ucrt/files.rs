@@ -13,7 +13,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
 api! {
-    _open _wopen _close _read _write _lseek _lseeki64 _telli64 _filelengthi64 _commit _locking _dup _dup2
+    _open _wopen _sopen _wsopen _chsize _chsize_s _close _read _write _lseek _lseeki64 _telli64 _filelengthi64 _commit _locking _dup _dup2
     _setmode _fdopen _wfdopen _get_osfhandle _open_osfhandle
     _fstat64 _fstat64i32 _stat64 _stat64i32 _wstat64 _wstat64i32
 }
@@ -84,6 +84,23 @@ unsafe extern "win64" fn _open(path: Str, flags: c_int, permissions: c_int) -> c
 }
 unsafe extern "win64" fn _wopen(path: *const u16, flags: c_int, permissions: c_int) -> c_int {
     open(&str_w(path), flags, permissions)
+}
+/// Other programs can always share the file.
+unsafe extern "win64" fn _sopen(path: Str, flags: c_int, _share: c_int, permissions: c_int) -> c_int {
+    open(&str_a(path), flags, permissions)
+}
+unsafe extern "win64" fn _wsopen(path: *const u16, flags: c_int, _share: c_int, permissions: c_int) -> c_int {
+    open(&str_w(path), flags, permissions)
+}
+/// Changes the size of a file. Returns the number of an error.
+unsafe extern "win64" fn _chsize_s(fd: c_int, size: i64) -> c_int {
+    extern "C" {
+        fn ftruncate(fd: c_int, len: i64) -> c_int;
+    }
+    if checked(ftruncate(fd, size)) == 0 { 0 } else { *super::_errno() }
+}
+unsafe extern "win64" fn _chsize(fd: c_int, size: i32) -> c_int {
+    if _chsize_s(fd, size.into()) == 0 { 0 } else { -1 }
 }
 unsafe extern "win64" fn _close(fd: c_int) -> c_int {
     // Before closing, because another thread may get the same number right after.

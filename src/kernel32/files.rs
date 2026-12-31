@@ -22,7 +22,7 @@ api! {
     FindFirstFileA FindFirstFileW FindFirstFileExA FindFirstFileExW FindNextFileA FindNextFileW FindClose
     FindFirstFileNameW FindNextFileNameW FindFirstStreamW FindNextStreamW
     GetFileAttributesExA GetFileAttributesExW SetFileAttributesA SetFileAttributesW SetFileTime
-    GetFullPathNameA GetFullPathNameW GetLongPathNameW GetShortPathNameW GetTempPathA GetTempPathW GetTempPath2W
+    GetFullPathNameA GetFullPathNameW GetLongPathNameA GetShortPathNameA GetLongPathNameW GetShortPathNameW GetTempPathA GetTempPathW GetTempPath2W
     GetSystemDirectoryA GetSystemDirectoryW GetWindowsDirectoryA GetWindowsDirectoryW GetSystemWindowsDirectoryW
     SetCurrentDirectoryA SetCurrentDirectoryW RemoveDirectoryA RemoveDirectoryW
     MoveFileA MoveFileW MoveFileExA MoveFileExW CopyFileA CopyFileW CopyFileExA CopyFileExW ReplaceFileW
@@ -42,7 +42,7 @@ extern "C" {
     fn futimes(fd: c_int, times: *const [[i64; 2]; 2]) -> c_int;
 }
 
-fn std_path(path: &str) -> Option<PathBuf> {
+pub fn std_path(path: &str) -> Option<PathBuf> {
     let path = unix_path(path).or_else(|| fail(ERROR_PATH_NOT_FOUND, None))?;
     Some(PathBuf::from(path.to_string_lossy().into_owned()))
 }
@@ -425,6 +425,14 @@ unsafe extern "win64" fn GetFullPathNameA(path: *const i8, room: u32, out: *mut 
 }
 unsafe extern "win64" fn GetFullPathNameW(path: *const u16, room: u32, out: *mut u16, name: *mut *mut u16) -> u32 {
     write_full_path(&wide(&full_path(&str_w(path))), room, out, name)
+}
+unsafe extern "win64" fn GetLongPathNameA(path: *const i8, out: *mut u8, room: u32) -> u32 {
+    let path = str_a(path);
+    let Some(unix) = std_path(&path) else { return 0 };
+    if std::fs::metadata(unix).is_err() { fail_errno(0) } else { copy_or_size(path.as_bytes(), out, room) }
+}
+unsafe extern "win64" fn GetShortPathNameA(path: *const i8, out: *mut u8, room: u32) -> u32 {
+    GetLongPathNameA(path, out, room)
 }
 /// There are no short names, so this only checks that the file exists.
 unsafe extern "win64" fn GetLongPathNameW(path: *const u16, out: *mut u16, room: u32) -> u32 {
