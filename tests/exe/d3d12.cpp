@@ -3603,6 +3603,45 @@ static void debug_checks() {
     });
     CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE));
 
+    // The states of the buffers of an indirect command.
+    D3D12_INDIRECT_ARGUMENT_DESC draw_arguments = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
+    D3D12_COMMAND_SIGNATURE_DESC draw_signature = {16, 1, &draw_arguments};
+    Ptr<ID3D12CommandSignature> indirect_draw;
+    CHECK(device->CreateCommandSignature(&draw_signature, nullptr, OUT(indirect_draw)) == S_OK);
+    uint32_t indirect_data[4] = {3, 1, 0, 0}, indirect_count_value = 1;
+    Resource indirect_arguments = upload(indirect_data, sizeof(indirect_data));
+    Resource indirect_count = upload(&indirect_count_value, sizeof(indirect_count_value));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(indirect_arguments, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &b);
+        list->ExecuteIndirect(indirect_draw, 1, indirect_arguments, 0, nullptr, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(indirect_arguments, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        D3D12_RESOURCE_BARRIER b = transition(indirect_count, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->ExecuteIndirect(indirect_draw, 1, indirect_arguments, 0, indirect_count, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(indirect_arguments, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        D3D12_RESOURCE_BARRIER b = transition(indirect_count, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->ExecuteIndirect(indirect_draw, 1, indirect_arguments, 0, indirect_count, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
     // Copies with resources in the states that they need.
     queue->ClearStoredMessages();
     record([&](auto *list) {

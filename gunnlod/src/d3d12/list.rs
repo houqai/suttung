@@ -40,6 +40,7 @@ const STATE_DEPTH_WRITE: u32 = 0x10;
 const STATE_DEPTH_READ: u32 = 0x20;
 const STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 const STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+const STATE_INDIRECT_ARGUMENT: u32 = 0x200;
 
 /// What a root parameter of one root signature holds.
 #[derive(Clone, Copy)]
@@ -848,6 +849,10 @@ unsafe extern "win64" fn ExecuteIndirect(
         this.arguments_unknown.store(true, SeqCst);
     }
     let count = count.get().map(|c| (c.body.clone(), count_offset));
+    this.check_use("indirect argument", STATE_INDIRECT_ARGUMENT, this.buffer_state(&arguments.body));
+    if let Some((body, _)) = &count {
+        this.check_use("indirect count", STATE_INDIRECT_ARGUMENT, this.buffer_state(body));
+    }
     this.note(Command::Indirect { signature, most, arguments: (arguments.body.clone(), offset), count });
 }
 unsafe extern "win64" fn ExecuteBundle(this: L, bundle: L) {

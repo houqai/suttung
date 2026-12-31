@@ -4,9 +4,10 @@
 //! reports missing or mismatched pipeline, primitive topology and root signature state, bad or
 //! missing root arguments, bad descriptor heaps, bad vertex or index buffers and their states at
 //! draws, color render target and depth stencil states at draws and clears, target formats,
-//! sample counts and bindings at draws, inconsistent buffer and texture transitions, copies of resources in the
-//! wrong state, unordered access clears, shader resource and constant buffer states at draws
-//! and dispatches, and can be asked about live objects. It does not check every use of the API.
+//! sample counts and bindings at draws, inconsistent buffer and texture transitions, copies of
+//! resources in the wrong state, unordered access clears, indirect argument states, shader
+//! resource and constant buffer states at draws and dispatches, and can be asked about live
+//! objects. It does not check every use of the API.
 use super::*;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
