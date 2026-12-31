@@ -423,8 +423,12 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
         streams: None,
         hull,
     });
-    // Compiling is slow, and games make shaders right before they need them.
-    if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
+    // Compiling is slow, and games make shaders right before they need them. A vertex shader without a position is
+    // for a geometry shader, and Metal does not accept it alone.
+    let is_alone = stage != Stage::Vertex || shader.code.outputs.iter().any(|e| e.name.eq_ignore_ascii_case("SV_Position"));
+    if !is_alone {
+        // It is compiled together with the geometry shader, or for writing to memory.
+    } else if matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute) {
         let code = shader.code.clone();
         work::start(false, move || {
             code.compiled(Role::Usual);
