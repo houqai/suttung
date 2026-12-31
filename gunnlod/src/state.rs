@@ -283,6 +283,7 @@ impl Code {
     pub fn output_vertex(&self, vertices_per_instance: Option<u32>) -> Result<String, String> {
         match self.parsed.as_deref() {
             Some(Program::Tokens(shader)) => msl::output_vertex(shader, vertices_per_instance),
+            Some(Program::Bitcode(shader)) => dxil::output_vertex(shader, vertices_per_instance),
             _ => Err("a shader could not be read".into()),
         }
     }

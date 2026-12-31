@@ -1179,7 +1179,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         self.changed = false;
         Some((e, primitive))
     }
-    fn set_pipeline(&mut self, e: Id, pipeline: &Ref<Pipeline>, graphics: &Graphics) -> Option<()> {
+    fn pipeline_key(&self, graphics: &Graphics) -> PipelineKey {
         let set = &self.set;
         let pixel = |t: &Option<Target>| t.map_or(0, |t| t.attachment.pixel);
         let mut key = PipelineKey {
@@ -1196,13 +1196,17 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         for a in graphics.attributes.iter() {
             key.strides[a.slot as usize] = set.vertices[a.slot as usize].as_ref().map_or(0, |(_, stride)| *stride);
         }
+        key
+    }
+    fn set_pipeline(&mut self, e: Id, pipeline: &Ref<Pipeline>, graphics: &Graphics) -> Option<()> {
+        let key = self.pipeline_key(graphics);
         let new = (pipeline.id(), key);
         if self.current_pipeline.as_ref() == Some(&new) {
             return Some(());
         }
         // Like in Direct3D 11, objects of a scene may be missing from a few frames until their
         // pipeline is ready. Everything else has to wait for it.
-        let depth_body = if set.targets[TARGETS].is_some() { set.bodies.last() } else { None };
+        let depth_body = if self.set.targets[TARGETS].is_some() { self.set.bodies.last() } else { None };
         let can_wait = depth_body.is_some_and(|b| b.is_always_drawn());
         let later = graphics.made(new.1.clone());
         let patience = if can_wait { Some(&mut self.patience) } else { None };
@@ -1210,6 +1214,18 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         let made = crate::timed(name, || later.get(patience))??;
         msg!(e, "setRenderPipelineState:", made.0 => Id; ());
         self.current_pipeline = Some(new);
+        Some(())
+    }
+    /// Sets a pipeline whose vertex function reads captured outputs from memory.
+    fn set_generated_pipeline(
+        &mut self, e: Id, graphics: &Graphics, class: usize, source: String,
+    ) -> Option<()> {
+        let mut key = self.pipeline_key(graphics);
+        key.topology = class;
+        key.generated = 1;
+        let later = graphics.made_generated(key, source);
+        let made = crate::timed("waiting for a generated shader", || later.get(None))??;
+        msg!(e, "setRenderPipelineState:", made.0 => Id; ());
         Some(())
     }
     /// The Metal buffer, the offset and MTLIndexType.

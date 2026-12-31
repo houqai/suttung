@@ -3686,7 +3686,7 @@ fn line_segments(factor: f32, partition: u32) -> u32 {
     }
 }
 /// The points of a line in its U direction, from 0 to 1.
-fn line_positions(factor: f32, partition: u32) -> Vec<f32> {
+pub(crate) fn line_positions(factor: f32, partition: u32) -> Vec<f32> {
     let count = line_segments(factor, partition);
     if count <= 1 {
         return vec![0.0, 1.0];

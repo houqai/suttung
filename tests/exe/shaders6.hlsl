@@ -145,6 +145,20 @@ Corner ds_triangle(Factors f, float3 at : SV_DomainLocation, const OutputPatch<P
     c.color = float3(f.bump, points[0].color.x, points[2].color.z);
     return c;
 }
+[domain("tri")] [partitioning("integer")] [outputtopology("point")] [outputcontrolpoints(3)] [patchconstantfunc("constants")]
+Point hs_point(InputPatch<Corner, 3> patch, uint i : SV_OutputControlPointID, uint id : SV_PrimitiveID) {
+    Point p;
+    p.position = patch[i].position.xyz;
+    p.color = float3(patch[(i + 1) % 3].color.xy, id);
+    return p;
+}
+[domain("tri")]
+Corner ds_point(Factors f, float3 at : SV_DomainLocation, const OutputPatch<Point, 3> points) {
+    Corner c;
+    c.position = float4(points[0].position * at.x + points[1].position * at.y + points[2].position * at.z, 1);
+    c.color = float3(f.bump, points[0].color.x, points[2].color.z);
+    return c;
+}
 QuadFactors quad_constants(InputPatch<Corner, 4> patch) {
     QuadFactors f;
     for (uint i = 0; i < 4; i++) f.edges[i] = edge_factor;

@@ -2896,6 +2896,70 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     Ok(Translated { source, bindings, threads: shader.threads, registers: Some(registers), stride })
 }
 
+/// The vertex function that reads a domain shader's outputs from a captured buffer.
+pub fn output_vertex(shader: &Shader, vertices_per_instance: Option<u32>) -> Result<String> {
+    let parameters = &shader.signature[1];
+    let registers = parameters.iter().filter(|p| p.register != u32::MAX)
+        .map(|p| p.register + p.indices.len() as u32).max().unwrap_or(0);
+    if registers == 0 {
+        return Err("a shader has no outputs".into());
+    }
+    let at = match vertices_per_instance {
+        Some(count) => format!("(vid + iid * {count}u) * {registers}u"),
+        None => format!("vid * {registers}u"),
+    };
+    let (fields, finish) = vertex_output_fields(parameters, &at);
+    let instance = if vertices_per_instance.is_some() { ", uint iid [[instance_id]]" } else { "" };
+    Ok(format!(
+        "{HELPERS}struct Out {{\n{fields}}};\nvertex Out {ENTRY}(const device uint* vertices [[buffer(0)]], uint vid [[vertex_id]]{instance}) {{\n    Out out;\n{finish}    return out;\n}}\n"
+    ))
+}
+fn vertex_output_fields(parameters: &[Parameter], at: &str) -> (String, String) {
+    let (mut fields, mut finish) = (String::new(), String::new());
+    let mut clip = Vec::new();
+    for p in parameters.iter().filter(|p| p.register != u32::MAX) {
+        let ty = p.base.name();
+        for (row, index) in p.indices.iter().enumerate() {
+            let register = p.register + row as u32;
+            let read = format!("((const device uint4*)vertices)[{at} + {register}u]");
+            let first = LETTERS[p.first_column as usize];
+            match p.system {
+                semantic::POSITION => {
+                    let _ = writeln!(fields, "    float4 position [[position, invariant]];");
+                    let _ = writeln!(finish, "out.position = as_type<float4>({read});");
+                }
+                semantic::TARGET_ARRAY_INDEX => {
+                    let _ = writeln!(fields, "    uint array_index [[render_target_array_index]];");
+                    let _ = writeln!(finish, "out.array_index = {read}.{first};");
+                }
+                semantic::VIEWPORT_INDEX => {
+                    let _ = writeln!(fields, "    uint viewport [[viewport_array_index]];");
+                    let _ = writeln!(finish, "out.viewport = {read}.{first};");
+                }
+                semantic::CLIP_DISTANCE => {
+                    clip.extend((0..p.columns).map(|c| {
+                        let letter = LETTERS[p.first_column as usize + c];
+                        format!("as_type<float>({read}.{letter})")
+                    }));
+                }
+                _ => {
+                    let name = link_text(&p.name, *index);
+                    let value = if ty == "uint" { read } else { format!("as_type<{ty}4>({read})") };
+                    let _ = writeln!(fields, "    {ty}4 {name} [[user({name})]];");
+                    let _ = writeln!(finish, "out.{name} = {value};");
+                }
+            }
+        }
+    }
+    if !clip.is_empty() {
+        let _ = writeln!(fields, "    float clip [[clip_distance]] [{}];", clip.len());
+        for (n, value) in clip.iter().enumerate() {
+            let _ = writeln!(finish, "out.clip[{n}] = {value};");
+        }
+    }
+    (fields, finish)
+}
+
 // --- Libraries ---
 
 /// Where a shader for ray tracing finds something: in the root arguments of the program, or in
@@ -3199,6 +3263,23 @@ mod tests {
             crate::metal::compile(&source, "tested").map_err(|e| format!("{name}: {e}\n{source}"))?;
         }
         Ok(all.len())
+    }
+
+    /// The vertex function that reads a domain shader's outputs must compile.
+    #[test]
+    fn output_vertex_compiles() {
+        if crate::metal::device().is_none() {
+            return; // a virtual machine
+        }
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/exe/dxil");
+        for name in ["ds_triangle", "ds_triangle_66", "ds_quad", "ds_quad_66"] {
+            let container = std::fs::read(format!("{folder}/{name}.dxil")).unwrap();
+            let shader = parse(&container).unwrap();
+            let source = output_vertex(&shader, None).unwrap();
+            if let Err(e) = crate::metal::compile(&source, ENTRY) {
+                panic!("{name}: {e}\n{source}");
+            }
+        }
     }
 
     /// Metal must accept what comes out for all shaders in tests/exe/dxil.

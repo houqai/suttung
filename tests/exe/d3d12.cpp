@@ -5,6 +5,7 @@
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_5.h>
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include "shader.h"
@@ -1498,6 +1499,13 @@ static void tessellation(const std::string &version) {
     bool drawn_again = false;
     for (int i = 0; i < 64; i++) drawn_again |= pixels[i * 4 + 3] != 0;
     CHECK(drawn_again);
+
+    // The same tessellation can make points, which are drawn with a shader made for them.
+    Pipeline points = make("hs_point", "ds_point", D3D12_CULL_MODE_NONE);
+    draw(points, 3, 2, 2, [](auto *list) { list->DrawInstanced(3, 1, 2, 0); });
+    bool drew_points = false;
+    for (int i = 0; i < 64; i++) drew_points |= pixels[i * 4 + 3] != 0;
+    CHECK(drew_points);
 }
 
 /// Shaders that make their triangles themselves.
@@ -2313,6 +2321,184 @@ static void tessellation_5() {
     CHECK(read(filled)[0] == 72 * 32);
 }
 
+/// Tessellation into points, which are drawn with a vertex shader made from the domain shader.
+static void tessellation_points() {
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}}, {{"SV_Position", 0, 1, 3, 0, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0), flt(0, 0, 0, 1)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    std::string vs = v.build(), ps = p.build();
+    RootSignature signature = root({numbers(0, 4)});
+    Resource target = texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    auto make = [&](const char *hull, const char *domain) {
+        std::string hs = dxbc_file(hull), ds = dxbc_file(domain);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}, {ds.data(), ds.size()}, {hs.data(), hs.size()}};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, d.SampleMask = ~0u;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+        d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM, d.SampleDesc.Count = 1;
+        Pipeline p;
+        CHECK(device->CreateGraphicsPipelineState(&d, OUT(p)) == S_OK);
+        return p;
+    };
+    Pipeline triangles = make("tess_point_tri_hs", "tess_point_tri_ds");
+    Pipeline quads = make("tess_point_quad_hs", "tess_point_quad_ds");
+    auto draw = [&](ID3D12PipelineState *pipeline, UINT corners, float factor) {
+        uint32_t constants[4] = {bits(factor), bits(factor), 0, bits(0.25f)};
+        run([&](auto *list) {
+            D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+            float black[4] = {};
+            list->ClearRenderTargetView(rt, black, 0, nullptr);
+            list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+            list->SetGraphicsRootSignature(signature);
+            list->SetPipelineState(pipeline);
+            list->SetGraphicsRoot32BitConstants(0, 4, constants, 0);
+            list->IASetPrimitiveTopology((D3D_PRIMITIVE_TOPOLOGY)(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + corners - 1));
+            D3D12_VIEWPORT viewport = {0, 0, 32, 32, 0, 1};
+            D3D12_RECT rect = {0, 0, 32, 32};
+            list->RSSetViewports(1, &viewport);
+            list->RSSetScissorRects(1, &rect);
+            list->DrawInstanced(corners, 1, 0, 0);
+        });
+        return read_texture(target);
+    };
+    const int tri_expected[7][2] = {
+        {255, 0}, {0, 255}, {0, 0}, {128, 128}, {128, 0}, {0, 128}, {85, 85},
+    };
+    const int quad_expected[9][2] = {
+        {0, 0}, {128, 0}, {255, 0}, {0, 128}, {128, 128}, {255, 128}, {0, 255}, {128, 255}, {255, 255},
+    };
+    auto check = [&](const std::vector<uint32_t> &pixels, const int expected[][2], int count) {
+        bool seen[9] = {};
+        for (uint32_t pixel : pixels) {
+            if (pixel == 0) {
+                continue;
+            }
+            int red = pixel & 0xff, green = pixel >> 8 & 0xff, blue = pixel >> 16 & 0xff;
+            CHECK(abs(blue - 64) <= 2 && (pixel >> 24) == 255);
+            bool known = false;
+            for (int i = 0; i < count; i++) {
+                if (abs(red - expected[i][0]) <= 2 && abs(green - expected[i][1]) <= 2) {
+                    seen[i] = known = true;
+                }
+            }
+            CHECK(known);
+        }
+        for (int i = 0; i < count; i++) {
+            CHECK(seen[i]);
+        }
+    };
+    check(draw(triangles, 3, 2), tri_expected, 7);
+    check(draw(quads, 4, 2), quad_expected, 9);
+    auto colors = [&](const std::vector<uint32_t> &pixels, int expected) {
+        std::vector<uint32_t> all;
+        for (uint32_t pixel : pixels) {
+            if (pixel != 0 && std::find(all.begin(), all.end(), pixel) == all.end()) {
+                all.push_back(pixel);
+            }
+        }
+        CHECK((int)all.size() == expected);
+    };
+    colors(draw(triangles, 3, 3), 12);
+    colors(draw(quads, 4, 3), 16);
+}
+
+/// Isoline tessellation into points and lines.
+static void tessellation_lines() {
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}}, {{"SV_Position", 0, 1, 3, 0, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0), flt(0, 0, 0, 1)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    std::string vs = v.build(), ps = p.build(), ds = dxbc_file("iso_ds");
+    RootSignature signature = root({numbers(0, 4)});
+    Resource target = texture(9, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    auto make = [&](const char *hull) {
+        std::string hs = dxbc_file(hull);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}, {ds.data(), ds.size()}, {hs.data(), hs.size()}};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, d.SampleMask = ~0u;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.RasterizerState.DepthClipEnable = TRUE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+        d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM, d.SampleDesc.Count = 1;
+        Pipeline p;
+        CHECK(device->CreateGraphicsPipelineState(&d, OUT(p)) == S_OK);
+        return p;
+    };
+    Pipeline points = make("iso_point_hs"), lines = make("iso_line_hs");
+    auto draw = [&](ID3D12PipelineState *pipeline, float density, float detail) {
+        uint32_t constants[4] = {bits(density), bits(detail), 0, bits(0.25f)};
+        run([&](auto *list) {
+            D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+            float black[4] = {};
+            list->ClearRenderTargetView(rt, black, 0, nullptr);
+            list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+            list->SetGraphicsRootSignature(signature);
+            list->SetPipelineState(pipeline);
+            list->SetGraphicsRoot32BitConstants(0, 4, constants, 0);
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST);
+            D3D12_VIEWPORT viewport = {0, 0, 9, 8, 0, 1};
+            D3D12_RECT rect = {0, 0, 9, 8};
+            list->RSSetViewports(1, &viewport);
+            list->RSSetScissorRects(1, &rect);
+            list->DrawInstanced(2, 1, 0, 0);
+        });
+        return read_texture(target);
+    };
+    auto same = [](uint32_t pixel, int red, int green, int blue) {
+        return abs((int)(pixel & 0xff) - red) <= 2 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && abs((int)(pixel >> 16 & 0xff) - blue) <= 2 && (pixel >> 24) == 255;
+    };
+    auto soft = [](uint32_t pixel, int red, int green, int blue) {
+        return abs((int)(pixel & 0xff) - red) <= 4 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
+            && abs((int)(pixel >> 16 & 0xff) - blue) <= 2 && (pixel >> 24) == 255;
+    };
+    auto points_out = draw(points, 2, 2);
+    int lit = 0;
+    for (uint32_t pixel : points_out) {
+        lit += pixel != 0;
+    }
+    CHECK(lit == 6);
+    CHECK(same(points_out[0 * 9 + 0], 0, 0, 64) && same(points_out[0 * 9 + 4], 128, 0, 64)
+          && same(points_out[0 * 9 + 8], 255, 0, 64));
+    CHECK(same(points_out[4 * 9 + 0], 0, 128, 64) && same(points_out[4 * 9 + 4], 128, 128, 64)
+          && same(points_out[4 * 9 + 8], 255, 128, 64));
+
+    auto lines_out = draw(lines, 2, 2);
+    lit = 0;
+    for (int y = 0; y < 8; y++) {
+        int row = 0;
+        for (int x = 0; x < 9; x++) {
+            uint32_t pixel = lines_out[y * 9 + x];
+            bool inside = y == 0 || y == 4;
+            if (inside) {
+                if (pixel != 0) {
+                    int red = (int)(x * 255.0 / 8.0 + 0.5);
+                    CHECK(soft(pixel, red, y == 0 ? 0 : 128, 64));
+                    row++;
+                }
+            } else {
+                CHECK(pixel == 0);
+            }
+        }
+        lit += row;
+        if (y == 0 || y == 4) {
+            CHECK(row >= 8);
+        }
+    }
+    CHECK(lit >= 16);
+}
+
 /// Stream output from a vertex shader of model 5, with a gap in the outputs.
 static void stream_output_5() {
     Shader v{VERTEX, {{"PLACE", 0, 0, 3, 0, 0xf0f}, {"PARTS", 0, 0, 1, 1, 0xf0f}},
@@ -2582,6 +2768,8 @@ int main(int argc, char **argv) {
     indirect_arguments();
     stream_output_5();
     tessellation_5();
+    tessellation_points();
+    tessellation_lines();
     drawing();
     D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_6};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);

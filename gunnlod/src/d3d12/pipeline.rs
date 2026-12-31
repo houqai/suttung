@@ -327,6 +327,29 @@ impl Graphics {
         made.insert(key, pipeline.clone());
         pipeline
     }
+    /// A pipeline whose vertex function reads captured 32-bit outputs from memory.
+    pub fn made_generated(&self, key: PipelineKey, source: String) -> Arc<Later<Option<Obj>>> {
+        let mut made = self.made.lock().unwrap();
+        if let Some(pipeline) = made.get(&key) {
+            return pipeline.clone();
+        }
+        let recipe = Recipe {
+            key: key.clone(),
+            vertex: self.vertex.code.clone(),
+            pixel: self.pixel.as_ref().map(|p| p.code.clone()),
+            geometry: None,
+            attributes: None,
+            blend: self.blend,
+            dual_source: self.dual_source,
+            patch: None,
+            mesh: None,
+            generated: Some(source),
+        };
+        let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
+        let pipeline = Arc::new(Later::new(false, make));
+        made.insert(key, pipeline.clone());
+        pipeline
+    }
 }
 impl Pipeline {
     pub fn id(&self) -> u64 {
@@ -478,7 +501,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
                 parts.tess.input_count, parts.tess.output_count, parts.tess.domain,
                 parts.tess.partition, parts.tess.primitive, parts.tess.most,
             );
-            let domain = if d.streams.count != 0 {
+            let domain = if d.streams.count != 0 || !matches!(parts.tess.primitive, 3 | 4) {
                 let code = vertex.clone().ok_or(E_INVALIDARG)?;
                 Some(Part::new(code, Role::DomainBuffer, root::DOMAIN))
             } else {
@@ -499,7 +522,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
                 once("a hull shader before model 6 has no tessellation description".into());
                 return Err(E_NOTIMPL);
             };
-            let domain = if d.streams.count != 0 {
+            let domain = if d.streams.count != 0 || !matches!(patch.primitive, 3 | 4) {
                 let code = vertex.clone().ok_or(E_INVALIDARG)?;
                 Some(Part::new(code, Role::DomainBuffer, root::DOMAIN))
             } else {
