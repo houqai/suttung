@@ -39,8 +39,7 @@ pub enum Command {
     Layout(Option<Ref<InputLayout>>),
     VertexBuffers(u32, Vec<Option<VertexBuffer>>),
     IndexBuffer(Option<(Ref<Resource>, u32, u32)>),
-    /// The four stream output targets, and the number of vertices written to them.
-    StreamTargets(Vec<Option<StreamTarget>>, u32),
+    StreamTargets([Option<StreamTarget>; 4]),
     Topology(u32),
     Targets([Option<Ref<View>>; 8], Option<Ref<View>>),
     /// The unordered access views of the output merger (0) or of a compute shader (1).
@@ -82,14 +81,12 @@ pub enum Command {
 pub struct CommandList {
     owner: Owner,
     pub commands: Vec<Command>,
-    /// Whether the deferred context gave up its state when it made this list.
-    gives_up_state: bool,
 }
 impl CommandList {
-    pub fn new(owner: Owner, commands: Vec<Command>, gives_up_state: bool) -> CommandList {
-        CommandList { owner, commands, gives_up_state }
+    pub fn new(owner: Owner, commands: Vec<Command>) -> CommandList {
+        CommandList { owner, commands }
     }
 }
-unsafe extern "win64" fn GetContextFlags(this: This<CommandList>) -> u32 {
-    this.gives_up_state as u32
+unsafe extern "win64" fn GetContextFlags(_this: This<CommandList>) -> u32 {
+    0 // These are the reserved flags of CreateDeferredContext.
 }

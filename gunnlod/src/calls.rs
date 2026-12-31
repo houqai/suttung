@@ -278,8 +278,6 @@ unsafe extern "win64" fn IAGetPrimitiveTopology(this: C, out: *mut u32) {
 unsafe extern "win64" fn SOSetTargets(this: C, count: u32, buffers: *const usize, offsets: *const u32) {
     let mut state = this.lock();
     let mut targets: [Option<StreamTarget>; 4] = std::array::from_fn(|_| None);
-    let is_append = count > 0 && !buffers.is_null() && !offsets.is_null()
-        && (0..count.min(4) as usize).all(|i| *offsets.add(i) == u32::MAX);
     for i in 0..count.min(4) as usize {
         let handle = if buffers.is_null() { 0 } else { *buffers.add(i) };
         if handle == 0 {
@@ -287,26 +285,27 @@ unsafe extern "win64" fn SOSetTargets(this: C, count: u32, buffers: *const usize
         }
         let buffer = from_address::<Resource>(handle).object();
         let offset = if offsets.is_null() { 0 } else { *offsets.add(i) };
-        let previous = state.bound.stream_targets[i].as_ref().filter(|t| t.buffer == buffer).cloned();
-        let (offset, vertices) = if offset == u32::MAX {
-            previous.as_ref().map_or((0, 0), |t| (t.offset, t.vertices))
-        } else {
-            (offset, 0)
-        };
-        if previous.is_none() || vertices == 0 {
-            state.stream_counts.insert(buffer.address(), vertices);
-        }
-        targets[i] = Some(StreamTarget { buffer, offset, vertices });
-    }
-    state.bound.stream_targets = targets;
-    if count > 0 && !is_append {
-        state.bound.stream_vertices = 0;
+        targets[i] = Some(StreamTarget { buffer, offset, vertices: 0 });
     }
     if state.is_deferred() {
-        let targets = state.bound.stream_targets.iter().cloned().collect();
-        let vertices = state.bound.stream_vertices;
-        state.record(Command::StreamTargets(targets, vertices));
+        state.bound.stream_targets = targets.clone();
+        state.record(Command::StreamTargets(targets));
+    } else {
+        bind_streams(&mut state, targets);
     }
+}
+fn bind_streams(state: &mut State, mut targets: [Option<StreamTarget>; 4]) {
+    // Resolve append at playback time because earlier draws in this list may advance the cursor.
+    for target in targets.iter_mut().flatten() {
+        let mut cursor = target.buffer.stream_cursor.lock().unwrap();
+        if target.offset == u32::MAX {
+            (target.offset, target.vertices) = *cursor;
+        } else {
+            *cursor = (target.offset, 0);
+            state.bound.stream_vertices = 0;
+        }
+    }
+    state.bound.stream_targets = targets;
 }
 unsafe extern "win64" fn SOGetTargets(this: C, count: u32, out: *mut usize) {
     if !out.is_null() {
@@ -850,14 +849,13 @@ unsafe extern "win64" fn FinishCommandList(this: C, restore: i32, out: *mut usiz
         return E_FAIL; // The immediate context does its work right away.
     }
     let commands = std::mem::take(state.log.as_mut().unwrap());
-    let gives_up_state = restore != 0;
-    if gives_up_state {
+    if restore == 0 {
         state.bound = Bound::default();
         state.changed = changed::ALL;
     }
     let device = this.owner.device();
     drop(state);
-    Ref::new(CommandList::new(Owner::new(&device), commands, gives_up_state)).give_to(out);
+    Ref::new(CommandList::new(Owner::new(&device), commands)).give_to(out);
     S_OK
 }
 unsafe extern "win64" fn ExecuteCommandList(this: C, list: This<CommandList>, restore: i32) {
@@ -866,6 +864,10 @@ unsafe extern "win64" fn ExecuteCommandList(this: C, list: This<CommandList>, re
         let mut state = this.lock();
         if state.is_deferred() {
             state.record(Command::Nested(list, restore != 0));
+            if restore == 0 {
+                state.bound = Bound::default();
+                state.changed = changed::ALL;
+            }
             return;
         }
     }
@@ -879,16 +881,21 @@ unsafe extern "win64" fn ExecuteCommandList(this: C, list: This<CommandList>, re
 /// Does what a deferred context recorded, here and now. With `restore`, the context keeps the
 /// state that it had before.
 fn play(list: &Ref<CommandList>, context: &Ref<Context>, restore: bool) {
-    let saved = restore.then(|| context.lock().bound.clone());
+    // Lists never inherit the immediate context's bindings or predicate.
+    let previous = {
+        let mut state = context.change();
+        state.targets_change();
+        std::mem::take(&mut state.bound)
+    };
     for command in &list.commands {
         unsafe { apply(context, command) };
     }
-    if let Some(bound) = saved {
-        let mut state = context.lock();
-        state.bound = bound;
-        state.changed = changed::ALL;
+    let old = {
+        let mut state = context.change();
         state.targets_change();
-    }
+        std::mem::replace(&mut state.bound, if restore { previous } else { Bound::default() })
+    };
+    drop(old);
 }
 
 /// A pointer to one of our objects for a function that the program would call.
@@ -945,18 +952,7 @@ unsafe fn apply(context: &Ref<Context>, command: &Command) {
             Some((buffer, format, offset)) => IASetIndexBuffer(this, this_of(Some(buffer)), *format, *offset),
             None => IASetIndexBuffer(this, this_of::<Resource>(None), 0, 0),
         },
-        Command::StreamTargets(targets, vertices) => {
-            let mut state = context.lock();
-            for target in targets {
-                if let Some(target) = target {
-                    state.stream_counts.insert(target.buffer.address(), target.vertices);
-                }
-            }
-            for (slot, target) in state.bound.stream_targets.iter_mut().zip(targets) {
-                *slot = target.clone();
-            }
-            state.bound.stream_vertices = *vertices;
-        }
+        Command::StreamTargets(targets) => bind_streams(&mut context.lock(), targets.clone()),
         Command::Topology(topology) => IASetPrimitiveTopology(this, *topology),
         Command::Targets(targets, depth) => {
             let pointers = addresses(&targets[..]);

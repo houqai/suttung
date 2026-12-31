@@ -512,6 +512,10 @@ static void stream_output() {
     ID3D11Buffer *indirect_targets[] = {indirect_colors, indirect_heights};
     UINT indirect_offsets[] = {0, 0};
     context->SOSetTargets(2, indirect_targets, indirect_offsets);
+    context->DrawInstancedIndirect(indirect, 1);
+    context->DrawInstancedIndirect(indirect, 4);
+    context->DrawIndexedInstancedIndirect(indirect, 0);
+    context->DrawInstancedIndirect(indirect, 0xfffffffc);
     context->DrawInstancedIndirect(indirect, 0);
     out = read(indirect_colors);
     height = read(indirect_heights);
@@ -595,6 +599,7 @@ static void stream_output() {
     context->IASetVertexBuffers(0, 1, source, source_stride, source_offset);
     context->Draw(4, 0);
     UINT append_offsets[] = {~0u, ~0u};
+    context->SOSetTargets(0, nullptr, nullptr);
     context->SOSetTargets(2, appended_targets, append_offsets);
     context->Draw(4, 0);
     out = read(appended_colors);
@@ -608,8 +613,8 @@ static void stream_output() {
     // A deferred context records stream output and plays it later.
     Ptr<ID3D11DeviceContext> deferred_ctx;
     CHECK(device->CreateDeferredContext(0, &deferred_ctx) == S_OK);
-    Buffer deferred_colors = buffer(6 * 16, D3D11_BIND_STREAM_OUTPUT);
-    Buffer deferred_heights = buffer(6 * 4, D3D11_BIND_STREAM_OUTPUT);
+    Buffer deferred_colors = buffer(12 * 16, D3D11_BIND_STREAM_OUTPUT);
+    Buffer deferred_heights = buffer(12 * 4, D3D11_BIND_STREAM_OUTPUT);
     deferred_ctx->IASetInputLayout(layout);
     deferred_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     deferred_ctx->VSSetShader(vs, nullptr, 0);
@@ -618,13 +623,16 @@ static void stream_output() {
     ID3D11Buffer *deferred_targets[] = {deferred_colors, deferred_heights};
     deferred_ctx->SOSetTargets(2, deferred_targets, offsets);
     deferred_ctx->Draw(4, 0);
+    deferred_ctx->SOSetTargets(0, nullptr, nullptr);
+    deferred_ctx->SOSetTargets(2, deferred_targets, append_offsets);
+    deferred_ctx->Draw(4, 0);
     Ptr<ID3D11CommandList> list;
     CHECK(deferred_ctx->FinishCommandList(FALSE, &list) == S_OK);
     context->ExecuteCommandList(list, FALSE);
     out = read(deferred_colors);
     height = read(deferred_heights);
-    for (int i = 0; i < 6; i++) {
-        const float *p = places[order[i]];
+    for (int i = 0; i < 12; i++) {
+        const float *p = places[order[i % 6]];
         CHECK(out[i * 4] == bits(p[0]) && out[i * 4 + 1] == bits(p[1]) && out[i * 4 + 2] == bits(p[2]));
         CHECK(out[i * 4 + 3] == bits(p[1]) && height[i] == bits(p[1]));
     }
@@ -1428,22 +1436,29 @@ static void deferred() {
     CHECK(list && list->GetContextFlags() == 0);
     Ptr<ID3D11RenderTargetView> bound;
     deferred_ctx->OMGetRenderTargets(1, &bound.p, nullptr);
-    CHECK(bound == rb);
+    CHECK(bound == nullptr);
     context->ExecuteCommandList(list, FALSE);
+    D3D11_PRIMITIVE_TOPOLOGY topology;
+    context->IAGetPrimitiveTopology(&topology);
+    CHECK(topology == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED);
     CHECK(read(a)[0] == 0xff00ff00); // green, the last draw into a
     CHECK(read(b)[0] == 0xffff0000); // blue, from the buffer that was mapped
 
-    // A list whose state is given up by the deferred context, and the state of the immediate
-    // context that stays as it was.
+    // Each list supplies its own pipeline. TRUE preserves both contexts.
+    deferred_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    deferred_ctx->RSSetViewports(1, &v);
+    deferred_ctx->VSSetShader(vs, nullptr, 0);
+    deferred_ctx->PSSetShader(ps, nullptr, 0);
+    deferred_ctx->VSSetConstantBuffers(0, 1, &place.p);
     deferred_ctx->OMSetRenderTargets(1, &ra.p, nullptr);
     deferred_ctx->PSSetConstantBuffers(0, 1, &first.p);
     deferred_ctx->Draw(3, 0);
     Ptr<ID3D11CommandList> again;
     CHECK(deferred_ctx->FinishCommandList(TRUE, &again) == S_OK);
-    CHECK(again->GetContextFlags() == 1);
+    CHECK(again->GetContextFlags() == 0);
     Ptr<ID3D11RenderTargetView> empty;
     deferred_ctx->OMGetRenderTargets(1, &empty.p, nullptr);
-    CHECK(empty == nullptr);
+    CHECK(empty == ra);
     context->OMSetRenderTargets(1, &rc.p, nullptr);
     context->PSSetShader(ps, nullptr, 0);
     context->PSSetConstantBuffers(0, 1, &second.p);

@@ -392,8 +392,6 @@ pub struct State {
     patch_capture_states: HashMap<(u64, u64), Option<Obj>>,
     /// A small target for passes that only run a vertex function.
     capture_target: Option<Obj>,
-    /// How many vertices the program's buffers received from stream output.
-    pub stream_counts: HashMap<usize, u32>,
     tess: Option<TessState>,
     gs: Option<GsState>,
     /// What is left of PATIENCE for this frame.
@@ -500,7 +498,6 @@ impl Context {
             capture_states: HashMap::new(),
             patch_capture_states: HashMap::new(),
             capture_target: None,
-            stream_counts: HashMap::new(),
             tess: None,
             gs: None,
             patience: PATIENCE,
@@ -872,6 +869,15 @@ fn at(place: &Place, f: &format::Format, x: u32, y: u32, z: u32) -> usize {
 }
 
 // --- Encoders ---
+
+fn valid_arguments(arguments: &Resource, at: u32, bytes: u32) -> bool {
+    if arguments.desc.dimension != crate::resource::Dimension::Buffer || at % 4 != 0
+        || at.checked_add(bytes).is_none_or(|end| end > arguments.desc.width) {
+        once("indirect arguments are unaligned or outside the buffer".into());
+        return false;
+    }
+    true
+}
 
 impl State {
     /// Whether this context only records commands, to play them later.
@@ -2088,7 +2094,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 if let Some(target) = &mut self.bound.stream_targets[i] {
                     target.offset += used[i];
                     target.vertices += limit;
-                    self.stream_counts.insert(target.buffer.address(), target.vertices);
+                    *target.buffer.stream_cursor.lock().unwrap() = (target.offset, target.vertices);
                 }
             }
         }
@@ -2495,70 +2501,56 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let serial = self.gpu.open.load(SeqCst);
             self.commit();
             self.gpu.wait(serial);
-            let factors = self.tess.as_ref()?.factors.clone();
-            let halves = factors.contents() as *const u16;
-            let mut coordinates: Vec<f32> = Vec::new();
-            let mut primitive_patches: Vec<u32> = Vec::new();
-            for patch in 0..total_patches {
+            let tess = self.tess.take()?;
+            let halves = tess.factors.contents() as *const u16;
+            let pattern = |patch: u32| {
                 let mut values = [0.0f32; 6];
                 for (i, value) in values.iter_mut().take(factor_count as usize).enumerate() {
                     *value = half_to_float(unsafe {
                         halves.add(patch as usize * factor_count as usize + i).read_volatile()
                     });
                 }
-                let Some(mesh) = crate::tessellation::mesh(
+                crate::tessellation::mesh(
                     hull.tess.domain, hull.tess.partition, hull.tess.primitive,
                     &values[..factor_count as usize],
-                ) else {
+                ).or_else(|| {
                     once("the tessellated triangles are not supported".into());
-                    return None;
-                };
-                for triangle in mesh.indices.chunks_exact(3) {
-                    primitive_patches.push(patch % patches_per_instance);
-                    for &corner in triangle {
-                        let point = mesh.points[corner as usize];
-                        // The domain kernel reads the patch number from the bits of this float.
-                        coordinates.extend_from_slice(&[point[0], point[1], f32::from_bits(patch), 0.0]);
-                    }
-                }
-            }
-            if coordinates.is_empty() {
-                self.tess = None;
-                return Some(());
-            }
-            let Some(vertices_count) = u32::try_from(coordinates.len() / 4).ok() else {
-                once("the tessellated triangle buffer is too large".into());
-                return None;
+                    None
+                })
             };
             let Some(gs) = shader.code.geometry() else { return None; };
             let Some(compiled) = domain.code.compiled(Role::DomainBuffer) else { return None; };
             let Some(pipeline) = compiled.pipeline.as_ref() else { return None; };
             let stride = compiled.stride as usize;
-            let Some(coordinate_size) = coordinates.len().checked_mul(4) else { return None; };
-            let Some(vertices_size) = (vertices_count as usize).checked_mul(stride)?.checked_mul(4) else {
-                once("the tessellated triangle buffer is too large".into());
-                return None;
-            };
-            let Some(coordinates_memory) = self.gpu.allocate_short(coordinate_size.max(4)) else {
-                once("the tessellated triangle buffer is too large".into());
-                return None;
-            };
-            let Some(vertices) = self.gpu.allocate_short(vertices_size.max(4)) else {
-                once("the tessellated triangle buffer is too large".into());
-                return None;
-            };
-            unsafe {
-                std::slice::from_raw_parts_mut(coordinates_memory.contents() as *mut f32, coordinates.len())
-                    .copy_from_slice(&coordinates);
-                vertices.contents().write_bytes(0, vertices_size);
-            }
-            {
-                let state = self.tess.as_mut()?;
+            // Budget the expanded geometry output too. A single triangle can emit many vertices.
+            let registers = shader.code.outputs.iter().filter(|e| e.register != u32::MAX)
+                .map(|e| e.register as usize + 1).max()?;
+            let streams = shader.streams.as_ref().map_or(1, |s| {
+                1 + (1..=3).filter(|i| s.entries.iter().any(|e| e.stream == *i)).count()
+            });
+            let output = gs.most as usize * registers * 16 + gs.index_region()? as usize * 4 + 4;
+            let bytes = 52 + 12 * stride + output.checked_mul(gs.instances as usize * streams)?;
+            let limit = ((32 << 20) / bytes).clamp(1, 65536);
+            let mapping = geometry_mapping(shader, &domain.code.outputs);
+            let mut pending = None;
+            let submit = |coordinates: &[f32], primitive_patches: &[u32], more: bool| {
+                let vertices_count = (coordinates.len() / 4) as u32;
+                let vertices_size = vertices_count as usize * stride * 4;
+                let coordinates_memory = self.gpu.allocate_short(coordinates.len() * 4)?;
+                let vertices = self.gpu.allocate_short(vertices_size.max(4))?;
+                let ids = self.gpu.allocate_short(primitive_patches.len() * 4)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(coordinates.as_ptr(), coordinates_memory.contents() as *mut f32,
+                        coordinates.len());
+                    std::ptr::copy_nonoverlapping(primitive_patches.as_ptr(), ids.contents() as *mut u32,
+                        primitive_patches.len());
+                    vertices.contents().write_bytes(0, vertices_size);
+                }
+                self.gs = None;
+                let state = self.tess.insert(tess.clone());
                 state.info[0] = stride as u32;
                 state.output = Some(vertices.clone());
                 state.coordinates = Some(coordinates_memory);
-            }
-            {
                 let e = self.compute();
                 self.told = Told::default();
                 msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
@@ -2566,18 +2558,21 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 let threads = Size { width: vertices_count as usize, height: 1, depth: 1 };
                 let group = Size { width: (vertices_count as usize).clamp(1, 32), height: 1, depth: 1 };
                 msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
-            }
-            let mapping = geometry_mapping(shader, &domain.code.outputs);
-            let ids = self.gpu.allocate_short(primitive_patches.len() * 4)?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(primitive_patches.as_ptr(), ids.contents() as *mut u32,
-                    primitive_patches.len());
-            }
-            self.tess = None;
-            return self.run_geometry(
-                shader, gs, vertices, stride as u32, vertices_count, vertices_count / 3, 3, &mapping, 1,
-                Some(ids),
-            );
+                self.tess = None;
+                self.run_geometry(
+                    shader, gs, vertices, stride as u32, vertices_count, vertices_count / 3, 3, &mapping, 1,
+                    Some(ids),
+                )?;
+                if more {
+                    let serial = self.gpu.open.load(SeqCst);
+                    self.commit();
+                    if let Some(previous) = pending.replace(serial) {
+                        self.gpu.wait(previous);
+                    }
+                }
+                Some(())
+            };
+            return crate::tessellation::batches(total_patches, patches_per_instance, limit, pattern, submit);
         }
         if hull.tess.primitive == 1 {
             // Triangles and quads are made by Metal's tessellator. A vertex function that writes
@@ -3024,7 +3019,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 if let Some(target) = &mut self.bound.stream_targets[i] {
                     target.offset += used[i];
                     target.vertices += limit;
-                    self.stream_counts.insert(target.buffer.address(), target.vertices);
+                    *target.buffer.stream_cursor.lock().unwrap() = (target.offset, target.vertices);
                 }
             }
         }
@@ -3126,7 +3121,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return;
         }
         let count = self.bound.vertices[0].as_ref()
-            .and_then(|v| self.stream_counts.get(&v.buffer.address()).copied())
+            .map(|v| v.buffer.stream_cursor.lock().unwrap().1)
             .unwrap_or(self.bound.stream_vertices);
         if count != 0 {
             self.draw(count, 0, 1, 0);
@@ -3185,6 +3180,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             instances as usize => usize, base as isize => isize, first_instance as usize => usize; ());
     }
     pub fn draw_indirect(&mut self, arguments: &Ref<Resource>, at: u32, indexed: bool) {
+        if !valid_arguments(arguments, at, if indexed { 20 } else { 16 }) { return }
         if self.is_deferred() {
             let command = Command::DrawIndirect { arguments: arguments.clone(), at, indexed };
             return self.record(command);
@@ -3250,6 +3246,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             Size { width: x as usize, height: y as usize, depth: z as usize } => Size, threads => Size; ());
     }
     pub fn dispatch_indirect(&mut self, arguments: &Ref<Resource>, at: u32) {
+        if !valid_arguments(arguments, at, 12) { return }
         if self.is_deferred() {
             let command = Command::DispatchIndirect { arguments: arguments.clone(), at };
             return self.record(command);

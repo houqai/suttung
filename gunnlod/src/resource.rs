@@ -153,6 +153,8 @@ pub struct Resource {
     /// The serials of the last command buffers that use the memory, and that write to it.
     pub last_use: AtomicU64,
     pub last_write: AtomicU64,
+    /// Stream output can resume after the buffer has been unbound, even in a different slot.
+    pub stream_cursor: Mutex<(u32, u32)>,
     /// The last frame that had it as a target, and how many did so without a longer gap.
     drawn: Mutex<(u64, u32)>,
     /// Memory that the program fills at the moment, for each subresource of a dynamic texture.
@@ -434,6 +436,7 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: *const Data, ou
         last_use: AtomicU64::new(0),
         drawn: Mutex::new((0, 0)),
         last_write: AtomicU64::new(0),
+        stream_cursor: Mutex::new((0, 0)),
         mapped: Mutex::new(Vec::new()),
         priority: AtomicU64::new(0xa000_0000), // normal
     })

@@ -160,6 +160,49 @@ pub struct Mesh {
     pub indices: Vec<u32>,
 }
 
+/// Keep patch numbers intact even when a single patch spans several dispatches.
+pub fn batches(
+    patches: u32, per_instance: u32, limit: usize, mut pattern: impl FnMut(u32) -> Option<Mesh>,
+    mut submit: impl FnMut(&[f32], &[u32], bool) -> Option<()>,
+) -> Option<()> {
+    let mut coordinates = Vec::new();
+    let mut ids = Vec::new();
+    for patch in 0..patches {
+        let mesh = pattern(patch)?;
+        for triangle in mesh.indices.chunks_exact(3) {
+            if ids.len() == limit {
+                submit(&coordinates, &ids, true)?;
+                coordinates.clear();
+                ids.clear();
+            }
+            ids.push(patch % per_instance);
+            for &corner in triangle {
+                let point = mesh.points[corner as usize];
+                // The domain kernel reads the absolute patch number from the bits of this float.
+                coordinates.extend_from_slice(&[point[0], point[1], f32::from_bits(patch), 0.0]);
+            }
+        }
+    }
+    if !ids.is_empty() {
+        submit(&coordinates, &ids, false)?;
+    }
+    Some(())
+}
+
+#[test]
+fn split_patch_between_dispatches() {
+    let mut seen = Vec::new();
+    batches(4, 2, 3, |_| Some(Mesh { points: vec![[0.0; 2]], indices: vec![0; 6] }), |coords, ids, more| {
+        assert_eq!(coords.len(), ids.len() * 12);
+        assert_eq!(ids.len(), if more { 3 } else { 2 });
+        for (triangle, id) in coords.chunks_exact(12).zip(ids) {
+            seen.push((triangle[2].to_bits(), *id));
+        }
+        Some(())
+    }).unwrap();
+    assert_eq!(seen, [(0,0), (0,0), (1,1), (1,1), (2,0), (2,0), (3,1), (3,1)]);
+}
+
 fn to_fixed(value: f32) -> u32 {
     if value.is_nan() || value <= 0.0 {
         return 0;
