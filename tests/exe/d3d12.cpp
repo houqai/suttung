@@ -3,6 +3,7 @@
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <dxgi1_5.h>
 #include <cstdio>
 #include <functional>
@@ -2181,6 +2182,98 @@ static void stream_output_5() {
     draw([&](auto *list) { list->ExecuteIndirect(indirect, 1, command_buffer, 0, nullptr, 0); });
 }
 
+struct DebugCallbackState {
+    int count;
+    std::string description;
+};
+static void __stdcall debug_message(
+    D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY, D3D12_MESSAGE_ID, const char *description, void *context
+) {
+    auto *state = (DebugCallbackState *)context;
+    state->count++;
+    state->description = description ? description : "";
+}
+
+/// The debug layer, its information queue and its device.
+static void debug_layer() {
+    Ptr<ID3D12Debug> debug;
+    CHECK(D3D12GetDebugInterface(__uuidof(ID3D12Debug), (void **)&debug.p) == S_OK && debug.p);
+    debug->EnableDebugLayer();
+    Ptr<ID3D12Debug1> debug1;
+    Ptr<ID3D12Debug2> debug2;
+    Ptr<ID3D12Debug3> debug3;
+    Ptr<ID3D12Debug4> debug4;
+    Ptr<ID3D12Debug5> debug5;
+    CHECK(debug->QueryInterface(OUT(debug1)) == S_OK);
+    CHECK(debug->QueryInterface(OUT(debug2)) == S_OK);
+    CHECK(debug->QueryInterface(OUT(debug3)) == S_OK);
+    CHECK(debug->QueryInterface(OUT(debug4)) == S_OK);
+    CHECK(debug->QueryInterface(OUT(debug5)) == S_OK);
+    debug1->SetEnableGPUBasedValidation(TRUE);
+    debug1->SetEnableSynchronizedCommandQueueValidation(FALSE);
+    debug2->SetGPUBasedValidationFlags(D3D12_GPU_BASED_VALIDATION_FLAGS_NONE);
+    debug3->SetEnableGPUBasedValidation(FALSE);
+    debug4->DisableDebugLayer();
+    debug5->SetEnableAutoName(TRUE);
+
+    Ptr<ID3D12DebugDevice> debug_device;
+    Ptr<ID3D12DebugDevice1> debug_device1;
+    Ptr<ID3D12DebugDevice2> debug_device2;
+    CHECK(device->QueryInterface(OUT(debug_device)) == S_OK);
+    CHECK(device->QueryInterface(OUT(debug_device1)) == S_OK);
+    CHECK(device->QueryInterface(OUT(debug_device2)) == S_OK);
+    CHECK(debug_device->SetFeatureMask(D3D12_DEBUG_FEATURE_CONSERVATIVE_RESOURCE_STATE_TRACKING) == S_OK);
+    CHECK(debug_device->GetFeatureMask() == D3D12_DEBUG_FEATURE_CONSERVATIVE_RESOURCE_STATE_TRACKING);
+    CHECK(debug_device->ReportLiveDeviceObjects(D3D12_RLDO_SUMMARY) == S_OK);
+    float slowdown = 1.0f;
+    CHECK(debug_device1->SetDebugParameter(D3D12_DEBUG_DEVICE_PARAMETER_GPU_SLOWDOWN_PERFORMANCE_FACTOR, &slowdown, sizeof(slowdown)) == S_OK);
+    CHECK(debug_device2->GetFeatureMask() == D3D12_DEBUG_FEATURE_CONSERVATIVE_RESOURCE_STATE_TRACKING);
+
+    Ptr<ID3D12InfoQueue> queue;
+    Ptr<ID3D12InfoQueue1> queue1;
+    CHECK(device->QueryInterface(OUT(queue)) == S_OK);
+    CHECK(device->QueryInterface(OUT(queue1)) == S_OK);
+    CHECK(queue->GetMessageCountLimit() == 1024);
+    CHECK(queue->SetMessageCountLimit(2) == S_OK);
+    queue->ClearStoredMessages();
+    CHECK(queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_WARNING, "first") == S_OK);
+    CHECK(queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_ERROR, "second") == S_OK);
+    CHECK(queue->GetNumStoredMessages() == 2 && queue->GetNumMessagesAllowedByStorageFilter() == 2);
+    CHECK(queue->GetNumMessagesDeniedByStorageFilter() == 0);
+    SIZE_T length = 0;
+    CHECK(queue->GetMessage(0, nullptr, &length) == S_FALSE && length > sizeof(D3D12_MESSAGE));
+    std::vector<uint8_t> storage(length);
+    auto *message = (D3D12_MESSAGE *)storage.data();
+    CHECK(queue->GetMessage(0, message, &length) == S_OK);
+    CHECK(message->Category == D3D12_MESSAGE_CATEGORY_APPLICATION_DEFINED);
+    CHECK(message->Severity == D3D12_MESSAGE_SEVERITY_WARNING);
+    CHECK(message->pDescription && !strcmp(message->pDescription, "first"));
+    CHECK(queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_INFO, "third") == S_OK);
+    CHECK(queue->GetNumStoredMessages() == 2 && queue->GetNumMessagesDiscardedByMessageCountLimit() == 1);
+    CHECK(queue->GetNumStoredMessagesAllowedByRetrievalFilter() == 2);
+    CHECK(queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, TRUE) == S_OK);
+    CHECK(queue->GetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR) != 0);
+    queue->SetMuteDebugOutput(TRUE);
+    CHECK(queue->GetMuteDebugOutput() != 0);
+    queue->SetMuteDebugOutput(FALSE);
+    CHECK(queue->PushEmptyStorageFilter() == S_OK && queue->GetStorageFilterStackSize() == 1);
+    queue->PopStorageFilter();
+    CHECK(queue->GetStorageFilterStackSize() == 0);
+    CHECK(queue->PushEmptyRetrievalFilter() == S_OK && queue->GetRetrievalFilterStackSize() == 1);
+    queue->PopRetrievalFilter();
+    CHECK(queue->GetRetrievalFilterStackSize() == 0);
+
+    queue->ClearStoredMessages();
+    DebugCallbackState callback = {};
+    DWORD cookie = 0;
+    CHECK(queue1->RegisterMessageCallback(debug_message, D3D12_MESSAGE_CALLBACK_FLAG_NONE, &callback, &cookie) == S_OK && cookie);
+    CHECK(queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_INFO, "callback") == S_OK);
+    CHECK(callback.count == 1 && callback.description == "callback");
+    CHECK(queue1->UnregisterMessageCallback(cookie) == S_OK);
+    CHECK(queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_INFO, "quiet") == S_OK);
+    CHECK(callback.count == 1);
+}
+
 /// Pipeline libraries keep pipelines by name and a serialized cache.
 static void pipeline_libraries() {
     Ptr<ID3D12Device1> d1;
@@ -2308,6 +2401,7 @@ int main(int argc, char **argv) {
     if (options5.RaytracingTier == D3D12_RAYTRACING_TIER_1_1) ray_queries(""), ray_queries("_66"), ray_pipelines(""), ray_pipelines("_66");
     else puts("no ray tracing");
     pipeline_libraries();
+    debug_layer();
     queues();
     tiles();
     swap_chain();

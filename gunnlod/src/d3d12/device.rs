@@ -1,5 +1,6 @@
 //! The device, which makes all other objects.
 use super::*;
+use super::debug::*;
 use super::{descriptors::*, fence::*, list::*, memory::*, newer::*, pipeline::*, queue::*, rays::*, root::*, state_object::*, tiles::*};
 use crate::dxgi::{Adapter, LUID};
 use crate::metal::{self, Obj};
@@ -21,7 +22,6 @@ const ID3D12_DEVICE8: Guid = guid(0x9218e6bb, 0xf944, 0x4f7e, 0xa75c_b1b2c7b701f
 const ID3D12_DEVICE9: Guid = guid(0x4c80e962, 0xf032, 0x4f60, 0xbc9e_ebc2cfa1d83c);
 const ID3D12_DEVICE10: Guid = guid(0x517f8718, 0xaa66, 0x49f9, 0xb02b_a7ab89c06031);
 const DXGI_ERROR_UNSUPPORTED: Hresult = 0x887a_0004;
-const DXGI_ERROR_SDK_COMPONENT_MISSING: Hresult = 0x887a_002d;
 const LEVEL_11_0: u32 = 0xb000;
 /// Only reserved resources are missing for this one.
 const LEVEL_12_0: u32 = 0xc000;
@@ -32,6 +32,7 @@ pub struct Device {
     samplers: Mutex<HashMap<[u32; 13], Obj>>,
     /// What descriptors of samplers refer to, since they have no resource.
     pub nothing: Arc<Body>,
+    pub(crate) debug: Mutex<DebugState>,
 }
 impl Class for Device {
     fn interfaces(&self) -> &'static [Interface] {
@@ -59,7 +60,31 @@ impl Class for Device {
             "CreateSamplerFeedbackUnorderedAccessView" GetCopyableFootprints1
             CreateShaderCacheSession "ShaderCacheControl" CreateCommandQueue1
             CreateCommittedResource3 CreatePlacedResource2 CreateReservedResource2
-        })
+        }
+        [ID3D12_DEBUG_DEVICE, ID3D12_DEBUG_DEVICE2] {
+            DebugDeviceSetFeatureMask DebugDeviceGetFeatureMask DebugDeviceReportLive
+            DebugDeviceSetParameter DebugDeviceGetParameter
+        }
+        [ID3D12_DEBUG_DEVICE1] {
+            DebugDeviceSetParameter DebugDeviceGetParameter DebugDeviceReportLive
+        }
+        [ID3D12_INFO_QUEUE, ID3D12_INFO_QUEUE1] {
+            InfoQueueSetMessageCountLimit InfoQueueClearStoredMessages InfoQueueGetMessage
+            InfoQueueGetNumMessagesAllowedByStorageFilter InfoQueueGetNumMessagesDeniedByStorageFilter
+            InfoQueueGetNumStoredMessages InfoQueueGetNumStoredMessagesAllowedByRetrievalFilter
+            InfoQueueGetNumMessagesDiscardedByMessageCountLimit InfoQueueGetMessageCountLimit
+            InfoQueueAddStorageFilterEntries InfoQueueGetStorageFilter InfoQueueClearStorageFilter
+            InfoQueuePushEmptyStorageFilter InfoQueuePushCopyOfStorageFilter InfoQueuePushStorageFilter
+            InfoQueuePopStorageFilter InfoQueueGetStorageFilterStackSize InfoQueueAddRetrievalFilterEntries
+            InfoQueueGetRetrievalFilter InfoQueueClearRetrievalFilter InfoQueuePushEmptyRetrievalFilter
+            InfoQueuePushCopyOfRetrievalFilter InfoQueuePushRetrievalFilter InfoQueuePopRetrievalFilter
+            InfoQueueGetRetrievalFilterStackSize InfoQueueAddMessage InfoQueueAddApplicationMessage
+            InfoQueueSetBreakOnCategory InfoQueueSetBreakOnSeverity InfoQueueSetBreakOnID
+            InfoQueueGetBreakOnCategory InfoQueueGetBreakOnSeverity InfoQueueGetBreakOnID
+            InfoQueueSetMuteDebugOutput InfoQueueGetMuteDebugOutput InfoQueueRegisterMessageCallback
+            InfoQueueUnregisterMessageCallback
+        }
+        )
     }
 }
 impl Device {
@@ -248,13 +273,13 @@ pub unsafe extern "win64" fn D3D12CreateDevice(
         codes: Mutex::default(),
         samplers: Mutex::default(),
         nothing,
+        debug: Mutex::new(DebugState::default()),
     };
     give(Ref::new(device), id, out)
 }
-/// There is no debug layer, as on computers without the tools for developers.
-pub unsafe extern "win64" fn D3D12GetDebugInterface(_id: *const Guid, out: *mut usize) -> Hresult {
-    if !out.is_null() {
-        *out = 0;
+pub unsafe extern "win64" fn D3D12GetDebugInterface(id: *const Guid, out: *mut usize) -> Hresult {
+    if out.is_null() {
+        return E_INVALIDARG;
     }
-    DXGI_ERROR_SDK_COMPONENT_MISSING
+    give(Ref::new(Debug), id, out)
 }

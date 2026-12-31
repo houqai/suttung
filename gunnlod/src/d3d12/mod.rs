@@ -3,6 +3,7 @@
 //! Command lists only note what the program wants. A queue turns them into commands of Metal
 //! when the program executes them, since only then the contents of descriptors are final.
 mod descriptors;
+mod debug;
 mod device;
 mod fence;
 mod list;

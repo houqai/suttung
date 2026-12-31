@@ -138,7 +138,7 @@ pub trait Class: Sized + 'static {
     /// The program has got its first reference, or has let go of the last one.
     fn used(&self, _yes: bool) {}
 }
-const FACES: usize = 3;
+const FACES: usize = 5;
 
 /// What an interface pointer points to.
 #[repr(C)]
