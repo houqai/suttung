@@ -281,9 +281,9 @@ unsafe extern "win64" fn CheckFeatureSupport(this: This<Device>, feature: u32, o
     // Structures of numbers, in the order of the headers.
     let answer: &[u32] = match feature {
         0 => &[1, 1],                                        // creating objects on other threads, command lists
-        1 => &[0],                                           // double precision
+        1 => &[1],                                           // double precision
         4 => &[1],                                           // compute shaders of model 4
-        5 => &[0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0],    // partial updates and offsets of constants
+        5 => &[0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 1, 0],    // partial updates and offsets of constants, more for double
         6 => &[0],                                           // drawing in tiles
         7 => &[1],                                           // textures of any size
         8 => &[0, 0],                                        // low precision

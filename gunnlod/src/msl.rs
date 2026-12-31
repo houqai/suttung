@@ -51,6 +51,8 @@ pub enum Memory {
     /// Which patch each input primitive came from. Direct3D keeps the same primitive number for
     /// all primitives of one patch.
     PrimitiveIds,
+    /// For `dxil::LOCK_HELPERS`. All shaders share them.
+    Locks,
 }
 impl Kind {
     /// Whether `Sizes` has a number for it.
@@ -403,6 +405,73 @@ impl Writer {
         self.store(o, ty, value)
     }
 
+    /// The bits of a number of type double: the first two components after the swizzle, or the last two.
+    fn double(&self, o: &Operand, half: usize) -> Result<String> {
+        let plain = Operand { absolute: false, negate: false, ..o.clone() };
+        let mut text = format!("as_type<ulong>({})", self.source(&plain, U, &[half * 2, half * 2 + 1])?);
+        if o.absolute {
+            text = format!("f64_abs({text})");
+        }
+        if o.negate {
+            text = format!("f64_neg({text})");
+        }
+        Ok(text)
+    }
+    /// Instructions for numbers of type double, see doubles.rs.
+    fn doubles(&mut self, i: &Instruction) -> Result {
+        const SATURATE: u32 = 1 << 13;
+        let (dest, sources) = i.operands.split_first().ok_or("an instruction without operands")?;
+        if dest.file == File::Null {
+            return Ok(());
+        }
+        let is_narrow = matches!(i.op, DEQ | DGE | DLT | DNE | DTOF | DTOI | DTOU);
+        let mut parts = Vec::new();
+        // Results of 32 bits take the numbers in their order, those of 64 bits the ones at the same place.
+        let halves: Vec<usize> = if is_narrow {
+            (0..components(dest.mask).len().min(2)).collect()
+        } else {
+            (0..2).filter(|h| dest.mask >> (h * 2) & 3 != 0).collect()
+        };
+        for half in halves {
+            let d = |n: usize| self.double(sources.get(n).ok_or("too few operands")?, half);
+            let single = |ty| self.source(sources.first().ok_or("too few operands")?, ty, &[half]);
+            let mut value = match i.op {
+                DADD => format!("f64_add({}, {})", d(0)?, d(1)?),
+                DMUL => format!("f64_mul({}, {})", d(0)?, d(1)?),
+                DDIV => format!("f64_div({}, {})", d(0)?, d(1)?),
+                DMAX => format!("f64_max({}, {})", d(0)?, d(1)?),
+                DMIN => format!("f64_min({}, {})", d(0)?, d(1)?),
+                DFMA => format!("f64_fma({}, {}, {})", d(0)?, d(1)?, d(2)?),
+                DRCP => format!("f64_div(0x3ff0000000000000ul, {})", d(0)?),
+                DMOV => d(0)?,
+                DMOVC => format!("({} != 0u ? {} : {})", single(U)?, d(1)?, d(2)?),
+                FTOD => format!("f64_from_float({})", single(F)?),
+                ITOD => format!("f64_from_long(long({}))", single(I)?),
+                UTOD => format!("f64_from_ulong(ulong({}))", single(U)?),
+                DEQ => format!("(f64_eq({}, {}) ? ~0u : 0u)", d(0)?, d(1)?),
+                DNE => format!("(f64_eq({}, {}) ? 0u : ~0u)", d(0)?, d(1)?),
+                DLT => format!("(f64_lt({}, {}) ? ~0u : 0u)", d(0)?, d(1)?),
+                DGE => format!("(f64_le({}, {}) ? ~0u : 0u)", d(1)?, d(0)?),
+                DTOF if i.token & SATURATE != 0 => format!("as_type<uint>(saturate(f64_to_float({})))", d(0)?),
+                DTOF => format!("as_type<uint>(f64_to_float({}))", d(0)?),
+                DTOI => format!("uint(f64_to_int({}))", d(0)?),
+                _ => format!("f64_to_uint({})", d(0)?),
+            };
+            if !is_narrow {
+                if i.token & SATURATE != 0 {
+                    value = format!("f64_saturate({value})");
+                }
+                value = format!("as_type<uint2>({value})");
+            }
+            parts.push(value);
+        }
+        let value = match &parts[..] {
+            [one] if !is_narrow || components(dest.mask).len() == 1 => one.clone(),
+            [one] => splat(U, components(dest.mask).len(), one),
+            _ => format!("uint{}({})", components(dest.mask).len(), parts.join(", ")),
+        };
+        self.store(dest, U, &value)
+    }
     /// `f` gets the sources, with the components that the destination needs.
     fn compute(&mut self, i: &Instruction, from: Type, to: Type, f: impl Fn(&[String], usize) -> String) -> Result {
         let (dest, sources) = i.operands.split_first().ok_or("an instruction without operands")?;
@@ -927,6 +996,8 @@ impl Writer {
             NE => self.compare(i, F, "!="),
             LT => self.compare(i, F, "<"),
             GE => self.compare(i, F, ">="),
+
+            DADD..=FTOD | DDIV | DFMA | DRCP | DTOI | DTOU | ITOD | UTOD => self.doubles(i),
 
             // Converting numbers that are too large is not defined in Metal.
             FTOI => self.each(i, F, I, "to_int"),
@@ -1954,7 +2025,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     };
     let early = if early_tests && shader.stage == Stage::Pixel { "[[early_fragment_tests]] " } else { "" };
     let source = format!(
-        "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
+        "{HELPERS}{}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", crate::doubles::needed(&w.body), parameters.join(", "), w.body
     );
     let stride = if capture || hull || domain_buffer || domain_capture {
         shader.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| (e.register + 1) * 4).max().unwrap_or(4)

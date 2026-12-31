@@ -191,6 +191,7 @@ neither do games that need protection against cheating.
   signatures, descriptions inside libraries and their named associations, and acceleration
   structures that can be stored in files even after releasing their build inputs.
   Geometry shaders work without tessellation and without stream output after them.
+  Numbers of type `double` work in all models, although Metal has none. They are slow.
   The GPU generates isolines for drawing and stream output. Shader model 6 also supports
   64-bit integer wave products and exclusive prefix products.
 
@@ -203,8 +204,9 @@ neither do games that need protection against cheating.
   goes with messages (`WSARecvMsg` gives none).
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
   to textures, recording, and cameras.
-- In shaders of model 6: numbers of type `double`, geometry shaders with several streams, and atomic functions with 64 bits, except
-  for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
+- In shaders of model 6: geometry shaders with several streams, and for numbers of type `double` the remainder and functions
+  across a wave. Atomic functions with 64 bits need an Apple M3 or A17 Pro or later. On textures there are only the lesser
+  and the greater number, without the old value.
 - In Direct3D 12: reserved resources need macOS 26.4 and only have two dimensions. Shaders see
   whether all accessed tiles of a reserved texture are mapped, but always see those of a buffer as
   mapped. Pipeline libraries save names and description fingerprints. Metal compiles pipelines

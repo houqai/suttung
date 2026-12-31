@@ -2239,7 +2239,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                         Shared::Counts if role == Role::DomainCapture => t.counts.as_ref(),
                         Shared::Indices => None,
                         Shared::Counts => None,
-                        Shared::PrimitiveIds => None,
+                        Shared::PrimitiveIds | Shared::Locks => None,
                     });
                     match (which, memory) {
                         (Shared::Info, _) => {

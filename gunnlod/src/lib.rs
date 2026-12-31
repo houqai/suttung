@@ -14,6 +14,7 @@ mod commands;
 mod context;
 mod d3d12;
 mod device;
+mod doubles;
 mod dxbc;
 mod dxgi;
 mod dxil;

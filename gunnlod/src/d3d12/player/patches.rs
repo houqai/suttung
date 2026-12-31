@@ -6,6 +6,7 @@
 use super::*;
 use crate::d3d12::pipeline::{Capture, Expansion, Streams, Tessellation};
 use crate::msl::Memory;
+use std::sync::OnceLock;
 
 /// What a draw command says. The first index and the base vertex count from the start of buffers.
 #[derive(Clone, Copy)]
@@ -42,6 +43,11 @@ impl Handed {
             Memory::Patches => 2,
             Memory::Factors => 3,
             Memory::Counts => return self.counts.as_ref().map(|(block, offset)| (block.buffer.0, *offset)),
+            Memory::Locks => {
+                static LOCKS: OnceLock<Option<Arc<Block>>> = OnceLock::new();
+                let locks = LOCKS.get_or_init(|| Block::new(crate::dxil::LOCKS * 4));
+                return locks.as_ref().map(|block| (block.buffer.0, 0));
+            }
             Memory::Coordinates => {
                 return self.coordinates.as_ref().map(|(block, offset)| (block.buffer.0, *offset));
             }

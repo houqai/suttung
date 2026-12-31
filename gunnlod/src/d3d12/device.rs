@@ -166,8 +166,8 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
     // Structures of numbers, in the order of the header.
     let answer: &[u32] = match (feature, &mut *data) {
         // Resources can be bound freely, and heaps can have all kinds of them.
-        (0, _) if has_tiles() => &[0, 0, 0, 2, 3, 0, 1, 0, 0, 40, 0, 0, 0, 1, 2],
-        (0, _) => &[0, 0, 0, 0, 3, 0, 1, 0, 0, 40, 0, 0, 0, 1, 2],
+        (0, _) if has_tiles() => &[1, 0, 0, 2, 3, 0, 1, 0, 0, 40, 0, 0, 0, 1, 2],
+        (0, _) => &[1, 0, 0, 0, 3, 0, 1, 0, 0, 40, 0, 0, 0, 1, 2],
         (1, _) => &[0, 0, 0, 0],
         (FEATURE_LEVELS, [count, _, low, high, most, ..]) => {
             let levels = (u64::from(*low) | u64::from(*high) << 32) as *const u32;
@@ -225,8 +225,8 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
         (30, _) => &[0, 0, 0, 0, 0],
         (32, _) => if has_mesh_shaders() { &[10, 0] } else { &[0, 0] },
         (36, _) => &[1], // sizes of compressed textures that are no multiple of 4
-        // Atomic functions with 64 bits, on textures but not in the memory of a group.
-        (37, _) => if metal::has_long_atomics() { &[0, 0, 1, 0, 0, 0] } else { &[0, 0, 0, 0, 0, 0] },
+        // Atomic functions with 64 bits, also on textures and in the memory of a group.
+        (37, _) => if metal::has_long_atomics() { &[0, 0, 1, 1, 0, 0] } else { &[0, 0, 0, 0, 0, 0] },
         (39, _) => &[0, 0],
         // The same for resources out of the heap.
         (40, _) => if metal::has_long_atomics() { &[1] } else { &[0] },

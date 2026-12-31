@@ -293,6 +293,39 @@ static void buffers_in_shaders() {
     context->ClearState();
 }
 
+/// Numbers of type double, which take two components.
+static void doubles() {
+    D3D11_FEATURE_DATA_DOUBLES supported;
+    CHECK(device->CheckFeatureSupport(D3D11_FEATURE_DOUBLES, &supported, sizeof supported) == S_OK && supported.DoublePrecisionFloatShaderOps);
+    auto pair = [](double a, double b) {
+        uint32_t n[4];
+        memcpy(n, &a, 8), memcpy(n + 2, &b, 8);
+        return imm(n[0], n[1], n[2], n[3]);
+    };
+    const double A = 1.0 / 3, B = -1e200, C = 12345.678;
+    Shader s{COMPUTE};
+    s.raw_uav(0).temps(3).threads(1, 1, 1);
+    int at = 0;
+    auto keep = [&](const char *part = "xyzw") { s.op(STORE_RAW, {to(UAV, 0, part), imm(at), r(1)}), at += 16; };
+    s.op(DMOV, {rw(0), pair(A, B)});
+    s.op(DADD, {rw(1), r(0), pair(C, 1)}), keep();
+    s.op(DMUL, {rw(1), r(0, "zwxy"), -r(0)}), keep();
+    s.op(DDIV, {rw(1), r(0).abs(), pair(C, C)}), keep();
+    s.op(DFMA, {rw(1), r(0), pair(3, 2), pair(-1, C)}), keep();
+    s.op(DMAX, {rw(1, "xy"), r(0), r(0, "zwxy")}).op(DMIN | SATURATE, {rw(1, "zw"), r(0), pair(7, 7)}), keep();
+    s.op(DLESS, {rw(2, "xy"), r(0), pair(0, 0)}).op(DMOVC, {rw(1), r(2), pair(1, 2), pair(3, 4)}), keep();
+    s.op(ITOD, {rw(1), imm(uint32_t(-5), 7, 0, 0)}), keep();
+    s.op(DTOF, {rw(1, "xz"), pair(A, C)}).op(DTOI, {rw(1, "y"), pair(-7.9, 0)}).op(DTOU, {rw(1, "w"), pair(4e9, 0)}), keep();
+    s.op(FTOD, {rw(1), flt(0.1f, -2, 0, 0)}), keep();
+    s.op(RET);
+    auto out = run(s, at);
+    auto *d = (const double *)out.data();
+    CHECK(d[0] == A + C && d[1] == B + 1 && d[2] == B * -A && d[3] == A * -B && d[4] == A / C && d[5] == -B / C);
+    CHECK(d[6] == fma(A, 3, -1) && d[7] == B * 2 + C && d[8] == A && d[9] == 0 && d[10] == 3 && d[11] == 2);
+    CHECK(d[12] == -5 && d[13] == 7);
+    CHECK(out[28] == bits(float(A)) && out[29] == uint32_t(-7) && out[30] == bits(float(C)) && out[31] == 4000000000u);
+    CHECK(d[16] == 0.1f && d[17] == -2);
+}
 static void textures_in_shaders() {
     // Two levels, the second one in a single color.
     uint32_t pixels[16], small[4] = {0xff00ff00, 0xff00ff00, 0xff00ff00, 0xff00ff00};
@@ -3063,6 +3096,7 @@ int main(int argc, char **argv) {
     control_flow();
     buffers_in_shaders();
     textures_in_shaders();
+    doubles();
     atomic_textures();
     stream_output();
     adjacency_stream_output();

@@ -898,6 +898,11 @@ struct Writer<'a> {
     changed: BTreeSet<usize>,
     /// Whether the pages that a texture read or sample touched were all mapped.
     resident: HashMap<ValueId, String>,
+    /// Whether the shader needs the memory for `LOCK_HELPERS`, and whether all atomic functions with 64 bits use it.
+    locks: bool,
+    wants_locks: bool,
+    /// Atomic functions whose old value nobody knows.
+    without_result: Vec<ValueId>,
 }
 
 /// How the blocks of a function belong together.
@@ -909,6 +914,10 @@ struct Flow {
     /// More than one way leads there.
     is_merge: Vec<bool>,
     is_loop: Vec<bool>,
+    /// For the first block of each loop: where the shader goes on after it. All threads have to leave a loop before
+    /// they go on, or they would wait for each other in different rounds of it.
+    exits: Vec<Vec<BlockId>>,
+    is_exit: Vec<bool>,
 }
 impl Flow {
     fn new(blocks: &[Vec<Instruction>]) -> Result<Flow> {
@@ -997,7 +1006,25 @@ impl Flow {
             }
             is_merge[*block] = forward > 1;
         }
-        Ok(Flow { order, children, is_merge, is_loop })
+        // The loops from the outside to the inside, with the blocks that lead back to their start.
+        let (mut exits, mut is_exit) = (vec![Vec::new(); n], vec![false; n]);
+        for first in finished.iter().filter(|b| is_loop[**b]) {
+            let mut is_inside = vec![false; n];
+            is_inside[*first] = true;
+            let mut open: Vec<BlockId> = from[*first].iter().copied().filter(|f| place(*f) >= place(*first)).collect();
+            while let Some(block) = open.pop() {
+                if !std::mem::replace(&mut is_inside[block], true) {
+                    open.extend(&from[block]);
+                }
+            }
+            for block in &finished[1..] {
+                if !is_inside[*block] && !is_exit[*block] && is_inside[above[*block].unwrap()] {
+                    is_exit[*block] = true;
+                    exits[*first].push(*block);
+                }
+            }
+        }
+        Ok(Flow { order, children, is_merge, is_loop, exits, is_exit })
     }
 }
 
@@ -1031,9 +1058,13 @@ impl Writer<'_> {
             Type::Int(64) => "ulong",
             Type::Float(16) => "half",
             Type::Float(32) => "float",
-            Type::Float(_) => return Err("numbers of type double are not supported".into()),
+            // Their bits, see doubles.rs.
+            Type::Float(64) => "ulong",
             _ => return Err("a value of this type is not supported".into()),
         })
+    }
+    fn is_double(&self, id: ValueId) -> bool {
+        self.type_of(id).is_ok_and(|ty| self.module.types[ty] == Type::Float(64))
     }
     fn signed(name: &str) -> &'static str {
         match name {
@@ -1141,6 +1172,7 @@ impl Writer<'_> {
             (Constant::Int(n), "ulong") => format!("{}ul", *n as u64),
             (Constant::Int(n), "ushort") => format!("ushort({})", *n as u16),
             (Constant::Int(n), _) => format!("{name}({})", *n as u8),
+            (Constant::Float(bits), "ulong") => format!("{bits:#x}ul"),
             (Constant::Float(bits), "half") => format!("as_type<half>(ushort({}))", *bits as u16),
             (Constant::Float(bits), _) => {
                 let v = f32::from_bits(*bits as u32);
@@ -1275,7 +1307,9 @@ impl Writer<'_> {
     fn sparse_access(&mut self, id: ValueId, ty: &str, call: &str) -> String {
         let name = self.temporary();
         self.line(&format!("sparse_color<{ty}> {name} = {call};"));
-        self.resident.insert(id, format!("uint({name}.resident())"));
+        let resident = self.temporary();
+        self.line(&format!("uint {resident} = uint({name}.resident());"));
+        self.resident.insert(id, resident);
         format!("{name}.value()")
     }
     fn set_pair(&mut self, id: ValueId, first: &str, second: &str) -> Result {
@@ -1292,13 +1326,43 @@ impl Writer<'_> {
     /// A block with everything that it dominates.
     fn tree(&mut self, block: BlockId) -> Result {
         let flow = self.flow;
-        if flow.is_loop[block] {
-            self.open("while (true) {");
-            self.around.push(Around { block, is_loop: true, crossed: false });
-            self.block(block)?;
-            self.leave("}");
-        } else {
-            self.block(block)?;
+        if !flow.is_loop[block] {
+            return self.block(block);
+        }
+        let start = self.body.len();
+        self.declare_choices(&flow.exits[block])?;
+        self.enclose(&flow.exits[block]);
+        self.open("while (true) {");
+        self.around.push(Around { block, is_loop: true, crossed: false });
+        self.block(block)?;
+        self.leave("}");
+        let mut end = None;
+        for next in &flow.exits[block] {
+            self.leave("} while (false);");
+            end.get_or_insert(self.body.len());
+            self.tree(*next)?;
+        }
+        if let Some(end) = end {
+            declare_before(&mut self.body, start, end);
+        }
+        Ok(())
+    }
+    /// Opens something for each of these blocks that a jump there leaves. They follow in this order.
+    fn enclose(&mut self, next: &[BlockId]) {
+        for next in next.iter().rev() {
+            self.open("do {");
+            self.around.push(Around { block: *next, is_loop: false, crossed: false });
+        }
+    }
+    /// Declares the values of blocks that depend on the way there. The jumps set them.
+    fn declare_choices(&mut self, blocks: &[BlockId]) -> Result {
+        let function = self.function;
+        for i in blocks.iter().flat_map(|b| &function.blocks[*b]) {
+            if let (Operation::Phi(_), Some(id)) = (&i.operation, i.result) {
+                let ty = self.name_of(id)?;
+                self.line(&format!("{ty} v{id};"));
+                self.written.insert(id, Written::Plain(format!("v{id}")));
+            }
         }
         Ok(())
     }
@@ -1320,24 +1384,13 @@ impl Writer<'_> {
         for i in code {
             self.instruction(i)?;
         }
-        // The jumps set the values that depend on the way.
-        for child in &flow.children[block] {
-            for i in &function.blocks[*child] {
-                if let (Operation::Phi(_), Some(id)) = (&i.operation, i.result) {
-                    let ty = self.name_of(id)?;
-                    self.line(&format!("{ty} v{id};"));
-                    self.written.insert(id, Written::Plain(format!("v{id}")));
-                }
-            }
-        }
-        let mut after: Vec<BlockId> = flow.children[block].iter().copied().filter(|c| flow.is_merge[*c]).collect();
-        after.sort_by_key(|c| std::cmp::Reverse(flow.order[*c]));
-        for next in &after {
-            self.open("do {");
-            self.around.push(Around { block: *next, is_loop: false, crossed: false });
-        }
+        let inside: Vec<BlockId> = flow.children[block].iter().copied().filter(|c| !flow.is_exit[*c]).collect();
+        self.declare_choices(&inside)?;
+        let mut after: Vec<BlockId> = inside.into_iter().filter(|c| flow.is_merge[*c]).collect();
+        after.sort_by_key(|c| flow.order[*c]);
+        self.enclose(&after);
         self.end(block, &end.operation)?;
-        for next in after.iter().rev() {
+        for next in &after {
             self.leave("} while (false);");
             self.tree(*next)?;
         }
@@ -1414,7 +1467,7 @@ impl Writer<'_> {
 
         let flow = self.flow;
         let is_back = flow.order[to] <= flow.order[from];
-        if !is_back && !flow.is_merge[to] {
+        if !is_back && !flow.is_merge[to] && !flow.is_exit[to] {
             return self.tree(to);
         }
         let depth = self.around.iter().rev().position(|a| a.block == to && a.is_loop == is_back)
@@ -1436,6 +1489,16 @@ impl Writer<'_> {
         let id = i.result.unwrap_or(usize::MAX);
         match &i.operation {
             Operation::Phi(_) | Operation::Fence => Ok(()),
+            Operation::Binary(op, a, b) if self.is_double(id) => {
+                let name = match op {
+                    Binary::Add => "add",
+                    Binary::Subtract => "sub",
+                    Binary::Multiply => "mul",
+                    Binary::Divide => "div",
+                    _ => return Err("the remainder of numbers of type double is not supported".into()),
+                };
+                self.set(id, &format!("f64_{name}({}, {})", self.plain(*a)?, self.plain(*b)?))
+            }
             Operation::Binary(op, a, b) => {
                 let ty = self.name_of(id)?;
                 let (x, y) = (self.plain(*a)?, self.plain(*b)?);
@@ -1461,6 +1524,22 @@ impl Writer<'_> {
                     Binary::Xor => with("^"),
                 };
                 self.set(id, &value)
+            }
+            Operation::Compare(predicate, a, b) if self.is_double(*a) => {
+                let (x, y) = (self.plain(*a)?, self.plain(*b)?);
+                // The lowest bits say whether equal, greater and smaller ones are meant, and the next whether other ones are.
+                let (known, other) = (predicate & 7, predicate & 8 != 0);
+                let value = match known {
+                    0 => "false".into(),
+                    1 => format!("f64_eq({x}, {y})"),
+                    2 => format!("f64_lt({y}, {x})"),
+                    3 => format!("f64_le({y}, {x})"),
+                    4 => format!("f64_lt({x}, {y})"),
+                    5 => format!("f64_le({x}, {y})"),
+                    6 => format!("(f64_lt({x}, {y}) || f64_lt({y}, {x}))"),
+                    _ => format!("!f64_unordered({x}, {y})"),
+                };
+                self.set(id, &if other { format!("({value} || f64_unordered({x}, {y}))") } else { value })
             }
             Operation::Compare(predicate, a, b) => {
                 let (x, y) = (self.plain(*a)?, self.plain(*b)?);
@@ -1500,6 +1579,15 @@ impl Writer<'_> {
                 let (to, source, x) = (self.name_of(id)?, self.name_of(*from)?, self.plain(*from)?);
                 let signed = Self::signed(to);
                 let value = match kind {
+                    Cast::UnsignedToFloat if self.is_double(id) => format!("f64_from_ulong(ulong({x}))"),
+                    Cast::SignedToFloat if self.is_double(id) && source == "bool" => format!("({x} ? 0xbff0000000000000ul : 0ul)"),
+                    Cast::SignedToFloat if self.is_double(id) => format!("f64_from_long(long({}))", self.as_signed(*from)?),
+                    Cast::FloatExtend if self.is_double(id) => format!("f64_from_float(float({x}))"),
+                    Cast::FloatTruncate if self.is_double(*from) => format!("{to}(f64_to_float({x}))"),
+                    Cast::FloatToUnsigned if self.is_double(*from) && to == "ulong" => format!("f64_to_ulong({x})"),
+                    Cast::FloatToSigned if self.is_double(*from) && to == "ulong" => format!("ulong(f64_to_long({x}))"),
+                    Cast::FloatToUnsigned if self.is_double(*from) => format!("{to}(f64_to_uint({x}))"),
+                    Cast::FloatToSigned if self.is_double(*from) => format!("{to}(f64_to_int({x}))"),
                     Cast::Truncate if to == "bool" => format!("bool({x} & 1)"),
                     Cast::Truncate | Cast::ZeroExtend | Cast::UnsignedToFloat | Cast::FloatTruncate | Cast::FloatExtend => {
                         format!("{to}({x})")
@@ -1579,17 +1667,25 @@ impl Writer<'_> {
             Operation::Atomic(op, address, value) => {
                 const NAMES: [&str; 11] = ["exchange", "add", "sub", "and", "", "or", "xor", "imax", "imin", "umax", "umin"];
                 let name = NAMES.get(*op as usize).filter(|n| !n.is_empty()).ok_or("unknown atomic function")?;
-                self.expect_word(*value)?;
                 let (text, _) = self.memory(*address)?;
+                let is_wide = self.name_of(*value)? == "ulong";
                 let value = self.plain(*value)?;
+                if is_wide {
+                    let old = self.wide_atomic("threadgroup", &text, name, &value, None)?;
+                    return self.set(id, &old);
+                }
                 let old = self.atomic("threadgroup", &text, name, &value, None)?;
                 let old = Self::convert(self.name_of(id)?, "uint", &old);
                 self.set(id, &old)
             }
             Operation::Exchange(address, expected, new) => {
-                self.expect_word(*new)?;
                 let (text, _) = self.memory(*address)?;
+                let is_wide = self.name_of(*new)? == "ulong";
                 let (expected, new) = (self.plain(*expected)?, self.plain(*new)?);
+                if is_wide {
+                    let old = self.wide_atomic("threadgroup", &text, "compare", &new, Some(&expected))?;
+                    return self.set_pair(id, &old, &format!("{old} == {expected}"));
+                }
                 let old = self.atomic("threadgroup", &text, "compare", &new, Some(&expected))?;
                 self.set_pair(id, &old, &format!("{old} == {expected}"))
             }
@@ -1633,12 +1729,21 @@ impl Writer<'_> {
             _ => Err("an instruction is not supported".into()),
         }
     }
-    /// Metal has no atomic functions with 64 bits for the memory of a group.
-    fn expect_word(&self, value: ValueId) -> Result {
-        if self.name_of(value)? == "ulong" {
-            return Err("atomic functions with 64 bits in the memory of a group are not supported".into());
+    /// An atomic function with 64 bits that needs a lock, see `LOCK_HELPERS`. Returns the old value.
+    fn wide_atomic(&mut self, space: &str, place: &str, name: &str, value: &str, expected: Option<&str>) -> Result<String> {
+        const NAMES: [&str; 11] = ["add", "sub", "and", "or", "xor", "imin", "imax", "umin", "umax", "exchange", "compare"];
+        if self.shader.ray.is_some() {
+            return Err("this atomic function with 64 bits is not supported in shaders for ray tracing".into());
         }
-        Ok(())
+        let op = NAMES.iter().position(|n| *n == name).ok_or("unknown atomic function")?;
+        self.locks = true;
+        let old = self.temporary();
+        // Threads that only help their neighbours to compare must not wait for a lock that they cannot take.
+        let helps = if self.shader.stage == Stage::Pixel { "simd_is_helper_thread() ? 0ul : " } else { "" };
+        self.line(&format!(
+            "ulong {old} = {helps}wide_atomic(locks, ({space} atomic_uint*)&{place}, {op}u, {value}, {});", expected.unwrap_or("0ul")
+        ));
+        Ok(old)
     }
     /// Returns the old value as `uint`.
     fn atomic(&mut self, space: &str, place: &str, name: &str, value: &str, expected: Option<&str>) -> Result<String> {
@@ -2039,7 +2144,7 @@ impl Writer<'_> {
     /// An atomic function on a resource. `expected` is there for comparing.
     fn atomic_access(&mut self, id: ValueId, h: &Handle, name: &str, at: &[ValueId], value: ValueId, expected: Option<ValueId>) -> Result {
         if self.name_of(value)? == "ulong" {
-            return self.long_atomic_access(h, name, at, value);
+            return self.long_atomic_access(id, h, name, at, value, expected);
         }
         let value = self.plain(value)?;
         let expected = expected.map(|e| self.plain(e)).transpose()?;
@@ -2070,7 +2175,7 @@ impl Writer<'_> {
                 let (memory, size) = self.words(h, used)?;
                 let place = self.temporary();
                 let word = self.start(h, at[0], at[1], 2)?;
-                self.line(&format!("uint {place} = {word}, {result} = 0u;"));
+                self.line(&format!("uint {place} = {word}; uint {result} = 0u;"));
                 self.open(&format!("if ({place} < {size}) {{"));
                 let old = self.atomic("device", &format!("{memory}[{place}]"), name, &value, expected.as_deref())?;
                 self.line(&format!("{result} = {old};"));
@@ -2081,16 +2186,20 @@ impl Writer<'_> {
     }
 
     /// Metal only knows the greater and the lesser one of two numbers with 64 bits, and it does not tell the
-    /// old value. So the result stays without a value, and a shader that uses it is not accepted.
-    fn long_atomic_access(&mut self, h: &Handle, name: &str, at: &[ValueId], value: ValueId) -> Result {
+    /// old value. If a shader does more with a buffer, all of its functions take a lock.
+    fn long_atomic_access(
+        &mut self, id: ValueId, h: &Handle, name: &str, at: &[ValueId], value: ValueId, expected: Option<ValueId>,
+    ) -> Result {
         let function = match name {
-            "umin" => "atomic_min",
-            "umax" => "atomic_max",
-            _ => return Err(format!("the atomic function \"{name}\" with 64 bits is not supported")),
+            "umin" => Some("atomic_min"),
+            "umax" => Some("atomic_max"),
+            _ => None,
         };
         let value = self.plain(value)?;
         let used = Use { reads: true, writes: true, ..Use::default() };
         if let What::Texture(shape, _) = h.what {
+            // The result stays without a value, and a shader that uses it is not accepted.
+            let function = function.ok_or_else(|| format!("the atomic function \"{name}\" with 64 bits on textures is not supported"))?;
             let (t, ..) = self.texture(h, Use { wide: true, ..used })?;
             let place = self.texel(shape, at, &[])?;
             let text = if shape == Shape::Buffer {
@@ -2106,6 +2215,19 @@ impl Writer<'_> {
         let place = self.temporary();
         let word = self.start(h, at[0], at[1], 2)?;
         self.line(&format!("uint {place} = {word};"));
+        let Some(function) = function.filter(|_| !self.wants_locks) else {
+            let expected = expected.map(|e| self.plain(e)).transpose()?;
+            let result = self.temporary();
+            self.line(&format!("ulong {result} = 0ul;"));
+            self.open(&format!("if ({place} + 1 < {size}) {{"));
+            let old = self.wide_atomic("device", &format!("{memory}[{place}]"), name, &value, expected.as_deref())?;
+            self.line(&format!("{result} = {old};"));
+            self.close("}");
+            return self.set(id, &result);
+        };
+        // Whether something reads the result is known after the whole shader is written.
+        self.without_result.push(id);
+        self.written.insert(id, Written::Plain(format!("v{id}")));
         self.line(&format!(
             "if ({place} + 1 < {size}) {function}_explicit((device atomic_ulong*)&{memory}[{place}], {value}, memory_order_relaxed);"
         ));
@@ -2226,6 +2348,26 @@ impl Writer<'_> {
         }
         if a.len() < least {
             return Err("too few arguments".into());
+        }
+        if self.is_double(id) || a.iter().any(|v| self.is_double(*v)) {
+            const NAMES: [&str; 6] = ["abs", "saturate", "isnan", "isinf", "isfinite", "isnormal"];
+            match op {
+                6..=11 => return self.set(id, &all(self, &format!("f64_{}", NAMES[op as usize - 6]))?),
+                35 => return self.set(id, &all(self, "f64_max")?),
+                36 => return self.set(id, &all(self, "f64_min")?),
+                46 | 47 => return self.set(id, &all(self, "f64_fma")?),
+                101 => return self.set(id, &format!("as_type<ulong>(uint2({}, {}))", x(self, 0)?, x(self, 1)?)),
+                102 => {
+                    let v = x(self, 0)?;
+                    return self.set_pair(id, &format!("uint({v})"), &format!("uint({v} >> 32)"));
+                }
+                132 => return self.set(id, &all(self, "f64_to_float")?),
+                133 => return self.set(id, &format!("uint({})", all(self, "f64_to_int")?)),
+                134 => return self.set(id, &all(self, "f64_to_uint")?),
+                // These only move bits.
+                69 | 117 | 118 | 122 | 123 | 140 => {}
+                _ => return Err("this function does not take numbers of type double".into()),
+            }
         }
         match op {
             4 => self.input(id, a),
@@ -2659,7 +2801,9 @@ impl Writer<'_> {
                     "float" => self.set_vector(id, 4, &format!("as_type<float4>({row})")),
                     "ulong" => self.set_vector(id, 2, &format!("as_type<ulong2>({row})")),
                     ty => {
-                        let text = format!("{ty}4 v{id}[2] = {{as_type<{ty}4>({row}.xy), as_type<{ty}4>({row}.zw)}};");
+                        let text = format!(
+                            "{ty}4 v{id}[2]; v{id}[0] = as_type<{ty}4>({row}.xy); v{id}[1] = as_type<{ty}4>({row}.zw);"
+                        );
                         self.line(&text);
                         self.written.insert(id, Written::Vectors(format!("v{id}")));
                         Ok(())
@@ -3045,6 +3189,7 @@ fn mesh_outputs(shader: &Shader, mesh: &Mesh, shares: [bool; 2]) -> (String, Str
 /// Writes the code of a function.
 fn write<'a>(
     shader: &'a Shader, role: Role, function: &'a Function, flow: &'a Flow, epilogue: &str, known: &'a BTreeMap<Key, Use>,
+    wants_locks: bool,
 ) -> Result<Writer<'a>> {
     let mut w = Writer {
         shader,
@@ -3070,6 +3215,9 @@ fn write<'a>(
         arguments: Vec::new(),
         changed: BTreeSet::new(),
         resident: HashMap::new(),
+        locks: false,
+        wants_locks,
+        without_result: Vec::new(),
     };
     let arguments: &[&str] = match shader.ray {
         Some(Ray::AnyHit | Ray::ClosestHit) => &["payload", "attributes"],
@@ -3085,6 +3233,101 @@ fn write<'a>(
     w.tree(0)?;
     Ok(w)
 }
+
+/// The type, the name and the value of a declaration of something that an instruction has calculated.
+fn declaration(statement: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (left, value) = match statement.split_once(" = ") {
+        Some((left, value)) => (left, Some(value)),
+        None => (statement, None),
+    };
+    let (ty, name) = left.rsplit_once(' ')?;
+    let bare = name.split('[').next()?;
+    let digits = bare.strip_prefix(['v', 'n', 'q', 'r'])?.trim_end_matches(['a', 'b']);
+    let is_name = !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit());
+    let is_type = ty != "return" && !ty.contains([' ', '(', ')', '=']) && ty.starts_with(|c: char| c.is_ascii_alphabetic());
+    (is_name && is_type).then_some((ty, name, value))
+}
+/// The code from `start` to `end` is a loop. What it declares and the code after it needs is declared in front of it instead.
+fn declare_before(body: &mut String, start: usize, end: usize) {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let later: BTreeSet<&str> = body[end..].split(|c| !is_part(c)).filter(|w| w.starts_with(['v', 'n', 'q', 'r'])).collect();
+    let is_needed = |name: &str| later.contains(name.split('[').next().unwrap_or(name));
+    let (mut before, mut inside) = (String::new(), String::new());
+    let first = body[start..].len() - body[start..].trim_start_matches(' ').len();
+    for line in body[start..end].lines() {
+        let code = line.trim_start_matches(' ');
+        let indent = &line[..line.len() - code.len()];
+        let mut left = Vec::new();
+        for statement in code.trim_end_matches(';').split("; ") {
+            match declaration(statement).filter(|d| is_needed(d.1)) {
+                Some((ty, name, value)) => {
+                    let _ = writeln!(before, "{:first$}{ty} {name};", "");
+                    left.extend(value.map(|value| format!("{name} = {value}")));
+                }
+                None => left.push(statement.to_string()),
+            }
+        }
+        if !left.is_empty() {
+            let last = if code.ends_with(';') { ";" } else { "" };
+            let _ = writeln!(inside, "{indent}{}{last}", left.join("; "));
+        }
+    }
+    body.replace_range(start..end, &(before + &inside));
+}
+
+/// Whether some code contains a name, and not only a longer one.
+fn has_name(code: &str, name: &str) -> bool {
+    let is_part = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    code.match_indices(name).any(|(at, _)| {
+        let bytes = code.as_bytes();
+        !(at > 0 && is_part(bytes[at - 1])) && !bytes.get(at + name.len()).is_some_and(|c| is_part(*c))
+    })
+}
+
+/// How many locks there are for `LOCK_HELPERS`. The mask in it has to fit.
+pub const LOCKS: usize = 1024;
+/// Atomic functions with 64 bits that Metal does not have. The place is guarded by one of many locks. A SIMD group stays in
+/// the loop until all of its threads are done. Otherwise the compiler moves what the owner of a lock does behind the loop,
+/// where it waits for the other threads, and those wait for the lock. The number of rounds is limited, because a mistake
+/// here would stop the whole Mac. Places in the memory of different groups may share a lock, which only costs time.
+const LOCK_HELPERS: &str = "\
+template <typename T> static ulong wide_atomic(device atomic_uint* locks, T at, uint op, ulong value, ulong expected) {
+    uint place = uint(ulong(at) >> 3);
+    device atomic_uint* lock = locks + ((place ^ place >> 10) & 1023u);
+    ulong old = 0ul;
+    bool done = false;
+    for (uint round = 0u; round < 1000000u; round++) {
+        uint free = 0u;
+        // After the first round only one thread of a SIMD group tries, which is much faster if many want the same place.
+        if (!done && (round == 0u || simd_is_first())
+            && atomic_compare_exchange_weak_explicit(lock, &free, 1u, memory_order_relaxed, memory_order_relaxed)) {
+            atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device);
+            old = as_type<ulong>(uint2(atomic_load_explicit(at, memory_order_relaxed), atomic_load_explicit(at + 1, memory_order_relaxed)));
+            ulong now = value;
+            switch (op) {
+                case 0u: now = old + value; break;
+                case 1u: now = old - value; break;
+                case 2u: now = old & value; break;
+                case 3u: now = old | value; break;
+                case 4u: now = old ^ value; break;
+                case 5u: now = long(old) < long(value) ? old : value; break;
+                case 6u: now = long(old) > long(value) ? old : value; break;
+                case 7u: now = min(old, value); break;
+                case 8u: now = max(old, value); break;
+                case 10u: now = old == expected ? value : old; break;
+            }
+            uint2 parts = as_type<uint2>(now);
+            atomic_store_explicit(at, parts.x, memory_order_relaxed);
+            atomic_store_explicit(at + 1, parts.y, memory_order_relaxed);
+            atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_device);
+            atomic_store_explicit(lock, 0u, memory_order_relaxed);
+            done = true;
+        }
+        if (simd_all(done)) break;
+    }
+    return old;
+}
+";
 
 /// The function that reads a value from another lane, or from the first one.
 fn lane_function(ty: &str, first: bool) -> &'static str {
@@ -3235,7 +3478,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
 
     // How resources are used is known only at the end, so the code is written twice.
     let mut known = BTreeMap::new();
-    let first = write(shader, role, function, &flow, &epilogue, &known)?;
+    let first = write(shader, role, function, &flow, &epilogue, &known, false)?;
+    let wants_locks = first.locks || first.without_result.iter().any(|id| has_name(&first.body, &format!("v{id}")));
     let is_changed = |(key, used): (&Key, &Use)| {
         let is_texture = matches!(first.whats[key], What::Texture(..)) && !first.sizes.contains(key);
         (is_texture && key.0 == Class::Access && (used.atomic || used.reads && used.writes)).then_some(*key)
@@ -3247,7 +3491,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         drop(first);
         known = uses;
     }
-    let mut w = write(shader, role, function, &flow, &epilogue, &known)?;
+    let mut w = write(shader, role, function, &flow, &epilogue, &known, wants_locks)?;
     if w.shares != [false; 2] {
         w.builtin("in_thread_index", "uint", "thread_index_in_threadgroup"); // the end of a mesh shader needs it
     }
@@ -3340,6 +3584,10 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     for (which, text) in memory {
         let at = take(&mut buffers, Kind::Memory(*which), (0, 0));
         parameters.push(format!("{text} [[buffer({at})]]"));
+    }
+    if w.locks {
+        let at = take(&mut buffers, Kind::Memory(Memory::Locks), (0, 0));
+        parameters.push(format!("device atomic_uint* locks [[buffer({at})]]"));
     }
     // Where this thread finds its inputs and puts its outputs.
     const FIRST_VERTEX: &str = "    uint first_vertex = in_patch / info[3] * info[1] + in_patch % info[3] * info[4];\n";
@@ -3488,8 +3736,9 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     };
     let early = if shader.early_tests && shader.stage == Stage::Pixel { "[[early_fragment_tests]] " } else { "" };
     let waves = if ["long_", "bool_"].iter().any(|n| w.body.contains(n)) { WAVE_HELPERS } else { "" };
+    let locks = if w.locks { LOCK_HELPERS } else { "" };
     let source = format!(
-        "{HELPERS}{waves}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
+        "{HELPERS}{}{waves}{locks}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", crate::doubles::needed(&w.body), parameters.join(", "), w.body
     );
     Ok(Translated { source, bindings, threads: shader.threads, registers: Some(registers), stride })
 }
@@ -3730,8 +3979,8 @@ pub fn translate_ray(shader: &Shader, name: &str, find: &dyn Fn(Class, u32, u32)
         return Err("the shader has no code".into());
     }
     let flow = Flow::new(&function.blocks)?;
-    let known = write(shader, Role::Usual, function, &flow, "return;", &BTreeMap::new())?.uses;
-    let mut w = write(shader, Role::Usual, function, &flow, "return;", &known)?;
+    let known = write(shader, Role::Usual, function, &flow, "return;", &BTreeMap::new(), false)?.uses;
+    let mut w = write(shader, Role::Usual, function, &flow, "return;", &known, false)?;
     if let Some(name) = w.builtins.keys().next() {
         return Err(format!("{name} does not exist for rays"));
     }
@@ -3818,7 +4067,8 @@ pub fn translate_ray(shader: &Shader, name: &str, find: &dyn Fn(Class, u32, u32)
     }
     declare_variables(&w, &mut defined, &mut globals, &mut start)?;
     let body = std::mem::take(&mut w.body);
-    Ok(format!("{HELPERS}{globals}[[visible]] void {name}(thread Context& c) {{\n{start}{body}}}\n"))
+    let doubles = crate::doubles::needed(&body);
+    Ok(format!("{HELPERS}{doubles}{globals}[[visible]] void {name}(thread Context& c) {{\n{start}{body}}}\n"))
 }
 /// Writes the variables of a module, and the types of everything in memory.
 fn declare_variables(w: &Writer, defined: &mut BTreeSet<TypeId>, globals: &mut String, start: &mut String) -> Result {

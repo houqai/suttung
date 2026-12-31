@@ -553,3 +553,62 @@ void cs_parts() {
     part_out[size] = 77;
     part_out[~0u] = 77;
 }
+
+// Numbers of type double, which Metal does not have.
+struct Wide { double a; double b; int whole; uint pad; };
+StructuredBuffer<Wide> wide : register(t0, space6);
+RWStructuredBuffer<double> wide_out : register(u0, space6);
+RWStructuredBuffer<uint> flags_out : register(u1, space6);
+cbuffer Doubles : register(b0, space6) { double tiny; double others[2]; };
+groupshared double kept[2];
+[numthreads(1, 1, 1)]
+void cs_double() {
+    double a = wide[0].a, b = wide[0].b;
+    wide_out[0] = a + b;
+    wide_out[1] = a - b * tiny;
+    wide_out[2] = a / b;
+    wide_out[3] = fma(a, b, others[1]);
+    wide_out[4] = max(a, b) + min(a, double(wide[0].whole));
+    double sum = 0;
+    for (int i = 0; i < 10; i++) sum += 0.1L * i;
+    wide_out[5] = sum;
+    kept[1] = -abs(a);
+    wide_out[6] = kept[1];
+    uint low, high;
+    asuint(b, low, high);
+    wide_out[7] = asdouble(low, high ^ 0x80000000u);
+    flags_out[0] = (a > b ? 1 : 0) | (a < b ? 2 : 0) | (a == wide[0].a ? 4 : 0) | (a != b ? 8 : 0);
+    flags_out[1] = asuint(float(a / 3));
+    flags_out[2] = uint(int(b * -2.5));
+    flags_out[3] = uint(a * 1000);
+}
+
+#if __SHADER_TARGET_MINOR >= 6
+// Atomic functions with 64 bits that Metal does not have.
+RWStructuredBuffer<uint64_t> sums : register(u0, space7);
+groupshared uint64_t group_sum;
+groupshared int64_t group_low;
+[numthreads(32, 4, 1)]
+void cs_longsum(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
+    if (index == 0) group_sum = 0, group_low = 5;
+    GroupMemoryBarrierWithGroupSync();
+    uint64_t old, value = 0xffffffffull + id.x;
+    InterlockedAdd(sums[0], value, old);
+    InterlockedXor(sums[1], old);
+    InterlockedMax(sums[2], old);
+    // Counts up with comparing.
+    uint64_t seen = sums[3], before;
+    for (uint n = 0; n < 100000; n++) {
+        InterlockedCompareExchange(sums[3], seen, seen + 0x100000001ull, before);
+        if (before == seen) break;
+        seen = before;
+    }
+    InterlockedAdd(group_sum, value);
+    InterlockedMin(group_low, -int64_t(id.x) * 0x100000000ll);
+    GroupMemoryBarrierWithGroupSync();
+    if (index == 0) {
+        InterlockedAdd(sums[4], group_sum);
+        InterlockedMin(sums[5], uint64_t(group_low) & 0x7fffffffffffffffull);
+    }
+}
+#endif

@@ -1,6 +1,7 @@
 // Direct3D 12: root signatures, descriptors, copies, drawing, queues and swap chains.
 // gcc returns structures from methods in another way than Windows does.
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS
+#include <math.h>
 #include <windows.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
@@ -1100,6 +1101,58 @@ static void layers_6(const std::string &version) {
         CHECK(texels[0] == bits(0.125f) && texels[1] == bits(0.875f) && texels[2] == bits(float(layer)) && texels[3] == bits(1.0f));
     }
 }
+static void doubles_6(const std::string &version) {
+    D3D12_ROOT_PARAMETER all[] = {address(D3D12_ROOT_PARAMETER_TYPE_SRV, 0), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                                  address(D3D12_ROOT_PARAMETER_TYPE_UAV, 1), address(D3D12_ROOT_PARAMETER_TYPE_CBV, 0)};
+    for (auto &p : all) p.Descriptor.RegisterSpace = 6;
+    RootSignature signature = root({all[0], all[1], all[2], all[3]});
+    Pipeline p = compute(signature, "cs_double" + version);
+    struct { double a, b; int whole; uint32_t pad; } wide = {1.0 / 3, 12345.678, -3, 0};
+    double constants[32] = {1e-5, 0, 0, 0, -4115.226};
+    Resource from = upload(&wide, sizeof(wide)), set = upload(constants, 256), to = storage(64), flags = storage(64);
+    run([&](auto *list) {
+        list->SetComputeRootSignature(signature), list->SetPipelineState(p);
+        list->SetComputeRootShaderResourceView(0, from->GetGPUVirtualAddress());
+        list->SetComputeRootUnorderedAccessView(1, to->GetGPUVirtualAddress());
+        list->SetComputeRootUnorderedAccessView(2, flags->GetGPUVirtualAddress());
+        list->SetComputeRootConstantBufferView(3, set->GetGPUVirtualAddress());
+        list->Dispatch(1, 1, 1);
+    });
+    auto v = read(to), f = read(flags);
+    auto *d = (const double *)v.data();
+    double a = wide.a, b = wide.b, sum = 0;
+    for (int i = 0; i < 10; i++) sum += 0.1 * i;
+    CHECK(d[0] == a + b && fabs(d[1] - (a - b * 1e-5)) < 1e-15 && d[2] == a / b && d[3] == fma(a, b, -4115.226) && d[4] == b - 3);
+    CHECK(fabs(d[5] - sum) < 1e-14 && d[6] == -a && d[7] == -b);
+    CHECK(f[0] == (2 | 4 | 8) && f[1] == bits(float(a / 3)) && f[2] == uint32_t(-30864) && f[3] == 333);
+}
+/// Atomic functions with 64 bits that need a lock.
+static void long_sums_6(const std::string &version) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 options;
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &options, sizeof(options)) == S_OK);
+    if (version.empty() || !options.AtomicInt64OnGroupSharedSupported) return;
+    D3D12_ROOT_PARAMETER one = address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0);
+    one.Descriptor.RegisterSpace = 7;
+    RootSignature signature = root({one});
+    Pipeline p = compute(signature, "cs_longsum" + version);
+    uint64_t begin[8] = {0, 0, 0, 0, 0, ~0ull};
+    Resource from = upload(begin, sizeof(begin)), to = storage(64);
+    const uint64_t GROUPS = 8, THREADS = GROUPS * 128;
+    run([&](auto *list) {
+        list->CopyBufferRegion(to, 0, from, 0, 64);
+        list->SetComputeRootSignature(signature), list->SetPipelineState(p);
+        list->SetComputeRootUnorderedAccessView(0, to->GetGPUVirtualAddress());
+        list->Dispatch(GROUPS, 1, 1);
+    });
+    auto words = read(to);
+    auto *v = (const uint64_t *)words.data();
+    uint64_t sum = 0;
+    for (uint64_t x = 0; x < GROUPS * 32; x++) sum += 4 * (0xffffffffull + x);
+    CHECK(v[0] == sum && v[4] == sum); // nothing is lost
+    CHECK(v[2] < sum && v[2] >= sum - (0xffffffffull + GROUPS * 32)); // the last old value
+    CHECK(v[3] == THREADS * 0x100000001ull);
+    CHECK(v[5] == (-int64_t(GROUPS * 32 - 1) * 0x100000000ll & 0x7fffffffffffffffll));
+}
 /// Views of texel buffers may start anywhere, also where Metal does not allow it.
 static void parts_6(const std::string &version) {
     D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 5, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 5, 4}};
@@ -1172,6 +1225,8 @@ static void model_6(const std::string &version) {
     layers_6(version);
     squares_6(version);
     parts_6(version);
+    doubles_6(version);
+    long_sums_6(version);
     // --- Calculating ---
     RootSignature signature = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 1)});
     auto dispatch = [&](const char *name, ID3D12Resource *a, ID3D12Resource *b) {
