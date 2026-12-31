@@ -1,7 +1,10 @@
 //! Building acceleration structures, and following rays.
 use super::*;
 use crate::d3d12::state_object::StateObject;
-use crate::d3d12::rays::{descriptor, put_structure, structure, Build, Header, Inputs, RaysDesc, Structure, INSTANCE};
+use crate::d3d12::rays::{
+    children, descriptor, deserialize, pending_structures, put_structure, serialization_info, serialize, structure,
+    Build, Header, Inputs, RaysDesc, Structure, INSTANCE, SIZE,
+};
 
 /// `Dispatch` in dxil.rs. The root arguments follow it.
 #[repr(C)]
@@ -101,6 +104,7 @@ impl Player {
         if let Err(e) = self.try_build(build) {
             once(format!("something for ray tracing is not built: {e}"));
         }
+        self.materialize_pending();
     }
     fn try_build(&mut self, build: &Build) -> Result<(), String> {
         let device = metal::device().ok_or("no graphics card")?;
@@ -158,6 +162,9 @@ impl Player {
                     new.object.0 => Id, d.0 => Id, scratch.buffer.0 => Id, at => usize; ());
             }
         });
+        new.set_pending(false);
+        new.remember(build.inputs.clone(), build.flags);
+        new.set_stored(None);
         self.put(build.to, new)
     }
     /// Makes an encoder for commands with structures.
@@ -194,24 +201,193 @@ impl Player {
         copy_buffer(blit, (block.buffer.0, at), (buffer, start + to.offset), size_of::<Header>());
         Ok(())
     }
-    pub(super) fn copy_structure(&mut self, to: u64, from: u64, is_compact: bool) -> Option<()> {
-        let source = structure(from)?;
-        // Programs copy to save memory, and leave the source alone. The size is the real one, so
-        // both can share it.
-        let new = if is_compact {
-            source
-        } else {
-            let instances = source.contributions.as_ref().map(|c| msg!(c.buffer.0, "length"; usize) as u32 / 4);
-            let new = Structure::new(source.size, instances)?;
-            self.with_structures(|e| {
-                msg!(e, "copyAccelerationStructure:toAccelerationStructure:", source.object.0 => Id, new.object.0 => Id; ());
-            });
-            if let (Some(a), Some(b)) = (&new.contributions, &source.contributions) {
-                let blit = self.blit();
-                copy_buffer(blit, (b.buffer.0, 0), (a.buffer.0, 0), msg!(b.buffer.0, "length"; usize));
+    /// Copies a structure, compacts it, or stores and loads it.
+    pub(super) fn copy_structure(&mut self, to: u64, from: u64, mode: u32) -> Option<()> {
+        const CLONE: u32 = 0;
+        const COMPACT: u32 = 1;
+        const SERIALIZE: u32 = 3;
+        const DESERIALIZE: u32 = 4;
+        let result = match mode {
+            CLONE | COMPACT => {
+                let source = structure(from)?;
+                // Programs copy to save memory, and leave the source alone. The size is the real one,
+                // so both can share it.
+                let new = if mode == COMPACT {
+                    source
+                } else {
+                    let instances = source.contributions.as_ref().map(|c| msg!(c.buffer.0, "length"; usize) as u32 / 4);
+                    let new = Structure::new(source.size, instances)?;
+                    if let Some(definition) = source.definition() {
+                        new.remember(definition.inputs, definition.flags);
+                    }
+                    new.set_owned(source.owned());
+                    new.set_pending(source.is_pending());
+                    new.set_stored(source.stored());
+                    self.with_structures(|e| {
+                        msg!(e, "copyAccelerationStructure:toAccelerationStructure:", source.object.0 => Id,
+                            new.object.0 => Id; ());
+                    });
+                    if let (Some(a), Some(b)) = (&new.contributions, &source.contributions) {
+                        let blit = self.blit();
+                        copy_buffer(blit, (b.buffer.0, 0), (a.buffer.0, 0), msg!(b.buffer.0, "length"; usize));
+                    }
+                    new
+                };
+                self.put(to, new).map_err(once).ok()
             }
-            new
+            SERIALIZE => {
+                let source = structure(from)?;
+                self.wait_for_indirect();
+                let bytes = match source.stored() {
+                    Some(bytes) => bytes,
+                    None => serialize(&source).map_err(once).ok()?,
+                };
+                self.write_stored(to, &bytes).map_err(once).ok()?;
+                Some(())
+            }
+            DESERIALIZE => {
+                self.wait_for_indirect();
+                let loaded = deserialize(from).map_err(once).ok()?;
+                self.load_stored(to, loaded)
+            }
+            _ => {
+                once("storing structures for ray tracing is not supported".into());
+                None
+            }
         };
-        self.put(to, new).map_err(once).ok()
+        self.materialize_pending();
+        result
+    }
+    /// Writes bytes that hold a structure into a buffer.
+    fn write_stored(&mut self, to: u64, bytes: &[u8]) -> Result<(), String> {
+        let place = find(to).ok_or("the memory for a stored structure is missing")?;
+        if place.offset.checked_add(bytes.len()).is_none_or(|end| end > place.body.size()) {
+            return Err("the memory for a stored structure is too short".into());
+        }
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let block = Block::new(bytes.len()).ok_or("no memory for a stored structure")?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), block.contents as *mut u8, bytes.len()) };
+        let from = Body::hidden(block, bytes.len());
+        self.copy_bytes(&(place.body, place.offset as u64), &(from, 0), bytes.len());
+        Ok(())
+    }
+    /// Builds a structure that was read from a buffer.
+    fn load_stored(&mut self, to: u64, loaded: crate::d3d12::rays::Loaded) -> Option<()> {
+        let ready = loaded.children.iter().all(|address| {
+            *address == 0 || structure(*address).is_some_and(|s| !s.is_pending())
+        });
+        if !ready {
+            // A top-level structure may be read before the bottom-level ones that it names. It is
+            // built when they are there.
+            let count = match &loaded.inputs {
+                Inputs::Top { count, .. } => Some(*count),
+                Inputs::Bottom(_) => None,
+            };
+            let placeholder = Structure::new(SIZE as usize, count)?;
+            placeholder.remember(loaded.inputs, loaded.flags);
+            placeholder.set_owned(loaded.owned);
+            placeholder.set_pending(true);
+            self.put(to, placeholder).map_err(once).ok()?;
+            return Some(());
+        }
+        let build = Build { to, from: None, inputs: loaded.inputs, flags: loaded.flags };
+        if let Err(e) = self.try_build(&build) {
+            once(format!("something for ray tracing is not built: {e}"));
+            return None;
+        }
+        if let Some(structure) = structure(to) {
+            structure.set_owned(loaded.owned);
+        }
+        Some(())
+    }
+    /// Builds top-level structures that waited for their bottom-level structures.
+    pub(super) fn materialize_pending(&mut self) {
+        loop {
+            let pending = pending_structures();
+            if pending.is_empty() {
+                break;
+            }
+            let mut progress = false;
+            for (address, old) in pending {
+                let Some(definition) = old.definition() else { continue };
+                if !matches!(definition.inputs, Inputs::Top { .. }) {
+                    continue;
+                }
+                let children = children(&definition.inputs).unwrap_or_default();
+                let ready = children.iter().all(|address| {
+                    *address == 0 || structure(*address).is_some_and(|s| !s.is_pending())
+                });
+                if !ready {
+                    continue;
+                }
+                let owned = old.owned();
+                let build = Build { to: address, from: None, inputs: definition.inputs, flags: definition.flags };
+                match self.try_build(&build) {
+                    Ok(()) => {
+                        if let Some(structure) = structure(address) {
+                            structure.set_owned(owned);
+                        }
+                        progress = true;
+                    }
+                    Err(e) => once(format!("something for ray tracing is not built: {e}")),
+                }
+            }
+            if !progress {
+                break;
+            }
+        }
+    }
+    /// Writes what programs ask about finished structures.
+    pub(super) fn structure_info(&mut self, to: u64, kind: u32, structures: &[u64]) {
+        const COMPACTED_SIZE: u32 = 0;
+        const SERIALIZATION: u32 = 2;
+        const CURRENT_SIZE: u32 = 3;
+        let bytes_per = match kind {
+            COMPACTED_SIZE | CURRENT_SIZE => 8,
+            SERIALIZATION => 16,
+            _ => {
+                once("this information about structures for ray tracing is not supported".into());
+                return;
+            }
+        };
+        if structures.is_empty() {
+            return;
+        }
+        if kind == SERIALIZATION {
+            // The current instance data of a structure may have been written by the card.
+            self.wait_for_indirect();
+        }
+        let mut bytes = Vec::with_capacity(structures.len() * bytes_per);
+        for address in structures {
+            if kind == SERIALIZATION {
+                let (size, bottom) = match structure(*address) {
+                    Some(structure) => match structure.stored() {
+                        Some(bytes) => {
+                            let at = &bytes[48..56];
+                            (bytes.len() as u64, u64::from_le_bytes(at.try_into().unwrap()))
+                        }
+                        None => match serialization_info(&structure) {
+                            Ok((size, bottom)) => {
+                                if let Ok(bytes) = serialize(&structure) {
+                                    structure.set_stored(Some(bytes));
+                                }
+                                (size, bottom)
+                            }
+                            Err(_) => (0, 0),
+                        },
+                    },
+                    None => (0, 0),
+                };
+                bytes.extend(size.to_le_bytes());
+                bytes.extend(bottom.to_le_bytes());
+            } else {
+                bytes.extend((SIZE as u64).to_le_bytes());
+            }
+        }
+        if let Err(e) = self.write_stored(to, &bytes) {
+            once(format!("something for ray tracing is not written: {e}"));
+        }
     }
 }

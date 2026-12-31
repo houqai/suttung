@@ -405,8 +405,11 @@ impl Player {
                 }
             }
             Command::Build(build) => self.build(build),
-            Command::CopyStructure { to, from, is_compact } => {
-                self.copy_structure(*to, *from, *is_compact);
+            Command::CopyStructure { to, from, mode } => {
+                self.copy_structure(*to, *from, *mode);
+            }
+            Command::StructureInfo { to, kind, structures } => {
+                self.structure_info(*to, *kind, structures);
             }
             Command::Indirect { signature, most, arguments, count } => {
                 if !self.set.predicate_allows {

@@ -1679,6 +1679,77 @@ static void ray_queries(const std::string &version) {
     run([&](auto *list) { scene.build(list, scene.triangles, update, scene.triangles), scene.build(list, scene.top, scene.top_inputs); });
     trace(0, 1);
     CHECK(is(at(0, 0), 0, 10, 0, 0, 5, 1.5) && is(at(1, 1), 0, 10, 1, 1, 5, 2.5) && is(at(0, 4), 2, 30, 0, 1, 7, 2.5));
+
+    // What the structures need as files, and whether their driver identifier is ours.
+    const UINT64 old_triangles = scene.triangles->GetGPUVirtualAddress();
+    const UINT64 old_balls = scene.balls->GetGPUVirtualAddress();
+    Resource listed = storage(64);
+    D3D12_GPU_VIRTUAL_ADDRESS all[] = {old_triangles, old_balls, scene.top->GetGPUVirtualAddress()};
+    run([&](auto *list) {
+        Ptr<ID3D12GraphicsCommandList4> list4;
+        CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC info = {
+            listed->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_SERIALIZATION,
+        };
+        list4->EmitRaytracingAccelerationStructurePostbuildInfo(&info, 3, all);
+    });
+    auto sizes = read(listed);
+    auto number = [&](int i) {
+        uint64_t value;
+        memcpy(&value, &sizes[i * 2], 8);
+        return value;
+    };
+    CHECK(number(0) > 256 && number(1) == 0 && number(2) > 56 && number(3) == 0);
+    CHECK(number(4) > 256 && number(5) == 2);
+    Resource saved_triangles = storage((UINT)number(0)), saved_balls = storage((UINT)number(2));
+    Resource saved_top = storage((UINT)number(4));
+    // Naming the size of the stored structures already made their bytes.
+    scene.vertices = Resource(), scene.indices = Resource(), scene.move = Resource(), scene.boxes = Resource();
+    scene.instances = Resource(), scene.scratch = Resource(), scene.sizes = Resource();
+    run([&](auto *list) {
+        Ptr<ID3D12GraphicsCommandList4> list4;
+        CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+        list4->CopyRaytracingAccelerationStructure(saved_triangles->GetGPUVirtualAddress(), old_triangles,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE);
+        list4->CopyRaytracingAccelerationStructure(saved_balls->GetGPUVirtualAddress(), old_balls,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE);
+        list4->CopyRaytracingAccelerationStructure(saved_top->GetGPUVirtualAddress(), scene.top->GetGPUVirtualAddress(),
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE);
+    });
+    auto header = read(saved_triangles);
+    D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER identifier = {};
+    memcpy(&identifier, header.data(), sizeof(identifier));
+    CHECK(scene.device5->CheckDriverMatchingIdentifier(
+        D3D12_SERIALIZED_DATA_RAYTRACING_ACCELERATION_STRUCTURE, &identifier)
+        == D3D12_DRIVER_MATCHING_IDENTIFIER_COMPATIBLE_WITH_DEVICE);
+
+    // The structures are no longer there. The stored bytes carry all their data.
+    scene.triangles = Resource(), scene.balls = Resource(), scene.top = Resource();
+    Resource new_triangles = storage(256), new_balls = storage(256), new_top = storage(256);
+
+    // The pointer table of a top-level structure is fixed up by the program to the new places.
+    auto top_bytes = read(saved_top);
+    auto *table = (uint64_t *)((uint8_t *)top_bytes.data() + 56);
+    for (uint64_t i = 0; i < number(5); i++) {
+        if (table[i] == old_triangles) table[i] = new_triangles->GetGPUVirtualAddress();
+        if (table[i] == old_balls) table[i] = new_balls->GetGPUVirtualAddress();
+    }
+    Resource patched_top = upload(top_bytes.data(), (UINT)(top_bytes.size() * 4));
+    run([&](auto *list) {
+        Ptr<ID3D12GraphicsCommandList4> list4;
+        CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+        list4->CopyRaytracingAccelerationStructure(new_top->GetGPUVirtualAddress(), patched_top->GetGPUVirtualAddress(),
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE);
+        list4->CopyRaytracingAccelerationStructure(new_triangles->GetGPUVirtualAddress(),
+            saved_triangles->GetGPUVirtualAddress(), D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE);
+        list4->CopyRaytracingAccelerationStructure(new_balls->GetGPUVirtualAddress(), saved_balls->GetGPUVirtualAddress(),
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE);
+    });
+    scene.triangles = std::move(new_triangles), scene.balls = std::move(new_balls), scene.top = std::move(new_top);
+    view.RaytracingAccelerationStructure.Location = scene.top->GetGPUVirtualAddress();
+    device->CreateShaderResourceView(nullptr, &view, cpu(0));
+    trace(0, 1);
+    CHECK(is(at(0, 0), 0, 10, 0, 0, 5, 1.5) && is(at(1, 1), 0, 10, 1, 1, 5, 2.5) && is(at(0, 4), 2, 30, 0, 1, 7, 2.5));
 }
 
 /// Shaders for ray tracing, which call each other through tables.

@@ -250,6 +250,10 @@ impl Body {
     pub fn hidden(block: Arc<Block>, size: usize) -> Arc<Body> {
         Body::new(Storage::Buffer { block, offset: 0, size }, None, false)
     }
+    /// A buffer of our own that `find` can find, for data kept for another object.
+    pub fn listed(block: Arc<Block>, size: usize) -> Arc<Body> {
+        Body::new(Storage::Buffer { block, offset: 0, size }, None, true)
+    }
     /// The size of a buffer, or 0 for a texture.
     pub fn size(&self) -> usize {
         match &self.storage {

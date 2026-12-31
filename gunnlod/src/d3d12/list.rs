@@ -51,7 +51,9 @@ pub enum Command {
     RayPipeline(Ref<StateObject>),
     DispatchRays(Box<RaysDesc>),
     Build(Box<Build>),
-    CopyStructure { to: u64, from: u64, is_compact: bool },
+    CopyStructure { to: u64, from: u64, mode: u32 },
+    /// Sizes and counts that programs ask after a structure is built.
+    StructureInfo { to: u64, kind: u32, structures: Vec<u64> },
     Indirect { signature: Ref<Signature>, most: u32, arguments: (Arc<Body>, u64), count: Option<(Arc<Body>, u64)> },
     CopyBytes { to: (Arc<Body>, u64), from: (Arc<Body>, u64), len: u64 },
     CopyTexture { to: Location, corner: [u32; 3], from: Location, region: Option<Region> },
