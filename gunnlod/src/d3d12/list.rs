@@ -965,7 +965,27 @@ unsafe extern "win64" fn SetPredication(this: L, buffer: This<Resource>, offset:
 
 /// Handles are addresses, so only shaders that choose descriptors themselves need the heaps.
 unsafe extern "win64" fn SetDescriptorHeaps(this: L, count: u32, heaps: *const This<DescriptorHeap>) {
-    let heaps: Vec<Ref<DescriptorHeap>> = list(heaps, count).into_iter().flatten().collect();
+    let entries = list(heaps, count);
+    if is_enabled() && this.kind != 1 && !this.has_bundle.load(SeqCst) {
+        let mut kinds = [false; 2];
+        let invalid = count > 2 || entries.iter().any(|entry| {
+            let Some(heap) = entry else { return true };
+            let kind = heap.kind() as usize;
+            if kind > 1 || !heap.is_shader_visible() || kinds[kind] {
+                true
+            } else {
+                kinds[kind] = true;
+                false
+            }
+        });
+        if invalid {
+            let device = this.device.get();
+            const SET_DESCRIPTOR_HEAP_INVALID: u32 = 0x22a;
+            report(&device, 6, 1, SET_DESCRIPTOR_HEAP_INVALID,
+                "The descriptor heaps must be shader visible and at most one of each kind.");
+        }
+    }
+    let heaps: Vec<Ref<DescriptorHeap>> = entries.into_iter().flatten().collect();
     *this.heaps.lock().unwrap() = heaps.clone();
     this.note(Command::Heaps(heaps));
 }

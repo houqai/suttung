@@ -161,6 +161,15 @@ pub struct DescriptorHeap {
     entries: Option<Arc<Block>>,
 }
 impl DescriptorHeap {
+    /// The kind of descriptors that the heap holds.
+    pub fn kind(&self) -> u32 {
+        self.desc.kind
+    }
+    /// Whether shaders can see the descriptors of the heap.
+    pub fn is_shader_visible(&self) -> bool {
+        const SHADER_VISIBLE: u32 = 1;
+        self.desc.flags & SHADER_VISIBLE != 0
+    }
     pub fn is_for_samplers(&self) -> bool {
         const SAMPLERS: u32 = 1;
         self.desc.kind == SAMPLERS

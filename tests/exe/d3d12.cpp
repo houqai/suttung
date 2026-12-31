@@ -3653,6 +3653,22 @@ static void debug_checks() {
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_SHADER_RESOURCE_VIEW_INVALID));
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_UNORDERED_ACCESS_VIEW_INVALID));
 
+    // Descriptor heaps that a command list can set.
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        ID3D12DescriptorHeap *twice[] = {visible, visible};
+        list->SetDescriptorHeaps(2, twice);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_SET_DESCRIPTOR_HEAP_INVALID));
+    queue->ClearStoredMessages();
+    record([&](auto *list) { list->SetDescriptorHeaps(1, &visible); });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_DESCRIPTOR_HEAP_INVALID));
+    Ptr<ID3D12DescriptorHeap> hidden = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1);
+    ID3D12DescriptorHeap *hidden_heap = hidden;
+    queue->ClearStoredMessages();
+    record([&](auto *list) { list->SetDescriptorHeaps(1, &hidden_heap); });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_SET_DESCRIPTOR_HEAP_INVALID));
+
     // A shader that needs every kind of root argument, with none of them set.
     Shader missing{COMPUTE};
     missing.threads(1, 1, 1).constants(0, 1).structured(0, 16).structured(1, 16).raw_uav(0).temps(2);
