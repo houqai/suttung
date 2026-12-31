@@ -46,12 +46,14 @@ pub unsafe extern "win64" fn SetEventOnMultipleFenceCompletion(
         return E_INVALIDARG;
     }
     let values = std::slice::from_raw_parts(values, count as usize);
-    let waits: Vec<_> = list(fences, count).into_iter().flatten().map(|f| f.event.clone()).zip(values.iter().copied()).collect();
-    if waits.len() != count as usize {
+    let fences: Vec<_> = list(fences, count).into_iter().flatten().collect();
+    if fences.len() != count as usize {
         return E_INVALIDARG;
     }
+    // None stands for a fence that has its value already.
+    let waits: Vec<_> = fences.iter().zip(values).map(|(fence, value)| fence.values.wait_for(*value, 0)).collect();
     let is_done = move || {
-        let mut all = waits.iter().map(|(fence, value)| msg!(fence.0, "signaledValue"; u64) >= *value);
+        let mut all = waits.iter().map(|w| w.as_ref().is_none_or(|(event, number)| fence::has_number(event, *number)));
         if flags & ANY != 0 { all.any(|done| done) } else { all.all(|done| done) }
     };
     let wait = move || {
@@ -76,7 +78,7 @@ pub unsafe extern "win64" fn EnqueueMakeResident(
     _this: This<Device>, _flags: u32, _count: u32, _objects: usize, fence: This<Fence>, value: u64,
 ) -> Hresult {
     if let Some(fence) = fence.get() {
-        msg!(fence.event.0, "setSignaledValue:", value => u64; ());
+        fence.signal_now(value);
     }
     S_OK
 }

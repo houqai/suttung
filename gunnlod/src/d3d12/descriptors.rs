@@ -31,6 +31,8 @@ pub struct Descriptor {
     counter: Option<(Weak<Body>, usize)>,
     pub sampler: Option<Obj>,
     pub target: Option<Target>,
+    /// The Metal format and the part of the texture, for a view of a texture with two dimensions.
+    portion: Option<(u32, Portion)>,
     /// The part of a texture that a shader view names.
     pub subresources: Option<SubresourceRange>,
     entry: OnceLock<Entry>,
@@ -70,6 +72,7 @@ impl Descriptor {
             counter: None,
             sampler: None,
             target: None,
+            portion: None,
             subresources: None,
             entry: OnceLock::new(),
         }
@@ -80,6 +83,20 @@ impl Descriptor {
     }
     pub fn body(&self) -> Option<Arc<Body>> {
         self.body.upgrade()
+    }
+    /// The texture for a shader that has declared an array or a single texture. Programs also give the view of an
+    /// array to a shader for a single texture, which gets the first slice. Metal would read nonsense.
+    pub fn texture_for(&self, is_array: Option<bool>) -> usize {
+        let twin = || {
+            let (pixel, portion) = self.portion?;
+            let wanted = if is_array? { ARRAY } else { SINGLE };
+            if portion.metal_type == wanted {
+                return None;
+            }
+            let slices = Range { len: 1, ..portion.slices };
+            metal_view(&self.body()?, pixel, Portion { metal_type: wanted, slices, ..portion })
+        };
+        twin().unwrap_or(self.texture)
     }
     pub fn counter(&self) -> Option<(Arc<Body>, usize)> {
         let (body, offset) = self.counter.as_ref()?;
@@ -93,7 +110,7 @@ impl Descriptor {
 pub struct Entry {
     /// The resource, or the address of a buffer.
     value: u64,
-    /// Of a buffer, in units of 4 bytes.
+    /// Of a buffer, in units of 4 bytes. Of a texture, the resource for shaders that have declared an array.
     size: u64,
     /// The address of the hidden counter, or that of the memory of a typed buffer.
     other: u64,
@@ -113,8 +130,16 @@ impl Entry {
             }
         }
         if d.texture != 0 {
+            let id = |texture: usize| msg!(texture as Id, "gpuResourceID"; u64);
             entry.other = entry.value;
-            entry.value = msg!(d.texture as Id, "gpuResourceID"; u64);
+            entry.value = id(d.texture);
+            if d.buffer.is_none() {
+                entry.size = entry.value;
+                // The other way round is wrong in programs, too.
+                if d.portion.is_some_and(|(_, p)| p.metal_type == ARRAY) {
+                    entry.value = id(d.texture_for(Some(false)));
+                }
+            }
         }
         if let Some(sampler) = &d.sampler {
             entry.value = msg!(sampler.0, "gpuResourceID"; u64);
@@ -330,7 +355,11 @@ pub unsafe extern "win64" fn CreateConstantBufferView(_this: This<Device>, desc:
 
 // --- Views of textures ---
 
+/// MTLTextureType of a texture with two dimensions, and of an array of them.
+const SINGLE: usize = 2;
+const ARRAY: usize = 3;
 /// A part of a texture that a shader sees.
+#[derive(Clone, Copy)]
 struct Portion {
     metal_type: usize,
     levels: Range,
@@ -362,25 +391,33 @@ fn texture_view(body: &Arc<Body>, dxgi: u32, p: Portion) -> Option<Descriptor> {
         slices: p.slices.len as u32,
         plane: p.plane as u32,
     });
+    if matches!(p.metal_type, SINGLE | ARRAY) {
+        view.portion = Some((f.pixel, Portion { swizzle, ..p }));
+    }
     let is_whole = p.metal_type == desc.metal_type() && p.levels.len == desc.mips as usize && p.slices.len == desc.array as usize;
     if f.pixel == base && is_whole && swizzle == NO_SWIZZLE {
         view.texture = texture as usize;
         return Some(view);
     }
-    let swizzle = u32::from_le_bytes(swizzle);
+    view.texture = metal_view(body, f.pixel, Portion { swizzle, ..p })?;
+    Some(view)
+}
+fn metal_view(body: &Arc<Body>, pixel: u32, p: Portion) -> Option<usize> {
+    let texture = body.texture(p.plane)?;
+    let swizzle = u32::from_le_bytes(p.swizzle);
     let key = [
-        f.pixel as usize, p.metal_type, p.levels.start, p.levels.len, p.slices.start, p.slices.len, p.plane, swizzle as usize,
+        pixel as usize, p.metal_type, p.levels.start, p.levels.len, p.slices.start, p.slices.len, p.plane, swizzle as usize,
     ];
-    view.texture = body.view(key, || {
+    let view = body.view(key, || {
         Obj::owned(if swizzle == u32::from_le_bytes(NO_SWIZZLE) {
             msg!(texture, "newTextureViewWithPixelFormat:textureType:levels:slices:",
-                f.pixel as usize => usize, p.metal_type => usize, p.levels => Range, p.slices => Range; Id)
+                pixel as usize => usize, p.metal_type => usize, p.levels => Range, p.slices => Range; Id)
         } else {
             msg!(texture, "newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:",
-                f.pixel as usize => usize, p.metal_type => usize, p.levels => Range, p.slices => Range, swizzle => u32; Id)
+                pixel as usize => usize, p.metal_type => usize, p.levels => Range, p.slices => Range, swizzle => u32; Id)
         })
-    })? as usize;
-    Some(view)
+    })?;
+    Some(view as usize)
 }
 /// A range that does not reach over the end.
 fn range(start: u32, len: u32, all: u32) -> Option<Range> {

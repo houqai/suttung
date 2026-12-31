@@ -93,6 +93,8 @@ pub struct Binding {
     pub slot: u32,
     /// The index in Metal: of a buffer, a texture or a sampler.
     pub index: u32,
+    /// Of a texture with two dimensions: whether the shader has declared an array.
+    pub is_array: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -141,6 +143,14 @@ pub enum Shape {
 }
 use Shape::*;
 impl Shape {
+    /// Of the shapes that are a texture with two dimensions to Metal, whether it is an array of them.
+    pub fn wants_array(self) -> Option<bool> {
+        match self {
+            D1 | D2 => Some(false),
+            D1Array | D2Array => Some(true),
+            _ => None,
+        }
+    }
     fn from_token(token: u32) -> Result<Shape> {
         Ok(match token >> 11 & 31 {
             1 => Buffer,
@@ -1480,7 +1490,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let (mut buffers, mut textures, mut samplers) = (0, 0, 0);
     let mut take = |next: &mut u32, kind, slot| {
         *next += 1;
-        bindings.push(Binding { kind, slot, index: *next - 1 });
+        bindings.push(Binding { kind, slot, index: *next - 1, is_array: None });
         *next - 1
     };
     struct Declared<'a> {
@@ -1606,6 +1616,16 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             _ => {}
         }
     }
+    for b in &mut bindings {
+        let map = match b.kind {
+            Kind::Texture => &w.resources,
+            Kind::UavTexture => &w.uavs,
+            _ => continue,
+        };
+        if let Some(Resource::Typed { shape, .. }) = map.get(&b.slot) {
+            b.is_array = shape.wants_array();
+        }
+    }
     let order = bindings.iter().filter(|b| b.kind.is_sized()).enumerate();
     let is_buffer = |b: &Binding| matches!(b.kind, Kind::Buffer | Kind::UavBuffer);
     w.sizes = order.clone().filter(|(_, b)| is_buffer(b)).map(|(n, b)| ((b.kind, b.slot), n)).collect();
@@ -1618,7 +1638,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     }
     start.push_str(&leads);
     if !w.sizes.is_empty() || !leads.is_empty() {
-        bindings.push(Binding { kind: Kind::Sizes, slot: 0, index: buffers });
+        bindings.push(Binding { kind: Kind::Sizes, slot: 0, index: buffers, is_array: None });
         parameters.push(format!("constant uint* sizes [[buffer({buffers})]]"));
         buffers += 1;
     }
@@ -1671,7 +1691,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         &[]
     };
     for (each, text) in memory {
-        bindings.push(Binding { kind: Kind::Memory(*each), slot: 0, index: buffers });
+        bindings.push(Binding { kind: Kind::Memory(*each), slot: 0, index: buffers, is_array: None });
         parameters.push(format!("{text} [[buffer({buffers})]]"));
         buffers += 1;
     }

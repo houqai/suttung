@@ -217,7 +217,17 @@ static void features() {
     CHECK(fence->SetEventOnCompletion(5, event) == S_OK && WaitForSingleObject(event, 1000) == WAIT_OBJECT_0);
     CHECK(fence->SetEventOnCompletion(7, event) == S_OK && WaitForSingleObject(event, 20) == WAIT_TIMEOUT);
     CHECK(fence->Signal(7) == S_OK && WaitForSingleObject(event, 1000) == WAIT_OBJECT_0);
-    CloseHandle(event);
+    // A fence may go back. Then it counts again, also for those who have waited since before.
+    CHECK(fence->SetEventOnCompletion(9, event) == S_OK && fence->Signal(1) == S_OK && fence->GetCompletedValue() == 1);
+    HANDLE two = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK(fence->SetEventOnCompletion(2, two) == S_OK && WaitForSingleObject(two, 20) == WAIT_TIMEOUT);
+    CHECK(fence->Signal(2) == S_OK && WaitForSingleObject(two, 1000) == WAIT_OBJECT_0 && fence->GetCompletedValue() == 2);
+    CHECK(WaitForSingleObject(event, 20) == WAIT_TIMEOUT);
+    CHECK(fence->Signal(9) == S_OK && WaitForSingleObject(event, 1000) == WAIT_OBJECT_0 && fence->GetCompletedValue() == 9);
+    CHECK(queue->Signal(fence, 0) == S_OK && queue->Signal(fence, 3) == S_OK);
+    CHECK(fence->SetEventOnCompletion(3, NULL) == S_OK && fence->GetCompletedValue() == 3);
+    CHECK(fence->Signal(UINT64_MAX) == S_OK && fence->GetCompletedValue() == UINT64_MAX);
+    CloseHandle(two), CloseHandle(event);
 }
 
 /// Every way of passing something to a shader.
@@ -1442,6 +1452,47 @@ static void model_6(const std::string &version) {
     auto t = read_texture(counts);
     CHECK(t[0] == 24 && t[1] == 88 && t[2] == 24 && t[3] == 88);
     CHECK(read(highest)[0] == 88);
+
+    // --- Views of arrays for shaders that have declared a single texture, as TSR of Unreal does it ---
+    float layered[2][4][64] = {}; // with rows of 256 bytes
+    for (int i = 0; i < 64; i++) layered[i / 32][i / 8 % 4][i % 8] = (float)i;
+    Resource layered_bytes = upload(layered, sizeof(layered));
+    Resource stack = texture(8, 4, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 1, 2);
+    run([&](auto *list) {
+        for (UINT i = 0; i < 2; i++) {
+            D3D12_TEXTURE_COPY_LOCATION to = {stack, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            D3D12_TEXTURE_COPY_LOCATION from = {layered_bytes, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            to.SubresourceIndex = i, from.PlacedFootprint = {i * 1024, {DXGI_FORMAT_R32_FLOAT, 8, 4, 1, 256}};
+            list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        }
+    });
+    D3D12_SHADER_RESOURCE_VIEW_DESC slice_view = {DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2DARRAY, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    slice_view.Texture2DArray = {0, 1, 1, 1, 0, 0};
+    for (int i = 0; i < 5; i++) device->CreateShaderResourceView(stack, &slice_view, cpu(40 + i));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC slice_out = {DXGI_FORMAT_R32_FLOAT, D3D12_UAV_DIMENSION_TEXTURE2DARRAY};
+    slice_out.Texture2DArray = {0, 1, 1, 0};
+    Resource painted = texture(8, 4, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, 1, 2);
+    device->CreateUnorderedAccessView(painted, nullptr, &slice_out, cpu(45));
+    D3D12_DESCRIPTOR_RANGE slice_ranges[] = {
+        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 4, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 4, 5},
+    };
+    D3D12_STATIC_SAMPLER_DESC nearest = {D3D12_FILTER_MIN_MAG_MIP_POINT};
+    nearest.AddressU = nearest.AddressV = nearest.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    nearest.RegisterSpace = 4;
+    RootSignature with_slices = root({table(slice_ranges, 2), numbers(0, 8), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, 4)}, &nearest);
+    Pipeline sees = compute(with_slices, "cs_slices" + version);
+    Resource seen = storage(32);
+    run([&](auto *list) {
+        list->SetComputeRootSignature(with_slices);
+        list->SetPipelineState(sees);
+        list->SetComputeRootDescriptorTable(0, gpu(40));
+        list->SetComputeRoot32BitConstant(1, 1, 4);
+        list->SetComputeRootUnorderedAccessView(2, seen->GetGPUVirtualAddress());
+        list->Dispatch(1, 1, 1);
+    });
+    auto sv = read(seen);
+    CHECK(sv[0] == 53 && sv[1] == 53 && sv[2] == 53 && sv[3] == 53 && sv[4] == 53);
+    CHECK(read_texture(painted, 1)[3 * 8 + 6] == bits(99.0f));
 
     // --- More textures that a shader reads and writes than Metal takes as arguments ---
     D3D12_DESCRIPTOR_RANGE many_range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 13, 0, 3, 0};
@@ -2899,6 +2950,19 @@ static void queues() {
     *p = 77;
     CHECK(start->Signal(1) == S_OK && done->SetEventOnCompletion(2, NULL) == S_OK);
     CHECK(words(to, 4)[0] == 77);
+
+    // The same after both fences went back to 0, as the presentation of FSR does after a change of the size.
+    CHECK(start->Signal(0) == S_OK && done->Signal(0) == S_OK && start->GetCompletedValue() == 0 && done->GetCompletedValue() == 0);
+    CHECK(second->Wait(start, 1) == S_OK);
+    second->ExecuteCommandLists(1, first);
+    CHECK(second->Signal(done, 1) == S_OK && queue->Wait(done, 1) == S_OK);
+    queue->ExecuteCommandLists(1, last);
+    CHECK(queue->Signal(done, 2) == S_OK);
+    Sleep(20);
+    CHECK(done->GetCompletedValue() == 0);
+    *p = 78;
+    CHECK(start->Signal(1) == S_OK && done->SetEventOnCompletion(2, NULL) == S_OK);
+    CHECK(words(to, 4)[0] == 78);
 }
 
 /// Whether shaders can see that a tile of a reserved texture is not mapped.

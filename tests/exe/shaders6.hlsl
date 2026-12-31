@@ -61,6 +61,26 @@ void cs_atomics(uint3 id : SV_DispatchThreadID) {
     InterlockedMax(numbers[0], old + id.x);
 }
 
+// Single textures and an array, which all get the view of an array.
+Texture2D<float> slice : register(t0, space4);
+RWTexture2D<float> slice_to : register(u0, space4);
+Texture2D<float> slices[2] : register(t1, space4);
+Texture2DArray<float> stacks[2] : register(t3, space4);
+RWStructuredBuffer<uint> seen : register(u1, space4);
+SamplerState nearest : register(s0, space4);
+
+[numthreads(1, 1, 1)]
+void cs_slices(uint3 id : SV_DispatchThreadID) {
+    float2 place = (float2(5, 2) + 0.5) / float2(8, 4);
+    uint which = count;
+    seen[0] = uint(slice.Load(int3(5, 2, 0)));
+    seen[1] = uint(slice.SampleLevel(nearest, place, 0));
+    seen[2] = uint(slices[which].Load(int3(5, 2, 0)));
+    seen[3] = uint(slices[which].SampleLevel(nearest, place, 0));
+    seen[4] = uint(stacks[which].Load(int4(5, 2, 0, 0)));
+    slice_to[uint2(6, 3)] = 99;
+}
+
 Texture2D<float> tiled : register(t30);
 SamplerState tiled_sampler : register(s0);
 

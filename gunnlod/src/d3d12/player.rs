@@ -1519,7 +1519,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                 }
                 Kind::Texture | Kind::UavTexture => {
                     sizes.push(descriptor.map_or(0, |d| d.lead));
-                    self.told.texture(e, stage, index, descriptor.map_or(0, |d| d.texture) as Id);
+                    self.told.texture(e, stage, index, descriptor.map_or(0, |d| d.texture_for(b.is_array)) as Id);
                 }
                 Kind::Sampler => {
                     let sampler = match source {

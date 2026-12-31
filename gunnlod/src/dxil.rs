@@ -898,6 +898,8 @@ struct Writer<'a> {
     changed: BTreeSet<usize>,
     /// Whether the pages that a texture read or sample touched were all mapped.
     resident: HashMap<ValueId, String>,
+    /// The reads and samples whose shader asks for that. For all others it would only cost time.
+    asks: BTreeSet<ValueId>,
     /// Whether the shader needs the memory for `LOCK_HELPERS`, and whether all atomic functions with 64 bits use it.
     locks: bool,
     wants_locks: bool,
@@ -1807,7 +1809,7 @@ impl Writer<'_> {
             Place::Table(register, space, ref index) => ((h.class, Some((register, space))), index.as_str()),
             Place::Heap(ref index) => ((h.class, None), index.as_str()),
         };
-        format!("((constant Slot<{ty}>*)h{})[{name}].value", self.table(class))
+        format!("((constant {}<{ty}>*)h{})[{name}].value", slot_type(ty), self.table(class))
     }
     fn table(&mut self, table: (Class, Option<(u32, u32)>)) -> usize {
         self.tables.iter().position(|t| *t == table).unwrap_or_else(|| {
@@ -2035,7 +2037,7 @@ impl Writer<'_> {
                 }
             }
         };
-        let value = if shape != Shape::Buffer && base != Base::Long && crate::d3d12::supports_tiles() {
+        let value = if shape != Shape::Buffer && base != Base::Long && self.asks.contains(&id) && crate::d3d12::supports_tiles() {
             let method = if gathers {
                 if compares { "gather_compare" } else { "gather" }
             } else if compares {
@@ -2072,7 +2074,7 @@ impl Writer<'_> {
         let value = if shape == Shape::Buffer {
             let lead = self.lead(h, &t);
             format!("({place} < {t}.get_width() - {lead} ? {t}.read({place} + {lead}) : {}4(0))", base.name())
-        } else if base != Base::Long && crate::d3d12::supports_tiles() {
+        } else if base != Base::Long && self.asks.contains(&id) && crate::d3d12::supports_tiles() {
             let ty = if depth { base.name().to_string() } else { format!("{}4", base.name()) };
             let call = read("sparse_read");
             self.sparse_access(id, &ty, &call)
@@ -3036,9 +3038,15 @@ fn texture_type(shape: Shape, base: Base, depth: bool, access: Option<Use>) -> S
     format!("{class}{}<{}{access}>", shape.metal(), base.name())
 }
 
+/// The structure for a descriptor with something of this type. Arrays have a resource of their own, since programs
+/// may give the view of an array to a shader for a single texture.
+fn slot_type(ty: &str) -> &'static str {
+    if ty.starts_with("texture2d_array<") || ty.starts_with("depth2d_array<") { "SlotArray" } else { "Slot" }
+}
 /// A descriptor in memory, as `descriptors::Entry` writes it.
 const SLOT: &str = "\
 template <typename T> struct Slot { T value; ulong size; device uint* other; ulong lead; };
+template <typename T> struct SlotArray { ulong first; T value; device uint* other; ulong lead; };
 ";
 
 /// The type of what rays are tested against.
@@ -3219,6 +3227,7 @@ fn write<'a>(
         arguments: Vec::new(),
         changed: BTreeSet::new(),
         resident: HashMap::new(),
+        asks: asks_for_status(function),
         locks: false,
         wants_locks,
         without_result: Vec::new(),
@@ -3236,6 +3245,16 @@ fn write<'a>(
     }
     w.tree(0)?;
     Ok(w)
+}
+
+/// The results of reads and samples from which a shader takes the status, which is the last part.
+fn asks_for_status(function: &Function) -> BTreeSet<ValueId> {
+    const STATUS: u32 = 4;
+    let all = function.blocks.iter().flatten();
+    all.filter_map(|i| match &i.operation {
+        Operation::Extract(from, path) if path[..] == [STATUS] => Some(*from),
+        _ => None,
+    }).collect()
 }
 
 /// The type, the name and the value of a declaration of something that an instruction has calculated.
@@ -3511,7 +3530,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let (mut buffers, mut textures, mut samplers) = (0, 0, 0);
     let mut take = |next: &mut u32, kind, place: (u32, u32)| {
         *next += 1;
-        bindings.push(Binding { kind, slot: registers.len() as u32, index: *next - 1 });
+        bindings.push(Binding { kind, slot: registers.len() as u32, index: *next - 1, is_array: None });
         registers.push(place);
         *next - 1
     };
@@ -3656,6 +3675,17 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             }
         }
         parameters.push(format!("constant uint* sizes [[buffer({at})]]"));
+    }
+    for b in &mut bindings {
+        let class = match b.kind {
+            Kind::Texture => Class::Resource,
+            Kind::UavTexture => Class::Access,
+            _ => continue,
+        };
+        let (register, space) = registers[b.slot as usize];
+        if let Some(What::Texture(shape, _)) = w.whats.get(&(class, register, space)) {
+            b.is_array = shape.wants_array();
+        }
     }
     if buffers > 31 || samplers > 16 || textures > 128 {
         return Err("the shader uses more resources than Metal allows".into());
@@ -4006,7 +4036,7 @@ pub fn translate_ray(shader: &Shader, name: &str, find: &dyn Fn(Class, u32, u32)
         let heap = if class == Class::Sampler { "samplers" } else { "resources" };
         format!("(c.d->{heap} + (*(const device ulong*){} - c.d->{heap}_start) * 2ul)", place(f))
     };
-    let slot = |f: &Found, class: Class, n: u32, ty: &str| format!("((constant Slot<{ty}>*){})[{n}u]", table(f, class));
+    let slot = |f: &Found, class: Class, n: u32, ty: &str| format!("((constant {}<{ty}>*){})[{n}u]", slot_type(ty), table(f, class));
     let mut sizes = Vec::new();
     for key in &w.sizes {
         sizes.push(match found(key.0, key.1, key.2)? {

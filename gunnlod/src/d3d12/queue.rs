@@ -100,23 +100,23 @@ unsafe extern "win64" fn Signal(this: This<Queue>, fence: This<Fence>, value: u6
     this.mappings.lock().unwrap().send(&mut player);
     player.end_encoder();
     let commands = player.commands();
-    msg!(commands, "encodeSignalEvent:value:", fence.event.0 => Id, value => u64; ());
+    for (event, number) in fence.values.signal(value, this.object().address()) {
+        msg!(commands, "encodeSignalEvent:value:", event.0 => Id, number => u64; ());
+    }
     player.commit();
     S_OK
 }
 unsafe extern "win64" fn Wait(this: This<Queue>, fence: This<Fence>, value: u64) -> Hresult {
     let Some(fence) = fence.get() else { return E_INVALIDARG };
-    if msg!(fence.event.0, "signaledValue"; u64) >= value {
-        return S_OK;
-    }
     let _pool = Pool::new();
+    let Some((event, number)) = fence.values.wait_for(value, this.object().address()) else { return S_OK };
     // The next commands go into the same command buffer, after this.
     let mut player = this.player.lock().unwrap();
     this.mappings.lock().unwrap().send(&mut player);
     player.end_encoder();
     let commands = player.commands();
-    msg!(commands, "encodeWaitForEvent:value:", fence.event.0 => Id, value => u64; ());
-    crate::watch::waits(fence.event.0, value);
+    msg!(commands, "encodeWaitForEvent:value:", event.0 => Id, number => u64; ());
+    crate::watch::waits(event.0, number);
     S_OK
 }
 unsafe extern "win64" fn GetTimestampFrequency(_this: This<Queue>, out: *mut u64) -> Hresult {
