@@ -1,6 +1,6 @@
 //! Command lists, and the objects that belong to them.
 use super::descriptors::{read, Descriptor, DescriptorHeap};
-use super::memory::{Block, Body, Footprint, Resource, Sub};
+use super::memory::{find, Block, Body, Footprint, Resource, Sub};
 use super::pipeline::{Pipeline, Work};
 use super::rays::*;
 use super::state_object::StateObject;
@@ -31,6 +31,8 @@ const STATE_COPY_DEST: u32 = 0x400;
 const STATE_COPY_SOURCE: u32 = 0x800;
 const STATE_RESOLVE_DEST: u32 = 0x1000;
 const STATE_RESOLVE_SOURCE: u32 = 0x2000;
+const STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
+const STATE_INDEX_BUFFER: u32 = 0x2;
 
 pub const GRAPHICS: usize = 0;
 pub const COMPUTE: usize = 1;
@@ -253,6 +255,7 @@ impl List {
         let buffers = self.vertices.lock().unwrap();
         let mut missing = false;
         let mut narrow = false;
+        let mut used_buffers = Vec::new();
         for slot in 0..VERTEX_BUFFERS {
             if ends[slot] == 0 {
                 continue;
@@ -260,8 +263,11 @@ impl List {
             let (address, _, stride) = buffers[slot];
             if address == 0 {
                 missing = true;
-            } else if stride < ends[slot] {
-                narrow = true;
+            } else {
+                used_buffers.push(address);
+                if stride < ends[slot] {
+                    narrow = true;
+                }
             }
         }
         drop(buffers);
@@ -273,13 +279,23 @@ impl List {
             let text = "A vertex buffer stride is too small for its input layout.";
             report(&device, STATE_SETTING, ERROR, VERTEX_BUFFER_STRIDE_TOO_SMALL, text);
         }
+        for address in used_buffers {
+            if let Some(place) = find(address) {
+                let state = self.buffer_state(&place.body);
+                self.check_use("vertex buffer", STATE_VERTEX_AND_CONSTANT_BUFFER, state);
+            }
+        }
         if !indexed {
             return;
         }
-        let Some((_, size, format)) = self.indices.lock().unwrap().filter(|(address, _, _)| *address != 0) else {
+        let Some((address, size, format)) = self.indices.lock().unwrap().filter(|(address, _, _)| *address != 0) else {
             report(&device, STATE_SETTING, ERROR, INDEX_BUFFER_NOT_SET, "An indexed draw has no index buffer.");
             return;
         };
+        if let Some(place) = find(address) {
+            let state = self.buffer_state(&place.body);
+            self.check_use("index buffer", STATE_INDEX_BUFFER, state);
+        }
         let bytes: u64 = match format {
             57 => 2, // DXGI_FORMAT_R16_UINT
             42 => 4, // DXGI_FORMAT_R32_UINT

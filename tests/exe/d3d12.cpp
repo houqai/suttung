@@ -3124,6 +3124,52 @@ static void debug_checks() {
     });
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
 
+    // The states of the buffers that a draw reads.
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(vertices, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(vertices, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(vertices, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetIndexBuffer(&good_index);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(vertices, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->IASetIndexBuffer(&good_index);
+        list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
     // Copies with resources in the states that they need.
     queue->ClearStoredMessages();
     record([&](auto *list) {

@@ -2,9 +2,10 @@
 //!
 //! The layer checks what the rest of the code checks itself. It keeps messages that programs add,
 //! reports missing or mismatched pipeline and root signature state, bad or missing root arguments,
-//! bad vertex or index buffers, inconsistent buffer and texture transitions, and copies of
-//! resources in the wrong state, and can be asked about live objects. It does not check resource
-//! states at draws and other commands or every use of the API.
+//! bad vertex or index buffers and their states at draws, inconsistent buffer and texture
+//! transitions, and copies of resources in the wrong state, and can be asked about live objects.
+//! It does not check render target or shader resource states at draws and other commands or every
+//! use of the API.
 use super::*;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
