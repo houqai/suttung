@@ -1,6 +1,6 @@
 //! crypt32: reads signed messages and the certificates in them.
 //!
-//! It only takes them apart, whether a signature is good is decided in `wintrust`. The list of
+//! It only takes them apart. Whether a signature is good is decided in `wintrust`, and a certificate in `schannel::chain`. The list of
 //! authorities is that of macOS, the other lists that belong to Windows itself are empty.
 #![allow(non_snake_case)]
 use crate::kernel32::{fail, str_a, str_w, unix_path, Bool, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE};
@@ -16,7 +16,8 @@ api! {
     CertOpenStore CertOpenSystemStoreW CertOpenSystemStoreA CertCloseStore CertEnumCertificatesInStore
     CertFindCertificateInStore CertGetIssuerCertificateFromStore CertCreateCertificateContext
     CertFreeCertificateContext CertDuplicateCertificateContext CertGetCertificateContextProperty
-    CertAddEncodedCertificateToStore
+    CertAddEncodedCertificateToStore CertAddCertificateContextToStore
+    CertGetCertificateChain CertDuplicateCertificateChain CertFreeCertificateChain
     CertNameToStrA CertNameToStrW
     CryptQueryObject CryptMsgOpenToDecode CryptMsgUpdate CryptMsgGetParam CryptMsgClose CryptDecodeObjectEx
     CryptMemAlloc CryptMemRealloc CryptMemFree CryptProtectData CryptUnprotectData
@@ -97,7 +98,7 @@ impl Builder {
     }
 }
 /// The usual way to write an object identifier, like 1.2.840.
-fn dotted(name: &[u8]) -> String {
+pub(crate) fn dotted(name: &[u8]) -> String {
     let mut numbers = Vec::new();
     let mut n = 0u64;
     for byte in name {
@@ -181,16 +182,20 @@ fn certificate_info(from: &[u8]) -> Option<Vec<u64>> {
     }
     Some(memory)
 }
-fn file_time(time: &Item) -> Option<u64> {
+const FROM_1601_TO_2001: f64 = 12_622_780_800.0;
+fn file_time(at: &Item) -> Option<u64> {
+    Some(((time(at)? + FROM_1601_TO_2001) * 1e7) as u64)
+}
+/// In seconds since 2001.
+pub(crate) fn time(time: &Item) -> Option<f64> {
     const UTC_TIME: u8 = 0x17;
-    const FROM_1601_TO_2001: f64 = 12_622_780_800.0;
     let mut text = time.body.to_vec();
     if time.tag == UTC_TIME {
         // Two digits for the year.
         let century: &[u8] = if *text.first()? >= b'5' { b"19" } else { b"20" };
         text.splice(0..0, century.iter().copied());
     }
-    Some(((seconds(&text)? + FROM_1601_TO_2001) * 1e7) as u64)
+    seconds(&text)
 }
 
 struct Store {
@@ -312,6 +317,12 @@ unsafe extern "win64" fn CertAddEncodedCertificateToStore(
     }
     1
 }
+unsafe extern "win64" fn CertAddCertificateContextToStore(
+    store: Handle, certificate: *const Certificate, disposition: u32, context: *mut *mut Certificate,
+) -> Bool {
+    let Some(c) = certificate.as_ref() else { return fail(crate::kernel32::ERROR_INVALID_PARAMETER, 0) };
+    CertAddEncodedCertificateToStore(store, c.encoding, c.encoded, c.len, disposition, context)
+}
 unsafe extern "win64" fn CertEnumCertificatesInStore(store: Handle, previous: *mut Certificate) -> *mut Certificate {
     next_certificate(store, previous, |_| true)
 }
@@ -413,6 +424,155 @@ unsafe extern "win64" fn CertDuplicateCertificateContext(certificate: *mut Certi
     }
     certificate
 }
+
+// --- Chains of certificates ---
+
+/// CERT_CHAIN_ELEMENT
+#[repr(C)]
+struct Element {
+    size: u32,
+    certificate: *mut Certificate,
+    errors: u32,
+    info: u32,
+    revocation: usize,
+    issuance: usize,
+    application: usize,
+    text: usize,
+}
+/// CERT_SIMPLE_CHAIN
+#[repr(C)]
+struct SimpleChain {
+    size: u32,
+    errors: u32,
+    info: u32,
+    count: u32,
+    elements: *const *const Element,
+    trust_list: usize,
+    has_freshness: Bool,
+    freshness: u32,
+}
+/// CERT_CHAIN_CONTEXT, and behind it what belongs to us.
+#[repr(C)]
+struct ChainContext {
+    size: u32,
+    errors: u32,
+    info: u32,
+    count: u32,
+    chains: *const *const SimpleChain,
+    worse_count: u32,
+    worse: usize,
+    has_freshness: Bool,
+    freshness: u32,
+    flags: u32,
+    id: [u32; 4],
+    users: AtomicU32,
+    elements: Vec<Element>,
+    _places: Vec<*const Element>,
+    _chain: Box<SimpleChain>,
+    _chain_place: Box<*const SimpleChain>,
+}
+/// The start of CERT_CHAIN_PARA: which usages the certificate must allow.
+#[repr(C)]
+struct ChainWishes {
+    size: u32,
+    _space: u32,
+    kind: u32,
+    _space_of_kind: u32,
+    count: u32,
+    usages: *const *const i8,
+}
+unsafe extern "win64" fn CertGetCertificateChain(
+    engine: Handle, certificate: *const Certificate, time: *const u64, more: Handle, wishes: *const ChainWishes,
+    flags: u32, _reserved: usize, out: *mut *mut ChainContext,
+) -> Bool {
+    use crate::schannel::chain;
+    const LOCAL_MACHINE: Handle = 1;
+    const CACHE_ONLY: u32 = 4;
+    const REVOCATION: u32 = 0x7000_0000;
+    const REVOCATION_CACHE_ONLY: u32 = 0x8000_0000;
+    const NAME_MATCHES_ISSUER: u32 = 4;
+    const SELF_SIGNED: u32 = 8;
+    const PREFERRED_ISSUER: u32 = 0x100;
+    if certificate.is_null() || out.is_null() || engine > LOCAL_MACHINE {
+        return fail(crate::kernel32::ERROR_INVALID_PARAMETER, 0);
+    }
+    *out = std::ptr::null_mut();
+    let mut certificates = vec![(*certificate).bytes.clone()];
+    for store in [(*certificate).store, more] {
+        if let Some(store) = sync::other::<Store>(store) {
+            certificates.extend(store.certificates.lock().unwrap().iter().cloned());
+        }
+    }
+    let usages = match wishes.as_ref() {
+        Some(w) if w.size as usize >= size_of::<ChainWishes>() && !w.usages.is_null() => {
+            (0..w.count as usize).map(|i| str_a(*w.usages.add(i))).collect()
+        }
+        _ => Vec::new(),
+    };
+    let wanted = chain::Wanted {
+        time: (!time.is_null()).then(|| time.read_unaligned() as f64 / 1e7 - FROM_1601_TO_2001),
+        usages,
+        needs_all: wishes.as_ref().is_some_and(|w| w.kind == 0),
+        revocation: flags & REVOCATION != 0,
+        may_ask_network: flags & CACHE_ONLY == 0,
+        may_ask_network_for_revocation: flags & (CACHE_ONLY | REVOCATION_CACHE_ONLY) == 0,
+    };
+    let Some(found) = chain::build(&certificates, &wanted) else { return fail(CRYPT_E_BAD_ENCODE, 0) };
+    let mut elements = Vec::new();
+    for link in found.links {
+        let info = if link.is_self_signed { SELF_SIGNED } else { NAME_MATCHES_ISSUER } | PREFERRED_ISSUER;
+        let certificate = CertCreateCertificateContext(0, link.encoded.as_ptr(), link.encoded.len() as u32);
+        let size = size_of::<Element>() as u32;
+        elements.push(Element {
+            size, certificate, errors: link.errors, info, revocation: 0, issuance: 0, application: 0, text: 0,
+        });
+    }
+    let places: Vec<*const Element> = elements.iter().map(|e| e as *const Element).collect();
+    let chain = Box::new(SimpleChain {
+        size: size_of::<SimpleChain>() as u32,
+        errors: found.errors,
+        info: PREFERRED_ISSUER,
+        count: places.len() as u32,
+        elements: places.as_ptr(),
+        trust_list: 0,
+        has_freshness: 0,
+        freshness: 0,
+    });
+    let chain_place = Box::new(&*chain as *const SimpleChain);
+    *out = Box::into_raw(Box::new(ChainContext {
+        size: std::mem::offset_of!(ChainContext, users).next_multiple_of(8) as u32,
+        errors: found.errors,
+        info: PREFERRED_ISSUER,
+        count: 1,
+        chains: &*chain_place,
+        worse_count: 0,
+        worse: 0,
+        has_freshness: 0,
+        freshness: 0,
+        flags,
+        id: [0; 4],
+        users: AtomicU32::new(1),
+        elements,
+        _places: places,
+        _chain: chain,
+        _chain_place: chain_place,
+    }));
+    1
+}
+unsafe extern "win64" fn CertDuplicateCertificateChain(chain: *mut ChainContext) -> *mut ChainContext {
+    if !chain.is_null() {
+        (*chain).users.fetch_add(1, SeqCst);
+    }
+    chain
+}
+unsafe extern "win64" fn CertFreeCertificateChain(chain: *mut ChainContext) {
+    if !chain.is_null() && (*chain).users.fetch_sub(1, SeqCst) == 1 {
+        for element in &Box::from_raw(chain).elements {
+            CertFreeCertificateContext(element.certificate);
+        }
+    }
+}
+
 unsafe extern "win64" fn CertGetCertificateContextProperty(
     certificate: *const Certificate, id: u32, out: *mut u8, len: *mut u32,
 ) -> Bool {

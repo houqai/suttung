@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ptr::{copy_nonoverlapping, null_mut};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering};
+pub mod chain;
 mod packages;
 mod revocation;
 mod tls;

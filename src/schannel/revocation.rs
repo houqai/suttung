@@ -37,7 +37,7 @@ fn extensions(list: &[u8]) -> Option<Vec<Extension<'_>>> {
     }).collect()
 }
 /// The value of an extension of a certificate. None inside if it has none.
-fn extension<'a>(certificate: &'a [u8], name: &[u8]) -> Option<Option<&'a [u8]>> {
+pub(super) fn extension<'a>(certificate: &'a [u8], name: &[u8]) -> Option<Option<&'a [u8]>> {
     let fields = fields(certificate)?;
     let Some(all) = fields.iter().find(|f| f.tag == PLACE_3) else { return Some(None) };
     Some(extensions(item(all.body)?.body)?.iter().find(|e| e.name == name).map(|e| e.value))

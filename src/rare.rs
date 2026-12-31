@@ -507,8 +507,7 @@ unsafe extern "win64" fn EvtSubscribe(
 
 api! {
     lookup_certificates: CertFindExtension CryptStringToBinaryA CryptStringToBinaryW CertFreeCRLContext CertFreeCTLContext
-    CertFreeCertificateChain CertFreeCertificateChainEngine CertCreateCertificateChainEngine CertGetCertificateChain
-    CertVerifyCertificateChainPolicy CertAddCertificateContextToStore CertGetNameStringA CertGetNameStringW PFXImportCertStore
+    CertFreeCertificateChainEngine CertCreateCertificateChainEngine CertVerifyCertificateChainPolicy CertGetNameStringA CertGetNameStringW PFXImportCertStore
 }
 /// CERT_EXTENSION: the name, whether it is critical, and the value.
 #[repr(C)]
@@ -608,7 +607,6 @@ unsafe extern "win64" fn CertFreeCRLContext(_list: usize) -> Bool {
 unsafe extern "win64" fn CertFreeCTLContext(_list: usize) -> Bool {
     1
 }
-unsafe extern "win64" fn CertFreeCertificateChain(_chain: usize) {}
 unsafe extern "win64" fn CertFreeCertificateChainEngine(_engine: Handle) {}
 macro_rules! no_certificates {
     ($($name:ident)*) => {
@@ -620,8 +618,7 @@ macro_rules! no_certificates {
 }
 // Whether a certificate is good is never answered without a real check, so there is an error.
 no_certificates! {
-    CertCreateCertificateChainEngine CertGetCertificateChain CertVerifyCertificateChainPolicy
-    CertAddCertificateContextToStore PFXImportCertStore
+    CertCreateCertificateChainEngine CertVerifyCertificateChainPolicy PFXImportCertStore
 }
 /// The answer for a name that is not there: an empty text.
 unsafe extern "win64" fn CertGetNameStringA(
