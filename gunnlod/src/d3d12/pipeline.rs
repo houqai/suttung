@@ -39,6 +39,10 @@ impl Part {
     pub fn compiled(&self) -> Option<&Compiled> {
         self.code.compiled(self.role)
     }
+    /// The D3D12_SHADER_VISIBILITY of the stage.
+    pub fn visibility(&self) -> u32 {
+        self.visibility
+    }
     /// Whether the shader chooses descriptors itself or follows rays, so that Metal does not know
     /// what it uses.
     pub fn chooses(&self) -> bool {

@@ -29,7 +29,18 @@ pub struct Descriptor {
     counter: Option<(Weak<Body>, usize)>,
     pub sampler: Option<Obj>,
     pub target: Option<Target>,
+    /// The part of a texture that a shader view names.
+    pub subresources: Option<SubresourceRange>,
     entry: OnceLock<Entry>,
+}
+/// The levels, slices and plane of a shader view.
+#[derive(Clone, Copy)]
+pub struct SubresourceRange {
+    pub level: u32,
+    pub levels: u32,
+    pub slice: u32,
+    pub slices: u32,
+    pub plane: u32,
 }
 /// What is drawn to.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -56,6 +67,7 @@ impl Descriptor {
             counter: None,
             sampler: None,
             target: None,
+            subresources: None,
             entry: OnceLock::new(),
         }
     }
@@ -165,6 +177,11 @@ impl DescriptorHeap {
     pub fn offset(&self, handle: usize) -> Option<usize> {
         let index = handle.checked_sub(self.slots.as_ptr() as usize)? / STEP;
         (index < self.slots.len()).then_some(index * size_of::<Entry>())
+    }
+    /// Whether the handle points at the start of a slot of this heap.
+    pub fn holds(&self, handle: usize) -> bool {
+        let offset = handle.checked_sub(self.slots.as_ptr() as usize);
+        offset.is_some_and(|at| at % STEP == 0 && at / STEP < self.slots.len())
     }
 }
 impl Child for DescriptorHeap {
@@ -327,6 +344,13 @@ fn texture_view(body: &Arc<Body>, dxgi: u32, p: Portion) -> Option<Descriptor> {
     };
     let mut view = Descriptor::new(body);
     view.format = dxgi;
+    view.subresources = Some(SubresourceRange {
+        level: p.levels.start as u32,
+        levels: p.levels.len as u32,
+        slice: p.slices.start as u32,
+        slices: p.slices.len as u32,
+        plane: p.plane as u32,
+    });
     let is_whole = p.metal_type == desc.metal_type() && p.levels.len == desc.mips as usize && p.slices.len == desc.array as usize;
     if f.pixel == base && is_whole && swizzle == NO_SWIZZLE {
         view.texture = texture as usize;

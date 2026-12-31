@@ -1,14 +1,15 @@
 //! Command lists, and the objects that belong to them.
-use super::descriptors::{read, Descriptor, DescriptorHeap};
+use super::descriptors::{read, Descriptor, DescriptorHeap, SubresourceRange};
 use super::memory::{find, Block, Body, Footprint, Resource, Sub};
-use super::pipeline::{Pipeline, Work};
+use super::pipeline::{Part, Pipeline, Work};
 use super::rays::*;
 use super::state_object::StateObject;
-use super::root::{Register, RootSignature};
+use super::root::{Register, RootSignature, Source, PIXEL};
 use super::tiles::CopyTiles;
 use super::debug::{is_enabled, report};
 use super::*;
 use crate::context::{Region, VERTEX_BUFFERS};
+use crate::msl::Kind;
 use crate::once;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -34,8 +35,19 @@ const STATE_RESOLVE_SOURCE: u32 = 0x2000;
 const STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
 const STATE_INDEX_BUFFER: u32 = 0x2;
 const STATE_RENDER_TARGET: u32 = 0x4;
+const STATE_UNORDERED_ACCESS: u32 = 0x8;
 const STATE_DEPTH_WRITE: u32 = 0x10;
 const STATE_DEPTH_READ: u32 = 0x20;
+const STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
+const STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+
+/// What a root parameter of one root signature holds.
+#[derive(Clone, Copy)]
+enum BoundArgument {
+    None,
+    Table(usize),
+    Address(u64),
+}
 
 pub const GRAPHICS: usize = 0;
 pub const COMPUTE: usize = 1;
@@ -127,6 +139,12 @@ pub struct List {
     /// The pipeline state and the root signatures, for checks of the debug layer.
     pipeline: Mutex<Option<Ref<Pipeline>>>,
     roots: Mutex<[Option<Ref<RootSignature>>; 2]>,
+    /// The descriptors and addresses that the root parameters hold.
+    arguments: Mutex<[Vec<BoundArgument>; 2]>,
+    /// The descriptor heaps that the program last set.
+    heaps: Mutex<Vec<Ref<DescriptorHeap>>>,
+    /// Indirect arguments have changed root parameters that this list does not know.
+    arguments_unknown: AtomicBool,
     /// Address, size and stride of each vertex buffer.
     vertices: Mutex<[(u64, u32, u32); VERTEX_BUFFERS]>,
     /// Address, size and format of the index buffer.
@@ -539,6 +557,105 @@ impl List {
             }
         }
     }
+    /// The descriptor that a table entry names, if a heap that the program set holds it.
+    fn table_descriptor(&self, first: usize, index: u32) -> Option<Arc<Descriptor>> {
+        let handle = first.checked_add(index as usize * super::descriptors::STEP)?;
+        if !self.heaps.lock().unwrap().iter().any(|heap| heap.holds(handle)) {
+            return None;
+        }
+        unsafe { read(handle) }
+    }
+    /// Reports a shader view whose subresources are in a state other than the one the operation needs.
+    fn check_shader_view(&self, descriptor: &Descriptor, allowed: u32, what: &str) {
+        let Some(body) = descriptor.body() else { return };
+        let Some(desc) = body.desc() else {
+            self.check_use_any(what, allowed, self.buffer_state(&body));
+            return;
+        };
+        let all = SubresourceRange { level: 0, levels: desc.mips, slice: 0, slices: desc.array, plane: 0 };
+        let range = descriptor.subresources.unwrap_or(all);
+        let mips = desc.mips.max(1);
+        let arrays = desc.array.max(1);
+        if range.plane >= desc.planes() as u32 {
+            return;
+        }
+        let levels = range.levels.min(desc.mips.saturating_sub(range.level));
+        let slices = range.slices.min(desc.array.saturating_sub(range.slice));
+        for level in range.level..range.level.saturating_add(levels) {
+            for slice in range.slice..range.slice.saturating_add(slices) {
+                let n = level + slice * mips + range.plane * mips * arrays;
+                self.check_use_any(what, allowed, self.texture_state(&body, n));
+            }
+        }
+    }
+    /// Reports the shader resources of one stage that the operation uses in the wrong state.
+    fn check_shader_part(&self, part: &Part, root: &RootSignature, arguments: &[BoundArgument]) {
+        let Some(compiled) = part.compiled() else { return };
+        let sources = part.sources(compiled, root);
+        let srv_state = if part.visibility() == PIXEL {
+            STATE_PIXEL_SHADER_RESOURCE
+        } else {
+            STATE_NON_PIXEL_SHADER_RESOURCE
+        };
+        for (binding, source) in compiled.bindings.iter().zip(sources) {
+            let (mut allowed, what) = match binding.kind {
+                Kind::Texture | Kind::Buffer | Kind::Scene => (srv_state, "shader resource"),
+                Kind::UavTexture | Kind::UavBuffer => (STATE_UNORDERED_ACCESS, "unordered access"),
+                Kind::Constants => (STATE_VERTEX_AND_CONSTANT_BUFFER, "constant buffer"),
+                _ => continue,
+            };
+            match source {
+                Some(Source::Table(parameter, index)) => {
+                    let first = match arguments.get(*parameter as usize) {
+                        Some(BoundArgument::Table(first)) if *first != 0 => *first,
+                        _ => continue,
+                    };
+                    let Some(descriptor) = self.table_descriptor(first, *index) else { continue };
+                    let is_depth = descriptor.body()
+                        .and_then(|body| body.desc().map(|d| crate::format::is_depth(d.format)));
+                    if is_depth == Some(true) {
+                        allowed |= STATE_DEPTH_READ;
+                    }
+                    self.check_shader_view(&descriptor, allowed, what);
+                }
+                Some(Source::Address(parameter)) => {
+                    let address = match arguments.get(*parameter as usize) {
+                        Some(BoundArgument::Address(address)) if *address != 0 => *address,
+                        _ => continue,
+                    };
+                    if let Some(place) = find(address) {
+                        self.check_use_any(what, allowed, self.buffer_state(&place.body));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    /// Reports the shader resources of the current pipeline that the operation uses in the wrong state.
+    fn check_shader_resources(&self, which: usize) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) || self.arguments_unknown.load(SeqCst) {
+            return;
+        }
+        let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
+        let root = pipeline.root.clone();
+        let matches = self.roots.lock().unwrap()[which].as_ref().is_some_and(|set| set.layout == root.layout);
+        if !matches {
+            return;
+        }
+        let arguments = self.arguments.lock().unwrap()[which].clone();
+        match &pipeline.work {
+            Work::Graphics(graphics) => {
+                self.check_shader_part(&graphics.vertex, &root, &arguments);
+                if let Some(amplification) = &graphics.amplification {
+                    self.check_shader_part(amplification, &root, &arguments);
+                }
+                if let Some(pixel) = &graphics.pixel {
+                    self.check_shader_part(pixel, &root, &arguments);
+                }
+            }
+            Work::Compute(part) => self.check_shader_part(part, &root, &arguments),
+        }
+    }
 }
 type L = This<List>;
 
@@ -553,6 +670,8 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
     Ref::new(List {
         device: Back::new(device), kind, commands: Mutex::new(commands), is_open: AtomicBool::new(is_open),
         resolves: Mutex::default(), pipeline: Mutex::new(pipeline), roots: Mutex::new([None, None]),
+        arguments: Mutex::new([Vec::new(), Vec::new()]), heaps: Mutex::default(),
+        arguments_unknown: AtomicBool::new(false),
         vertices: Mutex::new([(0, 0, 0); VERTEX_BUFFERS]), indices: Mutex::new(None),
         states: Mutex::default(), textures: Mutex::default(),
         targets: Mutex::default(),
@@ -579,6 +698,9 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     drop(old);
     *this.pipeline.lock().unwrap() = pipeline;
     *this.roots.lock().unwrap() = [None, None];
+    *this.arguments.lock().unwrap() = [Vec::new(), Vec::new()];
+    this.heaps.lock().unwrap().clear();
+    this.arguments_unknown.store(false, SeqCst);
     *this.vertices.lock().unwrap() = [(0, 0, 0); VERTEX_BUFFERS];
     *this.indices.lock().unwrap() = None;
     this.states.lock().unwrap().clear();
@@ -600,6 +722,7 @@ unsafe extern "win64" fn DrawInstanced(this: L, count: u32, instances: u32, firs
     this.check_buffers(false, count, instances, first);
     if count != 0 && instances != 0 {
         this.check_targets();
+        this.check_shader_resources(GRAPHICS);
     }
     this.note(Command::Draw { count, instances, first, first_instance });
 }
@@ -608,17 +731,22 @@ unsafe extern "win64" fn DrawIndexedInstanced(this: L, count: u32, instances: u3
     this.check_buffers(true, count, instances, first);
     if count != 0 && instances != 0 {
         this.check_targets();
+        this.check_shader_resources(GRAPHICS);
     }
     this.note(Command::DrawIndexed { count, instances, first, base, first_instance });
 }
 unsafe extern "win64" fn Dispatch(this: L, x: u32, y: u32, z: u32) {
     this.check_root(COMPUTE, false, "dispatch");
+    if x != 0 && y != 0 && z != 0 {
+        this.check_shader_resources(COMPUTE);
+    }
     this.note(Command::Dispatch([x, y, z]));
 }
 unsafe extern "win64" fn DispatchMesh(this: L, x: u32, y: u32, z: u32) {
     this.check_root(GRAPHICS, true, "draw");
     if x != 0 && y != 0 && z != 0 {
         this.check_targets();
+        this.check_shader_resources(GRAPHICS);
     }
     this.note(Command::DispatchMesh([x, y, z]));
 }
@@ -631,6 +759,9 @@ unsafe extern "win64" fn ExecuteIndirect(
         Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh => this.check_root(GRAPHICS, true, "draw"),
         Indirect::Dispatch => this.check_root(COMPUTE, false, "dispatch"),
         _ => {}
+    }
+    if signature.root.is_some() {
+        this.arguments_unknown.store(true, SeqCst);
     }
     let count = count.get().map(|c| (c.body.clone(), count_offset));
     this.note(Command::Indirect { signature, most, arguments: (arguments.body.clone(), offset), count });
@@ -801,11 +932,16 @@ unsafe extern "win64" fn SetPredication(this: L, buffer: This<Resource>, offset:
 
 /// Handles are addresses, so only shaders that choose descriptors themselves need the heaps.
 unsafe extern "win64" fn SetDescriptorHeaps(this: L, count: u32, heaps: *const This<DescriptorHeap>) {
-    this.note(Command::Heaps(list(heaps, count).into_iter().flatten().collect()));
+    let heaps: Vec<Ref<DescriptorHeap>> = list(heaps, count).into_iter().flatten().collect();
+    *this.heaps.lock().unwrap() = heaps.clone();
+    this.note(Command::Heaps(heaps));
 }
 unsafe extern "win64" fn SetRootSignature<const W: usize>(this: L, signature: This<RootSignature>) {
     let signature = signature.get();
     this.roots.lock().unwrap()[W] = signature.clone();
+    let count = signature.as_ref().map_or(0, |s| s.layout.parameters());
+    this.arguments.lock().unwrap()[W] = vec![BoundArgument::None; count];
+    this.arguments_unknown.store(false, SeqCst);
     if let Some(signature) = signature {
         this.note(Command::Root(W, signature));
     }
@@ -814,6 +950,9 @@ unsafe extern "win64" fn SetRootDescriptorTable<const W: usize>(this: L, paramet
     this.check_root_parameter(
         W, |root| root.layout.is_table(parameter), 0x2c4, "The root parameter is not a descriptor table.",
     );
+    if let Some(argument) = this.arguments.lock().unwrap()[W].get_mut(parameter as usize) {
+        *argument = BoundArgument::Table(first);
+    }
     this.note(Command::Argument(W, parameter, Argument::Table(first)));
 }
 unsafe extern "win64" fn SetRoot32BitConstant<const W: usize>(this: L, parameter: u32, value: u32, offset: u32) {
@@ -838,6 +977,9 @@ unsafe extern "win64" fn SetRootConstantBuffer<const W: usize>(this: L, paramete
         W, |root| root.layout.is_address(parameter, Register::Constants),
         0x2c6, "The root parameter is not a constant buffer view.",
     );
+    if let Some(argument) = this.arguments.lock().unwrap()[W].get_mut(parameter as usize) {
+        *argument = BoundArgument::Address(address);
+    }
     this.note(Command::Argument(W, parameter, Argument::Address(address)));
 }
 unsafe extern "win64" fn SetRootShaderResource<const W: usize>(this: L, parameter: u32, address: u64) {
@@ -845,6 +987,9 @@ unsafe extern "win64" fn SetRootShaderResource<const W: usize>(this: L, paramete
         W, |root| root.layout.is_address(parameter, Register::Resource),
         0x2c7, "The root parameter is not a shader resource view.",
     );
+    if let Some(argument) = this.arguments.lock().unwrap()[W].get_mut(parameter as usize) {
+        *argument = BoundArgument::Address(address);
+    }
     this.note(Command::Argument(W, parameter, Argument::Address(address)));
 }
 unsafe extern "win64" fn SetRootUnorderedAccess<const W: usize>(this: L, parameter: u32, address: u64) {
@@ -852,6 +997,9 @@ unsafe extern "win64" fn SetRootUnorderedAccess<const W: usize>(this: L, paramet
         W, |root| root.layout.is_address(parameter, Register::Access),
         0x2c8, "The root parameter is not an unordered access view.",
     );
+    if let Some(argument) = this.arguments.lock().unwrap()[W].get_mut(parameter as usize) {
+        *argument = BoundArgument::Address(address);
+    }
     this.note(Command::Argument(W, parameter, Argument::Address(address)));
 }
 

@@ -173,8 +173,9 @@ neither do games that need protection against cheating.
   indirect drawing that can change arguments, pipeline libraries, the debug layer's checks of
   pipeline state, root signatures and their arguments, vertex and index buffers and their states
   at draws, color and depth stencil states at draws and clears, buffer and texture transitions,
-  copy resource states, and its message queue, queries, resources in tiles that shaders can check
-  for missing memory, and memory shared by the resources of a heap.
+  copy resource states, shader resource and constant buffer states at draws and dispatches, and
+  its message queue, queries, resources in tiles that shaders can check for missing memory, and
+  memory shared by the resources of a heap.
   Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and of
   tessellated vertices, and tessellation of patches into triangles, points and lines. From macOS 15
   on also shaders up to model 6.6 (DXIL), with descriptors chosen by the shader, waves, numbers of
@@ -199,7 +200,7 @@ neither do games that need protection against cheating.
   mapped. The debug layer reports missing or mismatched pipeline and root signature state, invalid
   or missing root arguments, missing or invalid vertex and index buffers, inconsistent buffer and
   texture transitions within a command list, and copies of resources in the wrong state. It does
-  not check shader resource states or most other misuse of the API.
+  not check most other misuse of the API.
 - OpenGL, and all other versions of Direct3D.
 - In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program

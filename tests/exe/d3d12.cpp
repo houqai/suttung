@@ -3454,6 +3454,175 @@ static void debug_checks() {
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DESCRIPTOR_TABLE_NOT_SET));
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_ROOT_UNORDERED_ACCESS_VIEW_NOT_SET));
 
+    // The states of the buffers that a shader reads and writes.
+    auto bind_table = [&](auto *list) {
+        list->SetDescriptorHeaps(1, &visible);
+        list->SetComputeRootSignature(table_root);
+        list->SetPipelineState(table_pipeline);
+        list->SetComputeRootDescriptorTable(0, gpu(0));
+        list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+    };
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_table(list);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(input, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_table(list);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(input, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_table(list);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
+    // The states of the constant buffers that a shader reads.
+    Shader cbv_shader{COMPUTE};
+    cbv_shader.threads(1, 1, 1).constants(0, 1).raw_uav(0).temps(1);
+    cbv_shader.op(MOV, {rw(0), cb(0, 0)});
+    cbv_shader.op(STORE_RAW, {to(UAV, 0), imm(0), r(0)}).op(RET);
+    RootSignature cbv_root = root({address(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+                                   address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    Pipeline cbv_pipeline = compute(cbv_root, cbv_shader);
+    Resource constants_buffer = upload(data, sizeof(data));
+    auto bind_cbv = [&](auto *list) {
+        list->SetComputeRootSignature(cbv_root);
+        list->SetPipelineState(cbv_pipeline);
+        list->SetComputeRootConstantBufferView(0, constants_buffer->GetGPUVirtualAddress());
+        list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+    };
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(constants_buffer, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_cbv(list);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(constants_buffer, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_cbv(list);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
+    // The states of the subresources of a texture that a shader reads.
+    Resource sampled = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    device->CreateShaderResourceView(sampled, nullptr, cpu(2));
+    D3D12_DESCRIPTOR_RANGE texture_range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    RootSignature texture_root = root({table(&texture_range, 1), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    Shader texture_shader{COMPUTE};
+    texture_shader.threads(1, 1, 1).texture(0, 3).raw_uav(0).temps(1);
+    texture_shader.op(LD, {rw(0), imm(0, 0, 0, 0), from(TEXTURE, 0)});
+    texture_shader.op(STORE_RAW, {to(UAV, 0), imm(0), r(0)}).op(RET);
+    Pipeline texture_pipeline = compute(texture_root, texture_shader);
+    auto bind_texture = [&](auto *list) {
+        list->SetDescriptorHeaps(1, &visible);
+        list->SetComputeRootSignature(texture_root);
+        list->SetPipelineState(texture_pipeline);
+        list->SetComputeRootDescriptorTable(0, gpu(2));
+        list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+    };
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(sampled, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_texture(list);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(sampled, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_texture(list);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
+    // A pixel shader needs the state for pixel shaders, not for other shaders.
+    Shader pixel_sampler{PIXEL, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 0xf0f}},
+                         {{"SV_Target", 0, 64, 3, 0, 15}}};
+    pixel_sampler.dcl_sampler(0).texture(0, 3).op(98 | 2 << 11, {to(INPUTS, 1)}).op(101, {to(OUTPUT, 0)}).temps(1);
+    pixel_sampler.op(SAMPLE_L, {rw(0), from(INPUTS, 1), from(TEXTURE, 0), sampler(0), flt(0)}).op(RET);
+    std::string sampling_ps = pixel_sampler.build();
+    D3D12_DESCRIPTOR_RANGE sampling_range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_STATIC_SAMPLER_DESC sampling_sampler = {
+        D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        D3D12_TEXTURE_ADDRESS_MODE_WRAP, 0, 1, D3D12_COMPARISON_FUNC_NEVER,
+        D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE, 0, 100, 0, 0, D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    RootSignature sampling_root = root({table(&sampling_range, 1)}, &sampling_sampler);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC sampling_desc = gd;
+    sampling_desc.pRootSignature = sampling_root;
+    sampling_desc.PS = {sampling_ps.data(), sampling_ps.size()};
+    Pipeline sampling;
+    CHECK(device->CreateGraphicsPipelineState(&sampling_desc, OUT(sampling)) == S_OK);
+    device->CreateShaderResourceView(sampled, nullptr, cpu(3));
+    auto bind_sampling = [&](auto *list) {
+        list->SetDescriptorHeaps(1, &visible);
+        list->SetGraphicsRootSignature(sampling_root);
+        list->SetPipelineState(sampling);
+        list->SetGraphicsRootDescriptorTable(0, gpu(3));
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+    };
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(sampled, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+        bind_sampling(list);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(sampled, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+        bind_sampling(list);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
     debug4->DisableDebugLayer();
     queue->ClearStoredMessages();
     record([&](auto *list) { list->Dispatch(1, 1, 1); });
