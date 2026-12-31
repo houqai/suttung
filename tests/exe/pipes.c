@@ -23,6 +23,39 @@ static int port_of_file(void) {
     return 0;
 }
 
+static DWORD WINAPI answer(void *server) {
+    char data[16];
+    DWORD n;
+    // An answer is one message, even if it arrives in parts.
+    if (ReadFile(server, data, sizeof data, &n, NULL) && n == 3) WriteFile(server, "answer", 6, &n, NULL);
+    return 0;
+}
+/// Messages keep their borders.
+static int messages(void) {
+    WCHAR name[64];
+    char data[16] = "";
+    DWORD n, waiting, left, mode = PIPE_READMODE_MESSAGE;
+    swprintf(name, 64, L"\\\\.\\pipe\\messages-%lu", GetCurrentProcessId());
+    CHECK(CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL) == INVALID_HANDLE_VALUE);
+    HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE, 1, 0, 0, 0, NULL);
+    HANDLE client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(server != INVALID_HANDLE_VALUE && client != INVALID_HANDLE_VALUE);
+    CHECK(!ConnectNamedPipe(server, NULL) && GetLastError() == ERROR_PIPE_CONNECTED);
+    CHECK(WriteFile(client, "first", 5, &n, NULL) && WriteFile(client, "2nd", 3, &n, NULL) && n == 3);
+    CHECK(PeekNamedPipe(server, data, 2, &n, &waiting, &left) && n == 2 && waiting == 5 && left == 3);
+    CHECK(!ReadFile(server, data, 4, &n, NULL) && GetLastError() == ERROR_MORE_DATA && n == 4 && !memcmp(data, "firs", 4));
+    CHECK(ReadFile(server, data, 16, &n, NULL) && n == 1 && *data == 't');
+    CHECK(ReadFile(server, data, 16, &n, NULL) && n == 3 && !memcmp(data, "2nd", 3));
+    CHECK(!TransactNamedPipe(client, "ask", 3, data, 16, &n, NULL) && GetLastError() == ERROR_BAD_PIPE);
+    CHECK(SetNamedPipeHandleState(client, &mode, NULL, NULL));
+    HANDLE thread = CreateThread(NULL, 0, answer, server, 0, NULL);
+    CHECK(WaitForSingleObject(thread, 100) == WAIT_TIMEOUT); // the server waits until there is a message
+    CHECK(TransactNamedPipe(client, "ask", 3, data, 16, &n, NULL) && n == 6 && !memcmp(data, "answer", 6));
+    CHECK(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0 && CloseHandle(thread));
+    CHECK(CloseHandle(client) && !ReadFile(server, data, 16, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE);
+    return !CloseHandle(server);
+}
+
 int main(int argc, char **argv) {
     DWORD n;
     char data[8];
@@ -34,7 +67,7 @@ int main(int argc, char **argv) {
         CHECK(CloseHandle(client));
         return 73;
     }
-    if (port_of_file()) return 1;
+    if (port_of_file() || messages()) return 1;
     BOOL ready;
     HANDLE low = CreateMemoryResourceNotification(LowMemoryResourceNotification);
     CHECK(low && QueryMemoryResourceNotification(low, &ready));

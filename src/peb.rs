@@ -30,6 +30,10 @@ static PEB: LazyLock<Mutex<Peb>> = LazyLock::new(|| {
     let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
     peb[0xb8 / 8] = processors;
     let (major, minor, build) = kernel32::system::VERSION;
+    // The loader lock, as programs see it: a RTL_CRITICAL_SECTION that nobody owns.
+    let lock = modules.as_ptr() as usize + LOADER_LOCK;
+    modules[(LOADER_LOCK + 8) / 8] = u32::MAX as usize;
+    peb[0x110 / 8] = lock;
     peb[0x118 / 8] = major as usize | (minor as usize) << 32;
     peb[0x120 / 8] = build as usize | 2 << 32; // the platform is Windows NT
     peb[0x2c0 / 8] = 1; // the session
@@ -37,6 +41,17 @@ static PEB: LazyLock<Mutex<Peb>> = LazyLock::new(|| {
     watch::add("PEB_LDR_DATA", modules.as_ptr() as usize, PAGE);
     Mutex::new(Peb { address: peb.as_ptr() as usize, modules: modules.as_ptr() as usize })
 });
+/// Its place in the page of PEB_LDR_DATA.
+const LOADER_LOCK: usize = 0x100;
+/// Shows which thread has the loader lock, and how often. Some programs only look at that.
+pub fn show_loader_lock(owner: u32, count: u32) {
+    static AT: LazyLock<usize> = LazyLock::new(|| PEB.lock().unwrap().modules + LOADER_LOCK);
+    let owner = if count == 0 { 0 } else { owner };
+    unsafe {
+        ((*AT + 8) as *mut [u32; 2]).write_volatile([count.wrapping_sub(1), count]);
+        ((*AT + 0x10) as *mut usize).write_volatile(owner as usize);
+    }
+}
 /// By the order of loading, by the place in memory, and by the order of initializing.
 const LISTS: [usize; 3] = [0x10, 0x20, 0x30];
 

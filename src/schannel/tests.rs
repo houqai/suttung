@@ -85,9 +85,16 @@ fn exchange(protocols: u32, expected: u32) {
             assert_eq!(result, if modern { 0 } else { CONTINUE }, "handshake status {result:#x}");
             send_frame(input, &client.io.output);
             let mut reply = frame(output);
-            if modern { assert!(reply.is_empty()) }
-            else { assert_eq!(handshake(&mut client, false, &mut [buffer(TOKEN, &mut reply)]), 0) }
             let h = insert(Object::Context(Arc::new(Mutex::new(client))));
+            if modern { assert!(reply.is_empty()) } else {
+                // The last step has nothing to send, but still tells who allocates.
+                let mut last = [buffer(TOKEN, &mut reply)];
+                let mut out = [Buffer { kind: TOKEN, data: null_mut(), len: 0 }];
+                let mut attrs = 0;
+                assert_eq!(initialize(null(), &h, "", ALLOCATE, &mut desc(&mut last), null_mut(), &mut desc(&mut out),
+                    &mut attrs, null_mut()), 0);
+                assert!(out[0].len == 0 && attrs & ALLOCATE != 0);
+            }
             let mut package = null_mut::<packages::Info>();
             assert_eq!(QueryContextAttributesW(&h, 10, (&mut package as *mut *mut packages::Info).cast()), 0);
             assert!(!package.is_null());

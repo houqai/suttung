@@ -25,6 +25,17 @@ static jmp_buf target;
 static void jumps(int n) { if (n) jumps(n - 1); else longjmp(target, 3); }
 static void bye(void) { puts("atexit ran"); }
 
+// The headers of mingw lack these.
+static int print_p(char *out, const char *format, ...) {
+    int (*print)(unsigned long long, char *, size_t, const char *, void *, va_list) =
+        (void *)GetProcAddress(GetModuleHandleA("ucrtbase.dll"), "__stdio_common_vsprintf_p");
+    va_list args;
+    va_start(args, format);
+    int len = print ? print(0, out, 200, format, NULL, args) : -9;
+    va_end(args);
+    return len;
+}
+
 int main(int argc, char **argv) {
     char buf[64];
     wchar_t wide[64];
@@ -40,6 +51,8 @@ int main(int argc, char **argv) {
     PRINTS("  abc|ab|x|(null)|wide", "%5s|%.2s|%c|%s|%ls", "abc", "abc", 'x', (char *)NULL, L"wide");
     PRINTS("0000000000001234|100%", "%p|%d%%", (void *)0x1234, 100);
     PRINTS("   7|7   |1.50", "%*d|%-*d|%.*f", 4, 7, 4, 7, 2, 1.5);
+    CHECK(print_p(buf, "%2$s %1$d %2$.1s|%3$*1$.1f|", 5, "ab", 2.5) == 13 && !strcmp(buf, "ab 5 a|  2.5|"));
+    CHECK(print_p(buf, "%d %s%%", 5, "ab") == 5 && !strcmp(buf, "5 ab%"));
     CHECK(snprintf(buf, 4, "abcdef") == 6 && !strcmp(buf, "abc"));
     CHECK(swprintf(wide, 64, L"%d %ls %hs", 5, L"w", "n") == 5 && !wcscmp(wide, L"5 w n"));
 

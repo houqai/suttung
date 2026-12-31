@@ -1114,6 +1114,36 @@ static void model_6(const std::string &version) {
     CHECK(t[0] == 24 && t[1] == 88 && t[2] == 24 && t[3] == 88);
     CHECK(read(highest)[0] == 88);
 
+    // --- More textures that a shader reads and writes than Metal takes as arguments ---
+    D3D12_DESCRIPTOR_RANGE many_range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 13, 0, 3, 0};
+    RootSignature with_many = root({table(&many_range, 1)});
+    Pipeline changes = compute(with_many, "cs_many" + version);
+    Resource many[13];
+    for (int i = 0; i < 13; i++) {
+        Resource r = texture(4, 1, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        device->CreateUnorderedAccessView(r, nullptr, nullptr, cpu(40 + i));
+        std::swap(many[i].p, r.p);
+    }
+    run([&](auto *list) {
+        for (int i = 0; i < 13; i++) {
+            uint32_t start[4] = {i + 1u};
+            list->ClearUnorderedAccessViewUint(gpu(40 + i), cpu(40 + i), many[i], start, 0, nullptr);
+        }
+        D3D12_RESOURCE_BARRIER barrier = {D3D12_RESOURCE_BARRIER_TYPE_UAV};
+        list->ResourceBarrier(1, &barrier);
+        list->SetComputeRootSignature(with_many);
+        list->SetPipelineState(changes);
+        list->SetComputeRootDescriptorTable(0, gpu(40));
+        list->Dispatch(1, 1, 1);
+    });
+    uint32_t added = 0;
+    for (uint32_t i = 0; i < 12; i++) {
+        added += i + 1;
+        auto t = read_texture(many[i]);
+        CHECK(t[0] == added * 2 + i && t[3] == added * 2 + i);
+    }
+    CHECK(read_texture(many[12])[0] == 13 + 4 * added);
+
     // --- Choosing textures with a calculated number ---
     Resource pictures[5];
     for (int i = 0; i < 5; i++) {

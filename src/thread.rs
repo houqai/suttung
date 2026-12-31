@@ -75,7 +75,8 @@ struct ThreadTls {
     slots: Box<[AtomicUsize; TLS_MODULES]>,
     data: Vec<Vec<u128>>, // for the alignment
 }
-const TLS_MODULES: usize = 256;
+/// Some games consist of hundreds of DLLs, and each may have variables of threads.
+const TLS_MODULES: usize = 4096;
 static TLS: Mutex<TlsState> = Mutex::new(TlsState { modules: Vec::new(), threads: Vec::new() });
 
 impl ThreadTls {
@@ -619,6 +620,9 @@ fn control(handle: Handle) -> Option<Arc<Control>> {
 
 /// Returns the previous suspend count, or -1.
 pub unsafe extern "win64" fn ResumeThread(handle: Handle) -> u32 {
+    if crate::kernel32::child::by_handle(handle).is_some() {
+        return 1; // it runs already, see `CreateProcessW`
+    }
     control(handle).map_or(u32::MAX, |c| c.resume())
 }
 pub unsafe extern "win64" fn SuspendThread(handle: Handle) -> u32 {

@@ -4,6 +4,7 @@
 #include <io.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/locking.h>
 #include <sys/stat.h>
 #include <windows.h>
 
@@ -158,6 +159,8 @@ static void files(void) {
     int fd = _open("low.txt", _O_CREAT | _O_TRUNC | _O_RDWR | _O_TEXT, _S_IREAD | _S_IWRITE);
     CHECK(fd > 2 && _write(fd, "a\nb\r\rc\n", 7) == 7);
     CHECK(_lseeki64(fd, 0, SEEK_END) == 9 && _lseek(fd, 0, SEEK_SET) == 0);
+    CHECK(!_locking(fd, _LK_NBLCK, 5) && !_locking(fd, _LK_UNLCK, 5));
+    CHECK(_locking(fd, 9, 5) == -1 && errno == EINVAL && _locking(999, _LK_NBLCK, 5) == -1 && errno == EBADF);
     // One byte at a time, so that each CR is the last byte that was read.
     int n = 0;
     while (n < 31 && _read(fd, buf + n, 1) == 1) n++;

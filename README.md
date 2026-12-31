@@ -106,14 +106,16 @@ neither do games that need protection against cheating.
 - Threads, events, mutexes, semaphores, critical sections, SRW locks, condition variables.
 - Windows fibers, including direct access to the current fiber and its data through the GS register.
 - COM streams backed by global memory, per-thread error objects and apartment queries.
-- Local named byte pipes with one server instance per name, synchronous reads and writes,
-  and synchronous or overlapped connections. Message mode and remote pipes are unsupported.
+- Local named pipes for bytes or messages, with one server instance per name, synchronous reads and
+  writes, and synchronous or overlapped connections. Remote pipes are unsupported.
 - DirectWrite with the fonts of macOS: families, metrics of glyphs, and layouts of text that report their size.
 - The Windows Imaging Component: reading images with ImageIO, and converting, scaling, cutting and turning them.
 - Memory pressure notifications, shared executable sections and unwind callbacks for generated code.
   Runtimes can register Windows Error Reporting modules locally. Suttung does not submit reports.
-- `ShellExecuteExW` opens Windows x64 executables through Suttung with arguments and a working directory.
-  The caller can wait on the process handle and read the low byte of the exit code. URLs, documents,
+- `CreateProcess` and `ShellExecuteExW` start Windows x64 executables through Suttung with arguments and a working
+  directory, and `CreateProcess` also with other variables, streams and handles of files. Handles of events and
+  other objects cannot be handed on, and `CREATE_SUSPENDED` has no effect.
+  The caller can wait on the process handle, end the process and read the low byte of the exit code. URLs, documents,
   native applications and elevation are unsupported. Such a program can find the one that has started it,
   and read its memory.
 - C++ exceptions of GCC and Visual C++, `__try`/`__except`/`__finally`, processor faults as Windows exceptions.
@@ -137,7 +139,8 @@ neither do games that need protection against cheating.
 - Visual C++ runtime DLLs that a program brings along. If it does not, they come from the Microsoft
   Visual C++ 2010–2022 installers that Steam downloads with many games. They are unpacked once, into
   `~/Library/Application Support/Suttung/visual-c++`, and never run. Missing DLLs are unpacked again
-  when needed, even if the game changes its environment before loading a plugin.
+  when needed, even if the game changes its environment before loading a plugin. Launchers that ask the
+  registry for the runtime find the version of the unpacked DLLs.
 - The network: TCP and UDP sockets for IPv4 and IPv6 that wait, do not wait, report events, or work in the
   background with events, completion ports and `AcceptEx`/`ConnectEx`; names, network adapters, and WinHTTP.
   macOS checks the certificates for HTTPS, and programs that check them on their own find the authorities of
@@ -217,7 +220,7 @@ neither do games that need protection against cheating.
 - In the Windows Imaging Component: writing images, palettes and metadata. Transparent parts of windows.
 - DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
 - Services and the keys that Windows itself has in the registry.
-- Windows data protection (DPAPI) and conversion of security descriptor strings (SDDL).
+- Windows data protection (DPAPI). Security descriptors can be made from strings (SDDL), but have no effect.
 - Menus, icons, cursors with a picture that are not in files of their own, global hooks, dropping files,
   and input methods.
 - All monitors but the main one. On Retina screens, programs that say they know about dense screens get all pixels.

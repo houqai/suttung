@@ -13,7 +13,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
 api! {
-    _open _wopen _close _read _write _lseek _lseeki64 _telli64 _filelengthi64 _commit _dup _dup2
+    _open _wopen _close _read _write _lseek _lseeki64 _telli64 _filelengthi64 _commit _locking _dup _dup2
     _setmode _fdopen _wfdopen _get_osfhandle _open_osfhandle
     _fstat64 _fstat64i32 _stat64 _stat64i32 _wstat64 _wstat64i32
 }
@@ -167,6 +167,16 @@ unsafe extern "win64" fn _filelengthi64(fd: c_int) -> i64 {
 }
 unsafe extern "win64" fn _commit(fd: c_int) -> c_int {
     checked(fsync(fd))
+}
+/// Locks a part of a file against other programs. As with `LockFile`, there are none here that would touch it.
+unsafe extern "win64" fn _locking(fd: c_int, mode: c_int, len: i32) -> c_int {
+    const LAST_MODE: c_int = 4; // _LK_NBRLCK
+    if !(0..=LAST_MODE).contains(&mode) || len < 0 {
+        set_errno(EINVAL);
+        return -1;
+    }
+    // Fails for a number that is no file.
+    if _filelengthi64(fd) < 0 { -1 } else { 0 }
 }
 unsafe extern "win64" fn _dup(fd: c_int) -> c_int {
     let new = checked(dup(fd));

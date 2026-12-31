@@ -2,17 +2,22 @@
 //! and descriptors that hold them. Programs fill them in to share objects with other processes. They are
 //! only memory here: Suttung keeps no rights, and macOS protects the files.
 #![allow(non_snake_case)]
-use crate::kernel32::{fail, Bool, ERROR_INVALID_PARAMETER};
+use crate::kernel32::{fail, str_a, str_w, Bool, ERROR_INVALID_PARAMETER};
 use crate::modules::api;
+
+mod build;
+mod strings;
+use build::{BuildExplicitAccessWithNameW, BuildSecurityDescriptorW};
 
 api! {
     InitializeSid IsValidSid GetLengthSid GetSidLengthRequired CopySid EqualSid GetSidSubAuthority GetSidSubAuthorityCount
     AllocateAndInitializeSid FreeSid CreateWellKnownSid
     InitializeAcl IsValidAcl AddAccessAllowedAce AddAccessAllowedAceEx
     InitializeSecurityDescriptor IsValidSecurityDescriptor GetSecurityDescriptorLength
-    SetSecurityDescriptorDacl GetSecurityDescriptorDacl SetSecurityDescriptorSacl
+    SetSecurityDescriptorDacl GetSecurityDescriptorDacl SetSecurityDescriptorSacl GetSecurityDescriptorSacl
     SetSecurityDescriptorOwner SetSecurityDescriptorGroup
     ConvertStringSecurityDescriptorToSecurityDescriptorA ConvertStringSecurityDescriptorToSecurityDescriptorW
+    BuildExplicitAccessWithNameW BuildSecurityDescriptorW
 }
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_ALLOTTED_SPACE_EXCEEDED: u32 = 1344;
@@ -133,7 +138,7 @@ unsafe extern "win64" fn CreateWellKnownSid(kind: u32, _domain: *const u8, out: 
 // --- ACL: a header, and entries one after another ---
 
 #[repr(C)]
-struct Acl {
+pub struct Acl {
     revision: u8,
     zero: u8,
     size: u16,
@@ -201,7 +206,7 @@ unsafe extern "win64" fn AddAccessAllowedAceEx(acl: *mut Acl, revision: u32, fla
 // --- Descriptors ---
 
 #[repr(C)]
-struct Descriptor {
+pub struct Descriptor {
     revision: u8,
     zero: u8,
     control: u16,
@@ -243,20 +248,23 @@ unsafe extern "win64" fn InitializeSecurityDescriptor(out: *mut Descriptor, revi
 unsafe extern "win64" fn IsValidSecurityDescriptor(descriptor: *const Descriptor) -> Bool {
     (!descriptor.is_null() && (*descriptor).revision == REVISION) as Bool
 }
+/// The owner and the group, then the two lists: who is watched, and who may do what.
+unsafe fn parts(descriptor: *const Descriptor) -> ([*const u8; 2], [*const Acl; 2]) {
+    let start = descriptor as *const u8;
+    if (*descriptor).control & SELF_RELATIVE == 0 {
+        let d = &*descriptor;
+        return ([d.owner, d.group], [d.sacl, d.dacl]);
+    }
+    let part = |i: usize| match (start.add(4 + i * 4) as *const u32).read_unaligned() {
+        0 => std::ptr::null(),
+        offset => start.add(offset as usize),
+    };
+    ([part(0), part(1)], [part(2) as *const Acl, part(3) as *const Acl])
+}
 /// The size it would have with offsets instead of pointers.
 unsafe extern "win64" fn GetSecurityDescriptorLength(descriptor: *const Descriptor) -> u32 {
     const HEADER: usize = 20;
-    let d = &*descriptor;
-    let (sids, lists) = if d.control & SELF_RELATIVE == 0 {
-        ([d.owner, d.group], [d.sacl, d.dacl])
-    } else {
-        let start = descriptor as *const u8;
-        let part = |i: usize| match (start.add(4 + i * 4) as *const u32).read_unaligned() {
-            0 => std::ptr::null(),
-            offset => start.add(offset as usize),
-        };
-        ([part(0), part(1)], [part(2) as *const Acl, part(3) as *const Acl])
-    };
+    let (sids, lists) = parts(descriptor);
     let sids: usize = sids.iter().filter(|s| !s.is_null()).map(|s| sid_len(*s.add(1))).sum();
     let lists: usize = lists.iter().filter(|l| !l.is_null()).map(|l| usize::from((**l).size)).sum();
     (HEADER + sids + lists) as u32
@@ -271,11 +279,24 @@ unsafe extern "win64" fn SetSecurityDescriptorDacl(d: *mut Descriptor, present: 
 unsafe extern "win64" fn GetSecurityDescriptorDacl(
     d: *mut Descriptor, present: *mut Bool, list: *mut *const Acl, defaulted: *mut Bool,
 ) -> Bool {
-    let Some(d) = to_change(d) else { return 0 };
-    *present = (d.control & DACL_PRESENT != 0) as Bool;
-    if *present != 0 {
-        *list = d.dacl;
-        *defaulted = (d.control & DACL_DEFAULTED != 0) as Bool;
+    get_list(d, [DACL_PRESENT, DACL_DEFAULTED], 1, present, list, defaulted)
+}
+unsafe extern "win64" fn GetSecurityDescriptorSacl(
+    d: *mut Descriptor, present: *mut Bool, list: *mut *const Acl, defaulted: *mut Bool,
+) -> Bool {
+    get_list(d, [SACL_PRESENT, SACL_DEFAULTED], 0, present, list, defaulted)
+}
+unsafe fn get_list(
+    d: *const Descriptor, flags: [u16; 2], which: usize, present: *mut Bool, list: *mut *const Acl, defaulted: *mut Bool,
+) -> Bool {
+    if IsValidSecurityDescriptor(d) == 0 {
+        return fail(ERROR_INVALID_SECURITY_DESCR, 0);
+    }
+    let [is_present, is_default] = flags.map(|f| ((*d).control & f != 0) as Bool);
+    *present = is_present;
+    if is_present != 0 {
+        *list = parts(d).1[which];
+        *defaulted = is_default;
     }
     1
 }
@@ -298,28 +319,31 @@ unsafe extern "win64" fn SetSecurityDescriptorGroup(d: *mut Descriptor, group: *
     d.set(GROUP_DEFAULTED, defaulted != 0);
     1
 }
-unsafe fn from_string(text: *const u8, revision: u32, out: *mut *mut u8, size: *mut u32) -> Bool {
-    if text.is_null() || out.is_null() {
-        return fail(ERROR_INVALID_PARAMETER, 0);
-    }
+/// Memory that is freed with LocalFree.
+unsafe fn allocated(bytes: &[u8]) -> *mut u8 {
+    let memory = crate::sys::malloc(bytes.len()) as *mut u8;
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), memory, bytes.len());
+    memory
+}
+unsafe fn from_string(text: Option<String>, revision: u32, out: *mut *mut u8, size: *mut u32) -> Bool {
+    let Some(text) = text.filter(|_| !out.is_null()) else { return fail(ERROR_INVALID_PARAMETER, 0) };
     if revision != REVISION.into() {
         return fail(ERROR_UNKNOWN_REVISION, 0);
     }
-    // An empty descriptor would silently discard every access rule in the string.
-    *out = std::ptr::null_mut();
+    let found = strings::parse(&text);
+    *out = found.as_ref().map_or(std::ptr::null_mut(), |d| allocated(d));
     if !size.is_null() {
-        *size = 0;
+        *size = found.as_ref().map_or(0, |d| d.len() as u32);
     }
-    gunnlod::once("security descriptor strings are not supported".into());
-    fail(50, 0) // ERROR_NOT_SUPPORTED
+    if found.is_some() { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) }
 }
 unsafe extern "win64" fn ConvertStringSecurityDescriptorToSecurityDescriptorA(
     text: *const i8, revision: u32, out: *mut *mut u8, size: *mut u32,
 ) -> Bool {
-    from_string(text as *const u8, revision, out, size)
+    from_string((!text.is_null()).then(|| str_a(text)), revision, out, size)
 }
 unsafe extern "win64" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
     text: *const u16, revision: u32, out: *mut *mut u8, size: *mut u32,
 ) -> Bool {
-    from_string(text as *const u8, revision, out, size)
+    from_string((!text.is_null()).then(|| str_w(text)), revision, out, size)
 }

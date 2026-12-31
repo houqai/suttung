@@ -32,7 +32,7 @@ const REG_MULTI_SZ: u32 = 7;
 api! {
     RegOpenKeyExA RegOpenKeyExW RegQueryValueExA RegQueryValueExW RegQueryMultipleValuesA RegQueryMultipleValuesW
     RegGetValueA RegGetValueW RegCloseKey
-    RegCreateKeyExA RegCreateKeyExW RegCreateKeyA RegCreateKeyW RegSetValueExA RegSetValueExW
+    RegCreateKeyExA RegCreateKeyExW RegCreateKeyA RegCreateKeyW RegSetValueExA RegSetValueExW RegSetKeyValueW
     RegDeleteKeyA RegDeleteKeyW RegDeleteKeyExA RegDeleteKeyExW RegDeleteTreeA RegDeleteTreeW SHDeleteKeyA SHDeleteKeyW
     RegDeleteValueA RegDeleteValueW RegEnumKeyA RegEnumKeyW RegEnumKeyExA RegEnumKeyExW RegEnumValueA RegEnumValueW
     RegQueryInfoKeyA RegQueryInfoKeyW RegOpenKeyA RegOpenKeyW RegFlushKey
@@ -154,6 +154,21 @@ impl Registry {
         }
         registry.changed.clear();
         registry
+    }
+    fn add_runtime(&mut self, path: &str, version: [u32; 4]) {
+        let key = path.to_lowercase();
+        if self.nodes.contains_key(&key) {
+            return;
+        }
+        self.create(path);
+        let [major, minor, build, revision] = version;
+        let numbers = [("Installed", 1), ("Major", major), ("Minor", minor), ("Bld", build), ("Rbld", revision)];
+        let mut values: Vec<Data> = numbers.iter()
+            .map(|(name, n)| Data { name: (*name).into(), kind: REG_DWORD, bytes: n.to_le_bytes().to_vec() }).collect();
+        let text = format!("v{major}.{minor:02}.{build:05}.{revision:02}\0");
+        values.push(Data { name: "Version".into(), kind: REG_SZ, bytes: wide(&text) });
+        self.nodes.get_mut(&key).unwrap().values = values;
+        self.own.insert(key);
     }
     fn path(&self, key: Handle) -> Result<String, u32> {
         match self.handles.get(&key) {
@@ -362,8 +377,15 @@ unsafe fn open(key: Handle, path: &str, out: *mut Handle) -> u32 {
     if out.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
+    // The installers of Visual C++ never run here, but programs look for what they write.
+    const RUNTIME: &str = "visualstudio\\14.0\\vc\\runtimes\\x64";
+    let version = path.to_lowercase().ends_with(RUNTIME)
+        .then(|| crate::redist::version(crate::loader::program().path())).flatten();
     let found = with(key, |registry, parent| {
         let path = join(&parent, path)?;
+        if let Some(version) = version {
+            registry.add_runtime(&path, version);
+        }
         let exists = registry.nodes.contains_key(&path.to_lowercase());
         if exists { Ok(registry.open(path)) } else { Err(ERROR_FILE_NOT_FOUND) }
     });
@@ -605,6 +627,22 @@ unsafe fn bytes_of(data: *const u8, len: u32) -> Vec<u8> {
 }
 unsafe extern "win64" fn RegSetValueExW(key: Handle, name: *const u16, _reserved: u32, kind: u32, data: *const u8, len: u32) -> u32 {
     set(key, name_w(name), kind, bytes_of(data, len))
+}
+/// Like `RegSetValueExW`, for a value of a key below this one, which is created if it is missing.
+unsafe extern "win64" fn RegSetKeyValueW(
+    key: Handle, path: *const u16, name: *const u16, kind: u32, data: *const u8, len: u32,
+) -> u32 {
+    if path.is_null() {
+        return RegSetValueExW(key, name, 0, kind, data, len);
+    }
+    let mut below = 0;
+    let code = RegCreateKeyW(key, path, &mut below);
+    if code != ERROR_SUCCESS {
+        return code;
+    }
+    let code = RegSetValueExW(below, name, 0, kind, data, len);
+    RegCloseKey(below);
+    code
 }
 unsafe extern "win64" fn RegSetValueExA(key: Handle, name: *const i8, _reserved: u32, kind: u32, data: *const u8, len: u32) -> u32 {
     let bytes = bytes_of(data, len);

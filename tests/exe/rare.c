@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <rpc.h>
 #include <shlwapi.h>
+#include <aclapi.h>
 #include <sddl.h>
 
 static int failures;
@@ -43,6 +44,25 @@ static void more_functions(void) {
     PSECURITY_DESCRIPTOR descriptor = NULL;
     CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorA("invalid", 1, &descriptor, NULL));
     CHECK(!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"invalid", 1, &descriptor, NULL));
+    ULONG descriptor_size = 0;
+    BOOL is_present = FALSE, is_default = TRUE;
+    ACL *sacl = NULL;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"S:(ML;;;;;S-1-16-0)", 1, &descriptor, &descriptor_size));
+    CHECK(descriptor_size == 48 && GetSecurityDescriptorLength(descriptor) == 48);
+    CHECK(GetSecurityDescriptorSacl(descriptor, &is_present, &sacl, &is_default) && is_present && !is_default);
+    CHECK(sacl && IsValidAcl(sacl) && sacl->AceCount == 1);
+    CHECK(GetSecurityDescriptorDacl(descriptor, &is_present, &sacl, &is_default) && !is_present && !LocalFree(descriptor));
+    EXPLICIT_ACCESS_W access;
+    BuildExplicitAccessWithNameW(&access, (WCHAR *)L"CURRENT_USER", GENERIC_ALL, SET_ACCESS, 0);
+    CHECK(BuildSecurityDescriptorW(NULL, NULL, 1, &access, 0, NULL, NULL, &descriptor_size, &descriptor) == ERROR_SUCCESS);
+    CHECK(GetSecurityDescriptorDacl(descriptor, &is_present, &sacl, &is_default) && is_present && sacl->AceCount == 1);
+    CHECK(((ACCESS_ALLOWED_ACE *)(sacl + 1))->Mask == GENERIC_ALL && !LocalFree(descriptor));
+    BuildExplicitAccessWithNameW(&access, (WCHAR *)L"nobody knows them", GENERIC_ALL, SET_ACCESS, 0);
+    CHECK(BuildSecurityDescriptorW(NULL, NULL, 1, &access, 0, NULL, NULL, &descriptor_size, &descriptor) == ERROR_NONE_MAPPED);
+    DWORD stored = 5, stored_size = sizeof stored;
+    CHECK(!RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Test\\Below", L"value", REG_DWORD, &stored, sizeof stored));
+    stored = 0;
+    CHECK(!RegGetValueW(HKEY_CURRENT_USER, L"Software\\Test\\Below", L"value", RRF_RT_REG_DWORD, NULL, &stored, &stored_size) && stored == 5);
     HANDLE token;
     CHECK(!DuplicateToken(NULL, SecurityIdentification, &token) && GetLastError() == ERROR_INVALID_HANDLE);
     CHECK(!DuplicateTokenEx(NULL, 0, NULL, SecurityIdentification, TokenPrimary, &token));
@@ -218,6 +238,41 @@ static void test_profiles_atoms_paths(void) {
     }
 }
 
+static void more(void) {
+    // Paths of programs that start others
+    char short_path[MAX_PATH];
+    WCHAR path[MAX_PATH];
+    CHECK(PathCanonicalizeW(path, L"C:\\a\\.\\b\\..\\c.exe") && !wcscmp(path, L"C:\\a\\c.exe"));
+    CHECK(PathCanonicalizeW(path, L"C:\\a\\..") && !wcscmp(path, L"C:\\"));
+    CHECK(PathCanonicalizeW(path, L"") && !wcscmp(path, L"\\") && !PathCanonicalizeW(path, NULL));
+    CHECK(PathCanonicalizeA(short_path, "C:\\a\\..\\b") && !strcmp(short_path, "C:\\b"));
+    CHECK(PathCombineW(path, L"C:\\games\\x", L"..\\y\\z.exe") == path && !wcscmp(path, L"C:\\games\\y\\z.exe"));
+    CHECK(PathCombineW(path, L"C:\\games", L"\\y") && !wcscmp(path, L"C:\\y"));
+    CHECK(PathCombineW(path, L"C:\\games", NULL) && !wcscmp(path, L"C:\\games") && !PathCombineW(path, NULL, NULL));
+    wcscpy(path, L"C:\\games");
+    CHECK(PathRenameExtensionW(path, L".txt") && !wcscmp(path, L"C:\\games.txt"));
+
+    // Who the user is, processors, and groups of processes
+    BYTE everyone[SECURITY_MAX_SID_SIZE];
+    BOOL is_member = 9;
+    DWORD size = sizeof everyone;
+    CHECK(CreateWellKnownSid(WinWorldSid, NULL, everyone, &size) && CheckTokenMembership(NULL, everyone, &is_member) && is_member);
+    size = sizeof everyone;
+    CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, everyone, &size));
+    CHECK(CheckTokenMembership(NULL, everyone, &is_member) && !is_member);
+    ULONGLONG mask = 0, earlier = 0, later = 0;
+    UCHAR node = 9;
+    CHECK(GetNumaNodeProcessorMask(0, &mask) && (mask & 1) && !GetNumaNodeProcessorMask(1, &mask));
+    CHECK(GetNumaProcessorNode(0, &node) && node == 0 && !GetNumaProcessorNode(200, &node));
+    CHECK(QueryUnbiasedInterruptTime(&earlier));
+    Sleep(20);
+    CHECK(QueryUnbiasedInterruptTime(&later) && later - earlier >= 150000 && later - earlier < 50000000);
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
+    CHECK(job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits));
+    CHECK(AssignProcessToJobObject(job, GetCurrentProcess()) && CloseHandle(job));
+    CHECK(!AssignProcessToJobObject(NULL, GetCurrentProcess()) && GetLastError() == ERROR_INVALID_HANDLE);
+}
 int main(void) {
     more_functions();
     test_profiles_atoms_paths();
@@ -317,5 +372,6 @@ int main(void) {
     CHECK(SetSecurityDescriptorDacl(&about, TRUE, acl, FALSE) && about.Dacl == acl && about.Control == SE_DACL_PRESENT);
     CHECK(GetSecurityDescriptorDacl(&about, &present, &found, &defaulted) && present && found == acl && !defaulted);
     CHECK(GetSecurityDescriptorLength(&about) == 20 + 8 + 20 + 24);
+    more();
     return failures ? 1 : 42;
 }

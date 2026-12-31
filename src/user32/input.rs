@@ -735,7 +735,7 @@ unsafe extern "win64" fn ToAsciiEx(
     ToAscii(code, scan, keys, out, flags)
 }
 const US_LAYOUT: usize = 0x0409_0409;
-unsafe extern "win64" fn GetKeyboardLayout(_thread: u32) -> usize {
+pub(crate) unsafe extern "win64" fn GetKeyboardLayout(_thread: u32) -> usize {
     US_LAYOUT
 }
 unsafe extern "win64" fn GetKeyboardLayoutList(room: i32, out: *mut usize) -> i32 {

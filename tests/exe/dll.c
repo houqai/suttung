@@ -118,7 +118,12 @@ int main(void) {
     while (next(GetCurrentProcess(), seen_thread, GENERIC_ALL, 0, 0, &seen_thread) == 0 && count++ < 100)
         is_seen += GetThreadId(seen_thread) == GetThreadId(other);
     CHECK(is_seen == 1 && count >= 2);
-    CHECK(unlock(0, cookie) == 0 && unlock(0, cookie) != 0);
+    // The process environment block tells who has the lock.
+    BYTE *peb;
+    __asm__("movq %%gs:0x60, %0" : "=r"(peb));
+    CRITICAL_SECTION *shown = *(CRITICAL_SECTION **)(peb + 0x110);
+    CHECK(shown && (DWORD)(ULONG_PTR)shown->OwningThread == GetCurrentThreadId() && shown->RecursionCount == 1);
+    CHECK(unlock(0, cookie) == 0 && !shown->OwningThread && shown->LockCount == -1 && unlock(0, cookie) != 0);
     BOOL (WINAPI *kind)(HANDLE, USHORT *, USHORT *) = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "IsWow64Process2");
     USHORT other_kind = 1, native = 1;
     CHECK(kind && kind(GetCurrentProcess(), &other_kind, &native) && other_kind == 0 && native == IMAGE_FILE_MACHINE_AMD64);
@@ -158,6 +163,7 @@ int main(void) {
     seen = 0;
     first_raise(0xe0000001);
     CHECK(seen == 1);
+    ((void (*)(void))GetProcAddress(second, "second_start"))();
     puts(failures ? "failed" : "done");
     return failures ? 1 : 42;
 }

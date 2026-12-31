@@ -355,6 +355,19 @@ Results ps_textures(float4 at : SV_Position, float3 uv : TEXCOORD0, centroid flo
     return r;
 }
 
+// Metal does not take as many textures that are read and written as arguments.
+RWTexture2D<uint> many[13] : register(u0, space3);
+
+[numthreads(4, 1, 1)]
+void cs_many(uint3 id : SV_DispatchThreadID) {
+    uint old = 0;
+    [unroll] for (uint i = 0; i < 12; i++) {
+        old += many[i][id.xy];
+        many[i][id.xy] = old * 2 + i;
+    }
+    InterlockedAdd(many[12][uint2(0, 0)], old, old);
+}
+
 RWTexture2D<float4> image : register(u3);
 RWTexture2DArray<float2> images : register(u4);
 RWTexture3D<uint> cells : register(u5);

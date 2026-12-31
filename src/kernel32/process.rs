@@ -1,8 +1,10 @@
 //! Heaps, the process and its threads, processors, resources, and the console.
+use super::child::{CreateProcessA, CreateProcessW};
+use super::child::{DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, UpdateProcThreadAttribute};
 use super::parent;
 use super::system::{copy_or_size, wide};
 use super::{fail, heap, str_a, str_w, to_fd, Bool};
-use super::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
+use super::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 use super::ERROR_NOT_SUPPORTED;
 use crate::exceptions::context::{Context, RtlCaptureContext, RSP};
 use crate::modules::{api, Handle};
@@ -729,38 +731,12 @@ unsafe extern "win64" fn CreatePipe(read: *mut Handle, write: *mut Handle, _secu
     if pipe(ends.as_mut_ptr()) != 0 {
         return super::fail_errno(0);
     }
+    // A program that is started gets only those that it is given. Otherwise the end of the data never comes.
+    for end in ends {
+        super::files::fcntl(end, 2, 1); // F_SETFD, FD_CLOEXEC
+    }
     (*read, *write) = (super::to_handle(ends[0]), super::to_handle(ends[1]));
     1
-}
-/// More settings for a new process. They are accepted, see `CreateProcessW`.
-unsafe extern "win64" fn InitializeProcThreadAttributeList(list: *mut u8, count: u32, _flags: u32, size: *mut usize) -> Bool {
-    let needed = 24 + count as usize * 24;
-    let room = std::mem::replace(&mut *size, needed);
-    if list.is_null() || room < needed {
-        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
-    }
-    list.write_bytes(0, needed);
-    1
-}
-unsafe extern "win64" fn UpdateProcThreadAttribute(
-    _list: usize, _flags: u32, _attribute: usize, _value: usize, _size: usize, _previous: usize, _returned: usize,
-) -> Bool {
-    1
-}
-unsafe extern "win64" fn DeleteProcThreadAttributeList(_list: usize) {}
-
-/// Creating a process with a primary thread handle is not supported yet.
-unsafe extern "win64" fn CreateProcessA(
-    _name: usize, _line: usize, _security: usize, _thread_security: usize, _inherit: Bool, _flags: u32,
-    _environment: usize, _directory: usize, _startup: usize, _out: usize,
-) -> Bool {
-    fail(ERROR_FILE_NOT_FOUND, 0)
-}
-unsafe extern "win64" fn CreateProcessW(
-    _name: usize, _line: usize, _security: usize, _thread_security: usize, _inherit: Bool, _flags: u32,
-    _environment: usize, _directory: usize, _startup: usize, _out: usize,
-) -> Bool {
-    fail(ERROR_FILE_NOT_FOUND, 0)
 }
 unsafe extern "win64" fn SetProcessShutdownParameters(_level: u32, _flags: u32) -> Bool {
     1

@@ -737,7 +737,11 @@ struct Use {
     counts: bool,
     /// Atomic functions with 64 bits need a texture.
     wide: bool,
+    /// The texture comes out of the table of descriptors and not as an argument, see `MOST_CHANGED`.
+    by_table: bool,
 }
+/// Metal takes no more textures than this as arguments that a shader both reads and writes.
+const MOST_CHANGED: usize = 8;
 impl Use {
     fn base(&self, base: Base) -> Base {
         if self.wide { Base::Long } else { base }
@@ -1570,6 +1574,9 @@ impl Writer<'_> {
     /// The name of a resource in Metal. `ty` is needed if it comes out of a table.
     fn resource(&mut self, h: &Handle, ty: &str, used: Use) -> String {
         let (class, name) = match h.place {
+            Place::Fixed(register, space) if self.known.get(&(h.class, register, space)).is_some_and(|u| u.by_table) => {
+                ((h.class, Some((register, space))), "0")
+            }
             Place::Fixed(register, space) => {
                 let key = (h.class, register, space);
                 let all = self.uses.entry(key).or_default();
@@ -1582,8 +1589,8 @@ impl Writer<'_> {
                 self.whats.insert(key, h.what);
                 return fixed_name(key);
             }
-            Place::Table(register, space, ref index) => ((h.class, Some((register, space))), index),
-            Place::Heap(ref index) => ((h.class, None), index),
+            Place::Table(register, space, ref index) => ((h.class, Some((register, space))), index.as_str()),
+            Place::Heap(ref index) => ((h.class, None), index.as_str()),
         };
         format!("((constant Slot<{ty}>*)h{})[{name}].value", self.table(class))
     }
@@ -3058,8 +3065,14 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     // How resources are used is known only at the end, so the code is written twice.
     let mut known = BTreeMap::new();
     let first = write(shader, role, function, &flow, &epilogue, &known)?;
-    if first.uses.values().any(|u| u.atomic || u.compares || u.wide) {
-        let uses = first.uses.clone();
+    let is_changed = |(key, used): (&Key, &Use)| {
+        let is_texture = matches!(first.whats[key], What::Texture(..)) && !first.sizes.contains(key);
+        (is_texture && key.0 == Class::Access && (used.atomic || used.reads && used.writes)).then_some(*key)
+    };
+    let extra: Vec<Key> = first.uses.iter().filter_map(is_changed).skip(MOST_CHANGED).collect();
+    if !extra.is_empty() || first.uses.values().any(|u| u.atomic || u.compares || u.wide) {
+        let mut uses = first.uses.clone();
+        extra.iter().for_each(|key| uses.get_mut(key).unwrap().by_table = true);
         drop(first);
         known = uses;
     }

@@ -12,10 +12,19 @@ pub const STANDARD_SNPRINTF: u64 = 0x02;
 const LEGACY_WIDE_SPECIFIERS: u64 = 0x04;
 const THREE_DIGIT_EXPONENTS: u64 = 0x10;
 const STANDARD_ROUNDING: u64 = 0x20;
+/// Not from Windows: arguments may have numbers, as in `%2$s`. Each one takes a slot, so its place is known.
+pub const POSITIONS: u64 = 1 << 63;
 
 /// Win64 va_list: a pointer to 8-byte slots.
 pub struct VaList(pub *const u64);
 impl VaList {
+    /// The argument with a number, which starts at 1, or the next one.
+    unsafe fn take(&mut self, position: Option<usize>) -> u64 {
+        match position {
+            Some(n) => self.0.add(n - 1).read_unaligned(),
+            None => self.next(),
+        }
+    }
     pub unsafe fn next(&mut self) -> u64 {
         let v = self.0.read_unaligned();
         self.0 = self.0.add(1);
@@ -259,6 +268,19 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
             continue;
         }
 
+        // The number of an argument, if there is one at this place.
+        let position = |i: &mut usize| {
+            let len = (*i..fmt.len()).take_while(|&i| at(i).is_ascii_digit()).count();
+            if options & POSITIONS == 0 || at(*i + len) != b'$' {
+                return None;
+            }
+            let digits = (*i..*i + len).map(|i| at(i) as char).collect::<String>();
+            let n = digits.parse().ok().filter(|n| (1..=100).contains(n))?;
+            *i += len + 1;
+            Some(n)
+        };
+        let value_at = position(&mut i);
+
         let mut spec = Spec::default();
         loop {
             match at(i) {
@@ -281,7 +303,7 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
         };
         if at(i) == b'*' {
             i += 1;
-            let w = args.next() as i32;
+            let w = args.take(position(&mut i)) as i32;
             spec.left |= w < 0;
             spec.width = w.unsigned_abs() as usize;
         }
@@ -293,7 +315,7 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
             i += 1;
             spec.precision = if at(i) == b'*' {
                 i += 1;
-                usize::try_from(args.next() as i32).ok()
+                usize::try_from(args.take(position(&mut i)) as i32).ok()
             } else {
                 Some(number(&mut i)?)
             };
@@ -329,11 +351,11 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
 
         match conv {
             b'd' | b'i' => {
-                let v = (args.next() as i64) << (64 - bits) >> (64 - bits);
+                let v = (args.take(value_at) as i64) << (64 - bits) >> (64 - bits);
                 spec.integer(&mut out, spec.sign(v < 0), v.unsigned_abs().to_string());
             }
             b'u' | b'o' | b'x' | b'X' => {
-                let v = args.next() << (64 - bits) >> (64 - bits);
+                let v = args.take(value_at) << (64 - bits) >> (64 - bits);
                 let (prefix, mut digits) = match conv {
                     b'u' => ("", v.to_string()),
                     b'o' => ("", format!("{v:o}")),
@@ -350,14 +372,14 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
                 spec.integer(&mut out, if spec.alt && v != 0 { prefix } else { "" }, digits);
             }
             b'p' => {
-                let digits = format!("{:016X}", args.next());
+                let digits = format!("{:016X}", args.take(value_at));
                 spec.emit(&mut out, "", &ascii(&digits), false);
             }
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => {
-                spec.float(&mut out, options, conv, f64::from_bits(args.next()));
+                spec.float(&mut out, options, conv, f64::from_bits(args.take(value_at)));
             }
             b'c' | b'C' => {
-                let v = args.next();
+                let v = args.take(value_at);
                 let units = match (wide_arg, wide) {
                     (true, true) => vec![v as u16],
                     (true, false) => narrow_units(char::from_u32(v as u16 as u32).unwrap_or('?')),
@@ -367,12 +389,12 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
                 spec.emit(&mut out, "", &units, false);
             }
             b's' | b'S' => {
-                let text = string(args.next(), wide_arg, wide, spec.precision);
+                let text = string(args.take(value_at), wide_arg, wide, spec.precision);
                 spec.emit(&mut out, "", &text, false);
             }
             b'Z' => {
                 // ANSI_STRING or UNICODE_STRING: a length in bytes, then a pointer at offset 8.
-                let p = args.next() as *const u16;
+                let p = args.take(value_at) as *const u16;
                 let (len, text) = if p.is_null() { (0, 0) } else { (*p as usize, *(p.add(4) as *const u64)) };
                 let len = if wide_arg { len / 2 } else { len };
                 let limit = if text == 0 { None } else { Some(len.min(spec.precision.unwrap_or(len))) };

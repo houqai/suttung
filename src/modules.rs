@@ -71,7 +71,7 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| rare::lookup_kernel(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 55] = [
+static BUILTINS: [Builtin; 57] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
@@ -122,6 +122,8 @@ static BUILTINS: [Builtin; 55] = [
     dll(&["sensapi"], rare::lookup_system),
     dll(&["sfc", "sfc_os"], rare::lookup_system),
     dll(&["tbs"], rare::lookup_system),
+    dll(&["netapi32"], rare::lookup_network),
+    dll(&["powrprof"], rare::lookup_power),
     dll(&["wevtapi"], rare::lookup_system),
     dll(&["wintrust"], crate::wintrust::lookup),
     dll(&["shcore"], user32::lookup_shcore),

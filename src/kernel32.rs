@@ -9,6 +9,7 @@ pub mod native;
 mod native_files;
 mod native_memory;
 mod native_threads;
+pub mod child;
 pub mod parent;
 mod pipes;
 pub mod pool;

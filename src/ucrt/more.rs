@@ -1,5 +1,6 @@
 //! Functions that mostly the Visual C++ runtime needs: checked copies, wide numbers, character
 //! classes, times, folders, and settings of the processor.
+use super::format::POSITIONS;
 use super::locale::{iswctype, wctype};
 use super::*;
 use std::sync::LazyLock;
@@ -16,7 +17,7 @@ api! {
     _wtoi _wtol _wtoi64 _wtof wcstol wcstoul wcstoll wcstoull _wcstoi64 _wcstoui64 wcstod wcstof
     iswascii iswalnum iswalpha iswdigit iswlower iswspace iswupper iswxdigit iswprint iswpunct iswcntrl iswgraph
     __pctype_func ___lc_locale_name_func ___lc_collate_cp_func _lock_locales _unlock_locales
-    _i64tow_s _ui64tow_s _wcstod_l lgamma lgammaf lgammal _ldclass _mkgmtime64
+    _i64tow_s _ui64tow_s _wcstod_l _strtod_l _strtof_l _strtol_l lgamma lgammaf lgammal _ldclass _mkgmtime64
     _dsign _fdsign _dtest _fdtest _finite _isnan _fpclass _fpclassf lrint lrintf llrint llrintf rint rintf nearbyint
     _dpcomp nan nanf
     nearbyintf modff expm1 log1p expm1f log1pf copysign copysignf _copysign _hypotf div ldiv lldiv llround llroundf
@@ -25,10 +26,10 @@ api! {
     _invalid_parameter_noinfo_noreturn _register_thread_local_exe_atexit_callback _seh_filter_exe _seh_filter_dll
     _XcptFilter _amsg_exit _purecall _crt_at_quick_exit quick_exit _set_new_handler _callnewh _get_heap_handle _heapchk
     _get_narrow_winmain_command_line _get_wide_winmain_command_line _calloc_base _malloc_base _free_base _recalloc
-    __stdio_common_vfprintf_s __stdio_common_vfwprintf_s __stdio_common_vswprintf_s _cputs _vsnprintf _vsnwprintf
+    __stdio_common_vfprintf_s __stdio_common_vfwprintf_s __stdio_common_vswprintf_s __stdio_common_vsprintf_p __stdio_common_vswprintf_p _cputs _vsnprintf _vsnwprintf
     sprintf vsprintf vfprintf vprintf
     _wfsopen _fsopen _wfopen_s _get_stream_buffer_pointers fgetpos fsetpos
-    _dclass _fdclass _putenv _wputenv _wgetenv _wgetenv_s _putenv_s _wdupenv_s _dupenv_s _getcwd _wgetcwd _chdir _wchdir _mkdir _wmkdir _rmdir _wrmdir
+    _dclass _fdclass _putenv _wputenv _wgetenv _wgetenv_s getenv_s _putenv_s _wdupenv_s _dupenv_s _getcwd _wgetcwd _chdir _wchdir _mkdir _wmkdir _rmdir _wrmdir
     _wremove _wrename _wunlink _access _waccess _fullpath _wfullpath
     _splitpath_s _wsplitpath_s _wmakepath_s
     __timezone __tzname __daylight _tzset _gmtime64_s _localtime64_s asctime _ctime64 _wctime64
@@ -368,6 +369,15 @@ unsafe extern "win64" fn _wcstoui64(s: *const u16, end: *mut *const u16, base: c
 }
 unsafe extern "win64" fn wcstod(s: *const u16, end: *mut *const u16) -> f64 {
     from_wide(s, end, |s, end| strtod(s, end))
+}
+unsafe extern "win64" fn _strtod_l(s: Str, end: *mut *mut c_char, _locale: usize) -> f64 {
+    super::strtod(s, end)
+}
+unsafe extern "win64" fn _strtof_l(s: Str, end: *mut *mut c_char, _locale: usize) -> f32 {
+    super::strtof(s, end)
+}
+unsafe extern "win64" fn _strtol_l(s: Str, end: *mut *mut c_char, base: c_int, _locale: usize) -> i32 {
+    super::strtol(s, end, base)
 }
 unsafe extern "win64" fn _wcstod_l(s: *const u16, end: *mut *const u16, _locale: usize) -> f64 {
     wcstod(s, end)
@@ -762,6 +772,17 @@ unsafe extern "win64" fn __stdio_common_vfprintf_s(options: u64, f: Ptr, fmt: *c
 unsafe extern "win64" fn __stdio_common_vfwprintf_s(options: u64, f: Ptr, fmt: *const u16, locale: usize, args: *const u64) -> c_int {
     __stdio_common_vfwprintf(options, f, fmt, locale, args)
 }
+/// The formats of these two may name arguments by number.
+unsafe extern "win64" fn __stdio_common_vsprintf_p(
+    options: u64, buf: *mut u8, size: usize, fmt: *const u8, locale: usize, args: *const u64,
+) -> c_int {
+    __stdio_common_vsnprintf_s(options | POSITIONS, buf, size, usize::MAX - 1, fmt, locale, args)
+}
+unsafe extern "win64" fn __stdio_common_vswprintf_p(
+    options: u64, buf: *mut u16, size: usize, fmt: *const u16, locale: usize, args: *const u64,
+) -> c_int {
+    __stdio_common_vsnwprintf_s(options | POSITIONS, buf, size, usize::MAX - 1, fmt, locale, args)
+}
 unsafe extern "win64" fn __stdio_common_vswprintf_s(
     options: u64, buf: *mut u16, size: usize, fmt: *const u16, locale: usize, args: *const u64,
 ) -> c_int {
@@ -867,6 +888,19 @@ unsafe extern "win64" fn _wgetenv(name: *const u16) -> *const u16 {
 unsafe extern "win64" fn _wgetenv_s(needed: *mut usize, out: *mut u16, room: usize, name: *const u16) -> c_int {
     const ERANGE: c_int = 34;
     let value = variable(&str_w(name)).map(|v| wide_z(&v)).unwrap_or_default();
+    *needed = value.len();
+    if room > 0 && !out.is_null() {
+        *out = 0;
+        if value.len() > room {
+            return ERANGE;
+        }
+        std::ptr::copy_nonoverlapping(value.as_ptr(), out, value.len());
+    }
+    0
+}
+unsafe extern "win64" fn getenv_s(needed: *mut usize, out: *mut u8, room: usize, name: Str) -> c_int {
+    const ERANGE: c_int = 34;
+    let value = variable(&str_a(name)).map(|v| [v.as_bytes(), &[0]].concat()).unwrap_or_default();
     *needed = value.len();
     if room > 0 && !out.is_null() {
         *out = 0;

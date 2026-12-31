@@ -8,9 +8,19 @@ __declspec(dllimport) extern int first_data;
 static __declspec(thread) int local = 70;
 __declspec(dllexport) int second_sum(void) { return first_count(0) * 100 + first_data; }
 __declspec(dllexport) int second_local(void) { return ++local; }
+// A thread that the DLL waits for when the process ends.
+static HANDLE quit, worker;
+static DWORD WINAPI work(void *unused) { return WaitForSingleObject(quit, INFINITE); }
+__declspec(dllexport) void second_start(void) {
+    quit = CreateEventW(NULL, TRUE, FALSE, NULL);
+    worker = CreateThread(NULL, 0, work, NULL, 0, NULL);
+}
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) return first_count(0) == 1; // first.dll is ready before
-    if (reason == DLL_PROCESS_DETACH) puts("second detached"), fflush(stdout);
+    if (reason == DLL_PROCESS_DETACH) {
+        SetEvent(quit);
+        puts(WaitForSingleObject(worker, 5000) ? "second is stuck" : "second detached"), fflush(stdout);
+    }
     return TRUE;
 }
 #elif defined(REFUSES)

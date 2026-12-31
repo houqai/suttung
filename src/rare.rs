@@ -14,6 +14,10 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 
 api! {
     lookup_kernel: CreateActCtxW ActivateActCtx DeactivateActCtx ReleaseActCtx StartThreadpoolIo
+    CreateJobObjectA CreateJobObjectW AssignProcessToJobObject SetInformationJobObject
+    GetNumaNodeProcessorMask GetNumaNodeProcessorMaskEx GetNumaProcessorNode GetNumaProcessorNodeEx
+    GetThreadIdealProcessorEx QueryUnbiasedInterruptTime GetProcessIoCounters QueryProcessCycleTime
+    QueryIdleProcessorCycleTime GetCurrentThreadStackLimits
 }
 /// Only the versions of DLLs depend on these contexts, and there is one of each here.
 const CONTEXT: Handle = 0x5ac7_0000;
@@ -33,10 +37,136 @@ unsafe extern "win64" fn DeactivateActCtx(_flags: u32, _cookie: usize) -> Bool {
 unsafe extern "win64" fn ReleaseActCtx(_context: Handle) {}
 /// Nobody has such an object, since CreateThreadpoolIo is missing.
 unsafe extern "win64" fn StartThreadpoolIo(_io: usize) {}
+unsafe extern "win64" fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize) {
+    (*low, *high) = crate::thread::stack_bounds();
+}
+
+/// Groups of processes. Programs mostly want their helpers to end with them, and helpers here notice that themselves.
+struct Job;
+unsafe extern "win64" fn CreateJobObjectW(_security: usize, _name: *const u16) -> Handle {
+    crate::sync::create(None, crate::sync::Kind::Other(std::sync::Arc::new(Job)))
+}
+unsafe extern "win64" fn CreateJobObjectA(security: usize, _name: *const i8) -> Handle {
+    CreateJobObjectW(security, std::ptr::null())
+}
+fn job_answer(job: Handle) -> Bool {
+    if crate::sync::other::<Job>(job).is_none() {
+        return fail(ERROR_INVALID_HANDLE, 0);
+    }
+    once("suttung: limits for groups of processes have no effect".into());
+    1
+}
+unsafe extern "win64" fn AssignProcessToJobObject(job: Handle, _process: Handle) -> Bool {
+    job_answer(job)
+}
+unsafe extern "win64" fn SetInformationJobObject(job: Handle, _kind: u32, _data: usize, _len: u32) -> Bool {
+    job_answer(job)
+}
+
+/// GROUP_AFFINITY. All processors are in one group and near all memory.
+#[repr(C)]
+struct Group {
+    mask: u64,
+    group: u16,
+    reserved: [u16; 3],
+}
+fn all_processors() -> u64 {
+    let count = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if count >= 64 { u64::MAX } else { (1 << count) - 1 }
+}
+unsafe extern "win64" fn GetNumaNodeProcessorMask(node: u8, out: *mut u64) -> Bool {
+    if node != 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    *out = all_processors();
+    1
+}
+unsafe extern "win64" fn GetNumaNodeProcessorMaskEx(node: u16, out: *mut Group) -> Bool {
+    if node != 0 {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    out.write(Group { mask: all_processors(), group: 0, reserved: [0; 3] });
+    1
+}
+unsafe extern "win64" fn GetNumaProcessorNode(processor: u8, out: *mut u8) -> Bool {
+    let is_there = processor < 64 && all_processors() >> processor & 1 != 0;
+    *out = if is_there { 0 } else { 0xff };
+    if is_there { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) }
+}
+/// The processor is a group and a number in it.
+unsafe extern "win64" fn GetNumaProcessorNodeEx(processor: *const [u8; 4], out: *mut u16) -> Bool {
+    let [group, _, number, _] = *processor;
+    let mut node = 0;
+    let is_there = group == 0 && GetNumaProcessorNode(number, &mut node) != 0;
+    *out = if is_there { 0 } else { 0xffff };
+    if is_there { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) }
+}
+unsafe extern "win64" fn GetThreadIdealProcessorEx(_thread: Handle, out: *mut u32) -> Bool {
+    *out = 0;
+    1
+}
+unsafe extern "win64" fn QueryUnbiasedInterruptTime(out: *mut u64) -> Bool {
+    extern "C" {
+        fn clock_gettime_nsec_np(clock: u32) -> u64;
+    }
+    // This one stands still while the computer sleeps.
+    const CLOCK_UPTIME_RAW: u32 = 8;
+    if out.is_null() {
+        return 0;
+    }
+    *out = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100;
+    1
+}
+/// Reads and writes of files are not counted.
+unsafe extern "win64" fn GetProcessIoCounters(_process: Handle, out: *mut [u64; 6]) -> Bool {
+    *out = [0; 6];
+    1
+}
+unsafe extern "win64" fn QueryProcessCycleTime(_process: Handle, out: *mut u64) -> Bool {
+    extern "C" {
+        fn clock_gettime_nsec_np(clock: u32) -> u64;
+    }
+    const CLOCK_PROCESS_CPUTIME_ID: u32 = 12;
+    *out = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID);
+    1
+}
+unsafe extern "win64" fn QueryIdleProcessorCycleTime(len: *mut u32, out: *mut u64) -> Bool {
+    let need = 8 * all_processors().count_ones();
+    let room = std::mem::replace(&mut *len, need);
+    if out.is_null() {
+        return 1;
+    }
+    if room < need {
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::write_bytes(out, 0, need as usize / 8);
+    1
+}
 
 // --- user32 ---
 
-api! { lookup_user: wsprintfW }
+api! { lookup_user: wsprintfW LoadAcceleratorsW DestroyAcceleratorTable AddClipboardFormatListener
+    RemoveClipboardFormatListener ActivateKeyboardLayout }
+/// Keys for menus, which do not exist here.
+unsafe extern "win64" fn LoadAcceleratorsW(_module: Handle, _name: usize) -> Handle {
+    const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
+    fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0)
+}
+unsafe extern "win64" fn DestroyAcceleratorTable(_table: Handle) -> Bool {
+    0
+}
+unsafe extern "win64" fn AddClipboardFormatListener(_hwnd: usize) -> Bool {
+    once("suttung: programs are not told about changes of the clipboard".into());
+    1
+}
+unsafe extern "win64" fn RemoveClipboardFormatListener(_hwnd: usize) -> Bool {
+    1
+}
+/// The user chooses the keyboard in macOS. The answer is the one that was there.
+unsafe extern "win64" fn ActivateKeyboardLayout(_layout: usize, _flags: u32) -> usize {
+    crate::user32::input::GetKeyboardLayout(0)
+}
 /// The text never has more than 1024 characters, with the NUL.
 unsafe extern "win64" fn wide_format(out: *mut u16, format: *const u16, args: *const u64) -> c_int {
     const MOST: usize = 1024;
@@ -58,23 +188,12 @@ unsafe extern "win64" fn wsprintfW(_out: *mut u16, _format: *const u16) -> c_int
 // --- shlwapi ---
 
 api! {
-    lookup_paths: PathCombineA PathStripPathA PathRemoveFileSpecA PathFindExtensionW PathRemoveExtensionW
+    lookup_paths: PathCombineA PathCombineW PathCanonicalizeA PathCanonicalizeW PathRenameExtensionW PathStripPathA PathRemoveFileSpecA PathFindExtensionW PathRemoveExtensionW
     PathStripToRootW PathIsUNCW SHStrDupW AssocQueryStringW
 }
 const MAX_PATH: usize = 260;
-unsafe extern "win64" fn PathCombineA(out: *mut u8, folder: *const i8, file: *const i8) -> *mut u8 {
-    let text = |p: *const i8| if p.is_null() { String::new() } else { str_a(p) };
-    let (folder, file) = (text(folder), text(file));
-    let is_whole = file.starts_with("\\\\") || file.as_bytes().get(1) == Some(&b':');
-    let path = if folder.is_empty() || is_whole {
-        file
-    } else if let Some(rest) = file.strip_prefix('\\') {
-        // From the root of the same drive.
-        format!("{}\\{rest}", folder.get(..2).filter(|d| d.ends_with(':')).unwrap_or(""))
-    } else {
-        format!("{}\\{file}", folder.trim_end_matches('\\'))
-    };
-    // Parts like ".." are taken out without looking at the disk.
+/// Takes parts like ".." out without looking at the disk.
+fn canonical(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('\\') {
         match part {
@@ -85,16 +204,79 @@ unsafe extern "win64" fn PathCombineA(out: *mut u8, folder: *const i8, file: *co
         }
     }
     let mut path = parts.join("\\");
-    if path.len() == 2 && path.ends_with(':') {
+    if path.is_empty() || path.len() == 2 && path.ends_with(':') {
         path.push('\\');
     }
-    if path.is_empty() || path.len() >= MAX_PATH {
-        *out = 0;
-        return std::ptr::null_mut();
+    path
+}
+/// None if there is nothing to combine.
+fn combined(folder: Option<String>, file: Option<String>) -> Option<String> {
+    if folder.is_none() && file.is_none() {
+        return None;
     }
-    std::ptr::copy_nonoverlapping(path.as_ptr(), out, path.len());
-    *out.add(path.len()) = 0;
-    out
+    let (folder, file) = (folder.unwrap_or_default(), file.unwrap_or_default());
+    let is_whole = file.starts_with("\\\\") || file.as_bytes().get(1) == Some(&b':');
+    let path = if folder.is_empty() || is_whole {
+        file
+    } else if file.is_empty() {
+        folder
+    } else if let Some(rest) = file.strip_prefix('\\') {
+        // From the root of the same drive.
+        format!("{}\\{rest}", folder.get(..2).filter(|d| d.ends_with(':')).unwrap_or(""))
+    } else {
+        format!("{}\\{file}", folder.trim_end_matches('\\'))
+    };
+    Some(canonical(&path))
+}
+/// Writes a path with its NUL, or an empty one if there is no path or no room.
+unsafe fn give_path<T: Copy + Default>(path: Option<String>, out: *mut T, units: impl Fn(&str) -> Vec<T>) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let units = path.map(|p| units(&p)).filter(|u| u.len() < MAX_PATH);
+    let is_there = units.is_some();
+    let units = units.unwrap_or_default();
+    std::ptr::copy_nonoverlapping(units.as_ptr(), out, units.len());
+    *out.add(units.len()) = T::default();
+    is_there
+}
+fn wide_units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+unsafe extern "win64" fn PathCombineA(out: *mut u8, folder: *const i8, file: *const i8) -> *mut u8 {
+    let text = |p: *const i8| (!p.is_null()).then(|| str_a(p));
+    let is_there = give_path(combined(text(folder), text(file)), out, |t| t.as_bytes().to_vec());
+    if is_there { out } else { std::ptr::null_mut() }
+}
+unsafe extern "win64" fn PathCombineW(out: *mut u16, folder: *const u16, file: *const u16) -> *mut u16 {
+    let text = |p: *const u16| (!p.is_null()).then(|| str_w(p));
+    let is_there = give_path(combined(text(folder), text(file)), out, wide_units);
+    if is_there { out } else { std::ptr::null_mut() }
+}
+unsafe extern "win64" fn PathCanonicalizeA(out: *mut u8, path: *const i8) -> Bool {
+    if out.is_null() || path.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    give_path(Some(canonical(&str_a(path))), out, |t| t.as_bytes().to_vec()) as Bool
+}
+unsafe extern "win64" fn PathCanonicalizeW(out: *mut u16, path: *const u16) -> Bool {
+    if out.is_null() || path.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    give_path(Some(canonical(&str_w(path))), out, wide_units) as Bool
+}
+unsafe extern "win64" fn PathRenameExtensionW(path: *mut u16, extension: *const u16) -> Bool {
+    let end = PathFindExtensionW(path);
+    if end.is_null() || extension.is_null() {
+        return 0;
+    }
+    let (kept, units) = (end.offset_from(path) as usize, wide_units(&str_w(extension)));
+    if kept + units.len() >= MAX_PATH {
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(units.as_ptr(), end, units.len());
+    *end.add(units.len()) = 0;
+    1
 }
 unsafe extern "win64" fn PathStripPathA(path: *mut u8) {
     let text = str_a(path.cast());
@@ -444,6 +626,27 @@ unsafe extern "win64" fn CertGetNameStringW(
         *out = 0;
     }
     1
+}
+
+// --- netapi32 and powrprof ---
+
+api! { lookup_network: NetShareGetInfo NetApiBufferFree }
+/// This computer shares no folders.
+unsafe extern "win64" fn NetShareGetInfo(_server: usize, _name: usize, _level: u32, out: *mut usize) -> u32 {
+    const NERR_NET_NAME_NOT_FOUND: u32 = 2310;
+    if !out.is_null() {
+        *out = 0;
+    }
+    NERR_NET_NAME_NOT_FOUND
+}
+unsafe extern "win64" fn NetApiBufferFree(_buffer: usize) -> u32 {
+    0
+}
+api! { lookup_power: CallNtPowerInformation }
+unsafe extern "win64" fn CallNtPowerInformation(_what: i32, _in: usize, _in_len: u32, _out: usize, _len: u32) -> u32 {
+    const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
+    once("suttung: CallNtPowerInformation is not supported".into());
+    STATUS_NOT_SUPPORTED
 }
 
 // --- advapi32 ---

@@ -52,7 +52,7 @@ pub struct Library {
     failed: AtomicBool,
 }
 
-const MAX: usize = 1024;
+const MAX: usize = 4096;
 /// Entries are never removed, so that signal handlers can read them without a lock.
 /// The program is the first one.
 static LIBRARIES: [AtomicPtr<Library>; MAX] = [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX];
@@ -89,6 +89,8 @@ struct LoaderLock {
 }
 static LOCK: LoaderLock = LoaderLock { owner: Mutex::new((0, 0)), free: Condvar::new() };
 struct Locked;
+/// The DLLs are being told that the process ends.
+static IS_ENDING: AtomicBool = AtomicBool::new(false);
 impl LoaderLock {
     fn try_enter(&self) -> Option<Locked> {
         let me = thread::current_id();
@@ -97,25 +99,38 @@ impl LoaderLock {
             return None;
         }
         *owner = (me, owner.1 + 1);
+        peb::show_loader_lock(owner.0, owner.1);
         Some(Locked)
     }
     fn enter(&self) -> Locked {
+        self.wait(|| false).unwrap()
+    }
+    /// Waits for the lock, or until there is a reason to give up.
+    fn wait(&self, gives_up: impl Fn() -> bool) -> Option<Locked> {
         if let Some(locked) = self.try_enter() {
-            return locked;
+            return Some(locked);
         }
         let _blocking = Blocking::enter();
         let mut owner = self.owner.lock().unwrap();
         while owner.1 > 0 {
+            if gives_up() {
+                return None;
+            }
             owner = self.free.wait(owner).unwrap();
         }
         *owner = (thread::current_id(), 1);
-        Locked
+        peb::show_loader_lock(owner.0, owner.1);
+        Some(Locked)
     }
 }
 impl Drop for Locked {
     fn drop(&mut self) {
-        LOCK.owner.lock().unwrap().1 -= 1;
-        LOCK.free.notify_one();
+        let mut owner = LOCK.owner.lock().unwrap();
+        owner.1 -= 1;
+        peb::show_loader_lock(owner.0, owner.1);
+        drop(owner);
+        // All of them, because a thread that ends does not always take it.
+        LOCK.free.notify_all();
     }
 }
 
@@ -408,7 +423,9 @@ pub fn initialize() -> bool {
 }
 /// Tells all DLLs that the current thread starts or ends.
 pub fn notify_thread(reason: u32) {
-    let _locked = LOCK.enter();
+    // Windows ends all other threads before it tells the DLLs that the process ends, and some of these wait for
+    // their threads then. So a thread that ends now does not wait for them in turn.
+    let Some(_locked) = LOCK.wait(|| reason == THREAD_DETACH && IS_ENDING.load(SeqCst)) else { return };
     let mut list = ORDER.lock().unwrap().clone();
     if reason == THREAD_DETACH {
         list.reverse();
@@ -422,6 +439,11 @@ pub fn notify_thread(reason: u32) {
 pub fn finish() {
     // If another thread is busy loading, it may never get done.
     let Some(_locked) = LOCK.try_enter() else { return };
+    {
+        let _owner = LOCK.owner.lock().unwrap(); // so that no thread misses it before it starts to wait
+        IS_ENDING.store(true, SeqCst);
+        LOCK.free.notify_all();
+    }
     let list = std::mem::take(&mut *ORDER.lock().unwrap());
     for library in list.into_iter().rev().filter(|l| l.initialized.load(SeqCst) && !l.failed.load(SeqCst)) {
         library.notify(PROCESS_DETACH);

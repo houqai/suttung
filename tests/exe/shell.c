@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <tlhelp32.h>
 #include <psapi.h>
 #include <winperf.h>
@@ -14,6 +15,15 @@ static BYTE pattern[200000];
 
 int main(int argc, char **argv) {
     if (argc == 2) return 0;
+    if (argc == 5) {
+        printf("[%s] %s %d\n", argv[2], getenv("SHELL_TEST"), GetFileAttributesW(L"marker") != INVALID_FILE_ATTRIBUTES);
+        return 74;
+    }
+    if (argc == 7) {
+        DWORD n;
+        return !WriteFile((HANDLE)strtoull(argv[2], NULL, 10), "given", 5, &n, NULL);
+    }
+    if (argc == 6) Sleep(INFINITE);
     if (argc > 1) {
         CHECK(argc == 4 && !strcmp(argv[1], "two words") && !*argv[2] && !strcmp(argv[3], "a&b"));
         CHECK(GetFileAttributesW(L"marker") != INVALID_FILE_ATTRIBUTES);
@@ -193,5 +203,51 @@ int main(int argc, char **argv) {
     info.lpVerb = NULL;
     info.lpParameters = L"alone"; // the parent does not wait for this one, so it must not look for it
     CHECK(ShellExecuteExW(&info) && !info.hProcess);
+
+    // The same with CreateProcess: the output of the child, a variable, a folder, and the code at the end.
+    STARTUPINFOW startup = { sizeof startup };
+    PROCESS_INFORMATION child;
+    WCHAR line[2 * MAX_PATH];
+    HANDLE from, to;
+    CHECK(CreatePipe(&from, &to, NULL, 0));
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE), startup.hStdOutput = to, startup.hStdError = to;
+    swprintf(line, 2 * MAX_PATH, L"\"%ls\" print \"a b\" c d", path);
+    CHECK(CreateProcessW(NULL, line, NULL, NULL, TRUE, CREATE_UNICODE_ENVIRONMENT, L"SHELL_TEST=yes\0", L"child dir", &startup, &child));
+    CHECK(child.hProcess && child.hThread && child.dwProcessId == GetProcessId(child.hProcess) && CloseHandle(to));
+    char text[64] = "";
+    DWORD all = 0;
+    while (all < sizeof text - 1 && ReadFile(from, text + all, sizeof text - 1 - all, &pid, NULL) && pid) all += pid;
+    CHECK(!strncmp(text, "[a b] yes 1", 11));
+    CHECK(WaitForSingleObject(child.hProcess, 15000) == WAIT_OBJECT_0 && WaitForSingleObject(child.hThread, 0) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(child.hProcess, &code) && code == 74 && CloseHandle(child.hProcess) && CloseHandle(child.hThread));
+    // Only handles of files can be handed on, and they keep their numbers.
+    STARTUPINFOEXW more = { startup };
+    char room[256];
+    SIZE_T size = 0;
+    more.StartupInfo.cb = sizeof more, more.lpAttributeList = (void *)room;
+    CHECK(!InitializeProcThreadAttributeList(NULL, 1, 0, &size) && size && size <= sizeof room);
+    CHECK(InitializeProcThreadAttributeList(more.lpAttributeList, 1, 0, &size));
+    CHECK(CreatePipe(&from, &to, NULL, 0));
+    HANDLE given[1] = { to };
+    CHECK(UpdateProcThreadAttribute(more.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, given, sizeof given, NULL, NULL));
+    swprintf(line, 2 * MAX_PATH, L"x write %llu 1 2 3 4", (ULONGLONG)to);
+    more.StartupInfo.dwFlags = 0;
+    CHECK(CreateProcessW(path, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &more.StartupInfo, &child));
+    CHECK(CloseHandle(to) && WaitForSingleObject(child.hProcess, 15000) == WAIT_OBJECT_0);
+    CHECK(ReadFile(from, text, sizeof text, &pid, NULL) && pid == 5 && !memcmp(text, "given", 5));
+    given[0] = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(!CreateProcessW(path, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &more.StartupInfo, &child));
+    CHECK(GetLastError() == ERROR_NOT_SUPPORTED);
+    DeleteProcThreadAttributeList(more.lpAttributeList);
+    startup.dwFlags = 0;
+    // One that never ends by itself, with the name apart from the line
+    CHECK(CreateProcessW(path, L"x wait 1 2 3 4", NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child));
+    CHECK(WaitForSingleObject(child.hProcess, 100) == WAIT_TIMEOUT && TerminateProcess(child.hProcess, 1));
+    CHECK(WaitForSingleObject(child.hProcess, 15000) == WAIT_OBJECT_0);
+    CHECK(!CreateProcessW(NULL, wcscpy(line, L"does-not-exist.exe x"), NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child));
+    CHECK(GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!CreateProcessW(path, NULL, NULL, NULL, FALSE, 0, NULL, L"missing-directory", &startup, &child));
+    CHECK(GetLastError() == ERROR_DIRECTORY);
     return 42;
 }

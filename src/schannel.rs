@@ -521,7 +521,8 @@ unsafe fn initialize(
         out.len = bytes.len() as u32;
     }
     if !attrs.is_null() {
-        *attrs = 0x1801c | if request & ALLOCATE != 0 && !bytes.is_empty() { ALLOCATE } else { 0 };
+        // Told at every step, also without data: curl refuses the finished connection otherwise.
+        *attrs = 0x1801c | request & ALLOCATE;
     }
     if !expiry.is_null() { *expiry = i64::MAX }
     if !new.is_null() { *new = if first { insert(Object::Context(shared.clone())) } else { *old } }

@@ -33,6 +33,8 @@ api! {
     GetTempFileNameA GetTempFileNameW
 }
 
+/// The identifier of the account that everything runs under.
+pub const USER: &str = "S-1-5-21-1000000000-1000000000-1000000000-1000";
 const ERROR_NO_MORE_FILES: u32 = 18;
 
 pub const STATUS_SUCCESS: u32 = 0;
@@ -526,7 +528,7 @@ unsafe extern "win64" fn RtlDosPathNameToNtPathName_U(
     1
 }
 unsafe extern "win64" fn RtlFormatCurrentUserKeyPath(out: *mut NativeText<u16>) -> u32 {
-    allocate(out, "\\REGISTRY\\USER\\S-1-5-21-1000000000-1000000000-1000000000-1000");
+    allocate(out, &format!("\\REGISTRY\\USER\\{USER}"));
     STATUS_SUCCESS
 }
 unsafe extern "win64" fn LdrGetProcedureAddress(

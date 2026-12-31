@@ -87,6 +87,13 @@ fn find_installer(series: &Series, program: &Path) -> Option<PathBuf> {
             }
         }
     }
+    // Games made with Unreal may bring the newest one in the folder of the engine.
+    const UNREAL: &str = "Engine/Extras/Redist/en-us/vc_redist.x64.exe";
+    if series.subdir.is_empty() {
+        if let Some(path) = program.ancestors().skip(1).take(5).map(|p| p.join(UNREAL)).find(|p| p.exists()) {
+            return Some(path);
+        }
+    }
     if let Some(dir) = program.parent() {
         for rel in series.local {
             let path = dir.join(rel);
@@ -119,6 +126,20 @@ pub fn find(name: &str, program: &Path) -> Option<PathBuf> {
         });
     }
     dll.is_file().then_some(dll)
+}
+
+/// The version of the newest series, if its DLLs are there or can be unpacked.
+pub fn version(program: &Path) -> Option<[u32; 4]> {
+    let file = std::fs::read(find("vcruntime140.dll", program)?).ok()?;
+    file_version(&file)
+}
+/// Reads VS_FIXEDFILEINFO, which starts with a number of its own.
+fn file_version(file: &[u8]) -> Option<[u32; 4]> {
+    const SIGNATURE: [u8; 4] = 0xfeef_04bdu32.to_le_bytes();
+    let at = file.windows(4).rposition(|w| w == SIGNATURE)?;
+    let word = |i: usize| Some(u32::from_le_bytes(file.get(at + i..at + i + 4)?.try_into().ok()?));
+    let (high, low) = (word(8)?, word(12)?);
+    Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
 fn dll_name(raw: &str) -> Option<String> {

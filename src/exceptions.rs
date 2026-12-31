@@ -171,8 +171,9 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
     trace::event(|| {
         let from = loader::describe(record.address as usize);
         // Programs often have a handler for this that hides the place.
-        const ACCESS_VIOLATION: u32 = 0xc000_0005;
-        if record.code == ACCESS_VIOLATION {
+        const NAMING_A_THREAD: u32 = 0x406d_1388;
+        const CPP: u32 = 0xe06d_7363;
+        if !matches!(record.code, NAMING_A_THREAD | CPP) {
             print_calls(context);
         }
         format!("exception {:#x} at {from}, {:#x} {:#x}", record.code, record.info[0], record.info[1])

@@ -30,7 +30,7 @@ api! {
     ImageList_Create ImageList_Destroy ImageList_GetIconSize ImageList_GetImageCount
     ImageList_AddMasked ImageList_ReplaceIcon ImageList_Remove ImageList_GetIcon ImageList_DrawEx
     SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
-    GetUserNameA GetUserNameW OpenProcessToken OpenThreadToken DuplicateToken DuplicateTokenEx
+    GetUserNameA GetUserNameW CheckTokenMembership OpenProcessToken OpenThreadToken DuplicateToken DuplicateTokenEx
     LookupPrivilegeValueA LookupPrivilegeValueW
     AdjustTokenPrivileges AllocateLocallyUniqueId RegisterEventSourceW DeregisterEventSource ReportEventW
     RegisterTraceGuidsW RegisterTraceGuidsA UnregisterTraceGuids GetTraceLoggerHandle GetTraceEnableLevel
@@ -158,8 +158,8 @@ struct ExecuteInfo {
 }
 
 const ERROR_NO_ASSOCIATION: u32 = 1155;
-const ERROR_DIRECTORY: u32 = 267;
-const ERROR_BAD_EXE_FORMAT: u32 = 193;
+pub const ERROR_DIRECTORY: u32 = 267;
+pub const ERROR_BAD_EXE_FORMAT: u32 = 193;
 
 /// Files have no icons here. Windows then uses its own.
 unsafe extern "win64" fn ExtractIconExW(_file: *const u16, _index: i32, large: *mut usize, small: *mut usize, count: u32) -> u32 {
@@ -198,7 +198,7 @@ unsafe extern "win64" fn ShellExecuteExW(info: *mut ExecuteInfo) -> Bool {
 }
 
 unsafe fn launch(info: &ExecuteInfo) -> Result<Handle, u32> {
-    use crate::sync::{objects, Kind, Object};
+    use crate::sync::objects;
     const SEE_MASK_NOCLOSEPROCESS: u32 = 0x40;
     let text = |p: *const u16| if p.is_null() { String::new() } else { str_w(p) };
     let verb = text(info.verb);
@@ -216,36 +216,10 @@ unsafe fn launch(info: &ExecuteInfo) -> Result<Handle, u32> {
         return Err(ERROR_DIRECTORY);
     }
     let file = dir.join(path(&file).ok_or(ERROR_FILE_NOT_FOUND)?);
-    let file = file.canonicalize().map_err(|_| ERROR_FILE_NOT_FOUND)?;
-    if !file.is_file() {
-        return Err(ERROR_ACCESS_DENIED);
-    }
-    let bytes = std::fs::read(&file).map_err(|_| ERROR_ACCESS_DENIED)?;
-    let pe = crate::pe::parse(&bytes).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
-    if pe.is_dll || pe.entry_rva == 0 || pe.entry_rva >= pe.image_size {
-        return Err(ERROR_BAD_EXE_FORMAT);
-    }
-    // Only the interpreter is a host command. An absolute path cannot be mistaken for an option.
-    let own = std::env::current_exe().map_err(|_| ERROR_FILE_NOT_FOUND)?;
     // The first word has special quoting rules. All parameters use the ordinary rules.
     let args = split(&format!("program {}", text(info.parameters)));
-    let mut command = std::process::Command::new(own);
-    command.arg(file).args(&args[1..]).current_dir(dir);
-    let link = crate::kernel32::parent::offer(&mut command).map_err(|_| ERROR_ACCESS_DENIED)?;
-    let mut child = command.spawn().map_err(|_| ERROR_ACCESS_DENIED)?;
-    drop(link); // only the child has it from here on
-    let object = Object::new(Kind::Child { id: child.id(), exit_code: None });
-    let handle = if info.mask & SEE_MASK_NOCLOSEPROCESS != 0 { objects().add(object.clone()) } else { 0 };
-    // Reap the child even if the caller closes its handle immediately.
-    std::thread::spawn(move || {
-        let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(1) as u32;
-        let objects = objects();
-        if let Kind::Child { exit_code, .. } = &mut *object.kind() {
-            *exit_code = Some(code);
-        }
-        objects.wake(&object);
-    });
-    Ok(handle)
+    let child = crate::kernel32::child::start(&file, &args[1..], &dir, Default::default())?;
+    Ok(if info.mask & SEE_MASK_NOCLOSEPROCESS != 0 { objects().add(child) } else { 0 })
 }
 /// A Windows program must not start programs of macOS, so nothing is opened.
 unsafe extern "win64" fn ShellExecuteW(
@@ -273,7 +247,7 @@ unsafe extern "win64" fn GetCurrentProcessExplicitAppUserModelID(out: *mut usize
 
 /// Splits a command line by the rules of Windows: 2n backslashes before a quote are n
 /// backslashes, and one more makes the quote ordinary.
-fn split(line: &str) -> Vec<String> {
+pub fn split(line: &str) -> Vec<String> {
     let mut chars = line.chars().peekable();
     // The program name has no escapes.
     let mut name = String::new();
@@ -384,6 +358,22 @@ unsafe extern "win64" fn DuplicateTokenEx(
         *out = 0;
     }
     fail(ERROR_INVALID_HANDLE, 0)
+}
+/// Whether the user belongs to a group. Programs ask that to find out if they run as an administrator.
+unsafe extern "win64" fn CheckTokenMembership(_token: Handle, group: *const u8, out: *mut Bool) -> Bool {
+    const ERROR_INVALID_SID: u32 = 1337;
+    // Everyone, and all users of this computer: S-1-1-0, S-1-5-11 and S-1-5-32-545.
+    const GROUPS: [&[u8]; 3] = [
+        &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+        &[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0],
+        &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 2, 0, 0],
+    ];
+    if group.is_null() || *group != 1 || out.is_null() {
+        return fail(ERROR_INVALID_SID, 0);
+    }
+    let sid = std::slice::from_raw_parts(group, 8 + 4 * *group.add(1) as usize);
+    *out = GROUPS.contains(&sid) as Bool;
+    1
 }
 /// The program has no special rights.
 unsafe extern "win64" fn PrivilegeCheck(_token: Handle, _wanted: usize, out: *mut Bool) -> Bool {

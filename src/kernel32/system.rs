@@ -632,6 +632,9 @@ unsafe extern "win64" fn TerminateProcess(process: Handle, code: u32) -> Bool {
     if process == CURRENT_PROCESS {
         sys::_exit(code as i32);
     }
+    if super::child::end(process) {
+        return 1;
+    }
     fail(ERROR_INVALID_HANDLE, 0)
 }
 
