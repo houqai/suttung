@@ -3603,6 +3603,62 @@ static void debug_checks() {
     });
     CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE));
 
+    // The states of stream output buffers.
+    D3D12_SO_DECLARATION_ENTRY stream_entry = {0, "SV_Position", 0, 0, 4, 0};
+    UINT stream_stride = 16;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC stream_desc = gd;
+    stream_desc.PS = {nullptr, 0};
+    stream_desc.NumRenderTargets = 0;
+    stream_desc.RTVFormats[0] = DXGI_FORMAT_UNKNOWN;
+    stream_desc.StreamOutput = {&stream_entry, 1, &stream_stride, 1, D3D12_SO_NO_RASTERIZED_STREAM};
+    Pipeline stream_drawing;
+    CHECK(device->CreateGraphicsPipelineState(&stream_desc, OUT(stream_drawing)) == S_OK);
+    Resource stream_buffer = storage(256), stream_counter_buffer = storage(4);
+    D3D12_STREAM_OUTPUT_BUFFER_VIEW stream_view = {
+        stream_buffer->GetGPUVirtualAddress(), 256, stream_counter_buffer->GetGPUVirtualAddress(),
+    };
+    auto bind_stream = [&](auto *list) {
+        list->SetPipelineState(stream_drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->SOSetTargets(0, 1, &stream_view);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 1, 0, 0);
+    };
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(stream_buffer, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER b = transition(stream_counter_buffer, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_STREAM_OUT);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_stream(list);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(stream_buffer, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_STREAM_OUT);
+        D3D12_RESOURCE_BARRIER b = transition(stream_counter_buffer, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_stream(list);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(stream_buffer, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_STREAM_OUT);
+        D3D12_RESOURCE_BARRIER b = transition(stream_counter_buffer, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_STREAM_OUT);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        bind_stream(list);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
     // The states of the buffers of an indirect command.
     D3D12_INDIRECT_ARGUMENT_DESC draw_arguments = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW};
     D3D12_COMMAND_SIGNATURE_DESC draw_signature = {16, 1, &draw_arguments};

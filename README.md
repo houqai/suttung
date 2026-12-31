@@ -174,10 +174,10 @@ neither do games that need protection against cheating.
   pipeline state, primitive topology, root signatures and their arguments, descriptor heaps,
   vertex and index buffers and their states at draws, color and depth stencil states at draws and
   clears, target formats, sample counts and bindings at draws, buffer and texture transitions,
-  copy resource states and unordered access clear checks, indirect argument states, shader
-  resource and constant buffer states at draws and dispatches, and its message queue, queries,
-  resources in tiles that shaders can check for missing memory, and memory shared by the resources
-  of a heap.
+  copy resource states and unordered access clear checks, indirect argument states, stream output
+  states, shader resource and constant buffer states at draws and dispatches, and its message
+  queue, queries, resources in tiles that shaders can check for missing memory, and memory shared
+  by the resources of a heap.
   Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and of
   tessellated vertices, and tessellation of patches into triangles, points and lines. From macOS 15
   on also shaders up to model 6.6 (DXIL), with descriptors chosen by the shader, waves, numbers of

@@ -40,6 +40,7 @@ const STATE_DEPTH_WRITE: u32 = 0x10;
 const STATE_DEPTH_READ: u32 = 0x20;
 const STATE_NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
 const STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
+const STATE_STREAM_OUT: u32 = 0x100;
 const STATE_INDIRECT_ARGUMENT: u32 = 0x200;
 
 /// What a root parameter of one root signature holds.
@@ -160,6 +161,8 @@ pub struct List {
     depth_target: Mutex<Option<Arc<Descriptor>>>,
     /// D3D_PRIMITIVE_TOPOLOGY of the input assembler.
     topology: Mutex<u32>,
+    /// The addresses, sizes and counter addresses of the stream output targets.
+    streams: Mutex<[[u64; 3]; 4]>,
     /// A bundle may change the state in ways that a list cannot see while it records.
     has_bundle: AtomicBool,
 }
@@ -268,6 +271,30 @@ impl List {
             const PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE: u32 = 0x263;
             report(&device, 6, 1, PRIMITIVE_TOPOLOGY_MISMATCH_PIPELINE_STATE,
                 "The primitive topology does not match the pipeline state.");
+        }
+    }
+    /// Reports stream output targets whose resources are in a state other than STREAM_OUT.
+    fn check_streams(&self) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
+        let Work::Graphics(graphics) = &pipeline.work else { return };
+        if graphics.streams.is_none() {
+            return;
+        }
+        let views = *self.streams.lock().unwrap();
+        for view in views {
+            if view[0] != 0 {
+                if let Some(place) = find(view[0]) {
+                    self.check_use("stream output buffer", STATE_STREAM_OUT, self.buffer_state(&place.body));
+                }
+            }
+            if view[2] != 0 {
+                if let Some(place) = find(view[2]) {
+                    self.check_use("stream output counter", STATE_STREAM_OUT, self.buffer_state(&place.body));
+                }
+            }
         }
     }
     /// Reports a draw whose vertex or index buffers do not fit the pipeline.
@@ -758,6 +785,7 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
         targets: Mutex::default(),
         depth_target: Mutex::default(),
         topology: Mutex::default(),
+        streams: Mutex::default(),
         has_bundle: AtomicBool::new(false),
     })
 }
@@ -790,6 +818,7 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     this.targets.lock().unwrap().clear();
     *this.depth_target.lock().unwrap() = None;
     *this.topology.lock().unwrap() = 0;
+    *this.streams.lock().unwrap() = [[0; 3]; 4];
     this.has_bundle.store(false, SeqCst);
     S_OK
 }
@@ -803,6 +832,7 @@ unsafe extern "win64" fn ClearState(this: L, pipeline: This<Pipeline>) {
 unsafe extern "win64" fn DrawInstanced(this: L, count: u32, instances: u32, first: u32, first_instance: u32) {
     this.check_root(GRAPHICS, true, "draw");
     this.check_topology();
+    this.check_streams();
     this.check_buffers(false, count, instances, first);
     if count != 0 && instances != 0 {
         this.check_targets();
@@ -813,6 +843,7 @@ unsafe extern "win64" fn DrawInstanced(this: L, count: u32, instances: u32, firs
 unsafe extern "win64" fn DrawIndexedInstanced(this: L, count: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     this.check_root(GRAPHICS, true, "draw");
     this.check_topology();
+    this.check_streams();
     this.check_buffers(true, count, instances, first);
     if count != 0 && instances != 0 {
         this.check_targets();
@@ -1012,6 +1043,9 @@ unsafe extern "win64" fn IASetVertexBuffers(this: L, start: u32, count: u32, vie
 }
 unsafe extern "win64" fn SOSetTargets(this: L, start: u32, count: u32, views: *const [u64; 3]) {
     let views = if views.is_null() { vec![[0; 3]; count as usize] } else { numbers(views, count) };
+    for (slot, view) in this.streams.lock().unwrap().iter_mut().skip(start as usize).zip(&views) {
+        *slot = *view;
+    }
     this.note(Command::Streams(start, views));
 }
 unsafe extern "win64" fn SetPredication(this: L, buffer: This<Resource>, offset: u64, operation: u32) {
