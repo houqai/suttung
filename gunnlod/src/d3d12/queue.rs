@@ -50,7 +50,7 @@ impl Class for Queue {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x23a, "Command queue");
     }
 }
 pub unsafe extern "win64" fn CreateCommandQueue(
@@ -85,8 +85,8 @@ unsafe extern "win64" fn ExecuteCommandLists(this: This<Queue>, count: u32, list
     let mut player = this.player.lock().unwrap();
     this.mappings.lock().unwrap().send(&mut player);
     for list in list(lists, count).iter().flatten() {
-        if list.is_open() {
-            once("a command list was executed that is not closed".into());
+        if !list.executable() {
+            once("a command list was executed that did not close successfully".into());
             continue;
         }
         player.play(list);

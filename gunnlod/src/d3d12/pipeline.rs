@@ -12,7 +12,8 @@ use crate::msl::{Kind, Memory, Role};
 use crate::once;
 use crate::state::*;
 use crate::work::{self, Later};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const ID3D12_PIPELINE_STATE: Guid = guid(0x765a30f3, 0xf624, 0x4c6f, 0xa828_ace948622445);
@@ -207,6 +208,7 @@ pub enum Work {
 }
 pub struct Pipeline {
     device: Back<Device>,
+    key: u64,
     id: u64,
     pub root: Ref<RootSignature>,
     pub work: Work,
@@ -225,7 +227,7 @@ impl Class for Pipeline {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x23c, "Pipeline state");
     }
 }
 /// There is nothing worth keeping, since macOS has its own cache. But programs want some bytes.
@@ -239,11 +241,17 @@ unsafe extern "win64" fn GetCachedBlob(this: This<Pipeline>, out: *mut usize) ->
     S_OK
 }
 
-/// Pipeline libraries are caches of compiled pipelines for a particular graphics card. The card
-/// here compiles its own pipelines, so the bytes of another cache are left alone and a pipeline
-/// is always made from the description that the program gives when it loads it.
+/// The portable part of the cache is a name and a fingerprint of the description.
+/// Metal objects stay in memory and are rebuilt on the first load after reopening a library.
+#[derive(Clone)]
+struct Entry {
+    key: u64,
+    pipeline: Option<Ref<Pipeline>>,
+}
+type Entries = BTreeMap<Vec<u16>, Entry>;
 pub struct Library {
     device: Back<Device>,
+    entries: Mutex<Entries>,
 }
 impl Child for Library {
     fn device(&self) -> &Back<Device> {
@@ -260,14 +268,39 @@ impl Class for Library {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x3c7, "Pipeline library");
     }
 }
-unsafe extern "win64" fn StorePipeline(_this: This<Library>, name: *const u16, pipeline: This<Pipeline>) -> Hresult {
-    if name.is_null() || pipeline.get().is_none() {
+unsafe fn library_name<'a>(name: *const u16) -> &'a [u16] {
+    let len = (0..).take_while(|i| *name.add(*i) != 0).count();
+    std::slice::from_raw_parts(name, len)
+}
+unsafe extern "win64" fn StorePipeline(this: This<Library>, name: *const u16, pipeline: This<Pipeline>) -> Hresult {
+    let Some(pipeline) = pipeline.get() else { return E_INVALIDARG };
+    if name.is_null() || pipeline.device.get() != this.device.get() {
         return E_INVALIDARG;
     }
+    let mut entries = this.entries.lock().unwrap();
+    let name = library_name(name);
+    if entries.contains_key(name) { return E_INVALIDARG }
+    entries.insert(name.to_vec(), Entry { key: pipeline.key, pipeline: Some(pipeline) });
     S_OK
+}
+impl Library {
+    unsafe fn load(&self, name: *const u16, id: *const Guid, out: *mut usize,
+        build: impl FnOnce(&Ref<Device>, &Entry) -> Result<Ref<Pipeline>, Hresult>) -> Hresult {
+        let name = library_name(name);
+        let entry = self.entries.lock().unwrap().get(name).cloned();
+        let Some(entry) = entry else { return E_INVALIDARG };
+        let Ok(pipeline) = build(&self.device.get(), &entry) else { return E_INVALIDARG };
+        if entry.pipeline.is_none() {
+            let mut entries = self.entries.lock().unwrap();
+            let cached = entries.get_mut(name).unwrap().pipeline.get_or_insert(pipeline).clone();
+            drop(entries);
+            return give(cached, id, out);
+        }
+        give(pipeline, id, out)
+    }
 }
 unsafe extern "win64" fn LoadGraphicsPipeline(
     this: This<Library>, name: *const u16, desc: *const GraphicsDesc, id: *const Guid, out: *mut usize,
@@ -275,8 +308,7 @@ unsafe extern "win64" fn LoadGraphicsPipeline(
     if name.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    let device = this.device.get();
-    give_pipeline(graphics(&device, &*desc, [Bytes::NONE; 2]), id, out)
+    this.load(name, id, out, |device, entry| graphics(device, &*desc, [Bytes::NONE; 2], Some(entry)))
 }
 unsafe extern "win64" fn LoadComputePipeline(
     this: This<Library>, name: *const u16, desc: *const ComputeDesc, id: *const Guid, out: *mut usize,
@@ -284,8 +316,7 @@ unsafe extern "win64" fn LoadComputePipeline(
     if name.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    let device = this.device.get();
-    give_pipeline(compute(&device, (*desc).root, (*desc).shader), id, out)
+    this.load(name, id, out, |device, entry| compute(device, &*desc, Some(entry)))
 }
 unsafe extern "win64" fn LoadPipeline(
     this: This<Library>, name: *const u16, desc: *const Stream, id: *const Guid, out: *mut usize,
@@ -293,20 +324,51 @@ unsafe extern "win64" fn LoadPipeline(
     if name.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    let device = this.device.get();
-    give_pipeline(from_stream(&device, &*desc), id, out)
+    if (*desc).data.is_null() { return E_INVALIDARG }
+    this.load(name, id, out, |device, entry| from_stream(device, &*desc, Some(entry)))
 }
-const LIBRARY_BYTES: usize = 16;
-unsafe extern "win64" fn GetSerializedSize(_this: This<Library>) -> usize {
-    LIBRARY_BYTES
+const MAGIC: &[u8; 16] = b"gunnlodlibrary\0\x01";
+fn library_size(entries: &Entries) -> usize {
+    MAGIC.len() + 8 + entries.keys().map(|name| 12 + 2 * name.len()).sum::<usize>()
 }
-unsafe extern "win64" fn Serialize(_this: This<Library>, data: *mut u8, size: usize) -> Hresult {
-    if data.is_null() || size < LIBRARY_BYTES {
+fn checksum(bytes: &[u8]) -> [u8; 8] {
+    let mut hash = DefaultHasher::new();
+    hash.write(bytes);
+    hash.finish().to_le_bytes()
+}
+unsafe extern "win64" fn GetSerializedSize(this: This<Library>) -> usize {
+    library_size(&this.entries.lock().unwrap())
+}
+unsafe extern "win64" fn Serialize(this: This<Library>, data: *mut u8, size: usize) -> Hresult {
+    let entries = this.entries.lock().unwrap();
+    let need = library_size(&entries);
+    if data.is_null() || size < need {
         return E_INVALIDARG;
     }
-    let header = *b"gunnlodlibrary\0\0";
-    std::ptr::copy_nonoverlapping(header.as_ptr(), data, LIBRARY_BYTES);
+    let mut bytes = Vec::with_capacity(need);
+    bytes.extend(MAGIC);
+    for (name, entry) in entries.iter() {
+        bytes.extend((name.len() as u32).to_le_bytes());
+        bytes.extend(entry.key.to_le_bytes());
+        bytes.extend(name.iter().flat_map(|c| c.to_le_bytes()));
+    }
+    bytes.extend(checksum(&bytes));
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, need);
     S_OK
+}
+fn read_library(data: &[u8]) -> Option<Entries> {
+    let (bytes, sum) = data.split_last_chunk::<8>()?;
+    if checksum(bytes) != *sum { return None }
+    let mut data = bytes.strip_prefix(MAGIC)?;
+    let mut entries = Entries::new();
+    while !data.is_empty() {
+        let len = u32::from_le_bytes(data.split_off(..4)?.try_into().ok()?) as usize;
+        let key = u64::from_le_bytes(data.split_off(..8)?.try_into().ok()?);
+        let bytes = data.split_off(..2 * len)?;
+        let name = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>();
+        if name.contains(&0) || entries.insert(name, Entry { key, pipeline: None }).is_some() { return None }
+    }
+    Some(entries)
 }
 pub unsafe extern "win64" fn CreatePipelineLibrary(
     this: This<Device>, data: *const u8, len: usize, id: *const Guid, out: *mut usize,
@@ -314,7 +376,14 @@ pub unsafe extern "win64" fn CreatePipelineLibrary(
     if out.is_null() || (len != 0 && data.is_null()) {
         return E_INVALIDARG;
     }
-    give(Ref::new(Library { device: Back::new(&this.object()) }), id, out)
+    let entries = if len == 0 {
+        Entries::new()
+    } else {
+        if len > isize::MAX as usize { return E_INVALIDARG }
+        let Some(entries) = read_library(std::slice::from_raw_parts(data, len)) else { return E_INVALIDARG };
+        entries
+    };
+    give(Ref::new(Library { device: Back::new(&this.object()), entries: Mutex::new(entries) }), id, out)
 }
 
 impl Graphics {
@@ -477,9 +546,44 @@ unsafe fn root_of(device: &Ref<Device>, named: This<RootSignature>, shaders: &[B
 }
 
 /// An amplification and a mesh shader can take the place of the vertex shader and those after it.
-unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]: [Bytes; 2]) -> Result<Ref<Pipeline>, Hresult> {
+fn cached(entry: Option<&Entry>, key: u64) -> Result<Option<Ref<Pipeline>>, Hresult> {
+    match entry {
+        Some(e) if e.key != key => Err(E_INVALIDARG),
+        Some(e) => Ok(e.pipeline.clone()),
+        None => Ok(None),
+    }
+}
+unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]: [Bytes; 2],
+    entry: Option<&Entry>) -> Result<Ref<Pipeline>, Hresult> {
     let [vertex, pixel, domain, hull, geometry] = d.shaders;
     let root = root_of(device, d.root, &[vertex, pixel, domain, hull, geometry, mesh, amplification])?;
+    let attributes = attributes(d.elements.first, d.elements.count).ok_or(E_INVALIDARG)?;
+    // Hash the contents, never application pointers, padding or the optional driver cache.
+    let mut hash = DefaultHasher::new();
+    (0u8, root.layout.write(2), d.nodes, d.flags, d.topology, d.strip_cut).hash(&mut hash);
+    for shader in d.shaders.into_iter().chain([amplification, mesh]) {
+        shader.get().hash(&mut hash);
+    }
+    let r = &d.raster;
+    (r.fill, r.cull, r.front_counter_clockwise, r.bias, r.bias_clamp.to_bits(), r.slope_bias.to_bits(),
+        r.depth_clip, r.multisample, r.smooth_lines, r.forced_samples, r.conservative).hash(&mut hash);
+    let targets = d.targets.get(..d.target_count as usize).ok_or(E_INVALIDARG)?;
+    (targets, d.depth_format, d.samples, d.sample_mask, d.blend, d.depth).hash(&mut hash);
+    attributes.len().hash(&mut hash);
+    for a in &attributes { a.hash_layout(&mut hash) }
+    let s = &d.streams;
+    if (s.count != 0 && s.entries.is_null()) || (s.stride_count != 0 && s.strides.is_null()) || s.stride_count > 4 {
+        return Err(E_INVALIDARG);
+    }
+    (s.count, s.stream, s.stride_count).hash(&mut hash);
+    for i in 0..s.count as usize {
+        let e = &*s.entries.add(i);
+        let name = (!e.name.is_null()).then(|| std::ffi::CStr::from_ptr(e.name).to_bytes());
+        (e.stream, name, e.index, e.first, e.count, e.buffer).hash(&mut hash);
+    }
+    for i in 0..s.stride_count as usize { (*s.strides.add(i)).hash(&mut hash) }
+    let key = hash.finish();
+    if let Some(pipeline) = cached(entry, key)? { return Ok(pipeline) }
     let is_mesh = mesh.len != 0;
     if is_mesh && !has_mesh_shaders() {
         return Err(E_INVALIDARG);
@@ -498,7 +602,6 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     if is_wrong {
         return Err(E_INVALIDARG);
     }
-    let attributes = attributes(d.elements.first, d.elements.count).ok_or(E_INVALIDARG)?;
     let vertex = vertex.for_layout(&attributes);
     let dual_source = d.blend.is_dual_source();
     let mut depth = d.depth;
@@ -615,7 +718,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
             samples: d.samples[0].max(1), topology: work.topology, generated: 0,
         });
     }
-    Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), root, work: Work::Graphics(Box::new(work)) }))
+    Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), key, root, work: Work::Graphics(Box::new(work)) }))
 }
 unsafe fn give_pipeline(pipeline: Result<Ref<Pipeline>, Hresult>, id: *const Guid, out: *mut usize) -> Hresult {
     if let Err(e) = &pipeline {
@@ -637,13 +740,17 @@ pub unsafe extern "win64" fn CreateGraphicsPipelineState(
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    give_pipeline(graphics(&this.object(), &*desc, [Bytes::NONE; 2]), id, out)
+    give_pipeline(graphics(&this.object(), &*desc, [Bytes::NONE; 2], None), id, out)
 }
-unsafe fn compute(device: &Ref<Device>, named: This<RootSignature>, shader: Bytes) -> Result<Ref<Pipeline>, Hresult> {
-    let root = root_of(device, named, &[shader])?;
-    let code = shader.code(device, Stage::Compute)?;
+unsafe fn compute(device: &Ref<Device>, d: &ComputeDesc, entry: Option<&Entry>) -> Result<Ref<Pipeline>, Hresult> {
+    let root = root_of(device, d.root, &[d.shader])?;
+    let mut hash = DefaultHasher::new();
+    (1u8, root.layout.write(2), d.nodes, d.flags, d.shader.get()).hash(&mut hash);
+    let key = hash.finish();
+    if let Some(pipeline) = cached(entry, key)? { return Ok(pipeline) }
+    let code = d.shader.code(device, Stage::Compute)?;
     let work = Work::Compute(Part::new(code, Role::Usual, root::ALL));
-    Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), root, work }))
+    Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), key, root, work }))
 }
 pub unsafe extern "win64" fn CreateComputePipelineState(
     this: This<Device>, desc: *const ComputeDesc, id: *const Guid, out: *mut usize,
@@ -651,7 +758,7 @@ pub unsafe extern "win64" fn CreateComputePipelineState(
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    give_pipeline(compute(&this.object(), (*desc).root, (*desc).shader), id, out)
+    give_pipeline(compute(&this.object(), &*desc, None), id, out)
 }
 
 // --- Descriptions in parts ---
@@ -677,7 +784,7 @@ impl GraphicsDesc {
     }
 }
 /// Each part starts at a multiple of 8, with its kind and then its contents.
-unsafe fn from_stream(device: &Ref<Device>, stream: &Stream) -> Result<Ref<Pipeline>, Hresult> {
+unsafe fn from_stream(device: &Ref<Device>, stream: &Stream, entry: Option<&Entry>) -> Result<Ref<Pipeline>, Hresult> {
     let mut d = GraphicsDesc::new();
     let mut compute_shader = Bytes::NONE;
     let mut meshes = [Bytes::NONE; 2];
@@ -750,12 +857,19 @@ unsafe fn from_stream(device: &Ref<Device>, stream: &Stream) -> Result<Ref<Pipel
             }
             0x10 => d.depth_format = number,
             0x11 => d.samples = *(p as *const [u32; 2]),
+            0x12 => d.nodes = number,
+            0x14 => d.flags = number,
             0x18 | 0x19 => meshes[kind as usize - 0x18] = *(p as *const Bytes),
             _ => {}
         }
         at = (at + offset + len).next_multiple_of(8);
     }
-    if compute_shader.len != 0 { compute(device, d.root, compute_shader) } else { graphics(device, &d, meshes) }
+    if compute_shader.len != 0 {
+        let desc = ComputeDesc { root: d.root, shader: compute_shader, nodes: d.nodes, cached: Bytes::NONE, flags: d.flags };
+        compute(device, &desc, entry)
+    } else {
+        graphics(device, &d, meshes, entry)
+    }
 }
 pub unsafe extern "win64" fn CreatePipelineState(
     this: This<Device>, stream: *const Stream, id: *const Guid, out: *mut usize,
@@ -763,5 +877,5 @@ pub unsafe extern "win64" fn CreatePipelineState(
     if stream.is_null() || (*stream).data.is_null() {
         return E_INVALIDARG;
     }
-    give_pipeline(from_stream(&this.object(), &*stream), id, out)
+    give_pipeline(from_stream(&this.object(), &*stream, None), id, out)
 }

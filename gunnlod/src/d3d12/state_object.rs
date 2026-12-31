@@ -72,7 +72,7 @@ impl Class for StateObject {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0, "State object");
     }
 }
 unsafe extern "win64" fn GetShaderIdentifier(this: This<StateObject>, name: *const u16) -> *const Identifier {

@@ -375,7 +375,7 @@ impl Class for Heap {
         })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x243, "Heap");
     }
 }
 unsafe extern "win64" fn GetHeapDesc(this: This<Heap>, out: *mut HeapDesc) -> *mut HeapDesc {
@@ -453,7 +453,7 @@ impl Class for Resource {
         })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x23f, "Resource");
     }
 }
 unsafe extern "win64" fn Map(this: This<Resource>, _sub: u32, _read: *const [usize; 2], out: *mut *mut u8) -> Hresult {

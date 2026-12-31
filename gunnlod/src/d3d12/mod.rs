@@ -37,6 +37,19 @@ const ID3D_BLOB: Guid = guid(0x8ba5fb08, 0x5195, 0x40e2, 0xac58_0d989c3a0102);
 /// What all objects of a device have.
 trait Child: Class {
     fn device(&self) -> &Back<Device>;
+    /// Only count objects that the application still references. Holding a reference
+    /// here would keep the device alive after the last application release.
+    fn track(&self, yes: bool, id: u32, name: &'static str) where Self: Sized {
+        let device = self.device().get();
+        self.device().used(yes);
+        let address = self as *const Self as usize;
+        let mut state = device.debug.lock().unwrap();
+        if yes {
+            state.live.insert(address, (id, name));
+        } else {
+            state.live.remove(&address);
+        }
+    }
 }
 unsafe extern "win64" fn GetDevice<T: Child>(this: This<T>, id: *const Guid, out: *mut usize) -> Hresult {
     query(from_address::<Device>(this.device().get().address()), id, out)

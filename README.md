@@ -170,13 +170,15 @@ neither do games that need protection against cheating.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
   tables, root signatures 1.0 and 1.1, render passes, predication, clearing parts of targets,
-  indirect drawing that can change arguments, pipeline libraries, the debug layer's checks of
+  indirect drawing with argument and count buffer validation, clearing command list state,
+  pipeline libraries with named entries and checks of the pipeline descriptions, the debug layer's checks of
   pipeline state, primitive topology, root signatures and their arguments, descriptor heaps,
   vertex and index buffers and their states at draws, color and depth stencil states at draws and
   clears, target formats, sample counts and bindings at draws, buffer and texture transitions,
   copy resource states and unordered access clear checks, indirect argument states, stream output
   states, shader resource and constant buffer states at draws and dispatches, and its message
-  queue, queries, resources in tiles that shaders can check for missing memory, and memory shared
+  queue with storage and retrieval filters, reports of live application objects, queries,
+  resources in tiles that shaders can check for missing memory, and memory shared
   by the resources of a heap.
   Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and of
   tessellated vertices, and tessellation of patches into triangles, points and lines. From macOS 15
@@ -184,7 +186,9 @@ neither do games that need protection against cheating.
   16 bits, functions that are not inlined, mesh and amplification shaders, tessellation into
   triangles, points and lines, and ray tracing of tier 1.1 with static samplers in local root
   signatures, descriptions inside libraries and their named associations, and acceleration
-  structures that can be stored in files.
+  structures that can be stored in files even after releasing their build inputs.
+  The GPU generates isolines for drawing and stream output. Shader model 6 also supports
+  64-bit integer wave products and exclusive prefix products.
 
 ## What is missing
 
@@ -199,7 +203,10 @@ neither do games that need protection against cheating.
   for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
 - In Direct3D 12: reserved resources need macOS 26.4 and only have two dimensions. Shaders see
   whether all accessed tiles of a reserved texture are mapped, but always see those of a buffer as
-  mapped. The debug layer reports missing or mismatched pipeline and root signature state, invalid
+  mapped. Pipeline libraries save names and description fingerprints. Metal compiles pipelines
+  again on first use after loading a library. Some stream output and point tessellation paths
+  read factors back on the CPU. The debug layer does not instrument shaders for GPU validation.
+  It reports missing or mismatched pipeline and root signature state, invalid
   or missing root arguments, missing or invalid vertex and index buffers, inconsistent buffer and
   texture transitions within a command list, and copies of resources in the wrong state. It does
   not check most other misuse of the API.

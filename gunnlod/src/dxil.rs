@@ -2655,7 +2655,11 @@ impl Writer<'_> {
                 if ty == "ulong" {
                     let name = match *name {
                         "simd_product" | "simd_prefix_exclusive_product" => {
-                            return Err("products of whole numbers with 64 bits over a wave are not supported".into());
+                            let end = if op == 119 { "64u" } else {
+                                self.builtin("in_lane", "uint", "thread_index_in_simdgroup")
+                            };
+                            let value = x(self, 0)?;
+                            return self.set(id, &format!("long_product({value}, {end})"));
                         }
                         "simd_prefix_exclusive_sum" => "long_sum_before",
                         _ => &name.replace("simd", "long"),
@@ -2943,6 +2947,18 @@ static ulong long_or(ulong x) { return as_type<ulong>(simd_or(as_type<uint2>(x))
 static ulong long_xor(ulong x) { return as_type<ulong>(simd_xor(as_type<uint2>(x))); }
 static ulong long_first(ulong x) { return as_type<ulong>(simd_broadcast_first(as_type<uint2>(x))); }
 static ulong long_shuffle(ulong x, ushort lane) { return as_type<ulong>(simd_shuffle(as_type<uint2>(x), lane)); }
+static ulong long_product(ulong x, uint end) {
+    // Keep the shuffle uniform even for an exclusive prefix on a divergent wave.
+    ulong lanes = ulong(simd_vote::vote_t(simd_ballot(true)));
+    ulong product = 1ul;
+    while (lanes != 0ul) {
+        ushort lane = ushort(ctz(lanes));
+        ulong next = long_shuffle(x, lane);
+        product *= lane < end ? next : 1ul;
+        lanes &= lanes - 1ul;
+    }
+    return product;
+}
 static bool bool_first(bool x) { return simd_broadcast_first(uint(x)) != 0; }
 static bool bool_shuffle(bool x, ushort lane) { return simd_shuffle(uint(x), lane) != 0; }
 ";
@@ -3170,6 +3186,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                 start.insert_str(0, "    float2 in_domain = as_type<float2>(coordinates[in_grid].xy);\n");
             }
             start.insert_str(0, "    uint in_patch = coordinates[in_grid].z;\n");
+            start.insert_str(0, "    if (coordinates[in_grid].z == ~0u) return;\n");
             parameters.push("uint in_grid [[thread_position_in_grid]]".into());
         }
         (Stage::Domain, _) => {

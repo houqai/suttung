@@ -101,12 +101,12 @@ impl Player {
     }
 
     pub(super) fn build(&mut self, build: &Build) {
-        if let Err(e) = self.try_build(build) {
+        if let Err(e) = self.try_build(build, None) {
             once(format!("something for ray tracing is not built: {e}"));
         }
         self.materialize_pending();
     }
-    fn try_build(&mut self, build: &Build) -> Result<(), String> {
+    fn try_build(&mut self, build: &Build, saved: Option<Vec<Arc<Body>>>) -> Result<(), String> {
         let device = metal::device().ok_or("no graphics card")?;
         if self.order.is_none() {
             // Metal does not see which structures shaders and other structures use.
@@ -162,9 +162,39 @@ impl Player {
                     new.object.0 => Id, d.0 => Id, scratch.buffer.0 => Id, at => usize; ());
             }
         });
+        let mut inputs = build.inputs.clone();
+        // Deserialized structures already own their inputs. Ordinary builds must survive
+        // both writes to the source buffers and their destruction after the build fence.
+        let mut owned = Vec::new();
+        if let Some(saved) = saved {
+            owned = saved;
+        } else {
+            inputs.snapshot(|address, len, indirect| {
+                if len == 0 {
+                    return Ok(0);
+                }
+                let source = find(address).ok_or("missing build input")?;
+                let bytes = if indirect { len / 64 * 8 } else { len };
+                if bytes > source.body.size() - source.offset {
+                    return Err("short build input".into());
+                }
+                let block = Block::new(len).ok_or("no memory for build inputs")?;
+                let body = Body::listed(block.clone(), len);
+                if indirect {
+                    let (buffer, at) = source.body.buffer().ok_or("missing instances")?;
+                    self.helper("gather_instances").ok_or("cannot gather instance descriptors")?;
+                    self.run_helper("gather_instances", &[(block.buffer.0, 0), (buffer, at + source.offset)], &[], len / 64);
+                } else {
+                    self.copy_bytes(&(body.clone(), 0), &(source.body, source.offset as u64), len);
+                }
+                let address = body.address;
+                owned.push(body);
+                Ok(address)
+            })?;
+        }
         new.set_pending(false);
-        new.remember(build.inputs.clone(), build.flags);
-        new.set_stored(None);
+        new.remember(inputs, build.flags);
+        new.set_owned(owned);
         self.put(build.to, new)
     }
     /// Makes an encoder for commands with structures.
@@ -222,7 +252,6 @@ impl Player {
                     }
                     new.set_owned(source.owned());
                     new.set_pending(source.is_pending());
-                    new.set_stored(source.stored());
                     self.with_structures(|e| {
                         msg!(e, "copyAccelerationStructure:toAccelerationStructure:", source.object.0 => Id,
                             new.object.0 => Id; ());
@@ -238,10 +267,7 @@ impl Player {
             SERIALIZE => {
                 let source = structure(from)?;
                 self.wait_for_indirect();
-                let bytes = match source.stored() {
-                    Some(bytes) => bytes,
-                    None => serialize(&source).map_err(once).ok()?,
-                };
+                let bytes = serialize(&source).map_err(once).ok()?;
                 self.write_stored(to, &bytes).map_err(once).ok()?;
                 Some(())
             }
@@ -293,12 +319,9 @@ impl Player {
             return Some(());
         }
         let build = Build { to, from: None, inputs: loaded.inputs, flags: loaded.flags };
-        if let Err(e) = self.try_build(&build) {
+        if let Err(e) = self.try_build(&build, Some(loaded.owned)) {
             once(format!("something for ray tracing is not built: {e}"));
             return None;
-        }
-        if let Some(structure) = structure(to) {
-            structure.set_owned(loaded.owned);
         }
         Some(())
     }
@@ -324,13 +347,8 @@ impl Player {
                 }
                 let owned = old.owned();
                 let build = Build { to: address, from: None, inputs: definition.inputs, flags: definition.flags };
-                match self.try_build(&build) {
-                    Ok(()) => {
-                        if let Some(structure) = structure(address) {
-                            structure.set_owned(owned);
-                        }
-                        progress = true;
-                    }
+                match self.try_build(&build, Some(owned)) {
+                    Ok(()) => progress = true,
                     Err(e) => once(format!("something for ray tracing is not built: {e}")),
                 }
             }
@@ -363,21 +381,7 @@ impl Player {
         for address in structures {
             if kind == SERIALIZATION {
                 let (size, bottom) = match structure(*address) {
-                    Some(structure) => match structure.stored() {
-                        Some(bytes) => {
-                            let at = &bytes[48..56];
-                            (bytes.len() as u64, u64::from_le_bytes(at.try_into().unwrap()))
-                        }
-                        None => match serialization_info(&structure) {
-                            Ok((size, bottom)) => {
-                                if let Ok(bytes) = serialize(&structure) {
-                                    structure.set_stored(Some(bytes));
-                                }
-                                (size, bottom)
-                            }
-                            Err(_) => (0, 0),
-                        },
-                    },
+                    Some(structure) => serialization_info(&structure).unwrap_or_default(),
                     None => (0, 0),
                 };
                 bytes.extend(size.to_le_bytes());

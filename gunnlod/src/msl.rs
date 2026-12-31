@@ -1882,6 +1882,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             start.insert_str(0, "    float2 in_domain = as_type<float2>(coordinates[in_grid].xy);\n");
         }
         start.insert_str(0, "    uint in_patch = coordinates[in_grid].z;\n");
+        start.insert_str(0, "    if (coordinates[in_grid].z == ~0u) return;\n");
         parameters.push("uint in_grid [[thread_position_in_grid]]".into());
     } else if domain_capture {
         let ty = if w.domain == 3 { "float2" } else { "float3" };

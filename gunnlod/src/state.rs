@@ -518,6 +518,10 @@ impl Class for InputLayout {
     }
 }
 impl Attribute {
+    pub fn hash_layout(&self, key: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        (&self.name, self.index, self.dxgi, self.slot, self.offset, self.per_instance, self.step).hash(key);
+    }
     /// Whether this is what a shader calls `e`.
     pub fn is(&self, e: &Element) -> bool {
         self.name == e.name && self.index == e.index
@@ -536,6 +540,9 @@ pub struct InputElement {
 }
 /// Reads the description of an input layout. None if something in it is wrong.
 pub unsafe fn attributes(elements: *const InputElement, count: u32) -> Option<Vec<Attribute>> {
+    if count > 32 || (count != 0 && elements.is_null()) {
+        return None;
+    }
     let mut ends = [0; 32];
     let mut attributes = Vec::new();
     for i in 0..count as usize {
@@ -586,7 +593,7 @@ pub unsafe extern "win64" fn CreateInputLayout(
 
 /// D3D11_RENDER_TARGET_BLEND_DESC1
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Hash)]
 pub struct TargetBlend {
     pub enabled: i32,
     pub logic: i32,
@@ -610,7 +617,7 @@ struct TargetBlend0 {
     mask: u8,
 }
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash)]
 pub struct BlendDesc<T> {
     pub alpha_to_coverage: i32,
     pub independent: i32,
@@ -712,7 +719,7 @@ pub unsafe extern "win64" fn CreateBlendState(this: This<Device>, desc: *const u
 
 /// D3D11_DEPTH_STENCIL_DESC
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Hash)]
 pub struct DepthDesc {
     enabled: i32,
     writes: u32,

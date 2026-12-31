@@ -140,6 +140,8 @@ pub struct Player {
     handed: Handed,
     /// Memory for draw commands, how much of it is used, and its size.
     scratch: Option<(Arc<Block>, usize, usize)>,
+    /// Only the GPU writes this memory. The next draw on this queue can reuse it.
+    isolines: Option<(Arc<Block>, usize)>,
     /// What is left of PATIENCE for this frame.
     pub patience: Duration,
 }
@@ -180,6 +182,7 @@ impl Player {
             order: None,
             handed: Handed::default(),
             scratch: None,
+            isolines: None,
             patience: PATIENCE,
         })
     }
@@ -454,6 +457,7 @@ impl Player {
             Command::Scissors(all) => self.change(|s| s.scissors.clone_from(all)),
             Command::BlendFactor(factor) => self.change(|s| s.blend_factor = *factor),
             Command::StencilReference(reference) => self.change(|s| s.stencil_reference = *reference),
+            Command::ClearState => self.change(|s| *s = Set { blend_factor: [0.0; 4], ..Set::default() }),
             Command::Pipeline(pipeline) => self.change(|s| s.pipeline = Some(pipeline.clone())),
             Command::Predication(condition) => self.set_predicate(condition),
             Command::EndTarget(body) => {
@@ -471,12 +475,19 @@ impl Player {
                 }
             }
             Command::Heaps(heaps) => self.change(|s| s.heaps.clone_from(heaps)),
-            Command::Bundle(bundle) => bundle.commands().iter().for_each(|c| self.command(c)),
+            Command::Bundle(bundle) => {
+                self.change(|s| {
+                    s.topology = 0;
+                    s.pipeline = None;
+                });
+                bundle.commands().iter().for_each(|c| self.command(c));
+            }
             Command::Root(which, signature) => self.change(|s| {
                 let root = &mut s.roots[*which];
-                if root.signature.as_ref() != Some(signature) {
-                    let arguments = (0..signature.layout.parameters()).map(|_| Bound::None).collect();
-                    *root = Root { signature: Some(signature.clone()), arguments };
+                if root.signature != *signature {
+                    let count = signature.as_ref().map_or(0, |r| r.layout.parameters());
+                    let arguments = (0..count).map(|_| Bound::None).collect();
+                    *root = Root { signature: signature.clone(), arguments };
                 }
             }),
             Command::Argument(which, parameter, argument) => self.apply_argument(*which, *parameter, argument),
@@ -484,7 +495,7 @@ impl Player {
                 s.indices = view.and_then(|(address, _, dxgi)| Some((find(address)?, (dxgi == format::R32_UINT) as usize)));
             }),
             Command::Vertices(start, views) => self.change(|s| {
-                for (slot, (address, stride)) in s.vertices.iter_mut().skip(*start as usize).zip(views) {
+                for (slot, (address, _, stride)) in s.vertices.iter_mut().skip(*start as usize).zip(views) {
                     *slot = find(*address).map(|place| (place, *stride));
                 }
             }),
@@ -744,7 +755,7 @@ impl Player {
 
     /// A small shader of our own.
     fn helper(&mut self, name: &'static str) -> Option<Obj> {
-        const SOURCE: &str = "\
+        const SOURCE: &str = concat!("\
 #include <metal_stdlib>
 using namespace metal;
 kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buffer(1)]], constant ulong2& at [[buffer(2)]],
@@ -792,6 +803,10 @@ kernel void ray_counts(device uint* to [[buffer(0)]], device packed_uint3& group
     groups = packed_uint3((from[22] + 7u) / 8u, (from[23] + 3u) / 4u, from[24]);
 }
 struct Behind { const device FromInstance* instance; };
+kernel void gather_instances(device FromInstance* to [[buffer(0)]], const device Behind* from [[buffer(1)]],
+                             uint i [[thread_position_in_grid]]) {
+    to[i] = *from[i].instance;
+}
 kernel void instances_behind(device ToInstance* to [[buffer(0)]], device uint* contributions [[buffer(1)]],
                              const device Behind* from [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     instance(to[i], contributions[i], *from[i].instance);
@@ -800,7 +815,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
     // Bytes of a primitive, primitives, and the size of the buffer.
     used += min(s.y, used < s.z ? (s.z - used) / s.x : 0u) * s.x;
 }
-";
+", include_str!("player/isolines.metal"));
         self.helpers.entry(name).or_insert_with(|| compute_pipeline(SOURCE, name)).clone()
     }
     /// Runs one for a number of threads.

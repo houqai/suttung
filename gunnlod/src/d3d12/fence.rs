@@ -28,7 +28,7 @@ impl Class for Fence {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x244, "Fence");
     }
 }
 unsafe extern "win64" fn GetCompletedValue(this: This<Fence>) -> u64 {

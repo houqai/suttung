@@ -1,6 +1,6 @@
 //! Command lists, and the objects that belong to them.
 use super::descriptors::{read, Descriptor, DescriptorHeap, SubresourceRange};
-use super::memory::{find, Block, Body, Footprint, Resource, Sub};
+use super::memory::{Block, Body, Footprint, Resource, Sub};
 use super::pipeline::{Part, Pipeline, Work};
 use super::rays::*;
 use super::state_object::StateObject;
@@ -70,6 +70,7 @@ pub enum Argument {
 }
 /// What a command list has noted. `GRAPHICS` or `COMPUTE` comes first where both exist.
 pub enum Command {
+    ClearState,
     Draw { count: u32, instances: u32, first: u32, first_instance: u32 },
     DrawIndexed { count: u32, instances: u32, first: u32, base: i32, first_instance: u32 },
     Dispatch([u32; 3]),
@@ -97,12 +98,12 @@ pub enum Command {
     EndWrites,
     Bundle(Ref<List>),
     Heaps(Vec<Ref<DescriptorHeap>>),
-    Root(usize, Ref<RootSignature>),
+    Root(usize, Option<Ref<RootSignature>>),
     Argument(usize, u32, Argument),
     /// Address, size and format.
     Indices(Option<(u64, u32, u32)>),
-    /// The first slot, and address and stride of each.
-    Vertices(u32, Vec<(u64, u32)>),
+    /// The first slot, and address, size and stride of each.
+    Vertices(u32, Vec<(u64, u32, u32)>),
     /// The first buffer that gets vertices. Of each: address, size, and where the number of bytes is.
     Streams(u32, Vec<[u64; 3]>),
     Targets(Vec<Option<Arc<Descriptor>>>, Option<Arc<Descriptor>>),
@@ -136,6 +137,7 @@ pub struct List {
     /// Notes that are complete stay until the list is reset.
     commands: Mutex<Vec<Command>>,
     is_open: AtomicBool,
+    invalid: AtomicBool,
     /// What has to be resolved at the end of the current render pass.
     resolves: Mutex<Vec<Command>>,
     /// The pipeline state and the root signatures, for checks of the debug layer.
@@ -163,8 +165,6 @@ pub struct List {
     topology: Mutex<u32>,
     /// The addresses, sizes and counter addresses of the stream output targets.
     streams: Mutex<[[u64; 3]; 4]>,
-    /// A bundle may change the state in ways that a list cannot see while it records.
-    has_bundle: AtomicBool,
 }
 impl Child for List {
     fn device(&self) -> &Back<Device> {
@@ -205,7 +205,7 @@ impl Class for List {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x23d, "Command list");
     }
 }
 impl List {
@@ -215,8 +215,47 @@ impl List {
     pub fn is_open(&self) -> bool {
         self.is_open.load(SeqCst)
     }
+    pub fn executable(&self) -> bool {
+        !self.is_open() && !self.invalid.load(SeqCst)
+    }
     pub fn note(&self, command: Command) {
         self.commands().push(command);
+    }
+    fn checking(&self) -> bool {
+        is_enabled() && self.kind != 1
+    }
+    fn bind_root(&self, which: usize, signature: &Option<Ref<RootSignature>>) {
+        let mut roots = self.roots.lock().unwrap();
+        if roots[which] != *signature {
+            roots[which] = signature.clone();
+            let count = signature.as_ref().map_or(0, |s| s.layout.parameters());
+            self.arguments.lock().unwrap()[which] = vec![BoundArgument::None; count];
+            self.arguments_unknown.store(false, SeqCst);
+        }
+    }
+    /// A bundle inherits arguments and writes its changes back into the parent list.
+    fn inherit(&self, command: &Command) {
+        match command {
+            Command::Pipeline(p) => *self.pipeline.lock().unwrap() = Some(p.clone()),
+            Command::Root(which, signature) => self.bind_root(*which, signature),
+            Command::Argument(which, parameter, value) => {
+                if let Some(slot) = self.arguments.lock().unwrap()[*which].get_mut(*parameter as usize) {
+                    *slot = match value {
+                        Argument::Table(first) => BoundArgument::Table(*first),
+                        Argument::Address(address) => BoundArgument::Address(*address),
+                        Argument::Numbers(..) => return,
+                    };
+                }
+            }
+            Command::Topology(topology) => *self.topology.lock().unwrap() = *topology,
+            Command::Indices(view) => *self.indices.lock().unwrap() = *view,
+            Command::Vertices(start, views) => {
+                let mut slots = self.vertices.lock().unwrap();
+                for (slot, view) in slots.iter_mut().skip(*start as usize).zip(views) { *slot = *view }
+            }
+            Command::Heaps(heaps) => self.heaps.lock().unwrap().clone_from(heaps),
+            _ => {}
+        }
     }
     /// Reports a draw or a dispatch that has no pipeline state, no root signature, or the wrong one.
     fn check_root(&self, which: usize, is_graphics: bool, what: &str) {
@@ -227,7 +266,7 @@ impl List {
         const DISPATCH_ROOT_SIGNATURE_MISMATCH: u32 = 0x3b9;
         const STATE_SETTING: u32 = 6;
         const ERROR: u32 = 1;
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let device = self.device.get();
@@ -253,7 +292,7 @@ impl List {
     }
     /// Reports a draw whose topology is not of the kind that the pipeline state names.
     fn check_topology(&self) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
@@ -275,7 +314,7 @@ impl List {
     }
     /// Reports stream output targets whose resources are in a state other than STREAM_OUT.
     fn check_streams(&self) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
@@ -286,14 +325,10 @@ impl List {
         let views = *self.streams.lock().unwrap();
         for view in views {
             if view[0] != 0 {
-                if let Some(place) = find(view[0]) {
-                    self.check_use("stream output buffer", STATE_STREAM_OUT, self.buffer_state(&place.body));
-                }
+                self.check_use("stream output buffer", STATE_STREAM_OUT, self.address_state(view[0]));
             }
             if view[2] != 0 {
-                if let Some(place) = find(view[2]) {
-                    self.check_use("stream output counter", STATE_STREAM_OUT, self.buffer_state(&place.body));
-                }
+                self.check_use("stream output counter", STATE_STREAM_OUT, self.address_state(view[2]));
             }
         }
     }
@@ -306,7 +341,7 @@ impl List {
         const INDEX_BUFFER_TOO_SMALL: u32 = 0xd5;
         const STATE_SETTING: u32 = 6;
         const ERROR: u32 = 1;
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) || count == 0 || instances == 0 {
+        if !self.checking() || count == 0 || instances == 0 {
             return;
         }
         let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
@@ -357,10 +392,7 @@ impl List {
             report(&device, STATE_SETTING, ERROR, VERTEX_BUFFER_STRIDE_TOO_SMALL, text);
         }
         for address in used_buffers {
-            if let Some(place) = find(address) {
-                let state = self.buffer_state(&place.body);
-                self.check_use("vertex buffer", STATE_VERTEX_AND_CONSTANT_BUFFER, state);
-            }
+            self.check_use("vertex buffer", STATE_VERTEX_AND_CONSTANT_BUFFER, self.address_state(address));
         }
         if !indexed {
             return;
@@ -369,10 +401,7 @@ impl List {
             report(&device, STATE_SETTING, ERROR, INDEX_BUFFER_NOT_SET, "An indexed draw has no index buffer.");
             return;
         };
-        if let Some(place) = find(address) {
-            let state = self.buffer_state(&place.body);
-            self.check_use("index buffer", STATE_INDEX_BUFFER, state);
-        }
+        self.check_use("index buffer", STATE_INDEX_BUFFER, self.address_state(address));
         let bytes: u64 = match format {
             57 => 2, // DXGI_FORMAT_R16_UINT
             42 => 4, // DXGI_FORMAT_R32_UINT
@@ -389,7 +418,7 @@ impl List {
     }
     /// Reports a root parameter that the current root signature does not take that way.
     fn check_root_parameter(&self, which: usize, valid: impl FnOnce(&RootSignature) -> bool, id: u32, text: &str) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let root = self.roots.lock().unwrap()[which].clone();
@@ -401,7 +430,7 @@ impl List {
     }
     /// Reports a buffer transition that does not start where the previous one ended.
     fn check_transition(&self, body: &Arc<Body>, before: u32, after: u32) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let key = Arc::as_ptr(body) as usize;
@@ -423,7 +452,7 @@ impl List {
     }
     /// Reports a texture transition that does not start where the previous one ended.
     fn check_texture_transition(&self, body: &Arc<Body>, subresource: u32, before: u32, after: u32) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(desc) = body.desc() else { return };
@@ -477,6 +506,16 @@ impl List {
     fn buffer_state(&self, body: &Arc<Body>) -> Option<u32> {
         self.states.lock().unwrap().get(&(Arc::as_ptr(body) as usize)).map(|(_, state)| *state)
     }
+    /// A GPU address can refer to a placed buffer inside a heap. Avoid guessing between
+    /// overlapping aliases with different states when a view only gives us an address.
+    fn address_state(&self, address: u64) -> Option<u32> {
+        let states = self.states.lock().unwrap();
+        let mut matches = states.values().filter_map(|(body, state)| {
+            (address.checked_sub(body.address)? < body.size() as u64).then_some(*state)
+        });
+        let first = matches.next()?;
+        matches.all(|state| state == first).then_some(first)
+    }
     /// The state of one subresource of a texture.
     fn texture_state(&self, body: &Arc<Body>, subresource: u32) -> Option<u32> {
         let desc = body.desc()?;
@@ -489,7 +528,7 @@ impl List {
     }
     /// Reports a command that needs a resource in a state that it does not have.
     fn check_use(&self, what: &str, required: u32, state: Option<u32>) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(state) = state else { return };
@@ -501,7 +540,7 @@ impl List {
     }
     /// Reports a command that needs a resource in one of several states.
     fn check_use_any(&self, what: &str, allowed: u32, state: Option<u32>) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(state) = state else { return };
@@ -517,7 +556,7 @@ impl List {
             self.check_use(what, required, self.buffer_state(body));
             return;
         }
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let state = {
@@ -556,7 +595,7 @@ impl List {
     }
     /// Reports a render target whose resource is in a state other than the one the operation needs.
     fn check_target_use(&self, target: &Descriptor, required: u32, what: &str) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(view) = target.target else { return };
@@ -575,7 +614,7 @@ impl List {
     }
     /// The same for a target that may be in one of several states.
     fn check_target_use_any(&self, target: &Descriptor, allowed: u32, what: &str) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(view) = target.target else { return };
@@ -594,7 +633,7 @@ impl List {
     }
     /// Reports a target whose format differs from the one that the pipeline state names.
     fn check_target_format(&self, target: &Descriptor, expected: Option<u32>, what: &str, id: u32) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let (Some(view), Some(expected)) = (target.target, expected) else { return };
@@ -606,7 +645,7 @@ impl List {
     }
     /// Reports a target whose sample count differs from the one that the pipeline state names.
     fn check_target_samples(&self, target: &Descriptor, expected: u32, what: &str, id: u32) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(view) = target.target else { return };
@@ -618,7 +657,7 @@ impl List {
     }
     /// Reports the bound render targets that the current pipeline uses in the wrong state or form.
     fn check_targets(&self) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+        if !self.checking() {
             return;
         }
         let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
@@ -731,9 +770,7 @@ impl List {
                         Some(BoundArgument::Address(address)) if *address != 0 => *address,
                         _ => continue,
                     };
-                    if let Some(place) = find(address) {
-                        self.check_use_any(what, allowed, self.buffer_state(&place.body));
-                    }
+                    self.check_use_any(what, allowed, self.address_state(address));
                 }
                 _ => {}
             }
@@ -741,7 +778,7 @@ impl List {
     }
     /// Reports the shader resources of the current pipeline that the operation uses in the wrong state.
     fn check_shader_resources(&self, which: usize) {
-        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) || self.arguments_unknown.load(SeqCst) {
+        if !self.checking() || self.arguments_unknown.load(SeqCst) {
             return;
         }
         let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
@@ -754,6 +791,16 @@ impl List {
         match &pipeline.work {
             Work::Graphics(graphics) => {
                 self.check_shader_part(&graphics.vertex, &root, &arguments);
+                if let Some(t) = &graphics.tessellation {
+                    self.check_shader_part(&t.capture.part, &root, &arguments);
+                    self.check_shader_part(&t.hull, &root, &arguments);
+                    if let Some(constants) = &t.constants {
+                        self.check_shader_part(constants, &root, &arguments);
+                    }
+                    for (phase, _) in &t.phases {
+                        self.check_shader_part(phase, &root, &arguments);
+                    }
+                }
                 if let Some(amplification) = &graphics.amplification {
                     self.check_shader_part(amplification, &root, &arguments);
                 }
@@ -777,6 +824,7 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
     let commands = pipeline.clone().map(Command::Pipeline).into_iter().collect();
     Ref::new(List {
         device: Back::new(device), kind, commands: Mutex::new(commands), is_open: AtomicBool::new(is_open),
+        invalid: AtomicBool::new(false),
         resolves: Mutex::default(), pipeline: Mutex::new(pipeline), roots: Mutex::new([None, None]),
         arguments: Mutex::new([Vec::new(), Vec::new()]), heaps: Mutex::default(),
         arguments_unknown: AtomicBool::new(false),
@@ -786,16 +834,16 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
         depth_target: Mutex::default(),
         topology: Mutex::default(),
         streams: Mutex::default(),
-        has_bundle: AtomicBool::new(false),
     })
 }
 unsafe extern "win64" fn GetType(this: L) -> u32 {
     this.kind
 }
 unsafe extern "win64" fn Close(this: L) -> Hresult {
-    if this.is_open.swap(false, SeqCst) { S_OK } else { E_FAIL }
+    if !this.is_open.swap(false, SeqCst) { E_FAIL } else if this.invalid.load(SeqCst) { E_INVALIDARG } else { S_OK }
 }
 unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: This<Pipeline>) -> Hresult {
+    if this.invalid.load(SeqCst) && !this.is_open() { return E_INVALIDARG }
     if this.is_open.swap(true, SeqCst) {
         return E_FAIL;
     }
@@ -806,6 +854,12 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     commands.extend(pipeline.clone().map(Command::Pipeline));
     drop(commands);
     drop(old);
+    this.states.lock().unwrap().clear();
+    this.textures.lock().unwrap().clear();
+    reset_bindings(&this, pipeline);
+    S_OK
+}
+fn reset_bindings(this: &List, pipeline: Option<Ref<Pipeline>>) {
     *this.pipeline.lock().unwrap() = pipeline;
     *this.roots.lock().unwrap() = [None, None];
     *this.arguments.lock().unwrap() = [Vec::new(), Vec::new()];
@@ -813,18 +867,18 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     this.arguments_unknown.store(false, SeqCst);
     *this.vertices.lock().unwrap() = [(0, 0, 0); VERTEX_BUFFERS];
     *this.indices.lock().unwrap() = None;
-    this.states.lock().unwrap().clear();
-    this.textures.lock().unwrap().clear();
     this.targets.lock().unwrap().clear();
     *this.depth_target.lock().unwrap() = None;
     *this.topology.lock().unwrap() = 0;
     *this.streams.lock().unwrap() = [[0; 3]; 4];
-    this.has_bundle.store(false, SeqCst);
-    S_OK
 }
 unsafe extern "win64" fn ClearState(this: L, pipeline: This<Pipeline>) {
-    once("clearing the state of a command list is not supported".into());
-    SetPipelineState(this, pipeline);
+    let pipeline = pipeline.get();
+    reset_bindings(&this, pipeline.clone());
+    this.note(Command::ClearState);
+    if let Some(pipeline) = pipeline {
+        this.note(Command::Pipeline(pipeline));
+    }
 }
 
 // --- Drawing and computing ---
@@ -870,7 +924,18 @@ unsafe extern "win64" fn ExecuteIndirect(
     this: L, signature: This<Signature>, most: u32, arguments: This<Resource>, offset: u64, count: This<Resource>,
     count_offset: u64,
 ) {
-    let (Some(signature), Some(arguments)) = (signature.get(), arguments.get()) else { return };
+    let invalid = || {
+        this.invalid.store(true, SeqCst);
+        report(&this.device.get(), 6, 1, 0x2e8, "Invalid ExecuteIndirect signature, buffer range or alignment.");
+    };
+    let (Some(signature), Some(arguments)) = (signature.get(), arguments.get()) else { return invalid() };
+    let fits = |body: &Body, at: u64, bytes: u64| {
+        body.buffer().is_some() && at % 4 == 0 && at.checked_add(bytes).is_some_and(|end| end <= body.size() as u64)
+    };
+    if !fits(&arguments.body, offset, most as u64 * signature.stride as u64)
+        || count.get().is_some_and(|c| !fits(&c.body, count_offset, 4)) {
+        return invalid();
+    }
     match signature.kind {
         Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh => this.check_root(GRAPHICS, true, "draw"),
         Indirect::Dispatch => this.check_root(COMPUTE, false, "dispatch"),
@@ -888,7 +953,17 @@ unsafe extern "win64" fn ExecuteIndirect(
 }
 unsafe extern "win64" fn ExecuteBundle(this: L, bundle: L) {
     if let Some(bundle) = bundle.get() {
-        this.has_bundle.store(true, SeqCst);
+        if this.kind != 0 || bundle.kind != 1 || !bundle.executable() {
+            this.invalid.store(true, SeqCst);
+            let id = if bundle.is_open() { 0x2b4 } else { 0x2b6 };
+            report(&this.device.get(), 6, 1, id, "ExecuteBundle requires a closed bundle and a direct list.");
+            return;
+        }
+        if this.checking() {
+            *this.topology.lock().unwrap() = 0;
+            *this.pipeline.lock().unwrap() = None;
+            for command in bundle.commands().iter() { this.inherit(command) }
+        }
         this.note(Command::Bundle(bundle));
     }
 }
@@ -1035,9 +1110,9 @@ unsafe extern "win64" fn IASetVertexBuffers(this: L, start: u32, count: u32, vie
         }
     }
     let views = if views.is_null() {
-        vec![(0, 0); count as usize]
+        vec![(0, 0, 0); count as usize]
     } else {
-        std::slice::from_raw_parts(views, count as usize).iter().map(|v| (v.address, v.stride)).collect()
+        std::slice::from_raw_parts(views, count as usize).iter().map(|v| (v.address, v.size, v.stride)).collect()
     };
     this.note(Command::Vertices(start, views));
 }
@@ -1057,7 +1132,7 @@ unsafe extern "win64" fn SetPredication(this: L, buffer: This<Resource>, offset:
 /// Handles are addresses, so only shaders that choose descriptors themselves need the heaps.
 unsafe extern "win64" fn SetDescriptorHeaps(this: L, count: u32, heaps: *const This<DescriptorHeap>) {
     let entries = list(heaps, count);
-    if is_enabled() && this.kind != 1 && !this.has_bundle.load(SeqCst) {
+    if this.checking() {
         let mut kinds = [false; 2];
         let invalid = count > 2 || entries.iter().any(|entry| {
             let Some(heap) = entry else { return true };
@@ -1082,13 +1157,8 @@ unsafe extern "win64" fn SetDescriptorHeaps(this: L, count: u32, heaps: *const T
 }
 unsafe extern "win64" fn SetRootSignature<const W: usize>(this: L, signature: This<RootSignature>) {
     let signature = signature.get();
-    this.roots.lock().unwrap()[W] = signature.clone();
-    let count = signature.as_ref().map_or(0, |s| s.layout.parameters());
-    this.arguments.lock().unwrap()[W] = vec![BoundArgument::None; count];
-    this.arguments_unknown.store(false, SeqCst);
-    if let Some(signature) = signature {
-        this.note(Command::Root(W, signature));
-    }
+    this.bind_root(W, &signature);
+    this.note(Command::Root(W, signature));
 }
 unsafe extern "win64" fn SetRootDescriptorTable<const W: usize>(this: L, parameter: u32, first: usize) {
     this.check_root_parameter(
@@ -1515,7 +1585,7 @@ impl Class for QueryHeap {
         })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x245, "Query heap");
     }
 }
 pub unsafe extern "win64" fn CreateQueryHeap(
@@ -1555,7 +1625,7 @@ impl Class for Allocator {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x23b, "Command allocator");
     }
 }
 unsafe extern "win64" fn ResetAllocator(_this: This<Allocator>) -> Hresult {
@@ -1633,7 +1703,7 @@ impl Class for Signature {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x246, "Command signature");
     }
 }
 /// D3D12_COMMAND_SIGNATURE_DESC

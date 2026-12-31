@@ -436,6 +436,15 @@ void cs_waves(uint i : SV_GroupIndex) {
     if (i < 8) raw.Store<uint64_t>(i * 8, before);
 }
 [numthreads(16, 1, 1)]
+void cs_waveproducts(uint i : SV_GroupIndex) {
+    uint64_t value = (uint64_t(i) << 32) | (2 * i + 1);
+    uint64_t prefix = WavePrefixProduct(value);
+    uint64_t product = WaveActiveProduct(value);
+    if (i < 7) raw.Store<uint64_t>(i * 8, prefix);
+    if (i == 7) raw.Store<uint64_t>(56, product);
+}
+
+[numthreads(16, 1, 1)]
 void cs_wavesums(uint i : SV_GroupIndex) {
     uint64_t value = (uint64_t(i) << 32) | (0xffffffffu - i);
     int64_t negative = int64_t(3) - int64_t(i);

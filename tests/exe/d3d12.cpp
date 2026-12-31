@@ -409,6 +409,12 @@ static void predication() {
     CHECK(copy(off, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == 9);
     CHECK(copy(on, D3D12_PREDICATION_OP_EQUAL_ZERO) == 9);
     CHECK(copy(on, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == 7);
+    run([&](auto *list) {
+        list->SetPredication(off, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        list->ClearState(nullptr);
+        list->CopyBufferRegion(target, 0, replacement, 0, 8);
+    });
+    CHECK(read(target)[0] == 9);
 
     // The value is taken when SetPredication runs, so a later copy into the buffer changes nothing.
     // This buffer is in a default heap, so its value first has to be written by the command list.
@@ -1033,6 +1039,14 @@ static void model_6(const std::string &version) {
     longs = read(raw);
     uint64_t results[8] = {sum, long_of(0), long_of(15), uint64_t(-12), 3, 0xfffffffffull, long_of(5), 2 + 4 + 8};
     CHECK(!memcmp(longs.data(), results, sizeof(results)));
+    dispatch("cs_waveproducts", numbers_, raw);
+    longs = read(raw);
+    uint64_t product = 1;
+    for (uint64_t i = 0; i < 16; ++i) {
+        if (i < 7) CHECK(!memcmp(&longs[i * 2], &product, 8));
+        product *= (i << 32) | (2 * i + 1);
+    }
+    CHECK(!memcmp(&longs[14], &product, 8));
 
     // --- Loops in loops ---
     unsigned left = 0;
@@ -1856,6 +1870,15 @@ static void ray_queries(const std::string &version) {
     scene.set_instances();
     auto update = scene.triangle_inputs;
     update.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+    Resource instance_pointers;
+    if (!has_table) {
+        UINT64 addresses[4];
+        for (int i = 0; i < 4; i++)
+            addresses[i] = scene.instances->GetGPUVirtualAddress() + i * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+        instance_pointers = upload(addresses, sizeof(addresses));
+        scene.top_inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS;
+        scene.top_inputs.InstanceDescs = instance_pointers->GetGPUVirtualAddress();
+    }
     run([&](auto *list) { scene.build(list, scene.triangles, update, scene.triangles), scene.build(list, scene.top, scene.top_inputs); });
     trace(0, 1);
     CHECK(is(at(0, 0), 0, 10, 0, 0, 5, 1.5) && is(at(1, 1), 0, 10, 1, 1, 5, 2.5) && is(at(0, 4), 2, 30, 0, 1, 7, 2.5));
@@ -1865,6 +1888,12 @@ static void ray_queries(const std::string &version) {
     const UINT64 old_balls = scene.balls->GetGPUVirtualAddress();
     Resource listed = storage(64);
     D3D12_GPU_VIRTUAL_ADDRESS all[] = {old_triangles, old_balls, scene.top->GetGPUVirtualAddress()};
+    // The build fence has passed. Even the first size query must work without the inputs.
+    for (int i = 0; i < 6; i++) corners[i * 3 + 2] += 100;
+    scene.vertices->Unmap(0, nullptr);
+    scene.vertices = Resource(), scene.indices = Resource(), scene.move = Resource(), scene.boxes = Resource();
+    scene.instances = Resource(), scene.scratch = Resource(), scene.sizes = Resource();
+    instance_pointers = Resource();
     run([&](auto *list) {
         Ptr<ID3D12GraphicsCommandList4> list4;
         CHECK(list->QueryInterface(OUT(list4)) == S_OK);
@@ -1883,9 +1912,6 @@ static void ray_queries(const std::string &version) {
     CHECK(number(4) > 256 && number(5) == 2);
     Resource saved_triangles = storage((UINT)number(0)), saved_balls = storage((UINT)number(2));
     Resource saved_top = storage((UINT)number(4));
-    // Naming the size of the stored structures already made their bytes.
-    scene.vertices = Resource(), scene.indices = Resource(), scene.move = Resource(), scene.boxes = Resource();
-    scene.instances = Resource(), scene.scratch = Resource(), scene.sizes = Resource();
     run([&](auto *list) {
         Ptr<ID3D12GraphicsCommandList4> list4;
         CHECK(list->QueryInterface(OUT(list4)) == S_OK);
@@ -2737,9 +2763,12 @@ static void tessellation_lines() {
     Resource target = texture(9, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
     auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
     device->CreateRenderTargetView(target, nullptr, start(rtv));
-    auto make = [&](const char *hull) {
+    auto make = [&](const char *hull, bool stream = false) {
         std::string hs = dxbc_file(hull);
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}, {ds.data(), ds.size()}, {hs.data(), hs.size()}};
+        D3D12_SO_DECLARATION_ENTRY entry = {0, "TEXCOORD", 0, 0, 3, 0};
+        UINT stride = 12;
+        if (stream) d.StreamOutput = {&entry, 1, &stride, 1, D3D12_SO_NO_RASTERIZED_STREAM};
         d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, d.SampleMask = ~0u;
         d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         d.RasterizerState.DepthClipEnable = TRUE;
@@ -2750,7 +2779,28 @@ static void tessellation_lines() {
         return p;
     };
     Pipeline points = make("iso_point_hs"), lines = make("iso_line_hs");
-    auto draw = [&](ID3D12PipelineState *pipeline, float density, float detail) {
+    Pipeline stream = make("iso_line_hs", true);
+    Resource output = storage(2048), count = storage(8);
+    uint64_t zero = 0;
+    Resource reset = upload(&zero, 8);
+    for (UINT room : {2048u, 204u}) {
+        run([&](auto *list) {
+            uint32_t constants[] = {bits(2), bits(2), 0, bits(0.25f)};
+            list->CopyBufferRegion(count, 0, reset, 0, 8);
+            list->SetGraphicsRootSignature(signature);
+            list->SetPipelineState(stream);
+            list->SetGraphicsRoot32BitConstants(0, 4, constants, 0);
+            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST);
+            D3D12_STREAM_OUTPUT_BUFFER_VIEW view = {output->GetGPUVirtualAddress(), room, count->GetGPUVirtualAddress()};
+            list->SOSetTargets(0, 1, &view);
+            list->DrawInstanced(36, 1, 0, 0);
+        });
+        auto values = read(output);
+        CHECK(read(count)[0] == (room == 2048 ? 18 * 8 * 12 : 192));
+        CHECK(values[0] == 0 && values[3] == bits(0.5f) && values[6] == bits(0.5f) && values[9] == bits(1.0f));
+        CHECK(values[13] == bits(0.5f));
+    }
+    auto draw = [&](ID3D12PipelineState *pipeline, float density, float detail, UINT patches = 1) {
         uint32_t constants[4] = {bits(density), bits(detail), 0, bits(0.25f)};
         run([&](auto *list) {
             D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
@@ -2765,7 +2815,7 @@ static void tessellation_lines() {
             D3D12_RECT rect = {0, 0, 9, 8};
             list->RSSetViewports(1, &viewport);
             list->RSSetScissorRects(1, &rect);
-            list->DrawInstanced(2, 1, 0, 0);
+            list->DrawInstanced(2 * patches, 1, 0, 0);
         });
         return read_texture(target);
     };
@@ -2778,6 +2828,9 @@ static void tessellation_lines() {
             && abs((int)(pixel >> 16 & 0xff) - blue) <= 2 && (pixel >> 24) == 255;
     };
     auto points_out = draw(points, 2, 2);
+    CHECK(draw(points, 2, 2, 35) == points_out);
+    CHECK(draw(points, 0, 2) == std::vector<uint32_t>(72));
+    CHECK(draw(lines, 2, 0) == std::vector<uint32_t>(72));
     int lit = 0;
     for (uint32_t pixel : points_out) {
         lit += pixel != 0;
@@ -2940,6 +2993,11 @@ static void debug_layer() {
     CHECK(debug_device->ReportLiveDeviceObjects(D3D12_RLDO_SUMMARY) == S_OK);
     float slowdown = 1.0f;
     CHECK(debug_device1->SetDebugParameter(D3D12_DEBUG_DEVICE_PARAMETER_GPU_SLOWDOWN_PERFORMANCE_FACTOR, &slowdown, sizeof(slowdown)) == S_OK);
+    slowdown = 0;
+    CHECK(debug_device1->GetDebugParameter(D3D12_DEBUG_DEVICE_PARAMETER_GPU_SLOWDOWN_PERFORMANCE_FACTOR,
+                                          &slowdown, sizeof(slowdown)) == S_OK && slowdown == 1.0f);
+    CHECK(debug_device1->GetDebugParameter(D3D12_DEBUG_DEVICE_PARAMETER_GPU_SLOWDOWN_PERFORMANCE_FACTOR,
+                                          &slowdown, 1) == E_INVALIDARG);
     CHECK(debug_device2->GetFeatureMask() == D3D12_DEBUG_FEATURE_CONSERVATIVE_RESOURCE_STATE_TRACKING);
 
     Ptr<ID3D12InfoQueue> queue;
@@ -2947,6 +3005,11 @@ static void debug_layer() {
     CHECK(device->QueryInterface(OUT(queue)) == S_OK);
     CHECK(device->QueryInterface(OUT(queue1)) == S_OK);
     CHECK(queue->GetMessageCountLimit() == 1024);
+    queue->ClearStoredMessages();
+    Resource live = ::storage(64);
+    CHECK(debug_device->ReportLiveDeviceObjects(D3D12_RLDO_SUMMARY | D3D12_RLDO_DETAIL) == S_OK);
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_LIVE_OBJECT_SUMMARY));
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_LIVE_RESOURCE));
     CHECK(queue->SetMessageCountLimit(2) == S_OK);
     queue->ClearStoredMessages();
     CHECK(queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_WARNING, "first") == S_OK);
@@ -2975,6 +3038,35 @@ static void debug_layer() {
     CHECK(queue->PushEmptyRetrievalFilter() == S_OK && queue->GetRetrievalFilterStackSize() == 1);
     queue->PopRetrievalFilter();
     CHECK(queue->GetRetrievalFilterStackSize() == 0);
+    D3D12_MESSAGE_SEVERITY warning = D3D12_MESSAGE_SEVERITY_WARNING;
+    D3D12_INFO_QUEUE_FILTER filter = {};
+    filter.DenyList.NumSeverities = 1;
+    filter.DenyList.pSeverityList = &warning;
+    queue->ClearStoredMessages();
+    CHECK(queue->AddStorageFilterEntries(&filter) == S_OK);
+    CHECK(queue->AddApplicationMessage(warning, "denied") == S_OK);
+    CHECK(queue->GetNumStoredMessages() == 0 && queue->GetNumMessagesDeniedByStorageFilter() == 1);
+    CHECK(queue->PushCopyOfStorageFilter() == S_OK);
+    queue->ClearStorageFilter();
+    queue->AddApplicationMessage(warning, "allowed");
+    queue->PopStorageFilter();
+    queue->AddApplicationMessage(warning, "denied again");
+    queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_INFO, "visible");
+    CHECK(queue->GetNumStoredMessages() == 2);
+    CHECK(queue->PushRetrievalFilter(&filter) == S_OK);
+    CHECK(queue->GetNumStoredMessagesAllowedByRetrievalFilter() == 1);
+    length = 0;
+    queue->GetRetrievalFilter(nullptr, &length);
+    CHECK(length >= sizeof(filter) + sizeof(warning));
+    storage.resize(length);
+    auto *saved = (D3D12_INFO_QUEUE_FILTER *)storage.data();
+    CHECK(queue->GetRetrievalFilter(saved, &length) == S_OK && saved->DenyList.pSeverityList
+          && saved->DenyList.pSeverityList[0] == warning);
+    length = storage.size();
+    message = (D3D12_MESSAGE *)storage.data();
+    CHECK(queue->GetMessage(0, message, &length) == S_OK && !strcmp(message->pDescription, "visible"));
+    queue->PopRetrievalFilter();
+    queue->ClearStorageFilter();
 
     queue->ClearStoredMessages();
     DebugCallbackState callback = {};
@@ -3889,6 +3981,67 @@ static void debug_checks() {
         list->SetComputeRootDescriptorTable(0, gpu(0));
         list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
     };
+    D3D12_HEAP_DESC debug_heap_desc = {131072, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    Ptr<ID3D12Heap> debug_heap;
+    CHECK(device->CreateHeap(&debug_heap_desc, OUT(debug_heap)) == S_OK);
+    auto placed_desc = buffer_desc(64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    Resource debug_placed;
+    CHECK(device->CreatePlacedResource(debug_heap, 65536, &placed_desc, D3D12_RESOURCE_STATE_COMMON,
+                                       nullptr, OUT(debug_placed)) == S_OK);
+    for (auto *buffer : {output.p, debug_placed.p}) {
+        queue->ClearStoredMessages();
+        record([&](auto *list) {
+            auto barrier = transition(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->ResourceBarrier(1, &barrier);
+            bind_table(list);
+            list->SetComputeRootUnorderedAccessView(1, buffer->GetGPUVirtualAddress() + 4);
+            list->SetComputeRootSignature(table_root);
+            list->Dispatch(1, 1, 1);
+        });
+        CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    }
+    Ptr<ID3D12CommandAllocator> bundle_allocator;
+    List bundle;
+    CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE, OUT(bundle_allocator)) == S_OK);
+    CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, bundle_allocator, table_pipeline, OUT(bundle)) == S_OK);
+    bundle->SetComputeRootSignature(table_root);
+    bundle->SetComputeRootUnorderedAccessView(1, debug_placed->GetGPUVirtualAddress());
+    CHECK(bundle->Close() == S_OK);
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        auto barrier = transition(debug_placed, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &barrier);
+        bind_table(list);
+        list->ExecuteBundle(bundle);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        bind_table(list);
+        list->ClearState(nullptr);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_PIPELINE_STATE_NOT_SET));
+    D3D12_INDIRECT_ARGUMENT_DESC step = {D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+    D3D12_COMMAND_SIGNATURE_DESC steps = {12, 1, &step};
+    Ptr<ID3D12CommandSignature> checked_signature;
+    CHECK(device->CreateCommandSignature(&steps, nullptr, OUT(checked_signature)) == S_OK);
+    for (UINT64 offset : {1ull, 60ull, 0xfffffffffffffffcull, 52ull}) {
+        Ptr<ID3D12CommandAllocator> allocator;
+        List checked;
+        CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, OUT(allocator)) == S_OK);
+        CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, OUT(checked)) == S_OK);
+        bind_table(checked.p);
+        queue->ClearStoredMessages();
+        checked->ExecuteIndirect(checked_signature, 1, debug_placed, offset, nullptr, 0);
+        CHECK(checked->Close() == (offset == 52 ? S_OK : E_INVALIDARG));
+        CHECK((queue->GetNumStoredMessages() == 0) == (offset == 52));
+        CHECK(checked->Reset(allocator, nullptr) == (offset == 52 ? S_OK : E_INVALIDARG));
+        if (offset != 52) continue;
+        checked->ExecuteIndirect(checked_signature, 1, debug_placed, 0, debug_placed, 64);
+        CHECK(checked->Close() == E_INVALIDARG);
+    }
     queue->ClearStoredMessages();
     record([&](auto *list) {
         D3D12_RESOURCE_BARRIER a = transition(input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -4125,11 +4278,14 @@ static void pipeline_libraries() {
     Ptr<ID3D12PipelineLibrary1> library1;
     CHECK(library->QueryInterface(OUT(library1)) == S_OK);
     CHECK(library->StorePipeline(L"compute", compute_original) == S_OK);
+    CHECK(library->StorePipeline(L"compute", compute_original) == E_INVALIDARG);
     CHECK(library->StorePipeline(L"graphics", graphics_original) == S_OK);
     CHECK(library->StorePipeline(nullptr, compute_original) == E_INVALIDARG);
     CHECK(library->StorePipeline(L"empty", nullptr) == E_INVALIDARG);
 
     Ptr<ID3D12PipelineState> loaded;
+    CHECK(library->LoadComputePipeline(L"absent", &cd, OUT(loaded)) == E_INVALIDARG);
+    CHECK(library->LoadComputePipeline(L"graphics", &cd, OUT(loaded)) == E_INVALIDARG);
     CHECK(library->LoadComputePipeline(L"compute", &cd, OUT(loaded)) == S_OK && loaded.p);
     CHECK(library->LoadComputePipeline(nullptr, &cd, OUT(loaded)) == E_INVALIDARG);
     CHECK(library->LoadComputePipeline(L"compute", nullptr, OUT(loaded)) == E_INVALIDARG);
@@ -4155,7 +4311,7 @@ static void pipeline_libraries() {
     parts.root.value = compute_root, parts.cs.value = {cc.data(), cc.size()};
     D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(parts), &parts};
     Ptr<ID3D12PipelineState> stream_loaded;
-    CHECK(library1->LoadPipeline(L"stream", &stream, OUT(stream_loaded)) == S_OK && stream_loaded.p);
+    CHECK(library1->LoadPipeline(L"compute", &stream, OUT(stream_loaded)) == S_OK && stream_loaded.p);
 
     SIZE_T size = library->GetSerializedSize();
     CHECK(size >= 8 && size < 1u << 20);
@@ -4168,8 +4324,14 @@ static void pipeline_libraries() {
     CHECK(restored->LoadComputePipeline(L"compute", &cd, OUT(loaded)) == S_OK);
     uint8_t foreign[] = {1, 2, 3, 4, 5, 6, 7, 8};
     Ptr<ID3D12PipelineLibrary> other;
-    CHECK(d1->CreatePipelineLibrary(foreign, sizeof(foreign), OUT(other)) == S_OK);
-    CHECK(other->LoadComputePipeline(L"compute", &cd, OUT(loaded)) == S_OK);
+    CHECK(d1->CreatePipelineLibrary(foreign, sizeof(foreign), OUT(other)) == E_INVALIDARG);
+    CHECK(d1->CreatePipelineLibrary(blob.data(), blob.size() - 1, OUT(other)) == E_INVALIDARG);
+    blob.back() ^= 1;
+    CHECK(d1->CreatePipelineLibrary(blob.data(), blob.size(), OUT(other)) == E_INVALIDARG);
+    gd.SampleMask ^= 1;
+    CHECK(restored->LoadGraphicsPipeline(L"graphics", &gd, OUT(graphics_loaded)) == E_INVALIDARG);
+    gd.InputLayout = {nullptr, 1};
+    CHECK(restored->LoadGraphicsPipeline(L"graphics", &gd, OUT(graphics_loaded)) == E_INVALIDARG);
 }
 
 int main(int argc, char **argv) {

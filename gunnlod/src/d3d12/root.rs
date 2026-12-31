@@ -210,7 +210,7 @@ impl Layout {
 
     // --- The form with bytes, which starts with a header and has offsets from its start ---
 
-    fn write(&self, version: u32) -> Vec<u8> {
+    pub(super) fn write(&self, version: u32) -> Vec<u8> {
         const HEADER: usize = 6;
         const PARAMETER: usize = 3;
         let is_new = version >= 2;
@@ -440,7 +440,7 @@ impl Class for RootSignature {
         })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x241, "Root signature");
     }
 }
 pub fn new_root_signature(device: &Ref<Device>, container: &[u8]) -> Option<Ref<RootSignature>> {

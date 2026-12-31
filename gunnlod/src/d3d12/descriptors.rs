@@ -208,7 +208,7 @@ impl Class for DescriptorHeap {
             })
     }
     fn used(&self, yes: bool) {
-        self.device.used(yes);
+        self.track(yes, 0x240, "Descriptor heap");
     }
 }
 unsafe extern "win64" fn GetHeapDesc(this: This<DescriptorHeap>, out: *mut HeapDesc) -> *mut HeapDesc {

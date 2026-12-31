@@ -56,8 +56,6 @@ pub struct Structure {
     definition: Mutex<Option<Definition>>,
     /// A top-level structure whose bottom-level structures are not there yet.
     pending: AtomicBool,
-    /// Bytes made when the program asked how large a stored structure is.
-    stored: Mutex<Option<Vec<u8>>>,
 }
 impl Structure {
     pub fn new(size: usize, instances: Option<u32>) -> Option<Arc<Structure>> {
@@ -70,7 +68,6 @@ impl Structure {
         Some(Arc::new(Structure {
             _reached: Reached::new(object.0), object, size, contributions,
             owned: Mutex::default(), definition: Mutex::default(), pending: AtomicBool::new(false),
-            stored: Mutex::default(),
         }))
     }
     pub fn header(&self) -> Header {
@@ -96,12 +93,6 @@ impl Structure {
     }
     pub fn set_pending(&self, yes: bool) {
         self.pending.store(yes, SeqCst);
-    }
-    pub fn stored(&self) -> Option<Vec<u8>> {
-        self.stored.lock().unwrap().clone()
-    }
-    pub fn set_stored(&self, bytes: Option<Vec<u8>>) {
-        *self.stored.lock().unwrap() = bytes;
     }
 }
 /// The structures by the addresses of their headers.
@@ -161,6 +152,26 @@ pub enum Inputs {
     /// Instances of other structures. They are behind another list of addresses if `is_indirect`.
     Top { address: u64, count: u32, is_indirect: bool },
     Bottom(Vec<Geometry>),
+}
+impl Inputs {
+    /// Replace the addresses with private copies taken in command order. Instance pointers
+    /// must be followed on the GPU, since the previous command may have written them.
+    pub fn snapshot(&mut self, mut copy: impl FnMut(u64, usize, bool) -> Result<u64, String>) -> Result<(), String> {
+        match self {
+            Inputs::Top { address, count, is_indirect } => {
+                *address = copy(*address, *count as usize * STORED_INSTANCE, *is_indirect)?;
+                *is_indirect = false;
+            }
+            Inputs::Bottom(all) => {
+                for g in all {
+                    for (field, len) in g.segments()? {
+                        g.n[field] = copy(g.n[field], len, false)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 pub struct Build {
     pub to: u64,

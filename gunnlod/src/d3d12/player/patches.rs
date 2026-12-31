@@ -127,10 +127,11 @@ impl Player {
             }
             self.capture(pipeline, graphics, capture, v)?;
         }
-        self.write_captured(streams, &v, primitives, corners, is_strip)
+        self.write_captured(streams, &v, primitives, corners, is_strip, None)
     }
     /// Writes captured vertices to the buffers of stream output.
-    fn write_captured(&mut self, streams: &Streams, v: &Vertices, primitives: u32, corners: u32, is_strip: bool) -> Option<()> {
+    fn write_captured(&mut self, streams: &Streams, v: &Vertices, primitives: u32, corners: u32,
+        is_strip: bool, indirect: Option<Id>) -> Option<()> {
         let from = self.handed.at(Memory::Vertices)?;
         for (words, [address, size, used]) in streams.words.iter().zip(self.set.streams) {
             let Some(to) = find(address).filter(|_| !words.is_empty()) else { continue };
@@ -138,10 +139,18 @@ impl Player {
             unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), (table.contents + start) as *mut u32, words.len()) };
             // Without a place for the number of bytes, every draw starts from the beginning.
             let (none, none_start) = self.scratch(4)?;
+            unsafe { ((none.contents + none_start) as *mut u32).write(0) };
             let place = |p: &Place| p.body.buffer().map(|(buffer, start)| (buffer, start + p.offset));
             let used = find(used).as_ref().and_then(place).unwrap_or((none.buffer.0, none_start));
             let size = size.min((to.body.size() - to.offset) as u64) as u32;
             let (stride, all) = (words.len() as u32, primitives * v.instances);
+            if let Some(buffer) = indirect {
+                let layout = [self.handed.info[0], stride, corners, size];
+                let buffers = [place(&to)?, from, (table.buffer.0, start), used, (buffer, 0)];
+                self.run_helper("output_lines", &buffers, &layout, 256);
+                self.run_helper("advance_lines", &[used, (buffer, 0)], &layout, 1);
+                continue;
+            }
             let numbers = [self.handed.info[0], stride, v.count, primitives, corners, is_strip as u32, size / 4];
             let buffers = [place(&to)?, from, (table.buffer.0, start), used];
             self.run_helper("stream", &buffers, &numbers, all as usize * corners as usize * words.len());
@@ -189,7 +198,7 @@ impl Player {
         // Patches with 1 to 32 vertices follow the other kinds of primitives.
         let vertices = self.set.topology.checked_sub(32).filter(|n| (1..=32).contains(n))?;
         let patches = v.count / vertices;
-        let all = patches as usize * v.instances as usize;
+        let all = patches.checked_mul(v.instances)? as usize;
         if all == 0 {
             return Some(());
         }
@@ -245,33 +254,93 @@ impl Player {
             if graphics.streams.is_some() {
                 self.write_tessellation_streams(pipeline, graphics, t, v, patches)?;
             }
+        } else if t.patch.domain == 1 {
+            self.draw_isolines(pipeline, graphics, t, v, patches)?;
         } else {
-            self.write_tessellation_points_lines(pipeline, graphics, t, v, patches)?;
+            self.write_tessellation_points(pipeline, graphics, t, v, patches)?;
         }
         Some(())
     }
-    /// Evaluates points or lines made by tessellation, then draws them and writes streams.
-    fn write_tessellation_points_lines(
+    /// The GPU produces both indirect argument lists. Reuse the same buffers after
+    /// each draw, so temporary storage is bounded even at the highest subdivision.
+    fn draw_isolines(
+        &mut self, pipeline: &Pipeline, graphics: &Graphics, t: &Tessellation, v: Vertices, patches: u32,
+    ) -> Option<()> {
+        let domain = t.domain.as_ref()?;
+        let compiled = domain.compiled()?;
+        let state = compiled.pipeline.as_ref()?.0;
+        let stride = compiled.stride as usize;
+        let corners = if t.patch.primitive == 1 { 1 } else { 2 };
+        let max_vertices = if corners == 1 { 64 * 65 } else { 64 * 128 };
+        let bytes = max_vertices * (16 + stride * 4);
+        let batch = patches.min(((4 << 20) / bytes).clamp(1, 16) as u32);
+        let capacity = batch as usize * max_vertices;
+        let factors = self.handed.at(Memory::Factors)?;
+        let offset = 256;
+        let start = offset + capacity * 16;
+        let need = start + capacity * stride * 4;
+        if self.isolines.as_ref().is_none_or(|(_, size)| *size < need) {
+            self.isolines = Some((Block::new(need)?, need));
+        }
+        let block = self.isolines.as_ref()?.0.clone();
+        let buffer = block.buffer.0;
+        let buffers = [(buffer, offset), (buffer, 0), factors];
+        self.handed.coordinates = Some((block.clone(), offset));
+        self.handed.places[0] = Some((block, start));
+        self.handed.info[0] = compiled.stride;
+        self.helper("isolines")?;
+        for instance in 0..v.instances {
+            for local in (0..patches).step_by(batch as usize) {
+                let count = batch.min(patches - local);
+                let first = instance.checked_mul(patches)?.checked_add(local)?;
+                let numbers = [first, count, instance, t.patch.partition, corners];
+                self.run_helper("isolines", &buffers, &numbers, count as usize * 64);
+                let e = self.compute();
+                msg!(e, "setComputePipelineState:", state => Id; ());
+                self.bind(e, crate::context::COMPUTE, GRAPHICS, pipeline, domain);
+                let threads = Size { width: 32, height: 1, depth: 1 };
+                msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
+                    buffer => Id, 16 => usize, threads => Size; ());
+                if let Some(streams) = &graphics.streams {
+                    self.write_captured(streams, &v, 0, corners, false, Some(buffer))?;
+                    if !streams.draws { continue }
+                }
+                let e = self.captured_pass(pipeline, graphics, corners as usize, (buffer, start))?;
+                msg!(e, "drawPrimitives:indirectBuffer:indirectBufferOffset:",
+                    corners as usize - 1 => usize, buffer => Id, 0 => usize; ());
+            }
+        }
+        self.changed = true;
+        Some(())
+    }
+    /// Evaluates points made from triangles and quads, then draws them and writes streams.
+    fn write_tessellation_points(
         &mut self, pipeline: &Pipeline, graphics: &Graphics, t: &Tessellation, v: Vertices, patches: u32,
     ) -> Option<()> {
         let domain = t.domain.as_ref()?;
         let compiled = domain.compiled()?;
         let stride = compiled.stride as usize;
         let state = compiled.pipeline.as_ref()?.0;
-        let corners = if t.patch.primitive == 1 { 1u32 } else { 2u32 };
-        let factor_count = if t.patch.domain == 3 { 6 } else if t.patch.domain == 2 { 4 } else { 2 };
+        if t.patch.primitive != 1 {
+            once("tessellation into lines from triangles and quads is not supported".into());
+            return None;
+        }
+        let factor_count = if t.patch.domain == 3 { 6 } else { 4 };
         let (factors, factor_at) = self.handed.places[3].clone()?;
         self.wait_for_indirect();
         let halves = (factors.contents + factor_at) as *const u16;
         let streams = graphics.streams.as_ref();
         let raster = streams.is_none_or(|s| s.draws);
-        let class = if corners == 1 { 1 } else { 2 };
-        let primitive = if corners == 1 { 0 } else { 1 };
-        for instance in 0..v.instances {
-            let mut coordinates: Vec<f32> = Vec::new();
+        let mut coordinates: Vec<f32> = Vec::new();
+        let mut next = 0;
+        let total = patches.checked_mul(v.instances)?;
+        while next < total {
+            let instance = next / patches;
+            coordinates.clear();
             let mut primitives = 0u32;
-            for local in 0..patches {
-                let patch = instance * patches + local;
+            while next / patches == instance && coordinates.len() < 65536 {
+                let patch = next;
+                next += 1;
                 let mut values = [0.0f32; 6];
                 for (i, value) in values.iter_mut().take(factor_count).enumerate() {
                     *value = crate::context::half_to_float(unsafe {
@@ -280,38 +349,10 @@ impl Player {
                 }
                 let patch_bits = f32::from_bits(patch);
                 let instance_bits = f32::from_bits(instance);
-                if t.patch.domain == 1 {
-                    let density = values[0].ceil().clamp(1.0, 64.0) as u32;
-                    let positions = crate::context::line_positions(values[1], t.patch.partition);
-                    if t.patch.primitive == 1 {
-                        for line in 0..density {
-                            let at = line as f32 / density as f32;
-                            for &u in &positions {
-                                coordinates.extend_from_slice(&[u, at, patch_bits, instance_bits]);
-                                primitives += 1;
-                            }
-                        }
-                    } else {
-                        for line in 0..density {
-                            let at = line as f32 / density as f32;
-                            for pair in positions.windows(2) {
-                                coordinates.extend_from_slice(&[pair[0], at, patch_bits, instance_bits]);
-                                coordinates.extend_from_slice(&[pair[1], at, patch_bits, instance_bits]);
-                                primitives += 1;
-                            }
-                        }
-                    }
-                } else if t.patch.primitive == 1 {
-                    let mesh = crate::tessellation::mesh(
-                        t.patch.domain, t.patch.partition, 3, &values[..factor_count],
-                    )?;
-                    for point in &mesh.points {
-                        coordinates.extend_from_slice(&[point[0], point[1], patch_bits, instance_bits]);
-                        primitives += 1;
-                    }
-                } else {
-                    once("tessellation into lines from triangles and quads is not supported".into());
-                    return None;
+                let mesh = crate::tessellation::mesh(t.patch.domain, t.patch.partition, 3, &values[..factor_count])?;
+                for point in &mesh.points {
+                    coordinates.extend_from_slice(&[point[0], point[1], patch_bits, instance_bits]);
+                    primitives += 1;
                 }
             }
             if coordinates.is_empty() {
@@ -335,20 +376,19 @@ impl Player {
             };
             if raster {
                 let from = (vertices.buffer.0, vertices_at);
-                self.draw_captured(pipeline, graphics, class, primitive, from, vertex_count as usize, instance)?;
+                let e = self.captured_pass(pipeline, graphics, 1, from)?;
+                msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+                    0 => usize, 0 => usize, vertex_count as usize => usize, 1 => usize, instance as usize => usize; ());
             }
             if let Some(streams) = streams {
-                self.write_captured(streams, &one, primitives, corners, false)?;
+                self.write_captured(streams, &one, primitives, 1, false, None)?;
             }
         }
         self.changed = true;
         Some(())
     }
     /// Draws captured vertices with a vertex shader made for this shader's outputs.
-    fn draw_captured(
-        &mut self, pipeline: &Pipeline, graphics: &Graphics, class: usize, primitive: usize,
-        from: (Id, usize), count: usize, instance: u32,
-    ) -> Option<()> {
+    fn captured_pass(&mut self, pipeline: &Pipeline, graphics: &Graphics, class: usize, from: (Id, usize)) -> Option<Id> {
         let source = graphics.vertex.code.output_vertex(None).map_err(once).ok()?;
         let e = self.begin_pass()?;
         self.set_generated_pipeline(e, graphics, class, source)?;
@@ -362,10 +402,8 @@ impl Player {
             self.bind(e, PIXEL, GRAPHICS, pipeline, pixel);
         }
         self.told.buffer(e, VERTEX, 0, from.0, from.1);
-        msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
-            primitive => usize, 0 => usize, count => usize, 1 => usize, instance as usize => usize; ());
         self.changed = true;
-        Some(())
+        Some(e)
     }
     /// Evaluates the domain shader and writes its vertices to stream output buffers.
     fn write_tessellation_streams(
@@ -381,11 +419,17 @@ impl Player {
         // The hull shader wrote the factors. They are read on the processor here.
         self.wait_for_indirect();
         let halves = (factors.contents + factor_at) as *const u16;
-        for instance in 0..v.instances {
-            let mut coordinates: Vec<f32> = Vec::new();
+        // Flush at patch boundaries. One high-detail patch may itself exceed the budget.
+        let mut coordinates: Vec<f32> = Vec::new();
+        let mut next = 0;
+        let total = patches.checked_mul(v.instances)?;
+        while next < total {
+            let instance = next / patches;
+            coordinates.clear();
             let mut triangles = 0u32;
-            for local in 0..patches {
-                let patch = instance * patches + local;
+            while next / patches == instance && coordinates.len() < 65536 {
+                let patch = next;
+                next += 1;
                 let mut values = [0.0f32; 6];
                 for (i, value) in values.iter_mut().take(factor_count).enumerate() {
                     *value = crate::context::half_to_float(unsafe {
@@ -424,7 +468,7 @@ impl Player {
             let one = Vertices {
                 count: vertex_count, instances: 1, first: 0, base: 0, first_instance: 0, is_indexed: false,
             };
-            self.write_captured(streams, &one, triangles, 3, false)?;
+            self.write_captured(streams, &one, triangles, 3, false, None)?;
         }
         self.changed = true;
         Some(())
