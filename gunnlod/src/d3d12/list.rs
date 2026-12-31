@@ -1146,9 +1146,17 @@ unsafe extern "win64" fn ClearDepthStencilView(
     clear(this, handle, [0.0; 4], depth, stencil, count, rects);
 }
 unsafe fn clear_access(
-    this: L, handle: usize, values: *const [u32; 4], is_float: bool, count: u32, rects: *const [i32; 4],
+    this: L, handle: usize, resource: This<Resource>, values: *const [u32; 4], is_float: bool, count: u32,
+    rects: *const [i32; 4],
 ) {
     if let Some(view) = read(handle) {
+        let matches = resource.get().is_some_and(|r| view.body().is_some_and(|body| Arc::ptr_eq(&body, &r.body)));
+        if !matches {
+            let device = this.device.get();
+            const CLEARUNORDEREDACCESSVIEW_INVALID_RESOURCE_PTR: u32 = 0x4bf;
+            report(&device, 6, 1, CLEARUNORDEREDACCESSVIEW_INVALID_RESOURCE_PTR,
+                "The resource of an unordered access clear is not the one named by the view.");
+        }
         this.check_shader_view(&view, STATE_UNORDERED_ACCESS, "unordered access clear");
         let rects = if count == 0 || rects.is_null() { Vec::new() } else {
             std::slice::from_raw_parts(rects, count as usize).to_vec()
@@ -1157,14 +1165,16 @@ unsafe fn clear_access(
     }
 }
 unsafe extern "win64" fn ClearUnorderedAccessViewUint(
-    this: L, _gpu: usize, handle: usize, _resource: usize, values: *const [u32; 4], count: u32, rects: *const [i32; 4],
+    this: L, _gpu: usize, handle: usize, resource: This<Resource>, values: *const [u32; 4], count: u32,
+    rects: *const [i32; 4],
 ) {
-    clear_access(this, handle, values, false, count, rects);
+    clear_access(this, handle, resource, values, false, count, rects);
 }
 unsafe extern "win64" fn ClearUnorderedAccessViewFloat(
-    this: L, _gpu: usize, handle: usize, _resource: usize, values: *const [u32; 4], count: u32, rects: *const [i32; 4],
+    this: L, _gpu: usize, handle: usize, resource: This<Resource>, values: *const [u32; 4], count: u32,
+    rects: *const [i32; 4],
 ) {
-    clear_access(this, handle, values, true, count, rects);
+    clear_access(this, handle, resource, values, true, count, rects);
 }
 unsafe extern "win64" fn DiscardResource(_this: L, _resource: usize, _region: usize) {}
 

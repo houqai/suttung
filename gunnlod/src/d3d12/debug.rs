@@ -5,7 +5,7 @@
 //! missing root arguments, bad descriptor heaps, bad vertex or index buffers and their states at
 //! draws, color render target and depth stencil states at draws and clears, target formats and
 //! sample counts at draws, inconsistent buffer and texture transitions, copies of resources in the
-//! wrong state, unordered access clear states, shader resource and constant buffer states at draws
+//! wrong state, unordered access clears, shader resource and constant buffer states at draws
 //! and dispatches, and can be asked about live objects. It does not check every use of the API.
 use super::*;
 use std::collections::HashSet;
