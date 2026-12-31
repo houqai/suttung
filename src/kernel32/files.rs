@@ -605,7 +605,7 @@ struct FileSystem {
     flags: u64,
     name_max: u64,
 }
-unsafe fn free_space(path: &str, available: *mut u64, all: *mut u64, free: *mut u64) -> Bool {
+pub unsafe fn free_space(path: &str, available: *mut u64, all: *mut u64, free: *mut u64) -> Bool {
     let Some(path) = unix_path(path) else { return fail(ERROR_PATH_NOT_FOUND, 0) };
     let mut data = FileSystem::default();
     if statvfs(path.as_ptr(), &mut data) != 0 {

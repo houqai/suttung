@@ -39,6 +39,11 @@ static void more_functions(void) {
     CHECK(SHGetSpecialFolderLocation(NULL, CSIDL_APPDATA, &list) == S_OK && list && SHGetPathFromIDListA(list, from_list));
     CHECK(SHGetSpecialFolderPathA(NULL, as_path, CSIDL_APPDATA, FALSE) && !strcmp(as_path, from_list));
     CoTaskMemFree(list);
+    // Names of temporary files do not need a prefix.
+    char here[MAX_PATH], temporary[MAX_PATH];
+    WCHAR here_wide[MAX_PATH], temporary_wide[MAX_PATH];
+    CHECK(GetTempPathA(MAX_PATH, here) && GetTempFileNameA(here, NULL, 0, temporary) && DeleteFileA(temporary));
+    CHECK(GetTempPathW(MAX_PATH, here_wide) && GetTempFileNameW(here_wide, NULL, 0, temporary_wide) && DeleteFileW(temporary_wide));
     // Which file some memory comes from.
     DWORD (WINAPI *mapped_name)(HANDLE, void *, WCHAR *, DWORD) =
         (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetMappedFileNameW");

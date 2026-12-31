@@ -401,6 +401,13 @@ struct MemoryStatus {
     address_space: [u64; 2],
     extended: u64,
 }
+/// How many bytes macOS can still swap out. It makes files for that as it needs them, as long as the disk has room.
+/// A part of the disk stays free, because macOS itself needs some.
+pub fn swap_room() -> u64 {
+    let (mut available, null) = (0, std::ptr::null_mut());
+    unsafe { super::files::free_space("Z:\\private\\var\\vm", &mut available, null, null) };
+    available / 2
+}
 unsafe extern "win64" fn GlobalMemoryStatusEx(out: *mut MemoryStatus) -> Bool {
     if (*out).len as usize != size_of::<MemoryStatus>() {
         return fail(ERROR_INVALID_PARAMETER, 0);
@@ -414,7 +421,7 @@ unsafe extern "win64" fn GlobalMemoryStatusEx(out: *mut MemoryStatus) -> Bool {
     out.write(MemoryStatus {
         load,
         physical: memory,
-        page_file: memory,
+        page_file: memory.map(|m| m + swap_room()),
         address_space: [ADDRESSES; 2],
         extended: 0,
         len: (*out).len,

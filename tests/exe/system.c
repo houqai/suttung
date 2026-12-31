@@ -18,6 +18,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <winternl.h>
+#include <psapi.h>
 
 static BOOL CALLBACK count_formats(LPWSTR format, LPARAM count) {
     return ++*(int *)count < 2 && wcsstr(format, L"mm:ss");
@@ -203,6 +204,10 @@ static void listing(void) {
     for (int i = 0; i < 3; i++) swprintf(path, MAX_PATH + 20, L"%ls\\file%d.txt", folder, i), CHECK(DeleteFileW(path));
     CHECK(RemoveDirectoryW(folder));
 }
+static BOOL CALLBACK add_page_file(void *context, PENUM_PAGE_FILE_INFORMATION file, const char *name) {
+    *(size_t *)context += file->TotalSize;
+    return name[0] && name[1] == ':';
+}
 static void machine(void) {
     char text[64];
     CHECK(SetEnvironmentVariableA("Suttung_A", "value") && GetEnvironmentVariableA("SUTTUNG_a", text, 64) == 5 && !strcmp(text, "value"));
@@ -215,6 +220,10 @@ static void machine(void) {
     CHECK(info.dwPageSize == 4096 && info.dwNumberOfProcessors > 0 && info.dwAllocationGranularity == 65536);
     MEMORYSTATUSEX memory = {sizeof memory};
     CHECK(GlobalMemoryStatusEx(&memory) && memory.ullAvailPhys > 0 && memory.ullAvailPhys <= memory.ullTotalPhys);
+    // Memory can be swapped out to files.
+    CHECK(memory.ullTotalPageFile > memory.ullTotalPhys && memory.ullAvailPageFile > memory.ullAvailPhys);
+    size_t pages = 0;
+    CHECK(K32EnumPageFilesA(add_page_file, &pages) && pages > 0);
 
     OSVERSIONINFOEXW version = {sizeof version, 6, 2};
     DWORDLONG at_least = VerSetConditionMask(VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL), VER_MINORVERSION, VER_GREATER_EQUAL);

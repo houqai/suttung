@@ -838,18 +838,34 @@ unsafe extern "win64" fn GetProcessImageFileNameA(process: Handle, out: *mut u8,
 unsafe extern "win64" fn GetProcessImageFileNameW(process: Handle, out: *mut u16, room: u32) -> u32 {
     K32GetProcessImageFileNameW(process, out, room)
 }
-/// macOS makes files for swapping as it needs them, so there are none with a fixed size that could be listed.
-unsafe extern "win64" fn K32EnumPageFilesA(_call: usize, _context: usize) -> Bool {
+/// ENUM_PAGE_FILE_INFORMATION, with sizes in pages.
+#[repr(C)]
+struct PageFile {
+    size: u32,
+    reserved: u32,
+    total: usize,
+    used: usize,
+    most_used: usize,
+}
+/// macOS makes files for swapping as it needs them. To programs they look like one that has its full size already.
+unsafe fn tell_page_file<T>(call: usize, context: usize, name: &[T]) -> Bool {
+    let total = super::system::swap_room() as usize / 0x1000;
+    let mut file = PageFile { size: size_of::<PageFile>() as u32, reserved: 0, total, used: 0, most_used: 0 };
+    let call: unsafe extern "win64" fn(usize, *mut PageFile, *const T) -> Bool = std::mem::transmute(call);
+    call(context, &mut file, name.as_ptr());
     1
 }
-unsafe extern "win64" fn K32EnumPageFilesW(_call: usize, _context: usize) -> Bool {
-    1
+unsafe extern "win64" fn K32EnumPageFilesA(call: usize, context: usize) -> Bool {
+    tell_page_file(call, context, b"C:\\pagefile.sys\0")
 }
-unsafe extern "win64" fn EnumPageFilesA(_call: usize, _context: usize) -> Bool {
-    1
+unsafe extern "win64" fn K32EnumPageFilesW(call: usize, context: usize) -> Bool {
+    tell_page_file(call, context, &wide("C:\\pagefile.sys\0"))
 }
-unsafe extern "win64" fn EnumPageFilesW(_call: usize, _context: usize) -> Bool {
-    1
+unsafe extern "win64" fn EnumPageFilesA(call: usize, context: usize) -> Bool {
+    K32EnumPageFilesA(call, context)
+}
+unsafe extern "win64" fn EnumPageFilesW(call: usize, context: usize) -> Bool {
+    K32EnumPageFilesW(call, context)
 }
 /// The file that the memory at an address comes from, with the name of the device in front as on Windows.
 fn mapped_file(process: Handle, at: usize) -> Option<String> {

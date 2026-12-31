@@ -902,12 +902,15 @@ fn temporary_file(folder: &str, prefix: &str, number: u32) -> Option<(String, u3
     }
     fail(ERROR_DIRECTORY, None)
 }
+/// The prefix may be missing.
 unsafe extern "win64" fn GetTempFileNameA(folder: *const i8, prefix: *const i8, number: u32, out: *mut u8) -> u32 {
-    let Some((name, number)) = temporary_file(&str_a(folder), &str_a(prefix), number) else { return 0 };
+    let start = if prefix.is_null() { String::new() } else { str_a(prefix) };
+    let Some((name, number)) = temporary_file(&str_a(folder), &start, number) else { return 0 };
     if copy_or_size(name.as_bytes(), out, MAX_PATH as u32) as usize == name.len() { number } else { 0 }
 }
 unsafe extern "win64" fn GetTempFileNameW(folder: *const u16, prefix: *const u16, number: u32, out: *mut u16) -> u32 {
-    let Some((name, number)) = temporary_file(&str_w(folder), &str_w(prefix), number) else { return 0 };
+    let start = if prefix.is_null() { String::new() } else { str_w(prefix) };
+    let Some((name, number)) = temporary_file(&str_w(folder), &start, number) else { return 0 };
     let units = wide(&name);
     if copy_or_size(&units, out, MAX_PATH as u32) as usize == units.len() { number } else { 0 }
 }
