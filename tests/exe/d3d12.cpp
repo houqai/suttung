@@ -2842,6 +2842,8 @@ static void debug_checks() {
     CHECK(debug->QueryInterface(OUT(debug4)) == S_OK);
     Ptr<ID3D12InfoQueue> queue;
     CHECK(device->QueryInterface(OUT(queue)) == S_OK);
+    UINT64 limit = queue->GetMessageCountLimit();
+    queue->SetMessageCountLimit(1024);
     auto record = [&](const std::function<void(ID3D12GraphicsCommandList *)> &commands) {
         Ptr<ID3D12CommandAllocator> allocator;
         List list;
@@ -3174,10 +3176,59 @@ static void debug_checks() {
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_CONSTANT_BUFFER_VIEW_INVALID));
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_SHADER_RESOURCE_VIEW_INVALID));
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_UNORDERED_ACCESS_VIEW_INVALID));
+
+    // A shader that needs every kind of root argument, with none of them set.
+    Shader missing{COMPUTE};
+    missing.threads(1, 1, 1).constants(0, 1).structured(0, 16).structured(1, 16).raw_uav(0).temps(2);
+    missing.op(LD_STRUCTURED, {rw(0), imm(0), imm(0), from(TEXTURE, 0)});
+    missing.op(LD_STRUCTURED, {rw(1), imm(0), imm(0), from(TEXTURE, 1)});
+    missing.op(IADD, {rw(0), r(0), r(1)}).op(IADD, {rw(0), r(0), cb(0, 0)});
+    missing.op(STORE_RAW, {to(UAV, 0), imm(0), r(0)}).op(RET);
+    D3D12_DESCRIPTOR_RANGE table_range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    RootSignature missing_root = root({table(&table_range, 1), address(D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+                                      address(D3D12_ROOT_PARAMETER_TYPE_SRV, 1), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    Pipeline missing_pipeline = compute(missing_root, missing);
+    queue->ClearStoredMessages();
+    run([&](auto *list) {
+        list->SetComputeRootSignature(missing_root);
+        list->SetPipelineState(missing_pipeline);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DESCRIPTOR_TABLE_NOT_SET));
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_ROOT_CONSTANT_BUFFER_VIEW_NOT_SET));
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_ROOT_SHADER_RESOURCE_VIEW_NOT_SET));
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_ROOT_UNORDERED_ACCESS_VIEW_NOT_SET));
+
+    // The same for a shader whose table and root view are set.
+    Shader table_shader{COMPUTE};
+    table_shader.threads(1, 1, 1).structured(0, 16).raw_uav(0).temps(1);
+    table_shader.op(LD_STRUCTURED, {rw(0), imm(0), imm(0), from(TEXTURE, 0)});
+    table_shader.op(STORE_RAW, {to(UAV, 0), imm(0), r(0)}).op(RET);
+    RootSignature table_root = root({table(&table_range, 1), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    Pipeline table_pipeline = compute(table_root, table_shader);
+    uint32_t data[4] = {1, 2, 3, 4};
+    Resource input = upload(data, sizeof(data)), output = storage(16);
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv = {
+        DXGI_FORMAT_UNKNOWN, D3D12_SRV_DIMENSION_BUFFER, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    };
+    srv.Buffer = {0, 1, 16};
+    device->CreateShaderResourceView(input, &srv, cpu(0));
+    queue->ClearStoredMessages();
+    run([&](auto *list) {
+        list->SetComputeRootSignature(table_root);
+        list->SetPipelineState(table_pipeline);
+        list->SetComputeRootDescriptorTable(0, gpu(0));
+        list->SetComputeRootUnorderedAccessView(1, output->GetGPUVirtualAddress());
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DESCRIPTOR_TABLE_NOT_SET));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_ROOT_UNORDERED_ACCESS_VIEW_NOT_SET));
+
     debug4->DisableDebugLayer();
     queue->ClearStoredMessages();
     record([&](auto *list) { list->Dispatch(1, 1, 1); });
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_PIPELINE_STATE_NOT_SET));
+    queue->SetMessageCountLimit(limit);
 }
 
 /// Pipeline libraries keep pipelines by name and a serialized cache.

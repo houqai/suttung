@@ -6,10 +6,11 @@ use self::patches::{Handed, Vertices};
 use self::structures::Rays;
 use super::state_object::StateObject;
 use super::descriptors::{Descriptor, DescriptorHeap, Slot, Target, STEP};
+use super::debug::{is_enabled, report};
 use super::list::{COMPUTE, *};
 use super::memory::{find, has_mesh_shaders, update_reachable, Block, Body, Footprint, Place, Sub};
 use super::pipeline::{Graphics, Part, Pipeline, Work};
-use super::root::{RootSignature, Source};
+use super::root::{Register, RootSignature, Source};
 use super::*;
 use crate::context::*;
 use crate::dxil::Class;
@@ -100,6 +101,8 @@ impl Default for Set {
 }
 
 pub struct Player {
+    /// The Direct3D device, for messages of the debug layer.
+    device: Back<Device>,
     queue: Obj,
     commands: Option<Obj>,
     /// To find out whether the graphics card had a problem.
@@ -146,9 +149,10 @@ const ZEROS: usize = 65536;
 const ROOM: usize = 65536;
 
 impl Player {
-    pub fn new(queue: Obj) -> Option<Player> {
+    pub fn new(queue: Obj, owner: &Ref<Device>) -> Option<Player> {
         let device = metal::device()?;
         Some(Player {
+            device: Back::new(owner),
             queue,
             commands: None,
             last: None,
@@ -1253,6 +1257,39 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
     fn bind(&mut self, e: Id, stage: usize, which: usize, pipeline: &Pipeline, part: &Part) {
         let Some(compiled) = part.compiled() else { return };
         let sources = part.sources(compiled, &pipeline.root);
+        if is_enabled()
+            && self.set.roots[which].signature.as_ref().is_some_and(|root| root.layout == pipeline.root.layout)
+        {
+            let device = self.device.get();
+            let arguments = &self.set.roots[which].arguments;
+            for source in sources.iter().flatten() {
+                match source {
+                    Source::Table(parameter, _) => {
+                        if !matches!(arguments.get(*parameter as usize), Some(Bound::Table(first)) if *first != 0) {
+                            let text = "A descriptor table that the shader uses is not set.";
+                            report(&device, 6, 1, 0x3df, text);
+                        }
+                    }
+                    Source::Address(parameter) => {
+                        if matches!(arguments.get(*parameter as usize), Some(Bound::Address(Some(_)))) {
+                            continue;
+                        }
+                        let layout = &pipeline.root.layout;
+                        let id = if layout.is_address(*parameter, Register::Constants) {
+                            0x3e0
+                        } else if layout.is_address(*parameter, Register::Resource) {
+                            0x3e1
+                        } else if layout.is_address(*parameter, Register::Access) {
+                            0x3e2
+                        } else {
+                            continue;
+                        };
+                        report(&device, 6, 1, id, "A root view that the shader uses is not set.");
+                    }
+                    _ => {}
+                }
+            }
+        }
         for b in &compiled.bindings {
             if let Kind::Memory(memory) = b.kind {
                 self.bind_handed(e, stage, b.index as usize, memory);

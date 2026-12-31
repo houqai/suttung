@@ -65,10 +65,11 @@ pub unsafe extern "win64" fn CreateCommandQueue(
         let device = metal::device()?;
         let queue = Obj::owned(msg!(device, "newCommandQueueWithMaxCommandBufferCount:", COMMAND_BUFFERS => usize; Id))?;
         reach_from(queue.0);
+        let owner = this.object();
         Some(Queue {
-            device: Back::new(&this.object()),
+            device: Back::new(&owner),
             desc: QueueDesc { nodes: 1, ..*desc },
-            player: Mutex::new(Player::new(queue)?),
+            player: Mutex::new(Player::new(queue, &owner)?),
             frames: Obj::owned(msg!(device, "newSharedEvent"; Id))?,
             waiting: Mutex::default(),
             mappings: Mutex::default(),

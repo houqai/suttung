@@ -1,8 +1,8 @@
 //! The debug layer: its switches, the information queue and the debug device.
 //!
 //! The layer checks what the rest of the code checks itself. It keeps messages that programs add,
-//! reports missing or mismatched pipeline and root signature state, bad root arguments, bad vertex
-//! or index buffers, and inconsistent buffer and texture transitions, and can be asked about live
+//! reports missing or mismatched pipeline and root signature state, bad or missing root arguments,
+//! bad vertex or index buffers, and inconsistent buffer and texture transitions, and can be asked about live
 //! objects. It does not check the states in which resources are used or every use of the API.
 use super::*;
 use std::collections::HashSet;
