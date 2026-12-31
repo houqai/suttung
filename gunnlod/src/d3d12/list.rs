@@ -137,7 +137,9 @@ impl Class for List {
                 (SetRootDescriptorTable::<C>) (SetRootDescriptorTable::<G>)
                 (SetRoot32BitConstant::<C>) (SetRoot32BitConstant::<G>)
                 (SetRoot32BitConstants::<C>) (SetRoot32BitConstants::<G>)
-                (SetRootView::<C>) (SetRootView::<G>) (SetRootView::<C>) (SetRootView::<G>) (SetRootView::<C>) (SetRootView::<G>)
+                (SetRootConstantBuffer::<C>) (SetRootConstantBuffer::<G>)
+                (SetRootShaderResource::<C>) (SetRootShaderResource::<G>)
+                (SetRootUnorderedAccess::<C>) (SetRootUnorderedAccess::<G>)
                 IASetIndexBuffer IASetVertexBuffers SOSetTargets OMSetRenderTargets ClearDepthStencilView
                 ClearRenderTargetView ClearUnorderedAccessViewUint ClearUnorderedAccessViewFloat DiscardResource
                 BeginQuery EndQuery ResolveQueryData SetPredication SetMarker SetMarker EndEvent ExecuteIndirect
@@ -273,6 +275,18 @@ impl List {
         let needed = (first as u64 + count as u64) * bytes;
         if needed > size as u64 {
             report(&device, STATE_SETTING, ERROR, INDEX_BUFFER_TOO_SMALL, "The index buffer is too small for this draw.");
+        }
+    }
+    /// Reports a root parameter that the current root signature does not take that way.
+    fn check_root_parameter(&self, which: usize, valid: impl FnOnce(&RootSignature) -> bool, id: u32, text: &str) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let root = self.roots.lock().unwrap()[which].clone();
+        let Some(root) = root else { return };
+        if !valid(&root) {
+            let device = self.device.get();
+            report(&device, 6, 1, id, text);
         }
     }
 }
@@ -519,18 +533,47 @@ unsafe extern "win64" fn SetRootSignature<const W: usize>(this: L, signature: Th
     }
 }
 unsafe extern "win64" fn SetRootDescriptorTable<const W: usize>(this: L, parameter: u32, first: usize) {
+    this.check_root_parameter(
+        W, |root| root.layout.is_table(parameter), 0x2c4, "The root parameter is not a descriptor table.",
+    );
     this.note(Command::Argument(W, parameter, Argument::Table(first)));
 }
 unsafe extern "win64" fn SetRoot32BitConstant<const W: usize>(this: L, parameter: u32, value: u32, offset: u32) {
+    this.check_root_parameter(
+        W, |root| root.layout.constants(parameter).is_some_and(|count| offset < count),
+        0x2c5, "The root constants offset is outside the parameter.",
+    );
     this.note(Command::Argument(W, parameter, Argument::Numbers(offset, vec![value])));
 }
 unsafe extern "win64" fn SetRoot32BitConstants<const W: usize>(
     this: L, parameter: u32, count: u32, values: *const u32, offset: u32,
 ) {
+    this.check_root_parameter(
+        W,
+        |root| root.layout.constants(parameter).is_some_and(|total| offset.checked_add(count).is_some_and(|end| end <= total)),
+        0x2c5, "The root constants do not fit in the parameter.",
+    );
     this.note(Command::Argument(W, parameter, Argument::Numbers(offset, numbers(values, count))));
 }
-/// For constants, shader resources and unordered access.
-unsafe extern "win64" fn SetRootView<const W: usize>(this: L, parameter: u32, address: u64) {
+unsafe extern "win64" fn SetRootConstantBuffer<const W: usize>(this: L, parameter: u32, address: u64) {
+    this.check_root_parameter(
+        W, |root| root.layout.is_address(parameter, Register::Constants),
+        0x2c6, "The root parameter is not a constant buffer view.",
+    );
+    this.note(Command::Argument(W, parameter, Argument::Address(address)));
+}
+unsafe extern "win64" fn SetRootShaderResource<const W: usize>(this: L, parameter: u32, address: u64) {
+    this.check_root_parameter(
+        W, |root| root.layout.is_address(parameter, Register::Resource),
+        0x2c7, "The root parameter is not a shader resource view.",
+    );
+    this.note(Command::Argument(W, parameter, Argument::Address(address)));
+}
+unsafe extern "win64" fn SetRootUnorderedAccess<const W: usize>(this: L, parameter: u32, address: u64) {
+    this.check_root_parameter(
+        W, |root| root.layout.is_address(parameter, Register::Access),
+        0x2c8, "The root parameter is not an unordered access view.",
+    );
     this.note(Command::Argument(W, parameter, Argument::Address(address)));
 }
 

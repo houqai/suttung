@@ -2856,6 +2856,10 @@ static void debug_checks() {
     RootSignature one = root({numbers(0, 4)});
     RootSignature two = root({numbers(1, 4)});
     RootSignature same = root({numbers(0, 4)});
+    D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    RootSignature with_table = root({table(&range, 1)});
+    RootSignature views = root({address(D3D12_ROOT_PARAMETER_TYPE_CBV, 0), address(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+                                address(D3D12_ROOT_PARAMETER_TYPE_UAV, 2)});
     Pipeline pipeline = compute(one, c);
     queue->ClearStoredMessages();
     record([&](auto *list) { list->Dispatch(1, 1, 1); });
@@ -2992,6 +2996,62 @@ static void debug_checks() {
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_NOT_SET));
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_FORMAT_INVALID));
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_TOO_SMALL));
+
+    // The root arguments that a setter can write.
+    uint32_t constants[4] = {};
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetComputeRootSignature(one);
+        list->SetComputeRootDescriptorTable(0, gpu(0));
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_SET_DESCRIPTOR_TABLE_INVALID));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetComputeRootSignature(one);
+        list->SetComputeRoot32BitConstant(0, 1, 4);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_CONSTANT_INVALID));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetComputeRootSignature(one);
+        list->SetComputeRoot32BitConstants(0, 2, constants, 3);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_CONSTANT_INVALID));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetComputeRootSignature(one);
+        list->SetComputeRootConstantBufferView(0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_CONSTANT_BUFFER_VIEW_INVALID));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetComputeRootSignature(one);
+        list->SetComputeRootShaderResourceView(0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_SHADER_RESOURCE_VIEW_INVALID));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetComputeRootSignature(one);
+        list->SetComputeRootUnorderedAccessView(0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_UNORDERED_ACCESS_VIEW_INVALID));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetComputeRootSignature(with_table);
+        list->SetComputeRootDescriptorTable(0, gpu(0));
+        list->SetComputeRootSignature(one);
+        list->SetComputeRoot32BitConstant(0, 1, 0);
+        list->SetComputeRoot32BitConstants(0, 2, constants, 1);
+        list->SetComputeRootSignature(views);
+        list->SetComputeRootConstantBufferView(0, 0);
+        list->SetComputeRootShaderResourceView(1, 0);
+        list->SetComputeRootUnorderedAccessView(2, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_DESCRIPTOR_TABLE_INVALID));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_CONSTANT_INVALID));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_CONSTANT_BUFFER_VIEW_INVALID));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_SHADER_RESOURCE_VIEW_INVALID));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_SET_ROOT_UNORDERED_ACCESS_VIEW_INVALID));
     debug4->DisableDebugLayer();
     queue->ClearStoredMessages();
     record([&](auto *list) { list->Dispatch(1, 1, 1); });

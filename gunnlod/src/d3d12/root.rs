@@ -199,6 +199,10 @@ impl Layout {
             Some(Kind::Address { kind: own, .. }) if *own == kind
         )
     }
+    /// Whether a parameter is a descriptor table.
+    pub fn is_table(&self, parameter: u32) -> bool {
+        matches!(self.parameters.get(parameter as usize).map(|p| &p.kind), Some(Kind::Table(_)))
+    }
     /// The number of a static sampler of this kind, if there is one.
     pub fn static_sampler_index(&self, class: Chosen, register: u32, space: u32) -> Option<usize> {
         (class == Chosen::Sampler).then(|| self.static_sampler(ALL, Register::Sampler, register, space)).flatten()
