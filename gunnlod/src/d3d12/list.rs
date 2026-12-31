@@ -1120,6 +1120,7 @@ unsafe fn clear_access(
     this: L, handle: usize, values: *const [u32; 4], is_float: bool, count: u32, rects: *const [i32; 4],
 ) {
     if let Some(view) = read(handle) {
+        this.check_shader_view(&view, STATE_UNORDERED_ACCESS, "unordered access clear");
         let rects = if count == 0 || rects.is_null() { Vec::new() } else {
             std::slice::from_raw_parts(rects, count as usize).to_vec()
         };

@@ -3799,6 +3799,25 @@ static void debug_checks() {
     });
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
 
+    // The states of unordered access views used for clearing.
+    raw_view(output, 16, 4);
+    uint32_t clear[4] = {};
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &b);
+        list->ClearUnorderedAccessViewUint(gpu(4), cpu(4), output, clear, 0, nullptr);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(output, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &b);
+        list->ClearUnorderedAccessViewUint(gpu(4), cpu(4), output, clear, 0, nullptr);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
     // The states of the subresources of a texture that a shader reads.
     Resource sampled = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
     device->CreateShaderResourceView(sampled, nullptr, cpu(2));
