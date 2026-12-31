@@ -18,7 +18,8 @@ pub enum Kind {
     UavBuffer,
     /// The hidden counter of a structured buffer.
     Counter,
-    /// The sizes of all `Buffer` and `UavBuffer` bindings in their order, in units of 4 bytes.
+    /// A number for each `Buffer`, `UavBuffer`, `Texture` and `UavTexture` binding in their order: the size of a buffer in
+    /// units of 4 bytes, and for a texture how many texels come before the view, see `resource::texels_before`.
     Sizes,
     /// What rays are tested against: a buffer with a `Header` of d3d12/rays.rs.
     Scene,
@@ -50,6 +51,12 @@ pub enum Memory {
     /// Which patch each input primitive came from. Direct3D keeps the same primitive number for
     /// all primitives of one patch.
     PrimitiveIds,
+}
+impl Kind {
+    /// Whether `Sizes` has a number for it.
+    pub fn is_sized(self) -> bool {
+        matches!(self, Kind::Buffer | Kind::UavBuffer | Kind::Texture | Kind::UavTexture)
+    }
 }
 /// What a shader is translated for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -593,7 +600,7 @@ impl Writer {
                 let size = self.memory(resource)?.1;
                 format!("{}(as_type<{}>({place} < {size} ? {name}[{place}] : 0u), 0, 0, 1)", ty.name(4), ty.name(1))
             }
-            Buffer => format!("({place} < {name}.get_width() ? {name}.read({place}) : {}(0))", ty.name(4)),
+            Buffer => format!("({place} < {name}.get_width() - {name}_lead ? {name}.read({place} + {name}_lead) : {}(0))", ty.name(4)),
             Multi | MultiArray => {
                 format!("{name}.read({place}, {})", self.source(extra.first().ok_or("too few operands")?, U, &[0])?)
             }
@@ -620,11 +627,11 @@ impl Writer {
             self.line(&format!("if ({place} < {size}) {name}[{place}] = {value};"));
             return Ok(());
         }
-        let mut text = format!("{name}.write({}, {place});", self.source(value, ty, &[0, 1, 2, 3])?);
-        if shape == Buffer {
-            text = format!("if ({place} < {name}.get_width()) {text}");
-        }
-        self.line(&text);
+        let value = self.source(value, ty, &[0, 1, 2, 3])?;
+        self.line(&match shape {
+            Buffer => format!("if ({place} < {name}.get_width() - {name}_lead) {name}.write({value}, {place} + {name}_lead);"),
+            _ => format!("{name}.write({value}, {place});"),
+        });
         Ok(())
     }
     fn texture_info(&mut self, i: &Instruction) -> Result {
@@ -1066,7 +1073,8 @@ impl Writer {
                 let count = match map.get(&buffer.register()) {
                     _ if self.is_words(buffer) => self.memory(buffer)?.1,
                     Some(Resource::Typed { .. }) => {
-                        format!("{}{}.get_width()", if buffer.file == File::Uav { "u" } else { "t" }, buffer.register())
+                        let name = format!("{}{}", if buffer.file == File::Uav { "u" } else { "t" }, buffer.register());
+                        format!("({name}.get_width() - {name}_lead)")
                     }
                     Some(Resource::Structured { stride }) => format!("{} * 4 / {stride}u", self.memory(buffer)?.1),
                     _ => format!("{} * 4", self.memory(buffer)?.1),
@@ -1526,9 +1534,18 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             _ => {}
         }
     }
-    let order = bindings.iter().filter(|b| matches!(b.kind, Kind::Buffer | Kind::UavBuffer));
-    w.sizes = order.enumerate().map(|(n, b)| ((b.kind, b.slot), n)).collect();
-    if !w.sizes.is_empty() {
+    let order = bindings.iter().filter(|b| b.kind.is_sized()).enumerate();
+    let is_buffer = |b: &Binding| matches!(b.kind, Kind::Buffer | Kind::UavBuffer);
+    w.sizes = order.clone().filter(|(_, b)| is_buffer(b)).map(|(n, b)| ((b.kind, b.slot), n)).collect();
+    let mut leads = String::new();
+    for (n, b) in order.filter(|(_, b)| !is_buffer(b)) {
+        let (letter, map) = if b.kind == Kind::Texture { ("t", &w.resources) } else { ("u", &w.uavs) };
+        if matches!(map.get(&b.slot), Some(Resource::Typed { shape: Buffer, .. })) {
+            let _ = writeln!(leads, "    uint {letter}{}_lead = sizes[{n}];", b.slot);
+        }
+    }
+    start.push_str(&leads);
+    if !w.sizes.is_empty() || !leads.is_empty() {
         bindings.push(Binding { kind: Kind::Sizes, slot: 0, index: buffers });
         parameters.push(format!("constant uint* sizes [[buffer({buffers})]]"));
         buffers += 1;

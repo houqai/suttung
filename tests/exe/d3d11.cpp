@@ -306,11 +306,11 @@ static void textures_in_shaders() {
     D3D11_SHADER_RESOURCE_VIEW_DESC vd;
     srv->GetDesc(&vd);
     CHECK(vd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D && vd.Format == d.Format);
-    // A buffer with a format.
-    uint8_t bytes[8] = {255, 0, 51, 102, 0, 255, 0, 255};
-    Buffer b = buffer(8, D3D11_BIND_SHADER_RESOURCE, bytes);
+    // A buffer with a format. The view starts in the middle of 16 bytes, which Metal does not allow by itself.
+    uint8_t bytes[20] = {9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 255, 0, 51, 102, 0, 255, 0, 255};
+    Buffer b = buffer(20, D3D11_BIND_SHADER_RESOURCE, bytes);
     D3D11_SHADER_RESOURCE_VIEW_DESC bd = {DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_SRV_DIMENSION_BUFFER};
-    bd.Buffer.FirstElement = 0, bd.Buffer.NumElements = 2;
+    bd.Buffer.FirstElement = 3, bd.Buffer.NumElements = 2;
     Ptr<ID3D11ShaderResourceView> texels;
     CHECK(device->CreateShaderResourceView(b, &bd, &texels) == S_OK);
     D3D11_SAMPLER_DESC sd = {D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP};

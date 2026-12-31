@@ -23,6 +23,8 @@ pub struct Descriptor {
     /// A Metal buffer, the place in it and the size.
     pub buffer: Option<(usize, usize, usize)>,
     pub format: u32,
+    /// How many texels of the texture for a buffer come before the view.
+    pub lead: u32,
     /// The shader knows the format, instead of the graphics card.
     pub is_raw: bool,
     /// The buffer with the hidden counter.
@@ -63,6 +65,7 @@ impl Descriptor {
             texture: 0,
             buffer: None,
             format: 0,
+            lead: 0,
             is_raw: false,
             counter: None,
             sampler: None,
@@ -94,13 +97,14 @@ pub struct Entry {
     size: u64,
     /// The address of the hidden counter, or that of the memory of a typed buffer.
     other: u64,
-    unused: u64,
+    /// As in `Descriptor`.
+    lead: u64,
 }
 impl Entry {
-    const NONE: Entry = Entry { value: 0, size: 0, other: 0, unused: 0 };
+    const NONE: Entry = Entry { value: 0, size: 0, other: 0, lead: 0 };
     fn new(d: &Descriptor) -> Entry {
         let address = |buffer: usize, offset: usize| msg!(buffer as Id, "gpuAddress"; u64) + offset as u64;
-        let mut entry = Entry::NONE;
+        let mut entry = Entry { lead: d.lead.into(), ..Entry::NONE };
         if let Some((buffer, start, len)) = d.buffer {
             entry.value = address(buffer, start);
             entry.size = len as u64 / 4;
@@ -292,11 +296,9 @@ fn buffer_view(body: &Arc<Body>, dxgi: u32, e: Elements, is_uav: bool) -> Option
 
     let device = metal::device()?;
     let alignment = msg!(device, "minimumTextureBufferAlignmentForPixelFormat:", f.pixel as usize => usize; usize);
-    let mut offset = base + start;
-    if offset % alignment != 0 {
-        once(format!("a view starts at byte {start} of a buffer, which Metal does not allow"));
-        offset -= offset % alignment;
-    }
+    let offset = (base + start) - (base + start) % alignment;
+    let len = base + start - offset + len;
+    view.lead = crate::resource::texels_before(f, base + start);
     const SHARED: usize = 0;
     let usage = if is_uav { 3 | metal::long_atomic_usage(f.pixel) | metal::texture_atomic_usage(f.pixel) } else { 1 };
     let key = [f.pixel as usize, usize::MAX, offset, len, usage, 0, 0, 0];

@@ -659,6 +659,13 @@ impl View {
             && (self.resource.desc.dimension == Dimension::D3
                 || meet(self.first_slice, self.slices, other.first_slice, other.slices))
     }
+    /// How many texels of the texture for a buffer come before the view.
+    pub fn lead(&self) -> u32 {
+        match (self.bytes, format(self.format), self.resource.memory()) {
+            (Some(bytes), Some(f), Some(memory)) if !bytes.is_raw => texels_before(f, memory.offset + bytes.start),
+            _ => 0,
+        }
+    }
     /// The texture for a buffer with a format. It changes together with the memory.
     pub fn texels(&self, memory: &Memory) -> Option<Id> {
         let bytes = self.bytes?;
@@ -672,27 +679,36 @@ impl View {
         let f = format(self.format)?;
         let device = self.owner.device().gpu.device;
         let alignment = msg!(device, "minimumTextureBufferAlignmentForPixelFormat:", f.pixel as usize => usize; usize);
-        let mut offset = memory.offset + bytes.start;
-        if offset % alignment != 0 {
-            crate::once(format!("a view starts at byte {} of a buffer, which Metal does not allow", bytes.start));
-            offset -= offset % alignment;
-        }
+        let start = memory.offset + bytes.start;
+        let offset = start - start % alignment;
+        let len = start - offset + bytes.len;
         const SHARED: usize = 0;
         const READ: usize = 1;
         const READ_WRITE: usize = 3;
         let usage = if self.kind == ViewKind::UnorderedAccess { READ_WRITE } else { READ };
-        let count = bytes.len / f.bytes as usize;
+        let count = len / f.bytes as usize;
         let d = msg!(crate::metal::class(c"MTLTextureDescriptor"),
             "textureBufferDescriptorWithPixelFormat:width:resourceOptions:usage:",
             f.pixel as usize => usize, count => usize, SHARED => usize, usage => usize; Id);
         let texture = Obj::owned(msg!(memory.buffer(), "newTextureWithDescriptor:offset:bytesPerRow:",
-            d => Id, offset => usize, bytes.len.next_multiple_of(alignment) => usize; Id))?;
+            d => Id, offset => usize, len.next_multiple_of(alignment) => usize; Id))?;
         let id = texture.0;
         *texels = Some((memory.id(), texture));
         Some(id)
     }
 }
 
+/// Metal wants the texture for a part of a buffer to start at a multiple of 16 bytes, so it starts earlier than the
+/// view, and shaders skip this many texels.
+pub fn texels_before(f: crate::format::Format, start: usize) -> u32 {
+    let Some(device) = crate::metal::device() else { return 0 };
+    let alignment = msg!(device, "minimumTextureBufferAlignmentForPixelFormat:", f.pixel as usize => usize; usize);
+    let bytes = f.bytes.max(1) as usize;
+    if start % alignment % bytes != 0 {
+        crate::once(format!("a view starts at byte {start} of a buffer, between two texels"));
+    }
+    (start % alignment / bytes) as u32
+}
 /// The description of a view of the whole resource.
 fn whole(kind: ViewKind, r: &Desc) -> [u32; 6] {
     const ALL: u32 = u32::MAX;

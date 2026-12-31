@@ -1429,7 +1429,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             values = values.map(|v| f32::from_bits(v) as i32 as u32);
         }
         let e = self.compute();
-        clear_texture(e, &pipeline, texture, values);
+        clear_texture(e, &pipeline, texture, view.lead(), values);
         self.told = Told::default();
         self.changed = changed::ALL;
         view.resource.note_use(serial, true);
@@ -1802,7 +1802,9 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     self.told.buffer(e, COMPUTE, index, buffer, offset);
                 }
                 Kind::Texture => {
-                    let texture = self.bound.stages[VERTEX].views.get(slot).and_then(Option::as_ref).map_or(
+                    let view = self.bound.stages[VERTEX].views.get(slot).and_then(Option::as_ref);
+                    sizes.push(view.map_or(0, |v| v.lead()));
+                    let texture = view.map_or(
                         std::ptr::null_mut(),
                         |view| {
                             view.resource.note_use(serial, false);
@@ -1815,7 +1817,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     let sampler = self.bound.stages[VERTEX].samplers.get(slot).and_then(Option::as_ref);
                     self.told.sampler(e, COMPUTE, index, sampler.map_or(self.default_sampler.0, |s| s.object.0));
                 }
-                Kind::UavTexture => self.told.texture(e, COMPUTE, index, std::ptr::null_mut()),
+                Kind::UavTexture => {
+                    sizes.push(0);
+                    self.told.texture(e, COMPUTE, index, std::ptr::null_mut());
+                }
                 Kind::Buffer | Kind::UavBuffer => {
                     let view = if b.kind == Kind::Buffer {
                         self.bound.stages[VERTEX].views.get(slot).and_then(Option::clone)
@@ -2145,6 +2150,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 }
                 Kind::Texture => {
                     let mut texture = std::ptr::null_mut();
+                    let mut lead = 0;
                     if let Some(view) = self.bound.stages[source].views.get(slot).and_then(Option::as_ref) {
                         // Direct3D takes textures away from shaders while they are drawn to.
                         let is_target = source != COMPUTE && {
@@ -2153,9 +2159,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                         };
                         if !is_target {
                             texture = texture_of(view);
+                            lead = view.lead();
                             view.resource.note_use(serial, false);
                         }
                     }
+                    sizes.push(lead);
                     self.told.texture(e, target, index, texture);
                 }
                 Kind::Sampler => {
@@ -2166,6 +2174,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 Kind::UavTexture => {
                     let view = uav();
                     let texture = view.as_ref().map_or(std::ptr::null_mut(), |v| texture_of(v));
+                    sizes.push(view.as_ref().map_or(0, |v| v.lead()));
                     if let Some(view) = &view {
                         view.resource.note_use(serial, true);
                     }
@@ -3370,13 +3379,13 @@ pub fn clear_shader(metal_type: usize, kind: Numbers) -> Option<Obj> {
         2 => ("2d", "at.xy"),
         3 => ("2d_array", "at.xy, at.z"),
         7 => ("3d", "at"),
-        9 => ("_buffer", "at.x"),
+        9 => ("_buffer", "at.x + lead"),
         _ => return None,
     };
     let source = format!(
         "#include <metal_stdlib>\nusing namespace metal;\n\
          kernel void clear(texture{name}<{ty}, access::write> t [[texture(0)]], constant {ty}4& value [[buffer(0)]], \
-         uint3 at [[thread_position_in_grid]]) {{ t.write(value, {place}); }}"
+         constant uint& lead [[buffer(1)]], uint3 at [[thread_position_in_grid]]) {{ t.write(value, {place}); }}"
     );
     compute_pipeline(&source, "clear")
 }
@@ -3402,14 +3411,15 @@ pub fn clear_rect_shader(metal_type: usize, kind: Numbers) -> Option<Obj> {
     );
     compute_pipeline(&source, "clear")
 }
-/// Runs such a shader.
-pub fn clear_texture(e: Id, shader: &Obj, texture: Id, values: [u32; 4]) {
-    let width = msg!(texture, "width"; usize);
+/// Runs such a shader. `lead` is how many texels of a buffer stay as they are.
+pub fn clear_texture(e: Id, shader: &Obj, texture: Id, lead: u32, values: [u32; 4]) {
+    let width = msg!(texture, "width"; usize) - lead as usize;
     let height = msg!(texture, "height"; usize);
     let depth = msg!(texture, "depth"; usize) * msg!(texture, "arrayLength"; usize);
     msg!(e, "setComputePipelineState:", shader.0 => Id; ());
     msg!(e, "setTexture:atIndex:", texture => Id, 0 => usize; ());
     msg!(e, "setBytes:length:atIndex:", values.as_ptr() => *const u32, 16 => usize, 0 => usize; ());
+    msg!(e, "setBytes:length:atIndex:", &lead => *const u32, 4 => usize, 1 => usize; ());
     msg!(e, "dispatchThreads:threadsPerThreadgroup:", Size { width, height, depth } => Size,
         Size { width: 32, height: 1, depth: 1 } => Size; ());
 }

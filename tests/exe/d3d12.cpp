@@ -1100,6 +1100,36 @@ static void layers_6(const std::string &version) {
         CHECK(texels[0] == bits(0.125f) && texels[1] == bits(0.875f) && texels[2] == bits(float(layer)) && texels[3] == bits(1.0f));
     }
 }
+/// Views of texel buffers may start anywhere, also where Metal does not allow it.
+static void parts_6(const std::string &version) {
+    D3D12_DESCRIPTOR_RANGE ranges[] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 5, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 5, 4}};
+    RootSignature signature = root({table(ranges, 2)});
+    Pipeline p = compute(signature, "cs_parts" + version);
+    uint32_t data[32];
+    for (int i = 0; i < 32; i++) data[i] = 100 + i;
+    Resource from = upload(data, sizeof(data)), to = storage(64);
+    D3D12_SHADER_RESOURCE_VIEW_DESC view = {DXGI_FORMAT_R32_UINT, D3D12_SRV_DIMENSION_BUFFER, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    for (UINT i = 0; i < 4; i++) {
+        view.Buffer = {5 * i + 1, 3};
+        device->CreateShaderResourceView(from, &view, cpu(20 + i));
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC out = {DXGI_FORMAT_R32_UINT, D3D12_UAV_DIMENSION_BUFFER};
+    out.Buffer.FirstElement = 3, out.Buffer.NumElements = 7;
+    device->CreateUnorderedAccessView(to, nullptr, &out, cpu(24));
+    raw_view(to, 64, 25);
+    run([&](auto *list) {
+        uint32_t ones[4] = {1, 1, 1, 1}, fives[4] = {5, 5, 5, 5};
+        list->ClearUnorderedAccessViewUint(gpu(25), cpu(25), to, ones, 0, nullptr);
+        list->ClearUnorderedAccessViewUint(gpu(24), cpu(24), to, fives, 0, nullptr);
+        list->SetComputeRootSignature(signature), list->SetPipelineState(p);
+        list->SetComputeRootDescriptorTable(0, gpu(20));
+        list->Dispatch(1, 1, 1);
+    });
+    auto v = read(to);
+    CHECK(v[0] == 1 && v[2] == 1 && v[10] == 1 && v[15] == 1); // nothing outside of the view has changed
+    CHECK(v[3] == 3116 && v[4] == 0 && v[5] == 0);
+    CHECK(v[6] == 101 && v[7] == 107 && v[8] == 113 && v[9] == 5);
+}
 /// A geometry shader that makes something else than it gets.
 static void squares_6(const std::string &version) {
     RootSignature signature = root({});
@@ -1141,6 +1171,7 @@ static void squares_6(const std::string &version) {
 static void model_6(const std::string &version) {
     layers_6(version);
     squares_6(version);
+    parts_6(version);
     // --- Calculating ---
     RootSignature signature = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 1)});
     auto dispatch = [&](const char *name, ID3D12Resource *a, ID3D12Resource *b) {

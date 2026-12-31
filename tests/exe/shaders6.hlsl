@@ -535,3 +535,21 @@ void gs_squares(point Spot spots[1], uint primitive : SV_PrimitiveID, uint again
     stream.RestartStrip();
 }
 float4 ps_square(Square s) : SV_Target { return s.color; }
+
+// Views of buffers that start in the middle of 16 bytes.
+Buffer<uint> parts[3] : register(t0, space5);
+Buffer<uint> part : register(t3, space5);
+RWBuffer<uint> part_out : register(u0, space5);
+[numthreads(1, 1, 1)]
+void cs_parts() {
+    uint size;
+    part.GetDimensions(size);
+    // The last two are outside.
+    part_out[0] = part[0] + 1000 * size;
+    part_out[1] = part[size];
+    part_out[2] = part[~0u];
+    for (uint i = 0; i < 3; i++) part_out[3 + i] = parts[i][i];
+    part_out.GetDimensions(size);
+    part_out[size] = 77;
+    part_out[~0u] = 77;
+}

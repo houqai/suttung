@@ -879,6 +879,8 @@ struct Writer<'a> {
     whats: BTreeMap<Key, What>,
     /// Buffers in the order in which their sizes are passed.
     sizes: Vec<Key>,
+    /// The names of the texel buffers whose views may start after the start of their textures.
+    leads: BTreeSet<Key>,
     tables: Vec<(Class, Option<(u32, u32)>)>,
     builtins: BTreeMap<&'static str, (&'static str, &'static str)>,
     epilogue: String,
@@ -1741,6 +1743,16 @@ impl Writer<'_> {
         let name = self.resource(h, &texture_type(shape, base, depth, access), used);
         Ok((name, shape, base, depth))
     }
+    /// How many texels of a texture for a buffer come before the view.
+    fn lead(&mut self, h: &Handle, texture: &str) -> String {
+        match (texture.strip_suffix(".value"), &h.place) {
+            (None, Place::Fixed(register, space)) => {
+                self.leads.insert((h.class, *register, *space));
+                format!("{texture}_lead")
+            }
+            (slot, _) => format!("uint({}.lead)", slot.unwrap_or(texture)),
+        }
+    }
     /// Where something starts, in units of 2 to the power of `shift` bytes. Raw buffers count
     /// bytes, others elements and bytes in them.
     fn start(&self, h: &Handle, index: ValueId, offset: ValueId, shift: u32) -> Result<String> {
@@ -1953,7 +1965,8 @@ impl Writer<'_> {
             None => format!("{t}.{name}({place})"),
         };
         let value = if shape == Shape::Buffer {
-            format!("({place} < {t}.get_width() ? {t}.read({place}) : {}4(0))", base.name())
+            let lead = self.lead(h, &t);
+            format!("({place} < {t}.get_width() - {lead} ? {t}.read({place} + {lead}) : {}4(0))", base.name())
         } else if base != Base::Long && crate::d3d12::supports_tiles() {
             let ty = if depth { base.name().to_string() } else { format!("{}4", base.name()) };
             let call = read("sparse_read");
@@ -1983,8 +1996,13 @@ impl Writer<'_> {
             Base::Long => format!("as_type<ulong>(uint2({}, {}))", parts[0], parts[1]),
             _ => parts.join(", "),
         };
-        let text = format!("{t}.write({}4({value}), {place});", base.name());
-        self.line(&if shape == Shape::Buffer { format!("if ({place} < {t}.get_width()) {text}") } else { text });
+        let text = if shape == Shape::Buffer {
+            let lead = self.lead(h, &t);
+            format!("if ({place} < {t}.get_width() - {lead}) {t}.write({}4({value}), {place} + {lead});", base.name())
+        } else {
+            format!("{t}.write({}4({value}), {place});", base.name())
+        };
+        self.line(&text);
         Ok(())
     }
     fn size(&mut self, id: ValueId, h: &Handle, level: ValueId) -> Result {
@@ -2006,7 +2024,7 @@ impl Writer<'_> {
         let size = |what: &str| format!("{t}.get_{what}({level})");
         let array = if shape.is_array() { format!("{t}.get_array_size()") } else { "0".into() };
         let [x, y, z] = match shape {
-            Shape::Buffer => [size("width"), "0".into(), "0".into()],
+            Shape::Buffer => [format!("{} - {}", size("width"), self.lead(h, &t)), "0".into(), "0".into()],
             Shape::D1 | Shape::D1Array => [size("width"), array, "0".into()],
             Shape::D3 => [size("width"), size("height"), size("depth")],
             _ => [size("width"), size("height"), array],
@@ -2075,8 +2093,13 @@ impl Writer<'_> {
         if let What::Texture(shape, _) = h.what {
             let (t, ..) = self.texture(h, Use { wide: true, ..used })?;
             let place = self.texel(shape, at, &[])?;
-            let text = format!("{t}.{function}({place}, ulong4({value}));");
-            self.line(&if shape == Shape::Buffer { format!("if ({place} < {t}.get_width()) {text}") } else { text });
+            let text = if shape == Shape::Buffer {
+                let lead = self.lead(h, &t);
+                format!("if ({place} < {t}.get_width() - {lead}) {t}.{function}({place} + {lead}, ulong4({value}));")
+            } else {
+                format!("{t}.{function}({place}, ulong4({value}));")
+            };
+            self.line(&text);
             return Ok(());
         }
         let (memory, size) = self.words(h, used)?;
@@ -2871,7 +2894,7 @@ fn texture_type(shape: Shape, base: Base, depth: bool, access: Option<Use>) -> S
 
 /// A descriptor in memory, as `descriptors::Entry` writes it.
 const SLOT: &str = "\
-template <typename T> struct Slot { T value; ulong size; device uint* other; ulong unused; };
+template <typename T> struct Slot { T value; ulong size; device uint* other; ulong lead; };
 ";
 
 /// The type of what rays are tested against.
@@ -3035,6 +3058,7 @@ fn write<'a>(
         known,
         whats: BTreeMap::new(),
         sizes: Vec::new(),
+        leads: BTreeSet::new(),
         tables: Vec::new(),
         builtins: BTreeMap::new(),
         epilogue: epilogue.into(),
@@ -3366,8 +3390,16 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         }
         _ => {}
     }
-    if !sized.is_empty() {
+    if !sized.is_empty() || !w.leads.is_empty() {
         let at = take(&mut buffers, Kind::Sizes, (0, 0));
+        for (n, b) in bindings.iter().filter(|b| b.kind.is_sized()).enumerate() {
+            let (register, space) = registers[b.slot as usize];
+            let class = if b.kind == Kind::UavTexture { Class::Access } else { Class::Resource };
+            let key = (class, register, space);
+            if matches!(b.kind, Kind::Texture | Kind::UavTexture) && w.leads.contains(&key) {
+                start.insert_str(0, &format!("    uint {}_lead = sizes[{n}];\n", fixed_name(key)));
+            }
+        }
         parameters.push(format!("constant uint* sizes [[buffer({at})]]"));
     }
     if buffers > 31 || samplers > 16 || textures > 128 {
@@ -3756,6 +3788,10 @@ pub fn translate_ray(shader: &Shader, name: &str, find: &dyn Fn(Class, u32, u32)
             How::Address | How::Sampler => format!("((const device To<{ty}>*){})->value", place(&f)),
         };
         let _ = writeln!(start, "    {ty} {name} = {value};");
+        if w.leads.contains(key) {
+            let How::Table(n) = f.how else { return Err("a buffer of texels without a descriptor".into()) };
+            let _ = writeln!(start, "    uint {name}_lead = uint({}.lead);", slot(&f, class, n, "ulong"));
+        }
     }
     for (n, (class, first)) in w.tables.iter().enumerate() {
         let text = match first {

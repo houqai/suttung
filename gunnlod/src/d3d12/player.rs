@@ -754,7 +754,7 @@ impl Player {
         let shader = self.clear_shaders.entry((metal_type, f.kind as u8)).or_insert_with(|| clear_shader(metal_type, f.kind));
         let Some(shader) = shader.clone() else { return };
         let e = self.compute();
-        clear_texture(e, &shader, texture, values);
+        clear_texture(e, &shader, texture, view.lead, values);
         self.told = Told::default();
         self.changed = true;
     }
@@ -1376,6 +1376,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                     self.told.buffer(e, stage, index, buffer, offset);
                 }
                 Kind::Texture | Kind::UavTexture => {
+                    sizes.push(descriptor.map_or(0, |d| d.lead));
                     self.told.texture(e, stage, index, descriptor.map_or(0, |d| d.texture) as Id);
                 }
                 Kind::Sampler => {
