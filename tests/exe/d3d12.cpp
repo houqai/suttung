@@ -364,6 +364,85 @@ static void copies() {
     CHECK(read_texture(depth, 0)[15] == bits(0.5) && read_texture(depth, 1)[3] == 0x07070707);
 }
 
+/// Predication skips work when the 64-bit value in a buffer equals the chosen operation.
+static void predication() {
+    uint64_t zeros = 0, ones = 1;
+    Resource off = upload(&zeros, 8), on = upload(&ones, 8);
+    uint32_t before[] = {7, 7}, after[] = {9, 9};
+    Resource old = upload(before, 8), replacement = upload(after, 8), target = storage(8);
+    auto copy = [&](ID3D12Resource *condition, D3D12_PREDICATION_OP operation) {
+        run([&](auto *list) {
+            list->CopyBufferRegion(target, 0, old, 0, 8);
+            if (condition) list->SetPredication(condition, 0, operation);
+            list->CopyBufferRegion(target, 0, replacement, 0, 8);
+            list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        });
+        return read(target)[0];
+    };
+    CHECK(copy(nullptr, D3D12_PREDICATION_OP_EQUAL_ZERO) == 9);
+    CHECK(copy(off, D3D12_PREDICATION_OP_EQUAL_ZERO) == 7);
+    CHECK(copy(off, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == 9);
+    CHECK(copy(on, D3D12_PREDICATION_OP_EQUAL_ZERO) == 9);
+    CHECK(copy(on, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == 7);
+
+    // The value is taken when SetPredication runs, so a later copy into the buffer changes nothing.
+    // This buffer is in a default heap, so its value first has to be written by the command list.
+    Resource predicate = storage(8);
+    run([&](auto *list) {
+        list->CopyBufferRegion(predicate, 0, on, 0, 8);
+        list->CopyBufferRegion(target, 0, old, 0, 8);
+        list->SetPredication(predicate, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        list->CopyBufferRegion(predicate, 0, off, 0, 8);
+        list->CopyBufferRegion(target, 0, replacement, 0, 8);
+        list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+    });
+    CHECK(read(target)[0] == 9);
+
+    // Clears are predicated.
+    float white[4] = {1, 1, 1, 1}, green[4] = {0, 1, 0, 1};
+    Resource colour = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(colour, nullptr, start(rtv));
+    auto clear = [&](ID3D12Resource *condition, D3D12_PREDICATION_OP operation) {
+        run([&](auto *list) {
+            list->ClearRenderTargetView(start(rtv), white, 0, nullptr);
+            if (condition) list->SetPredication(condition, 0, operation);
+            list->ClearRenderTargetView(start(rtv), green, 0, nullptr);
+            list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        });
+        return read_texture(colour)[0];
+    };
+    CHECK(clear(off, D3D12_PREDICATION_OP_EQUAL_ZERO) == bits(1.0f));
+    CHECK(clear(on, D3D12_PREDICATION_OP_EQUAL_ZERO) == 0);
+    CHECK(clear(off, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == 0);
+    CHECK(clear(on, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == bits(1.0f));
+
+    // A compute dispatch is predicated too.
+    Shader s{COMPUTE};
+    s.raw_uav(0).temps(1).threads(1, 1, 1);
+    s.op(STORE_RAW, {to(UAV, 0), imm(0), imm(1)}).op(RET);
+    RootSignature signature = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    Pipeline pipeline = compute(signature, s);
+    uint32_t empty[4] = {};
+    Resource begin = upload(empty, sizeof(empty)), out = storage(16);
+    auto dispatch = [&](ID3D12Resource *condition, D3D12_PREDICATION_OP operation) {
+        run([&](auto *list) {
+            list->CopyBufferRegion(out, 0, begin, 0, 16);
+            list->SetComputeRootSignature(signature);
+            list->SetPipelineState(pipeline);
+            list->SetComputeRootUnorderedAccessView(0, out->GetGPUVirtualAddress());
+            if (condition) list->SetPredication(condition, 0, operation);
+            list->Dispatch(1, 1, 1);
+            list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+        });
+        return read(out)[0];
+    };
+    CHECK(dispatch(off, D3D12_PREDICATION_OP_EQUAL_ZERO) == 0);
+    CHECK(dispatch(on, D3D12_PREDICATION_OP_EQUAL_ZERO) == 1);
+    CHECK(dispatch(off, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == 1);
+    CHECK(dispatch(on, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO) == 0);
+}
+
 /// Triangles that cover everything, with a color from the vertices and a texture.
 static void drawing() {
     Shader v{VERTEX, {{"POSITION", 0, 0, 3, 0, 0xf0f}, {"COLOR", 0, 0, 3, 1, 0xf0f}}, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
@@ -1620,6 +1699,7 @@ int main(int argc, char **argv) {
     arguments();
     spaces();
     copies();
+    predication();
     drawing();
     D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_6};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);

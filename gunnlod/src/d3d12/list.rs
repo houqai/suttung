@@ -56,7 +56,7 @@ pub enum Command {
     CopyBytes { to: (Arc<Body>, u64), from: (Arc<Body>, u64), len: u64 },
     CopyTexture { to: Location, corner: [u32; 3], from: Location, region: Option<Region> },
     CopyAll { to: Arc<Body>, from: Arc<Body> },
-    Resolve { to: (Arc<Body>, Sub), from: (Arc<Body>, Sub) },
+    Resolve { to: (Arc<Body>, Sub), from: (Arc<Body>, Sub), predicated: bool },
     Topology(u32),
     Viewports(Vec<[f32; 6]>),
     Scissors(Vec<[i32; 4]>),
@@ -78,11 +78,12 @@ pub enum Command {
     /// The first buffer that gets vertices. Of each: address, size, and where the number of bytes is.
     Streams(u32, Vec<[u64; 3]>),
     Targets(Vec<Option<Arc<Descriptor>>>, Option<Arc<Descriptor>>),
-    Clear { target: Arc<Descriptor>, color: [f32; 4], depth: Option<f32>, stencil: Option<u8> },
+    Clear { target: Arc<Descriptor>, color: [f32; 4], depth: Option<f32>, stencil: Option<u8>, predicated: bool },
     ClearAccess { view: Arc<Descriptor>, values: [u32; 4], is_float: bool },
     BeginQuery(Ref<QueryHeap>, u32),
     EndQuery(Ref<QueryHeap>, u32),
     ResolveQueries { heap: Ref<QueryHeap>, first: u32, count: u32, to: (Arc<Body>, u64) },
+    Predication(Option<(Arc<Body>, u64, u32)>),
     Write(u64, u32),
 }
 
@@ -254,7 +255,7 @@ unsafe extern "win64" fn ResolveSubresource(
     let (Some(to), Some(from)) = (to.get(), from.get()) else { return };
     let (Some(a), Some(b)) = (to.body.desc(), from.body.desc()) else { return };
     let (a, b) = (Sub::of(a, to_sub), Sub::of(b, from_sub));
-    this.note(Command::Resolve { to: (to.body.clone(), a), from: (from.body.clone(), b) });
+    this.note(Command::Resolve { to: (to.body.clone(), a), from: (from.body.clone(), b), predicated: true });
 }
 unsafe extern "win64" fn ResolveSubresourceRegion(
     this: L, to: This<Resource>, to_sub: u32, _x: u32, _y: u32, from: This<Resource>, from_sub: u32, region: usize,
@@ -338,10 +339,8 @@ unsafe extern "win64" fn SOSetTargets(this: L, start: u32, count: u32, views: *c
     let views = if views.is_null() { vec![[0; 3]; count as usize] } else { numbers(views, count) };
     this.note(Command::Streams(start, views));
 }
-unsafe extern "win64" fn SetPredication(_this: L, buffer: usize, _offset: u64, _operation: u32) {
-    if buffer != 0 {
-        once("predication is not supported, so everything is drawn".into());
-    }
+unsafe extern "win64" fn SetPredication(this: L, buffer: This<Resource>, offset: u64, operation: u32) {
+    this.note(Command::Predication(buffer.get().map(|r| (r.body.clone(), offset, operation))));
 }
 
 // --- Arguments for shaders ---
@@ -390,7 +389,7 @@ unsafe fn clear(
     if !covers_all(&target, count, rects) {
         return once("clearing a part of a target is not supported".into());
     }
-    this.note(Command::Clear { target, color, depth, stencil });
+    this.note(Command::Clear { target, color, depth, stencil, predicated: true });
 }
 unsafe extern "win64" fn ClearRenderTargetView(this: L, handle: usize, color: *const [f32; 4], count: u32, rects: *const [i32; 4]) {
     clear(this, handle, *color, None, None, count, rects);
@@ -473,7 +472,7 @@ impl Ending {
         let (Some(to), Some(from)) = (self.to.get(), self.from.get()) else { return Vec::new() };
         let (Some(a), Some(b)) = (to.body.desc(), from.body.desc()) else { return Vec::new() };
         numbers(self.parts, self.count).iter().map(|part| Command::Resolve {
-            to: (to.body.clone(), Sub::of(a, part[1])), from: (from.body.clone(), Sub::of(b, part[0])),
+            to: (to.body.clone(), Sub::of(a, part[1])), from: (from.body.clone(), Sub::of(b, part[0])), predicated: false,
         }).collect()
     }
 }
@@ -484,7 +483,7 @@ unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const Pa
     resolves.clear();
     for t in targets {
         if let Some(target) = read(t.handle).filter(|_| t.beginning.clears()) {
-            this.note(Command::Clear { target, color: t.beginning.values, depth: None, stencil: None });
+            this.note(Command::Clear { target, color: t.beginning.values, depth: None, stencil: None, predicated: false });
         }
         resolves.extend(t.ending.resolves());
     }
@@ -495,7 +494,7 @@ unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const Pa
         let depth = first.clears().then_some(first.values[0]);
         let stencil = second.clears().then_some(second.values[1].to_bits() as u8);
         if let Some(target) = depth_target.clone().filter(|_| depth.is_some() || stencil.is_some()) {
-            this.note(Command::Clear { target, color: [0.0; 4], depth, stencil });
+            this.note(Command::Clear { target, color: [0.0; 4], depth, stencil, predicated: false });
         }
         resolves.extend(d.endings[0].resolves());
     }

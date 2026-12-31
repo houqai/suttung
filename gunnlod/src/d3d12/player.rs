@@ -73,6 +73,8 @@ struct Set {
     vertices: [Option<(Place, u32)>; VERTEX_BUFFERS],
     /// The last one is for depth and stencil.
     targets: Targets,
+    /// The last SetPredication command allows the work commands that follow.
+    predicate_allows: bool,
     bodies: Vec<Arc<Body>>,
 }
 impl Default for Set {
@@ -91,6 +93,7 @@ impl Default for Set {
             indices: None,
             vertices: [const { None }; VERTEX_BUFFERS],
             targets: [None; TARGETS + 1],
+            predicate_allows: true,
             bodies: Vec::new(),
         }
     }
@@ -289,9 +292,43 @@ impl Player {
         self.count_samples();
         self.set = Set::default();
     }
+    /// Direct3D 12 takes the 64-bit predicate value when SetPredication is executed, not when
+    /// each later command is. The graphics card may still be writing that value, so finish what
+    /// is before it and read the buffer here.
+    fn set_predicate(&mut self, condition: &Option<(Arc<Body>, u64, u32)>) {
+        let Some((body, offset, operation)) = condition else {
+            self.set.predicate_allows = true;
+            return;
+        };
+        self.end_encoder();
+        self.finish_clears();
+        self.commit();
+        if let Some(last) = &self.last {
+            msg!(last.0, "waitUntilCompleted"; ());
+        }
+        let at = *offset;
+        let readable = at % 8 == 0 && at.checked_add(8).is_some_and(|end| end <= body.size() as u64);
+        let value = if readable {
+            let pointer = body.contents();
+            (!pointer.is_null()).then(|| unsafe { (pointer.add(at as usize) as *const u64).read_volatile() })
+        } else {
+            None
+        };
+        self.set.predicate_allows = match (value, *operation) {
+            (Some(value), 0) => value != 0,
+            (Some(value), 1) => value == 0,
+            _ => {
+                once("predication could not read its buffer".into());
+                true
+            }
+        };
+    }
     fn command(&mut self, command: &Command) {
         match command {
             Command::Draw { count, instances, first, first_instance } => {
+                if !self.set.predicate_allows {
+                    return;
+                }
                 if *count == 0 || *instances == 0 {
                     return;
                 }
@@ -308,6 +345,9 @@ impl Player {
                     *first_instance as usize => usize; ());
             }
             Command::DrawIndexed { count, instances, first, base, first_instance } => {
+                if !self.set.predicate_allows {
+                    return;
+                }
                 if *count == 0 || *instances == 0 {
                     return;
                 }
@@ -327,6 +367,9 @@ impl Player {
                     *first_instance as usize => usize; ());
             }
             Command::Dispatch([x, y, z]) => {
+                if !self.set.predicate_allows {
+                    return;
+                }
                 if *x == 0 || *y == 0 || *z == 0 {
                     return;
                 }
@@ -335,6 +378,9 @@ impl Player {
                 msg!(e, "dispatchThreadgroups:threadsPerThreadgroup:", groups => Size, threads => Size; ());
             }
             Command::DispatchMesh([x, y, z]) => {
+                if !self.set.predicate_allows {
+                    return;
+                }
                 if *x == 0 || *y == 0 || *z == 0 {
                     return;
                 }
@@ -345,6 +391,9 @@ impl Player {
             }
             Command::RayPipeline(object) => self.set.rays = Some(object.clone()),
             Command::DispatchRays(desc) => {
+                if !self.set.predicate_allows {
+                    return;
+                }
                 if let Some(object) = self.set.rays.clone() {
                     self.dispatch_rays(&object, Rays::Here(desc));
                 }
@@ -353,12 +402,33 @@ impl Player {
             Command::CopyStructure { to, from, is_compact } => {
                 self.copy_structure(*to, *from, *is_compact);
             }
-            Command::Indirect { signature, most, arguments, count } => self.indirect(signature, *most, arguments, count.as_ref()),
+            Command::Indirect { signature, most, arguments, count } => {
+                if !self.set.predicate_allows {
+                    return;
+                }
+                self.indirect(signature, *most, arguments, count.as_ref())
+            }
 
-            Command::CopyBytes { to, from, len } => self.copy_bytes(to, from, *len as usize),
-            Command::CopyTexture { to, corner, from, region } => self.copy_texture(to, *corner, from, *region),
-            Command::CopyAll { to, from } => self.copy_all(to, from),
-            Command::Resolve { to, from } => self.resolve(to, from),
+            Command::CopyBytes { to, from, len } => {
+                if self.set.predicate_allows {
+                    self.copy_bytes(to, from, *len as usize);
+                }
+            }
+            Command::CopyTexture { to, corner, from, region } => {
+                if self.set.predicate_allows {
+                    self.copy_texture(to, *corner, from, *region);
+                }
+            }
+            Command::CopyAll { to, from } => {
+                if self.set.predicate_allows {
+                    self.copy_all(to, from);
+                }
+            }
+            Command::Resolve { to, from, predicated } => {
+                if !*predicated || self.set.predicate_allows {
+                    self.resolve(to, from);
+                }
+            }
             Command::Write(address, value) => {
                 let (Some(place), Some(block)) = (find(*address), Block::new(4)) else { return };
                 unsafe { (block.contents as *mut u32).write(*value) };
@@ -372,6 +442,7 @@ impl Player {
             Command::BlendFactor(factor) => self.change(|s| s.blend_factor = *factor),
             Command::StencilReference(reference) => self.change(|s| s.stencil_reference = *reference),
             Command::Pipeline(pipeline) => self.change(|s| s.pipeline = Some(pipeline.clone())),
+            Command::Predication(condition) => self.set_predicate(condition),
             Command::EndTarget(body) => {
                 if self.pass_bodies.iter().any(|b| Arc::ptr_eq(b, body)) {
                     self.end_encoder();
@@ -437,11 +508,18 @@ impl Player {
                 }
             }),
 
-            Command::Clear { target, color, depth, stencil } => {
+            Command::Clear { target, color, depth, stencil, predicated } => {
+                if *predicated && !self.set.predicate_allows {
+                    return;
+                }
                 let (Some(body), Some(target)) = (target.body(), target.target) else { return };
                 self.clear(Clear { _body: body, target, color: *color, depth: *depth, stencil: *stencil });
             }
-            Command::ClearAccess { view, values, is_float } => self.clear_access(view, *values, *is_float),
+            Command::ClearAccess { view, values, is_float } => {
+                if self.set.predicate_allows {
+                    self.clear_access(view, *values, *is_float);
+                }
+            }
 
             Command::BeginQuery(heap, index) => {
                 if heap.kind == QueryHeap::OCCLUSION {
