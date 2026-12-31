@@ -3,11 +3,13 @@
 #include <setjmp.h>
 #include <limits.h>
 #include <math.h>
+#include <mbstring.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <wchar.h>
+#include <windows.h>
 
 static int failures;
 #define CHECK(x) ((x) ? (void)0 : (void)(failures++, printf("FAIL line %d: %s\n", __LINE__, #x)))
@@ -17,6 +19,7 @@ static int failures;
         failures++, printf("FAIL line %d: got [%s] want [%s]\n", __LINE__, b_, expected); } while (0)
 
 static int by_value(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+extern int __cdecl _dpcomp(double, double);
 static int always_less(const void *a, const void *b) { (void)a; (void)b; return -1; }
 static jmp_buf target;
 static void jumps(int n) { if (n) jumps(n - 1); else longjmp(target, 3); }
@@ -68,6 +71,28 @@ int main(int argc, char **argv) {
     CHECK(!strcmp(p, "abc"));
     free(p);
     CHECK(fabs(pow(2, 0.5) - sqrt(2)) < 1e-15 && sinf(0) == 0);
+    CHECK(_dpcomp(1.0, 1.0) == 2 && _dpcomp(1.0, 2.0) == 1 && _dpcomp(2.0, 1.0) == 4);
+    CHECK(_dpcomp(NAN, 1.0) == 0 && _dpcomp(1.0, NAN) == 0);
+    HMODULE runtime = GetModuleHandleA("ucrtbase.dll");
+    if (!runtime) runtime = LoadLibraryA("ucrtbase.dll");
+    double (*make_nan)(const char *) = (void *)GetProcAddress(runtime, "nan");
+    float (*make_nanf)(const char *) = (void *)GetProcAddress(runtime, "nanf");
+    CHECK(make_nan && make_nanf && isnan(make_nan("")) && isnan(make_nanf("1")));
+
+    unsigned char text[] = "abc,def";
+    CHECK(_mbschr(text, 'b') == text + 1 && _mbschr(text, 'z') == NULL);
+    CHECK(_mbschr(text, 0) == text + 7 && !_mbspbrk(text, (const unsigned char *)""));
+    CHECK(_mbspbrk(text, (const unsigned char *)",;") == text + 3);
+    CHECK(_mbsnbcmp((const unsigned char *)"abc", (const unsigned char *)"abd", 3) < 0);
+    CHECK(_mbsnbcmp((const unsigned char *)"abc", (const unsigned char *)"abc", 8) == 0);
+    unsigned char copied[6];
+    memset(copied, 'X', sizeof copied);
+    CHECK(_mbsnbcpy(copied, (const unsigned char *)"ab", 5) == copied);
+    CHECK(copied[0] == 'a' && copied[1] == 'b' && copied[2] == 0 && copied[4] == 0);
+    CHECK(_mbsnbcpy(copied, text, 5) == copied && !memcmp(copied, text, 5) && copied[5] == 'X');
+    CHECK(!_mbsnbcmp(text, copied, 0) && !_mbsnbcmp(text, copied, 5));
+    char **messages = __sys_errlist();
+    CHECK(messages && *__sys_nerr() == 43 && messages[2] && strstr(messages[2], "No such file"));
 
     FILE *file = fopen("crt-test.txt", "wb");
     CHECK(file && fprintf(file, "line %d\n77 rest", 1) == 14 && !fclose(file));

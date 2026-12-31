@@ -11,15 +11,17 @@ const STRUNCATE: c_int = 80;
 api! {
     strcpy_s strncpy_s strcat_s strncat_s wcscpy_s wcsncpy_s wcscat_s wcsncat_s memcpy_s memmove_s wmemcpy_s
     wcsncpy wcsncat wcsrchr wcspbrk wcstok wmemcpy wmemset _wcsdup _wcslwr _wcsupr _memicmp _mbscmp __strncnt
+    _mbspbrk _mbschr _mbsnbcmp _mbsnbcpy
     strerror_s wcstombs_s mbstowcs_s wcstombs mbstowcs btowc wctob _itoa_s _itow_s _i64toa_s _ui64toa_s _ltoa_s
     _wtoi _wtol _wtoi64 _wtof wcstol wcstoul wcstoll wcstoull _wcstoi64 _wcstoui64 wcstod wcstof
     iswascii iswalnum iswalpha iswdigit iswlower iswspace iswupper iswxdigit iswprint iswpunct iswcntrl iswgraph
     __pctype_func ___lc_locale_name_func ___lc_collate_cp_func _lock_locales _unlock_locales
     _i64tow_s _ui64tow_s _wcstod_l lgamma lgammaf lgammal _ldclass _mkgmtime64
     _dsign _fdsign _dtest _fdtest _finite _isnan _fpclass _fpclassf lrint lrintf llrint llrintf rint rintf nearbyint
+    _dpcomp nan nanf
     nearbyintf modff expm1 log1p expm1f log1pf copysign copysignf _copysign _hypotf div ldiv lldiv llround llroundf
     _control87 _controlfp _controlfp_s _clearfp _statusfp
-    __sys_nerr __doserrno _c_exit _getpid _wassert terminate _invoke_watson _invalid_parameter_noinfo
+    __sys_nerr __sys_errlist __doserrno _c_exit _getpid _wassert terminate _invoke_watson _invalid_parameter_noinfo
     _invalid_parameter_noinfo_noreturn _register_thread_local_exe_atexit_callback _seh_filter_exe _seh_filter_dll
     _XcptFilter _amsg_exit _purecall _crt_at_quick_exit quick_exit _set_new_handler _callnewh _get_heap_handle _heapchk
     _get_narrow_winmain_command_line _get_wide_winmain_command_line _calloc_base _malloc_base _free_base _recalloc
@@ -182,6 +184,59 @@ unsafe extern "win64" fn _memicmp(a: *const u8, b: *const u8, n: usize) -> c_int
 }
 unsafe extern "win64" fn _mbscmp(a: Str, b: Str) -> c_int {
     CStr::from_ptr(a).cmp(CStr::from_ptr(b)) as c_int
+}
+unsafe extern "win64" fn _mbschr(s: *const u8, ch: u32) -> *mut u8 {
+    let mut at = s;
+    loop {
+        let byte = *at;
+        if byte == ch as u8 || byte == 0 {
+            return if byte == ch as u8 { at as *mut u8 } else { std::ptr::null_mut() };
+        }
+        at = at.add(1);
+    }
+}
+unsafe extern "win64" fn _mbspbrk(s: *const u8, set: *const u8) -> *mut u8 {
+    let mut at = s;
+    loop {
+        let byte = *at;
+        if byte == 0 {
+            return std::ptr::null_mut();
+        }
+        let mut test = set;
+        loop {
+            let wanted = *test;
+            if wanted == 0 {
+                break;
+            }
+            if wanted == byte {
+                return at as *mut u8;
+            }
+            test = test.add(1);
+        }
+        at = at.add(1);
+    }
+}
+unsafe extern "win64" fn _mbsnbcmp(a: *const u8, b: *const u8, n: usize) -> c_int {
+    for i in 0..n {
+        let left = *a.add(i);
+        let right = *b.add(i);
+        if left != right || left == 0 {
+            return c_int::from(left) - c_int::from(right);
+        }
+    }
+    0
+}
+unsafe extern "win64" fn _mbsnbcpy(out: *mut u8, from: *const u8, n: usize) -> *mut u8 {
+    let mut i = 0;
+    while i < n && *from.add(i) != 0 {
+        *out.add(i) = *from.add(i);
+        i += 1;
+    }
+    while i < n {
+        *out.add(i) = 0;
+        i += 1;
+    }
+    out
 }
 unsafe extern "win64" fn __strncnt(s: *const u8, n: usize) -> usize {
     used(s, n)
@@ -443,6 +498,23 @@ unsafe extern "win64" fn _finite(x: f64) -> c_int {
 unsafe extern "win64" fn _isnan(x: f64) -> c_int {
     x.is_nan().into()
 }
+unsafe extern "win64" fn _dpcomp(x: f64, y: f64) -> c_int {
+    if x.is_nan() || y.is_nan() {
+        0
+    } else if x < y {
+        1
+    } else if x > y {
+        4
+    } else {
+        2
+    }
+}
+unsafe extern "win64" fn nan(_tag: Str) -> f64 {
+    f64::NAN
+}
+unsafe extern "win64" fn nanf(_tag: Str) -> f32 {
+    f32::NAN
+}
 unsafe extern "win64" fn _fpclass(x: f64) -> c_int {
     let negative = x.is_sign_negative();
     match class_number(x.classify()) {
@@ -556,6 +628,16 @@ unsafe extern "win64" fn _statusfp() -> u32 {
 unsafe extern "win64" fn __sys_nerr() -> *const c_int {
     static COUNT: c_int = 43;
     &COUNT
+}
+unsafe extern "win64" fn __sys_errlist() -> *mut *mut c_char {
+    static TABLE: LazyLock<[usize; 43]> = LazyLock::new(|| unsafe {
+        let mut table = [0usize; 43];
+        for (code, entry) in table.iter_mut().enumerate() {
+            *entry = strerror(code as c_int) as usize;
+        }
+        table
+    });
+    TABLE.as_ptr() as *mut *mut c_char
 }
 unsafe extern "win64" fn __doserrno() -> *mut u32 {
     thread_local! {

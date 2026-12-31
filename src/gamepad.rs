@@ -228,9 +228,9 @@ fn no_error() -> *mut c_void {
 }
 
 /// The controllers that macOS reports, or the one a test has put in its place.
-fn poll() -> Vec<(Id, Values)> {
+fn poll() -> Vec<(Option<Obj>, Values)> {
     match fake() {
-        Some(Some(values)) => return vec![(std::ptr::null_mut(), values)],
+        Some(Some(values)) => return vec![(None, values)],
         Some(None) => return Vec::new(),
         None => {}
     }
@@ -244,7 +244,8 @@ fn poll() -> Vec<(Id, Values)> {
         (0..count)
             .filter_map(|i| {
                 let controller = msg!(list, "objectAtIndex:", i => usize; Id);
-                read(controller).map(|values| (controller, values))
+                // The autoreleased array may be the last owner after a disconnect.
+                Some((Some(Obj::retain(controller)?), read(controller)?))
             })
             .collect()
     }
@@ -527,12 +528,14 @@ static ENABLED: AtomicBool = AtomicBool::new(true);
 
 /// Reads the controllers and brings the four slots up to date.
 fn sample() -> MutexGuard<'static, [Slot; 4]> {
-    let found = poll();
     let mut slots = SLOTS.lock().unwrap();
+    let found = poll();
     let enabled = ENABLED.load(SeqCst);
     let _pool = Pool::new();
     for (index, slot) in slots.iter_mut().enumerate() {
-        let seen = found.get(index).map(|(controller, values)| (*controller, *values));
+        let seen = found.get(index).map(|(controller, values)| {
+            (controller.as_ref().map_or(std::ptr::null_mut(), |c| c.0), *values)
+        });
         let controller = seen.map_or(std::ptr::null_mut(), |(controller, _)| controller);
         let is_new = slot.controller.as_ref().map_or(!controller.is_null(), |old| old.0 != controller);
         if is_new {
