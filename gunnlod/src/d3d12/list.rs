@@ -27,6 +27,11 @@ const ID3D12_COMMAND_ALLOCATOR: Guid = guid(0x6102dee4, 0xaf59, 0x4b09, 0xb999_b
 const ID3D12_COMMAND_SIGNATURE: Guid = guid(0xc36a797c, 0xec80, 0x4f0a, 0x8985_a7b2475082d1);
 const ID3D12_QUERY_HEAP: Guid = guid(0x0d9658ae, 0xed45, 0x469e, 0xa61d_970ec583cab4);
 
+const STATE_COPY_DEST: u32 = 0x400;
+const STATE_COPY_SOURCE: u32 = 0x800;
+const STATE_RESOLVE_DEST: u32 = 0x1000;
+const STATE_RESOLVE_SOURCE: u32 = 0x2000;
+
 pub const GRAPHICS: usize = 0;
 pub const COMPUTE: usize = 1;
 
@@ -375,6 +380,75 @@ impl List {
             report(&device, 8, 1, 0x20f, &text);
         }
     }
+    /// The state that this command list's last transition gave a buffer.
+    fn buffer_state(&self, body: &Arc<Body>) -> Option<u32> {
+        self.states.lock().unwrap().get(&(Arc::as_ptr(body) as usize)).map(|(_, state)| *state)
+    }
+    /// The state of one subresource of a texture.
+    fn texture_state(&self, body: &Arc<Body>, subresource: u32) -> Option<u32> {
+        let desc = body.desc()?;
+        let count = desc.mips * desc.array * desc.planes() as u32;
+        if subresource >= count {
+            return None;
+        }
+        self.textures.lock().unwrap().get(&(Arc::as_ptr(body) as usize))
+            .and_then(|entry| entry.subresources.get(&subresource).copied().or(entry.all))
+    }
+    /// Reports a command that needs a resource in a state that it does not have.
+    fn check_use(&self, what: &str, required: u32, state: Option<u32>) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(state) = state else { return };
+        if state != 0 && state & required != required {
+            let device = self.device.get();
+            let text = format!("The {what} needs state 0x{required:x}, but the resource is in state 0x{state:x}.");
+            report(&device, 9, 1, 0x21a, &text);
+        }
+    }
+    /// The same for a resource that the command uses whole.
+    fn check_resource_use(&self, body: &Arc<Body>, required: u32, what: &str) {
+        if body.desc().is_none() {
+            self.check_use(what, required, self.buffer_state(body));
+            return;
+        }
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let state = {
+            let textures = self.textures.lock().unwrap();
+            let Some(entry) = textures.get(&(Arc::as_ptr(body) as usize)) else { return };
+            let mut state = None;
+            if entry.subresources.len() < entry.count as usize {
+                if let Some(all) = entry.all {
+                    if all != 0 && all & required != required {
+                        state = Some(all);
+                    }
+                }
+            }
+            if state.is_none() {
+                state = entry.subresources.values().copied().find(|state| *state != 0 && *state & required != required);
+            }
+            state
+        };
+        if let Some(state) = state {
+            let device = self.device.get();
+            let text = format!("The {what} needs state 0x{required:x}, but one subresource is in state 0x{state:x}.");
+            report(&device, 9, 1, 0x21a, &text);
+        }
+    }
+    /// The same for a location of a texture copy.
+    fn check_location_use(&self, location: &Location, required: u32, what: &str) {
+        match location {
+            Location::Buffer(body, _) => self.check_use(what, required, self.buffer_state(body)),
+            Location::Texture(body, sub) => {
+                let Some(desc) = body.desc() else { return };
+                let (mips, array) = (desc.mips.max(1), desc.array.max(1));
+                let n = sub.level + sub.slice * mips + sub.plane as u32 * mips * array;
+                self.check_use(what, required, self.texture_state(body, n));
+            }
+        }
+    }
 }
 type L = This<List>;
 
@@ -471,6 +545,12 @@ unsafe extern "win64" fn CopyBufferRegion(
     this: L, to: This<Resource>, to_offset: u64, from: This<Resource>, from_offset: u64, len: u64,
 ) {
     let (Some(to), Some(from)) = (to.get(), from.get()) else { return };
+    if to.body.desc().is_none() {
+        this.check_use("copy destination", STATE_COPY_DEST, this.buffer_state(&to.body));
+    }
+    if from.body.desc().is_none() {
+        this.check_use("copy source", STATE_COPY_SOURCE, this.buffer_state(&from.body));
+    }
     this.note(Command::CopyBytes { to: (to.body.clone(), to_offset), from: (from.body.clone(), from_offset), len });
 }
 /// D3D12_TEXTURE_COPY_LOCATION. A number of a part shares its place with the footprint.
@@ -495,16 +575,22 @@ unsafe extern "win64" fn CopyTextureRegion(
     this: L, to: *const LocationDesc, x: u32, y: u32, z: u32, from: *const LocationDesc, region: *const Region,
 ) {
     let (Some(to), Some(from)) = ((*to).read(), (*from).read()) else { return };
+    this.check_location_use(&to, STATE_COPY_DEST, "copy destination");
+    this.check_location_use(&from, STATE_COPY_SOURCE, "copy source");
     this.note(Command::CopyTexture { to, corner: [x, y, z], from, region: region.as_ref().copied() });
 }
 unsafe extern "win64" fn CopyResource(this: L, to: This<Resource>, from: This<Resource>) {
     let (Some(to), Some(from)) = (to.get(), from.get()) else { return };
+    this.check_resource_use(&to.body, STATE_COPY_DEST, "copy destination");
+    this.check_resource_use(&from.body, STATE_COPY_SOURCE, "copy source");
     this.note(Command::CopyAll { to: to.body.clone(), from: from.body.clone() });
 }
 unsafe extern "win64" fn ResolveSubresource(
     this: L, to: This<Resource>, to_sub: u32, from: This<Resource>, from_sub: u32, _format: u32,
 ) {
     let (Some(to), Some(from)) = (to.get(), from.get()) else { return };
+    this.check_use("resolve destination", STATE_RESOLVE_DEST, this.texture_state(&to.body, to_sub));
+    this.check_use("resolve source", STATE_RESOLVE_SOURCE, this.texture_state(&from.body, from_sub));
     let (Some(a), Some(b)) = (to.body.desc(), from.body.desc()) else { return };
     let (a, b) = (Sub::of(a, to_sub), Sub::of(b, from_sub));
     this.note(Command::Resolve { to: (to.body.clone(), a), from: (from.body.clone(), b), predicated: true });

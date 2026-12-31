@@ -2934,6 +2934,9 @@ static void debug_checks() {
     Resource vertices = storage(256);
     Resource picture = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 2, 2);
     Resource single_picture = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    Resource copy_source = storage(64), copy_dest = storage(64);
+    Resource texture_source = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    Resource texture_dest = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
     D3D12_VERTEX_BUFFER_VIEW good_vertices = {vertices->GetGPUVirtualAddress(), 256, 20};
     D3D12_VERTEX_BUFFER_VIEW narrow_vertices = {vertices->GetGPUVirtualAddress(), 256, 8};
     D3D12_INDEX_BUFFER_VIEW short_index = {vertices->GetGPUVirtualAddress(), 2, DXGI_FORMAT_R16_UINT};
@@ -3120,6 +3123,70 @@ static void debug_checks() {
         list->ResourceBarrier(1, &third);
     });
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+
+    // Copies with resources in the states that they need.
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(copy_dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER b = transition(copy_source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->CopyBufferRegion(copy_dest, 0, copy_source, 0, 64);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(copy_dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_RESOURCE_BARRIER b = transition(copy_source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->CopyBufferRegion(copy_dest, 0, copy_source, 0, 64);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(texture_dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER b = transition(texture_source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->CopyResource(texture_dest, texture_source);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(texture_dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_RESOURCE_BARRIER b = transition(texture_source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->CopyResource(texture_dest, texture_source);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(texture_dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, 0);
+        D3D12_RESOURCE_BARRIER b = transition(texture_source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+        D3D12_TEXTURE_COPY_LOCATION to = {texture_dest, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION from = {texture_source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        to.SubresourceIndex = 0;
+        from.SubresourceIndex = 0;
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER a = transition(texture_dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+        D3D12_RESOURCE_BARRIER b = transition(texture_source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, 0);
+        D3D12_TEXTURE_COPY_LOCATION to = {texture_dest, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION from = {texture_source, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        to.SubresourceIndex = 0;
+        from.SubresourceIndex = 0;
+        list->ResourceBarrier(1, &a);
+        list->ResourceBarrier(1, &b);
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
 
     // The root arguments that a setter can write.
     uint32_t constants[4] = {};
