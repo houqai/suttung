@@ -22,6 +22,46 @@ const PLATFORM: &str = "@sSteamCmdForcePlatformType linux\n";
 
 type Result<T> = std::result::Result<T, String>;
 
+/// Read only game switches, never shell commands or arbitrary environment variables.
+fn setting(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once('=')?;
+    let valid = match key {
+        "GUNNLOD_RAYS" | "SUTTUNG_RETINA" | "SUTTUNG_SOFTWARE_CURSOR" => value == "0",
+        "GUNNLOD_HUD" | "GUNNLOD_TIMES" | "SUTTUNG_MISSING" | "SUTTUNG_TLS" | "SUTTUNG_SOUND" |
+        "SUTTUNG_WATCH" | "SUTTUNG_FIELDS" | "GUNNLOD_DUMP" | "GUNNLOD_FRAMES" | "MTL_DEBUG_LAYER" => value == "1",
+        "SUTTUNG_TRACE" => !value.is_empty() && value.len() <= 512 &&
+            value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:+*,.".contains(&b)),
+        _ => false,
+    };
+    valid.then_some((key, value))
+}
+
+/// Games launched by an already running Steam should see the latest choices too.
+pub fn preferences() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
+    let file = home.join("Library/Application Support/Suttung/launcher.conf");
+    let mut enabled = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(file) {
+        for (key, value) in text.lines().filter_map(setting) {
+            if std::env::var_os(key).is_some() {
+                continue;
+            }
+            if key == "GUNNLOD_FRAMES" {
+                let folder = home.join("Library/Logs/Suttung/Frames").join(std::process::id().to_string());
+                if std::fs::create_dir_all(&folder).is_err() {
+                    eprintln!("suttung: cannot create the frame folder");
+                    continue;
+                }
+                std::env::set_var(key, folder);
+            } else {
+                std::env::set_var(key, value);
+            }
+            enabled.push(key.to_owned());
+        }
+    }
+    eprintln!("suttung: version {} switches {}", env!("CARGO_PKG_VERSION"), enabled.join(","));
+}
+
 /// `games` are numbers or addresses of games in the store. Those that Steam knows about already
 /// and that only exist for Windows are added on their own.
 pub fn run(games: &[String]) -> Result<()> {
@@ -126,12 +166,7 @@ fn install(folder: &Path) -> std::io::Result<()> {
 }
 "#)?;
     let run = folder.join("run");
-    std::fs::write(&run, r#"#!/bin/sh
-# Steam runs: run <what to do> <program> [arguments]
-logs="$HOME/Library/Logs/Suttung"
-mkdir -p "$logs"
-exec "$(dirname "$0")/suttung" --steam "$@" >> "$logs/steam-${SteamAppId:-0}.log" 2>&1
-"#)?;
+    std::fs::write(&run, include_str!("run.sh"))?;
     std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755))?;
     // The program may be in use, and macOS stops programs whose file changes. So the new one
     // takes the place of the old one.
@@ -266,6 +301,14 @@ mod tests {
     const SETTINGS: &str = "\"InstallConfigStore\"\n{\n\t\"Software\"\n\t{\n\t\t\"Valve\"\n\t\t{\n\t\t\t\"Steam\"\n\t\t\t{\n\
         \t\t\t\t\"A\"\t\t\"with \\\" and }\"\n\t\t\t\t\"B\"\n\t\t\t\t{\n\t\t\t\t\t\"C\"\t\t\"1\"\n\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n";
 
+    #[test]
+    fn launcher_options() {
+        assert_eq!(setting("GUNNLOD_RAYS=0"), Some(("GUNNLOD_RAYS", "0")));
+        assert!(setting("SUTTUNG_TRACE=+GetCursorPos,+Device::*").is_some());
+        for line in ["SUTTUNG_HIDDEN=1", "DYLD_INSERT_LIBRARIES=x", "SUTTUNG_TRACE=$(id)", "GUNNLOD_HUD=0"] {
+            assert!(setting(line).is_none());
+        }
+    }
     #[test]
     fn numbers() {
         assert_eq!(number("480"), Some(480));

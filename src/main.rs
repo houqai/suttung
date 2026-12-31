@@ -61,6 +61,10 @@ fn run() -> Result<std::convert::Infallible, String> {
         args.remove(0);
     }
     match args.first().map(|a| &a[..]) {
+        Some("--version") => {
+            println!("Suttung {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
         Some("steam") => {
             let is_removal = args.get(1).is_some_and(|a| a == "--remove");
             if is_removal { steam::setup::remove()? } else { steam::setup::run(&args[1..])? }
@@ -74,6 +78,7 @@ fn run() -> Result<std::convert::Infallible, String> {
                 std::process::exit(0);
             }
             args.drain(..2);
+            steam::setup::preferences();
             steam::arguments::restore(&mut args);
             if let Some(program) = args.first_mut() {
                 steam::prefer_x64(program);

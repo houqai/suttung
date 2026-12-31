@@ -21,7 +21,50 @@ Windows code. Rust needs the target once: `rustup target add x86_64-apple-darwin
 If a program calls a Windows function that does not exist here yet, Suttung prints its name
 and exits with code 127.
 
-### Steam
+### Suttung.app
+
+The macOS launcher includes the Windows runtime. It runs on macOS 13 or later.
+Apple silicon needs Rosetta 2 for the runtime. Install Steam and sign in first.
+
+1. Open Suttung.app and choose **Start Steam**. If Steam is open, the launcher asks before
+   requesting a restart. Finish games and downloads first.
+2. Windows-only games are added automatically. To use a Windows build of another game, enter its
+   Steam App ID or store link under **Additional games** before starting Steam.
+3. Choose options under **Settings** and click **Save**. The next game launch reads
+   `~/Library/Application Support/Suttung/launcher.conf`. Options apply to all Steam games using Suttung.
+   Environment variables already set for a game take priority.
+
+**Always start Steam from Suttung while Windows games are installed.** Starting it normally may cause
+Steam to remove their files. To return to macOS mode, quit Steam and choose **Disable compatibility mode**
+under **Updates**.
+
+**Diagnostics** lists Steam starts and game launches. Refresh after reproducing a problem. Select the
+launch and review the preview before sharing it or saving a text file. Reports include the game App ID,
+time, macOS version, runtime version, switch names and recognized diagnostic events. For large logs the
+preview reads the first and last 512 KiB. Enable missing function reports or frame times for more detail.
+No reports are sent automatically. Raw logs under `~/Library/Logs/Suttung` may contain personal information.
+Keep them private. Frame capture writes one image per second under `Frames` and can use a lot of disk space.
+
+**Updates** checks GitHub Releases on request. For private releases, sign in to GitHub CLI with access
+to this repository. The launcher looks for `gh` in `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`.
+It can also read public releases directly. Choose **Install** to get the prebuilt x86-64 runtime.
+The launcher checks the release size and SHA-256 digest, executable header, code signature and version.
+It replaces the Steam runtime for future launches. The launcher itself is distributed separately in
+`Suttung.app.zip`. Local builds are ad hoc signed and are not notarized by Apple.
+
+To build and test the launcher with the macOS developer tools and the Rust target above:
+
+```sh
+launcher/build.sh
+launcher/test.sh
+```
+
+For a release, use a tag matching the Cargo version (for example `v0.1.1`) and attach both
+`target/launcher/Suttung.app.zip` and `target/launcher/suttung-macos-x86_64` to the same GitHub release.
+The optional `launcher/test.sh --check-release` downloads the latest matching asset into a temporary
+test profile and compares it with the local build.
+
+### Steam from the command line
 
 ```sh
 cargo run --release -- steam [numbers or addresses of games in the store]

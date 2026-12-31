@@ -3,7 +3,7 @@ members = ["gunnlod"]
 
 [package]
 name = "suttung"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Runs Windows x64 programs on macOS"
