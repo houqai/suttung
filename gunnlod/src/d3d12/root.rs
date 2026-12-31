@@ -21,7 +21,7 @@ impl Register {
         [Register::Resource, Register::Access, Register::Constants, Register::Sampler].get(n as usize).copied()
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Range {
     kind: Register,
     count: u32,
@@ -32,7 +32,7 @@ struct Range {
     offset: u32,
 }
 const APPEND: u32 = u32::MAX;
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Kind {
     Table(Vec<Range>),
     /// Numbers that the program passes directly.
@@ -40,7 +40,7 @@ enum Kind {
     /// The address of a buffer.
     Address { kind: Register, register: u32, space: u32, flags: u32 },
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Parameter {
     kind: Kind,
     /// D3D12_SHADER_VISIBILITY
@@ -48,7 +48,7 @@ struct Parameter {
 }
 /// D3D12_STATIC_SAMPLER_DESC
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct StaticSampler {
     filter: u32,
     address: [u32; 3],
@@ -77,7 +77,7 @@ impl StaticSampler {
 }
 const SAMPLER_WORDS: usize = size_of::<StaticSampler>() / 4;
 /// Everything that a root signature says.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     parameters: Vec<Parameter>,
     samplers: Vec<StaticSampler>,

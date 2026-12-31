@@ -1,11 +1,12 @@
 //! Command lists, and the objects that belong to them.
 use super::descriptors::{read, Descriptor, DescriptorHeap};
 use super::memory::{Block, Body, Footprint, Resource, Sub};
-use super::pipeline::Pipeline;
+use super::pipeline::{Pipeline, Work};
 use super::rays::*;
 use super::state_object::StateObject;
 use super::root::{Register, RootSignature};
 use super::tiles::CopyTiles;
+use super::debug::{is_enabled, report};
 use super::*;
 use crate::context::{Region, VERTEX_BUFFERS};
 use crate::once;
@@ -105,6 +106,11 @@ pub struct List {
     is_open: AtomicBool,
     /// What has to be resolved at the end of the current render pass.
     resolves: Mutex<Vec<Command>>,
+    /// The pipeline state and the root signatures, for checks of the debug layer.
+    pipeline: Mutex<Option<Ref<Pipeline>>>,
+    roots: Mutex<[Option<Ref<RootSignature>>; 2]>,
+    /// A bundle may change the state in ways that a list cannot see while it records.
+    has_bundle: AtomicBool,
 }
 impl Child for List {
     fn device(&self) -> &Back<Device> {
@@ -156,6 +162,39 @@ impl List {
     pub fn note(&self, command: Command) {
         self.commands().push(command);
     }
+    /// Reports a draw or a dispatch that has no pipeline state, no root signature, or the wrong one.
+    fn check_root(&self, which: usize, is_graphics: bool, what: &str) {
+        const PIPELINE_STATE_NOT_SET: u32 = 0x415;
+        const DRAW_ROOT_SIGNATURE_NOT_SET: u32 = 0xc8;
+        const DRAW_ROOT_SIGNATURE_MISMATCH: u32 = 0xc9;
+        const DISPATCH_ROOT_SIGNATURE_NOT_SET: u32 = 0x3b8;
+        const DISPATCH_ROOT_SIGNATURE_MISMATCH: u32 = 0x3b9;
+        const STATE_SETTING: u32 = 6;
+        const ERROR: u32 = 1;
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let device = self.device.get();
+        let Some(pipeline) = self.pipeline.lock().unwrap().clone() else {
+            report(&device, STATE_SETTING, ERROR, PIPELINE_STATE_NOT_SET, "The command list has no pipeline state.");
+            return;
+        };
+        // A compute pipeline for a draw or a graphics pipeline for a dispatch is another mistake.
+        if matches!(pipeline.work, Work::Graphics(_)) != is_graphics {
+            return;
+        }
+        let root = self.roots.lock().unwrap()[which].clone();
+        let Some(root) = root else {
+            let id = if is_graphics { DRAW_ROOT_SIGNATURE_NOT_SET } else { DISPATCH_ROOT_SIGNATURE_NOT_SET };
+            report(&device, STATE_SETTING, ERROR, id, &format!("The {what} has no root signature."));
+            return;
+        };
+        if root.layout != pipeline.root.layout {
+            let id = if is_graphics { DRAW_ROOT_SIGNATURE_MISMATCH } else { DISPATCH_ROOT_SIGNATURE_MISMATCH };
+            let text = format!("The root signature of the {what} does not match the pipeline state.");
+            report(&device, STATE_SETTING, ERROR, id, &text);
+        }
+    }
 }
 type L = This<List>;
 
@@ -166,10 +205,11 @@ pub unsafe extern "win64" fn CreateCommandList(
     give(new_list(&this.object(), kind, pipeline.get(), true), id, out)
 }
 pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>, is_open: bool) -> Ref<List> {
-    let commands = pipeline.map(Command::Pipeline).into_iter().collect();
+    let commands = pipeline.clone().map(Command::Pipeline).into_iter().collect();
     Ref::new(List {
         device: Back::new(device), kind, commands: Mutex::new(commands), is_open: AtomicBool::new(is_open),
-        resolves: Mutex::default(),
+        resolves: Mutex::default(), pipeline: Mutex::new(pipeline), roots: Mutex::new([None, None]),
+        has_bundle: AtomicBool::new(false),
     })
 }
 unsafe extern "win64" fn GetType(this: L) -> u32 {
@@ -182,12 +222,16 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     if this.is_open.swap(true, SeqCst) {
         return E_FAIL;
     }
+    let pipeline = pipeline.get();
     let mut commands = this.commands();
     let room = commands.capacity();
     let old = std::mem::replace(&mut *commands, Vec::with_capacity(room));
-    commands.extend(pipeline.get().map(Command::Pipeline));
+    commands.extend(pipeline.clone().map(Command::Pipeline));
     drop(commands);
     drop(old);
+    *this.pipeline.lock().unwrap() = pipeline;
+    *this.roots.lock().unwrap() = [None, None];
+    this.has_bundle.store(false, SeqCst);
     S_OK
 }
 unsafe extern "win64" fn ClearState(this: L, pipeline: This<Pipeline>) {
@@ -198,15 +242,19 @@ unsafe extern "win64" fn ClearState(this: L, pipeline: This<Pipeline>) {
 // --- Drawing and computing ---
 
 unsafe extern "win64" fn DrawInstanced(this: L, count: u32, instances: u32, first: u32, first_instance: u32) {
+    this.check_root(GRAPHICS, true, "draw");
     this.note(Command::Draw { count, instances, first, first_instance });
 }
 unsafe extern "win64" fn DrawIndexedInstanced(this: L, count: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    this.check_root(GRAPHICS, true, "draw");
     this.note(Command::DrawIndexed { count, instances, first, base, first_instance });
 }
 unsafe extern "win64" fn Dispatch(this: L, x: u32, y: u32, z: u32) {
+    this.check_root(COMPUTE, false, "dispatch");
     this.note(Command::Dispatch([x, y, z]));
 }
 unsafe extern "win64" fn DispatchMesh(this: L, x: u32, y: u32, z: u32) {
+    this.check_root(GRAPHICS, true, "draw");
     this.note(Command::DispatchMesh([x, y, z]));
 }
 unsafe extern "win64" fn ExecuteIndirect(
@@ -214,11 +262,17 @@ unsafe extern "win64" fn ExecuteIndirect(
     count_offset: u64,
 ) {
     let (Some(signature), Some(arguments)) = (signature.get(), arguments.get()) else { return };
+    match signature.kind {
+        Indirect::Draw | Indirect::DrawIndexed | Indirect::DispatchMesh => this.check_root(GRAPHICS, true, "draw"),
+        Indirect::Dispatch => this.check_root(COMPUTE, false, "dispatch"),
+        _ => {}
+    }
     let count = count.get().map(|c| (c.body.clone(), count_offset));
     this.note(Command::Indirect { signature, most, arguments: (arguments.body.clone(), offset), count });
 }
 unsafe extern "win64" fn ExecuteBundle(this: L, bundle: L) {
     if let Some(bundle) = bundle.get() {
+        this.has_bundle.store(true, SeqCst);
         this.note(Command::Bundle(bundle));
     }
 }
@@ -315,7 +369,9 @@ unsafe extern "win64" fn OMSetDepthBounds(_this: L, near: f32, far: f32) {
     }
 }
 unsafe extern "win64" fn SetPipelineState(this: L, pipeline: This<Pipeline>) {
-    if let Some(pipeline) = pipeline.get() {
+    let pipeline = pipeline.get();
+    *this.pipeline.lock().unwrap() = pipeline.clone();
+    if let Some(pipeline) = pipeline {
         this.note(Command::Pipeline(pipeline));
     }
 }
@@ -360,7 +416,9 @@ unsafe extern "win64" fn SetDescriptorHeaps(this: L, count: u32, heaps: *const T
     this.note(Command::Heaps(list(heaps, count).into_iter().flatten().collect()));
 }
 unsafe extern "win64" fn SetRootSignature<const W: usize>(this: L, signature: This<RootSignature>) {
-    if let Some(signature) = signature.get() {
+    let signature = signature.get();
+    this.roots.lock().unwrap()[W] = signature.clone();
+    if let Some(signature) = signature {
         this.note(Command::Root(W, signature));
     }
 }

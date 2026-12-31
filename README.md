@@ -170,9 +170,9 @@ neither do games that need protection against cheating.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
   tables, root signatures 1.0 and 1.1, render passes, predication, clearing parts of targets,
-  indirect drawing that can change arguments, pipeline libraries, the debug layer's message queue,
-  queries, resources in tiles that shaders can check for missing memory, and memory shared by the
-  resources of a heap.
+  indirect drawing that can change arguments, pipeline libraries, the debug layer's checks of
+  pipeline and root signature state and its message queue, queries, resources in tiles that shaders
+  can check for missing memory, and memory shared by the resources of a heap.
   Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and of
   tessellated vertices, and tessellation of patches into triangles, points and lines. From macOS 15
   on also shaders up to model 6.6 (DXIL), with descriptors chosen by the shader, waves, numbers of
@@ -194,7 +194,8 @@ neither do games that need protection against cheating.
   for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
 - In Direct3D 12: reserved resources need macOS 26.4 and only have two dimensions. Shaders see
   whether all accessed tiles of a reserved texture are mapped, but always see those of a buffer as
-  mapped. The debug layer does not check resource states or most misuse of the API.
+  mapped. The debug layer reports missing or mismatched pipeline and root signature state, but does
+  not check resource states or most other misuse of the API.
 - OpenGL, and all other versions of Direct3D.
 - In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program

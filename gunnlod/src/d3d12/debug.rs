@@ -1,10 +1,18 @@
 //! The debug layer: its switches, the information queue and the debug device.
 //!
 //! The layer checks what the rest of the code checks itself. It keeps messages that programs add,
-//! and it can be asked about live objects, but it does not watch every call for mistakes.
+//! reports missing or mismatched root signatures at draws and dispatches, and can be asked about
+//! live objects. It does not check resource states or every use of the API.
 use super::*;
 use std::collections::HashSet;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+/// Whether the program has enabled the debug layer.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn is_enabled() -> bool {
+    ENABLED.load(SeqCst)
+}
 
 pub(crate) const ID3D12_DEBUG: Guid = guid(0x344488b7, 0x6846, 0x474b, 0xb989_f027448245e0);
 pub(crate) const ID3D12_DEBUG1: Guid = guid(0xaffaa4ca, 0x63fe, 0x4d8e, 0xb8ad_159000af4304);
@@ -34,11 +42,15 @@ impl Class for Debug {
             })
     }
 }
-pub(crate) unsafe extern "win64" fn EnableDebugLayer(_this: This<Debug>) {}
+pub(crate) unsafe extern "win64" fn EnableDebugLayer(_this: This<Debug>) {
+    ENABLED.store(true, SeqCst);
+}
 pub(crate) unsafe extern "win64" fn SetEnableGPUBasedValidation(_this: This<Debug>, _enable: i32) {}
 pub(crate) unsafe extern "win64" fn SetEnableSynchronizedCommandQueueValidation(_this: This<Debug>, _enable: i32) {}
 pub(crate) unsafe extern "win64" fn SetGPUBasedValidationFlags(_this: This<Debug>, _flags: u32) {}
-pub(crate) unsafe extern "win64" fn DisableDebugLayer(_this: This<Debug>) {}
+pub(crate) unsafe extern "win64" fn DisableDebugLayer(_this: This<Debug>) {
+    ENABLED.store(false, SeqCst);
+}
 pub(crate) unsafe extern "win64" fn SetEnableAutoName(_this: This<Debug>, _enable: i32) {}
 pub(crate) unsafe extern "win64" fn SetForceLegacyBarrierValidation(_this: This<Debug>, _enable: i32) {}
 pub(crate) unsafe extern "win64" fn SetEnableDriverReportedMessages(_this: This<Debug>, _enable: i32) {}
@@ -141,15 +153,13 @@ pub(crate) unsafe extern "win64" fn DebugDeviceGetParameter(
     S_OK
 }
 
-unsafe fn add_message(
-    this: This<Device>, category: u32, severity: u32, id: u32, description: *const c_char,
-) -> Hresult {
+unsafe fn add_message(device: &Device, category: u32, severity: u32, id: u32, description: *const c_char) -> Hresult {
     if description.is_null() {
         return E_INVALIDARG;
     }
     let text = CStr::from_ptr(description).to_owned();
     let callbacks: Vec<(usize, usize)> = {
-        let mut state = this.debug.lock().unwrap();
+        let mut state = device.debug.lock().unwrap();
         if state.limit == 0 {
             state.discarded = state.discarded.saturating_add(1);
         } else {
@@ -167,6 +177,15 @@ unsafe fn add_message(
         callback(category, severity, id, text.as_ptr(), context as *mut c_void);
     }
     S_OK
+}
+
+/// Adds a message from a check of the debug layer itself.
+pub(crate) fn report(device: &Device, category: u32, severity: u32, id: u32, text: &str) {
+    if !is_enabled() {
+        return;
+    }
+    let Ok(text) = CString::new(text) else { return };
+    unsafe { add_message(device, category, severity, id, text.as_ptr()); }
 }
 
 pub(crate) unsafe extern "win64" fn InfoQueueSetMessageCountLimit(this: This<Device>, limit: u64) -> Hresult {
@@ -299,12 +318,12 @@ pub(crate) unsafe extern "win64" fn InfoQueueGetRetrievalFilterStackSize(this: T
 pub(crate) unsafe extern "win64" fn InfoQueueAddMessage(
     this: This<Device>, category: u32, severity: u32, id: u32, description: *const c_char,
 ) -> Hresult {
-    add_message(this, category, severity, id, description)
+    add_message(&this, category, severity, id, description)
 }
 pub(crate) unsafe extern "win64" fn InfoQueueAddApplicationMessage(
     this: This<Device>, severity: u32, description: *const c_char,
 ) -> Hresult {
-    add_message(this, 0, severity, 0, description)
+    add_message(&this, 0, severity, 0, description)
 }
 pub(crate) unsafe extern "win64" fn InfoQueueSetBreakOnCategory(
     this: This<Device>, category: u32, enable: i32,

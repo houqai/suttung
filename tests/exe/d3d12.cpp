@@ -2741,6 +2741,19 @@ static void __stdcall debug_message(
 }
 
 /// The debug layer, its information queue and its device.
+/// Whether the debug layer stored a message with this id.
+static bool debug_has_message(ID3D12InfoQueue *queue, D3D12_MESSAGE_ID id) {
+    UINT64 count = queue->GetNumStoredMessages();
+    for (UINT64 i = 0; i < count; i++) {
+        SIZE_T length = 0;
+        if (queue->GetMessage(i, nullptr, &length) != S_FALSE) continue;
+        std::vector<uint8_t> storage(length);
+        auto *message = (D3D12_MESSAGE *)storage.data();
+        if (queue->GetMessage(i, message, &length) == S_OK && message->ID == id) return true;
+    }
+    return false;
+}
+
 static void debug_layer() {
     Ptr<ID3D12Debug> debug;
     CHECK(D3D12GetDebugInterface(__uuidof(ID3D12Debug), (void **)&debug.p) == S_OK && debug.p);
@@ -2818,6 +2831,102 @@ static void debug_layer() {
     CHECK(queue1->UnregisterMessageCallback(cookie) == S_OK);
     CHECK(queue->AddApplicationMessage(D3D12_MESSAGE_SEVERITY_INFO, "quiet") == S_OK);
     CHECK(callback.count == 1);
+}
+
+/// The debug layer reports draws and dispatches with a missing or wrong root signature.
+static void debug_checks() {
+    Ptr<ID3D12Debug> debug;
+    CHECK(D3D12GetDebugInterface(__uuidof(ID3D12Debug), (void **)&debug.p) == S_OK && debug.p);
+    debug->EnableDebugLayer();
+    Ptr<ID3D12Debug4> debug4;
+    CHECK(debug->QueryInterface(OUT(debug4)) == S_OK);
+    Ptr<ID3D12InfoQueue> queue;
+    CHECK(device->QueryInterface(OUT(queue)) == S_OK);
+    auto record = [&](const std::function<void(ID3D12GraphicsCommandList *)> &commands) {
+        Ptr<ID3D12CommandAllocator> allocator;
+        List list;
+        CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, OUT(allocator)) == S_OK);
+        CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, OUT(list)) == S_OK);
+        commands(list);
+        CHECK(list->Close() == S_OK);
+    };
+
+    Shader c{COMPUTE};
+    c.threads(1, 1, 1).op(RET);
+    RootSignature one = root({numbers(0, 4)});
+    RootSignature two = root({numbers(1, 4)});
+    RootSignature same = root({numbers(0, 4)});
+    Pipeline pipeline = compute(one, c);
+    queue->ClearStoredMessages();
+    record([&](auto *list) { list->Dispatch(1, 1, 1); });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_PIPELINE_STATE_NOT_SET));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(pipeline);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DISPATCH_ROOT_SIGNATURE_NOT_SET));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(pipeline);
+        list->SetComputeRootSignature(two);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DISPATCH_ROOT_SIGNATURE_MISMATCH));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(pipeline);
+        list->SetComputeRootSignature(same);
+        list->Dispatch(1, 1, 1);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DISPATCH_ROOT_SIGNATURE_MISMATCH));
+
+    Shader v{VERTEX, {{"PLACE", 0, 0, 3, 0, 0xf0f}, {"PARTS", 0, 0, 1, 1, 0xf0f}},
+            {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 15}}};
+    v.op(95, {to(INPUTS, 0)}).op(95, {to(INPUTS, 1)}).op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1)});
+    v.op(MOV, {to(OUTPUT, 0), from(INPUTS, 0)}).op(86, {to(OUTPUT, 1), from(INPUTS, 1)}).op(RET);
+    Shader p{PIXEL, {{"SV_Position", 0, 1, 3, 0, 15}, {"COLOR", 0, 0, 3, 1, 0xf0f}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 1)}).op(101, {to(OUTPUT, 0)}).op(MOV, {to(OUTPUT, 0), from(INPUTS, 1)}).op(RET);
+    std::string vs = v.build(), ps = p.build();
+    RootSignature graphics = root({numbers(0, 4)});
+    RootSignature other = root({numbers(1, 4)});
+    RootSignature same_graphics = root({numbers(0, 4)});
+    D3D12_INPUT_ELEMENT_DESC elements[] = {
+        {"PLACE", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0},
+        {"PARTS", 0, DXGI_FORMAT_R10G10B10A2_UINT, 0, D3D12_APPEND_ALIGNED_ELEMENT},
+    };
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gd = {graphics, {vs.data(), vs.size()}, {ps.data(), ps.size()}};
+    gd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, gd.SampleMask = ~0u;
+    gd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, gd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    gd.InputLayout = {elements, 2};
+    gd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    gd.NumRenderTargets = 1, gd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, gd.SampleDesc.Count = 1;
+    Pipeline drawing;
+    CHECK(device->CreateGraphicsPipelineState(&gd, OUT(drawing)) == S_OK);
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_ROOT_SIGNATURE_NOT_SET));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(other);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_ROOT_SIGNATURE_MISMATCH));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_ROOT_SIGNATURE_MISMATCH));
+    debug4->DisableDebugLayer();
+    queue->ClearStoredMessages();
+    record([&](auto *list) { list->Dispatch(1, 1, 1); });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_PIPELINE_STATE_NOT_SET));
 }
 
 /// Pipeline libraries keep pipelines by name and a serialized cache.
@@ -2956,6 +3065,7 @@ int main(int argc, char **argv) {
     else puts("no ray tracing");
     pipeline_libraries();
     debug_layer();
+    debug_checks();
     queues();
     tiles();
     swap_chain();
