@@ -186,6 +186,10 @@ pub struct Graphics {
     pub sample_mask: u32,
     /// How many render targets the pipeline state names.
     pub target_count: usize,
+    /// The formats of the render targets that the pipeline state names.
+    pub target_formats: [u32; 8],
+    pub depth_format: u32,
+    pub sample_count: u32,
     /// Whether drawing uses the depth or the stencil.
     pub has_depth: bool,
     pub raster: RasterDesc,
@@ -581,6 +585,9 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         dual_source,
         sample_mask: d.sample_mask,
         target_count: d.target_count as usize,
+        target_formats: d.targets,
+        depth_format: d.depth_format,
+        sample_count: d.samples[0].max(1),
         has_depth: depth.uses_depth(),
         raster,
         depth: depth.object(gpu).ok_or(E_FAIL)?,

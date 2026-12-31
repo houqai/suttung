@@ -3441,6 +3441,98 @@ static void debug_checks() {
     });
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
 
+    // Targets whose format or sample count differs from the pipeline state.
+    Resource other_target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto other_targets = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    D3D12_CPU_DESCRIPTOR_HANDLE other_rtv = start(other_targets);
+    device->CreateRenderTargetView(other_target, nullptr, other_rtv);
+    Resource msaa_target = texture(8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                  D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, 1, 2);
+    auto msaa_targets = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    D3D12_CPU_DESCRIPTOR_HANDLE msaa_rtv = start(msaa_targets);
+    device->CreateRenderTargetView(msaa_target, nullptr, msaa_rtv);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC msaa_desc = gd;
+    msaa_desc.SampleDesc.Count = 2;
+    Pipeline msaa_drawing;
+    CHECK(device->CreateGraphicsPipelineState(&msaa_desc, OUT(msaa_drawing)) == S_OK);
+    Resource other_depth = texture(8, 8, DXGI_FORMAT_D24_UNORM_S8_UINT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    auto other_depths = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+    D3D12_CPU_DESCRIPTOR_HANDLE other_dsv = start(other_depths);
+    device->CreateDepthStencilView(other_depth, nullptr, other_dsv);
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(other_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(1, &other_rtv, FALSE, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_RENDER_TARGET_FORMAT_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(render_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RENDER_TARGET_FORMAT_MISMATCH_PIPELINE_STATE));
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RENDER_TARGET_SAMPLE_DESC_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(msaa_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(1, &msaa_rtv, FALSE, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_RENDER_TARGET_SAMPLE_DESC_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(msaa_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(msaa_drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(1, &msaa_rtv, FALSE, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RENDER_TARGET_SAMPLE_DESC_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(depth_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(depth_drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(other_depth, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(depth_drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(0, nullptr, FALSE, &other_dsv);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_DEPTH_STENCIL_FORMAT_MISMATCH_PIPELINE_STATE));
+
     // Copies with resources in the states that they need.
     queue->ClearStoredMessages();
     record([&](auto *list) {

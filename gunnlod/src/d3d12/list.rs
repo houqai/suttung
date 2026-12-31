@@ -540,7 +540,31 @@ impl List {
             self.check_use_any(what, allowed, self.texture_state(&body, view.attachment.level + slice * mips));
         }
     }
-    /// Reports the bound color render targets that the current pipeline uses in the wrong state.
+    /// Reports a target whose format differs from the one that the pipeline state names.
+    fn check_target_format(&self, target: &Descriptor, expected: Option<u32>, what: &str, id: u32) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let (Some(view), Some(expected)) = (target.target, expected) else { return };
+        if view.attachment.pixel != expected {
+            let device = self.device.get();
+            let text = format!("The {what} format does not match the pipeline state.");
+            report(&device, 6, 1, id, &text);
+        }
+    }
+    /// Reports a target whose sample count differs from the one that the pipeline state names.
+    fn check_target_samples(&self, target: &Descriptor, expected: u32, what: &str, id: u32) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(view) = target.target else { return };
+        if view.samples != expected {
+            let device = self.device.get();
+            let text = format!("The {what} sample count does not match the pipeline state.");
+            report(&device, 6, 1, id, &text);
+        }
+    }
+    /// Reports the bound render targets that the current pipeline uses in the wrong state or form.
     fn check_targets(&self) {
         if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
             return;
@@ -548,12 +572,21 @@ impl List {
         let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
         let Work::Graphics(graphics) = &pipeline.work else { return };
         let targets = self.targets.lock().unwrap().clone();
-        for target in targets.into_iter().take(graphics.target_count).flatten() {
+        for (i, target) in targets.into_iter().take(graphics.target_count).enumerate() {
+            let Some(target) = target else { continue };
             self.check_target_use(&target, STATE_RENDER_TARGET, "render target");
+            let format = graphics.target_formats.get(i).copied()
+                .and_then(crate::format::format).map(|f| f.pixel);
+            self.check_target_format(&target, format, "render target", 0x265);
+            self.check_target_samples(&target, graphics.sample_count, "render target", 0x266);
         }
-        if graphics.has_depth {
-            if let Some(target) = self.depth_target.lock().unwrap().clone() {
+        if let Some(target) = self.depth_target.lock().unwrap().clone() {
+            if graphics.has_depth {
                 self.check_target_use_any(&target, STATE_DEPTH_WRITE | STATE_DEPTH_READ, "depth stencil");
+            }
+            if graphics.depth_format != 0 {
+                self.check_target_format(&target, crate::format::depth(graphics.depth_format), "depth stencil", 0x267);
+                self.check_target_samples(&target, graphics.sample_count, "depth stencil", 0x268);
             }
         }
     }
