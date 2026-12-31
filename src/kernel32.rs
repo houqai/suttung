@@ -596,6 +596,11 @@ pub struct MemoryBasicInformation {
     protect: u32,
     kind: u32,
 }
+/// The start and the size of the memory from `VirtualAlloc` around an address.
+pub fn allocation(address: usize) -> Option<(usize, usize)> {
+    let (start, size) = REGIONS.lock().unwrap().range(..=address).next_back().map(|(b, n)| (*b, *n))?;
+    (address < start + size).then_some((start, size))
+}
 unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformation, len: usize) -> usize {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_FREE: u32 = 0x1_0000;

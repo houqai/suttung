@@ -74,6 +74,8 @@ pub struct Host {
     pub signal: fn(event: usize),
     /// The clock of the program, which counts units of 100 ns.
     pub clock: fn() -> u64,
+    /// The start and the size of the memory that the program has allocated around an address.
+    pub allocation: fn(address: usize) -> Option<(usize, usize)>,
     /// Runs something that waits.
     pub blocking: fn(&mut dyn FnMut()),
     /// Temporarily restores macOS's gs:0x20 QoS slot while a fiber calls macOS frameworks.

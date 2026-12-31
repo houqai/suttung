@@ -1087,6 +1087,24 @@ static void blending_and_samples() {
     auto out = read(flat);
     CHECK(out[0] == 0xff000000 && out[3] == 0xffffffff);
     CHECK((out[1] & 255) > 100 && (out[1] & 255) < 150);
+    // Only one of the samples is drawn, and then the other three, without changing the shader.
+    context->ClearRenderTargetView(multi_view, black);
+    context->OMSetBlendState(nullptr, nullptr, 4);
+    context->Draw(3, 0);
+    context->ResolveSubresource(flat, 0, multi, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    out = read(flat);
+    CHECK((out[3] & 255) == 64);
+    context->OMSetBlendState(nullptr, nullptr, ~4u);
+    context->Draw(3, 0);
+    context->ResolveSubresource(flat, 0, multi, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    out = read(flat);
+    CHECK(out[3] == 0xffffffff);
+    // None of the samples that the target has.
+    context->ClearRenderTargetView(multi_view, black);
+    context->OMSetBlendState(nullptr, nullptr, 0xf0);
+    context->Draw(3, 0);
+    context->ResolveSubresource(flat, 0, multi, 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+    CHECK(read(flat)[3] == 0xff000000);
     context->ClearState();
 }
 

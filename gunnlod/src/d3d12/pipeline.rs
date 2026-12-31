@@ -217,6 +217,8 @@ pub struct Graphics {
     blend: BlendDesc<TargetBlend>,
     dual_source: bool,
     pub sample_mask: u32,
+    /// Samples that are not drawn, as bits.
+    pub hidden: u32,
     /// How many render targets the pipeline state names.
     pub target_count: usize,
     /// The formats of the render targets that the pipeline state names.
@@ -229,6 +231,8 @@ pub struct Graphics {
     pub has_depth: bool,
     pub raster: RasterDesc,
     pub depth: Obj,
+    /// Whether the depth bounds of the command list count.
+    pub has_bounds: bool,
     /// MTLPrimitiveTopologyClass
     pub topology: usize,
     /// One for each combination of targets and vertex sizes. There is hardly ever more than one.
@@ -340,7 +344,7 @@ unsafe extern "win64" fn LoadGraphicsPipeline(
     if name.is_null() || desc.is_null() {
         return E_INVALIDARG;
     }
-    this.load(name, id, out, |device, entry| graphics(device, &*desc, [Bytes::NONE; 2], Some(entry)))
+    this.load(name, id, out, |device, entry| graphics(device, &*desc, [Bytes::NONE; 2], false, Some(entry)))
 }
 unsafe extern "win64" fn LoadComputePipeline(
     this: This<Library>, name: *const u16, desc: *const ComputeDesc, id: *const Guid, out: *mut usize,
@@ -586,7 +590,7 @@ fn cached(entry: Option<&Entry>, key: u64) -> Result<Option<Ref<Pipeline>>, Hres
     }
 }
 unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]: [Bytes; 2],
-    entry: Option<&Entry>) -> Result<Ref<Pipeline>, Hresult> {
+    has_bounds: bool, entry: Option<&Entry>) -> Result<Ref<Pipeline>, Hresult> {
     let [vertex, pixel, domain, hull, geometry] = d.shaders;
     let root = root_of(device, d.root, &[vertex, pixel, domain, hull, geometry, mesh, amplification])?;
     let attributes = attributes(d.elements.first, d.elements.count).ok_or(E_INVALIDARG)?;
@@ -600,7 +604,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     (r.fill, r.cull, r.front_counter_clockwise, r.bias, r.bias_clamp.to_bits(), r.slope_bias.to_bits(),
         r.depth_clip, r.multisample, r.smooth_lines, r.forced_samples, r.conservative).hash(&mut hash);
     let targets = d.targets.get(..d.target_count as usize).ok_or(E_INVALIDARG)?;
-    (targets, d.depth_format, d.samples, d.sample_mask, d.blend, d.depth).hash(&mut hash);
+    (targets, d.depth_format, d.samples, d.sample_mask, d.blend, d.depth, has_bounds).hash(&mut hash);
     attributes.len().hash(&mut hash);
     for a in &attributes { a.hash_layout(&mut hash) }
     let s = &d.streams;
@@ -636,6 +640,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     }
     let vertex = vertex.for_layout(&attributes);
     let dual_source = d.blend.is_dual_source();
+    let hidden = hidden_samples(d.sample_mask, d.samples[0]);
     let mut depth = d.depth;
     if d.depth_format == 0 {
         depth = DepthDesc::OFF;
@@ -725,13 +730,14 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         is_mesh,
         amplification: amplification.map(|a| Part::new(a, Role::Usual, root::AMPLIFICATION)),
         streams,
-        pixel: pixel.map(|p| Part::new(p, colors, root::PIXEL)),
+        pixel: pixel.map(|p| Part::new(p.without_samples(hidden), colors, root::PIXEL)),
+        hidden,
         geometry,
         expansion,
         attributes: Arc::new(attributes),
         blend: d.blend,
         dual_source,
-        sample_mask: d.sample_mask,
+        sample_mask: d.sample_mask & u32::MAX >> (32 - d.samples[0].clamp(1, 32)),
         target_count: d.target_count as usize,
         target_formats: d.targets,
         depth_format: d.depth_format,
@@ -740,6 +746,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         has_depth: depth.uses_depth(),
         raster,
         depth: depth.object(gpu).ok_or(E_FAIL)?,
+        has_bounds,
         // Patches become triangles.
         topology: d.topology.min(3) as usize,
         made: Mutex::default(),
@@ -758,7 +765,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         }
         work.made(PipelineKey {
             shaders: [0; 3], layout: 0, blend: 0, strides, colors, depth: format::depth(d.depth_format).unwrap_or(0),
-            samples: d.samples[0].max(1), topology: work.topology, generated: 0,
+            samples: d.samples[0].max(1), hidden, topology: work.topology, generated: 0,
         });
     }
     Ok(Ref::new(Pipeline { device: Back::new(device), id: new_id(), key, root, work: Work::Graphics(Box::new(work)) }))
@@ -783,7 +790,7 @@ pub unsafe extern "win64" fn CreateGraphicsPipelineState(
     if desc.is_null() {
         return E_INVALIDARG;
     }
-    give_pipeline(graphics(&this.object(), &*desc, [Bytes::NONE; 2], None), id, out)
+    give_pipeline(graphics(&this.object(), &*desc, [Bytes::NONE; 2], false, None), id, out)
 }
 unsafe fn compute(device: &Ref<Device>, d: &ComputeDesc, entry: Option<&Entry>) -> Result<Ref<Pipeline>, Hresult> {
     let root = root_of(device, d.root, &[d.shader])?;
@@ -829,6 +836,7 @@ impl GraphicsDesc {
 /// Each part starts at a multiple of 8, with its kind and then its contents.
 unsafe fn from_stream(device: &Ref<Device>, stream: &Stream, entry: Option<&Entry>) -> Result<Ref<Pipeline>, Hresult> {
     let mut d = GraphicsDesc::new();
+    let mut has_bounds = false;
     let mut compute_shader = Bytes::NONE;
     let mut meshes = [Bytes::NONE; 2];
     let mut at = 0;
@@ -886,11 +894,13 @@ unsafe fn from_stream(device: &Ref<Device>, stream: &Stream, entry: Option<&Entr
             }
             0xb | 0x15 => {
                 d.depth = *(p as *const DepthDesc);
-                if kind == 0x15 && *(p.add(size_of::<DepthDesc>()) as *const i32) != 0 {
-                    once("depth bounds are not supported".into());
-                }
+                has_bounds = kind == 0x15 && *(p.add(size_of::<DepthDesc>()) as *const i32) != 0;
             }
-            0x1a => d.depth = DepthDesc::from_second(&*(p as *const [u32; 15])),
+            0x1a => {
+                let words = &*(p as *const [u32; 15]);
+                d.depth = DepthDesc::from_second(words);
+                has_bounds = words[14] != 0;
+            }
             0xc => d.elements = (p as *const Elements).read(),
             0xd => d.strip_cut = number,
             0xe => d.topology = number,
@@ -911,7 +921,7 @@ unsafe fn from_stream(device: &Ref<Device>, stream: &Stream, entry: Option<&Entr
         let desc = ComputeDesc { root: d.root, shader: compute_shader, nodes: d.nodes, cached: Bytes::NONE, flags: d.flags };
         compute(device, &desc, entry)
     } else {
-        graphics(device, &d, meshes, entry)
+        graphics(device, &d, meshes, has_bounds, entry)
     }
 }
 pub unsafe extern "win64" fn CreatePipelineState(

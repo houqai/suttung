@@ -3,7 +3,7 @@ use super::newer::{GetProtectedResourceSession, ResourceDesc1};
 use super::*;
 use crate::format::{self, format};
 use crate::metal::{self, Id, Obj, Pool};
-use crate::once;
+use crate::{once, HOST};
 use super::tiles::TILE;
 use crate::resource::{bind, new_texture, new_texture_in_heap, new_texture_of, Desc, Dimension};
 use std::collections::{BTreeMap, HashMap};
@@ -348,7 +348,8 @@ pub struct HeapDesc {
 /// buffers and textures share it, as in Direct3D.
 struct HeapMemory {
     _reached: Reached,
-    heap: Obj,
+    /// None for memory of the program, which only holds buffers.
+    heap: Option<Obj>,
     body: Arc<Body>,
 }
 pub struct Heap {
@@ -392,6 +393,36 @@ pub unsafe extern "win64" fn CreateHeap(this: This<Device>, desc: *const HeapDes
     }
     give(Ref::new(Heap { device: Back::new(&this.object()), desc, memory: OnceLock::new(), tiles: OnceLock::new() }), id, out)
 }
+/// Makes a heap out of memory that the program has allocated. It has to stay as long as the heap.
+pub unsafe extern "win64" fn OpenExistingHeapFromAddress(
+    this: This<Device>, address: usize, id: *const Guid, out: *mut usize,
+) -> Hresult {
+    if !out.is_null() {
+        *out = 0;
+    }
+    const PAGE: usize = 0x4000;
+    const SHARED: usize = 0;
+    let Some((start, size)) = HOST.get().and_then(|host| (host.allocation)(address)) else { return E_INVALIDARG };
+    let size = size & !(PAGE - 1);
+    if start != address || address % PAGE != 0 || size == 0 {
+        return E_INVALIDARG;
+    }
+    let _pool = metal::Pool::new();
+    let make = || {
+        let buffer = Obj::owned(msg!(metal::device()?, "newBufferWithBytesNoCopy:length:options:deallocator:",
+            address => usize, size => usize, SHARED => usize, std::ptr::null_mut() => Id; Id))?;
+        let block = Block::from_buffer(buffer)?;
+        let reached = Reached::new(block.buffer.0);
+        let body = Body::new(Storage::Buffer { block, offset: 0, size }, None, true);
+        Some(Arc::new(HeapMemory { _reached: reached, heap: None, body }))
+    };
+    let Some(memory) = make() else { return E_INVALIDARG };
+    // A heap of the processor that is written back, for other graphics cards too.
+    const WRITE_BACK: [u32; 5] = [4, 3, 1, 1, 1];
+    const SHARED_BUFFERS: u32 = 0x1 | 0x20;
+    let desc = HeapDesc { size: size as u64, properties: WRITE_BACK, alignment: 0x1_0000, flags: SHARED_BUFFERS };
+    give(Ref::new(Heap { device: Back::new(&this.object()), desc, memory: OnceLock::from(Some(memory)), tiles: OnceLock::new() }), id, out)
+}
 impl Heap {
     /// All of its memory, which exists only if something is placed in it.
     fn memory(&self) -> Option<&Arc<HeapMemory>> {
@@ -415,7 +446,7 @@ impl Heap {
                 rounded => usize, SHARED => usize, 0 => usize; Id))?;
             let block = Block::from_buffer(buffer)?;
             let body = Body::new(Storage::Buffer { block, offset: 0, size: rounded }, None, true);
-            Some(Arc::new(HeapMemory { _reached: Reached::new(heap.0), heap, body }))
+            Some(Arc::new(HeapMemory { _reached: Reached::new(heap.0), heap: Some(heap), body }))
         };
         self.memory.get_or_init(make).as_ref()
     }
@@ -426,7 +457,7 @@ impl Heap {
     pub fn tiles(&self) -> Option<&Arc<Tiles>> {
         let make = || {
             let memory = self.memory()?;
-            let heap = memory.heap.clone();
+            let heap = memory.heap.clone()?;
             Some(Arc::new(Tiles { _reached: Reached::new(heap.0), heap }))
         };
         self.tiles.get_or_init(make).as_ref()
@@ -531,7 +562,7 @@ pub fn new_resource(
                 let memory = heap.memory().ok_or(E_OUTOFMEMORY)?;
                 whole = Some(memory.body.clone());
                 metal::device()
-                    .and_then(|d| new_texture_in_heap(d, &texture, memory.heap.0, offset as usize))
+                    .and_then(|d| new_texture_in_heap(d, &texture, memory.heap.as_ref()?.0, offset as usize))
                     .ok_or(E_OUTOFMEMORY)?
             }
             None => metal::device().and_then(|d| new_texture(d, &texture)).ok_or(E_OUTOFMEMORY)?,

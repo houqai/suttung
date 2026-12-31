@@ -49,7 +49,7 @@ impl Class for Device {
             GetResourceTiling GetAdapterLuid
             CreatePipelineLibrary SetEventOnMultipleFenceCompletion SetResidencyPriority
             CreatePipelineState
-            "OpenExistingHeapFromAddress" "OpenExistingHeapFromFileMapping" EnqueueMakeResident
+            OpenExistingHeapFromAddress "OpenExistingHeapFromFileMapping" EnqueueMakeResident
             CreateCommandList1 "CreateProtectedResourceSession" CreateCommittedResource1 CreateHeap1 CreateReservedResource1
             GetResourceAllocationInfo1
             "CreateLifetimeTracker" "RemoveDevice" EnumerateMetaCommands "EnumerateMetaCommandParameters" "CreateMetaCommand"
@@ -211,14 +211,15 @@ unsafe extern "win64" fn CheckFeatureSupport(_this: This<Device>, feature: u32, 
             return S_OK;
         }
         (16, _) => &[0, 0, 0, 0, 0],
-        (18, _) => &[0, 0],
+        // Depth bounds, but no other places of samples.
+        (18, _) => if metal::has_depth_bounds() { &[1, 0] } else { &[0, 0] },
         (19, _) => &[0],
         (20, [_kind, _priority, supported]) => {
             *supported = 1;
             return S_OK;
         }
         (21, _) => &[0, 0, 0, 0, 0],
-        (22, _) => &[0],
+        (22, _) => &[1], // heaps in memory of the program
         // The last one: numbers of 16 bits.
         (23, _) => if has_reachable() { &[0, 0, 1] } else { &[0, 0, 0] },
         (27, _) => if has_rays() { &[0, 0, 11] } else { &[0, 0, 0] },

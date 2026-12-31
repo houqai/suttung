@@ -3094,7 +3094,8 @@ fn register_count(parameters: &[Parameter]) -> u32 {
     parameters.iter().filter(|p| p.register != u32::MAX).map(|p| p.register + p.indices.len() as u32).max().unwrap_or(0)
 }
 /// The fields of what a stage hands on, and the code that fills them from `o<id>`.
-fn handed_on(parameters: &[Parameter], dual_source: bool) -> (String, String) {
+/// Some samples of a pixel shader may be `hidden`.
+fn handed_on(parameters: &[Parameter], dual_source: bool, hidden: u32) -> (String, String) {
     let (mut fields, mut finish) = (String::new(), String::new());
     let mut clip = Vec::new();
     let mut output = |ty: &str, name: &str, attribute: &str, value: &str| {
@@ -3121,7 +3122,7 @@ fn handed_on(parameters: &[Parameter], dual_source: bool) -> (String, String) {
                 semantic::DEPTH => output("float", "depth", "depth(any)", &format!("{value}.x")),
                 semantic::DEPTH_LESS_EQUAL => output("float", "depth", "depth(less)", &format!("{value}.x")),
                 semantic::DEPTH_GREATER_EQUAL => output("float", "depth", "depth(greater)", &format!("{value}.x")),
-                semantic::COVERAGE => output("uint", "coverage", "sample_mask", &format!("{value}.x")),
+                semantic::COVERAGE => output("uint", "coverage", "sample_mask", &format!("{value}.x & 0x{:x}u", !hidden)),
                 semantic::STENCIL => output("uint", "stencil", "stencil", &format!("{value}.x")),
                 _ => {
                     let name = link_text(&p.name, *index);
@@ -3129,6 +3130,9 @@ fn handed_on(parameters: &[Parameter], dual_source: bool) -> (String, String) {
                 }
             }
         }
+    }
+    if hidden != 0 && !parameters.iter().any(|p| p.system == semantic::COVERAGE) {
+        output("uint", "coverage", "sample_mask", &format!("0x{:x}u", !hidden));
     }
     if !clip.is_empty() {
         let _ = writeln!(fields, "    float clip [[clip_distance]] [{}];", clip.len());
@@ -3166,7 +3170,7 @@ fn mesh_outputs(shader: &Shader, mesh: &Mesh, shares: [bool; 2]) -> (String, Str
         if parameters.is_empty() {
             continue;
         }
-        let (fields, finish) = handed_on(parameters, false);
+        let (fields, finish) = handed_on(parameters, false, 0);
         let arrays: String = parameters.iter().map(|p| format!(" {}4 o{}[{}];", p.base.name(), p.id, p.indices.len().max(1))).collect();
         let _ = writeln!(types, "struct Out_{name} {{\n{fields}}};");
         let _ = writeln!(methods, "struct One_{name} {{{arrays} void set(Mesh mesh, uint i) const {{ Out_{name} out; {finish}mesh.set_{name}(i, out); }} }};");
@@ -3383,7 +3387,8 @@ static ulong long_product(ulong x, uint end) {
 static bool bool_first(bool x) { return simd_broadcast_first(uint(x)) != 0; }
 static bool bool_shuffle(bool x, ushort lane) { return simd_shuffle(uint(x), lane) != 0; }
 ";
-/// `packed` are the registers of vertices that `unpacked` takes apart, as bits.
+/// `packed` are the registers of vertices that `unpacked` takes apart, as bits, or the samples that a pixel shader
+/// leaves out.
 pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
     if role == Role::DomainBuffer && shader.stage != Stage::Domain {
         return Err("only a domain shader evaluates tessellated points".into());
@@ -3456,7 +3461,9 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         }
     }
     let is_geometry = shader.stage == Stage::Geometry;
-    let (fields, finish) = if to_memory || is_geometry || shader.mesh.is_some() { Default::default() } else { handed_on(outputs, dual_source) };
+    let (fields, finish) = if to_memory || is_geometry || shader.mesh.is_some() { Default::default() } else {
+        handed_on(outputs, dual_source, if shader.stage == Stage::Pixel { packed } else { 0 })
+    };
     let has_output = !fields.is_empty();
     let mut mesh_types = String::new();
     let epilogue = if let Some(mesh) = &shader.mesh {

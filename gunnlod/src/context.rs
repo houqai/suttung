@@ -129,6 +129,16 @@ pub struct Bound {
     pub predicate: Option<Ref<Query>>,
     pub predicate_value: i32,
 }
+impl Bound {
+    /// How many samples the targets have.
+    fn samples(&self) -> u32 {
+        self.targets.iter().chain([&self.depth_target]).flatten().next().map_or(1, |t| t.resource.desc.samples.max(1))
+    }
+    /// The samples that the sample mask leaves out, as bits.
+    fn hidden(&self) -> u32 {
+        hidden_samples(self.sample_mask, self.samples())
+    }
+}
 impl Default for Bound {
     fn default() -> Bound {
         Bound {
@@ -161,6 +171,8 @@ impl Default for Bound {
     }
 }
 
+/// Depth bounds that allow everything.
+pub const ALL_DEPTHS: [f32; 2] = [0.0, 1.0];
 enum Encoder {
     None,
     Render(Obj),
@@ -194,6 +206,8 @@ pub struct PipelineKey {
     pub colors: [u32; TARGETS],
     pub depth: u32,
     pub samples: u32,
+    /// Samples that are not drawn, as bits.
+    pub hidden: u32,
     /// MTLPrimitiveTopologyClass
     pub topology: usize,
     /// The vertices of one instance when a generated vertex shader reads captured outputs.
@@ -237,6 +251,8 @@ pub struct Told {
     depth: usize,
     stencil_reference: Option<u32>,
     blend_factor: Option<[f32; 4]>,
+    /// The least and the greatest depth that a place may have for drawing there. Metal starts with all.
+    depth_bounds: [f32; 2],
     viewports: Vec<[f32; 6]>,
     /// None stands for the whole target.
     scissors: Option<Vec<[i32; 4]>>,
@@ -251,6 +267,7 @@ impl Default for Told {
             depth: 0,
             stencil_reference: None,
             blend_factor: None,
+            depth_bounds: ALL_DEPTHS,
             viewports: Vec::new(),
             scissors: None,
             buffers: [[(0, 0); 31]; 4],
@@ -278,6 +295,12 @@ impl Told {
         }
         if self.stencil_reference.replace(stencil_reference) != Some(stencil_reference) {
             msg!(e, "setStencilReferenceValue:", stencil_reference => u32; ());
+        }
+    }
+    /// Only for `metal::has_depth_bounds`.
+    pub fn depth_bounds(&mut self, e: Id, bounds: [f32; 2]) {
+        if std::mem::replace(&mut self.depth_bounds, bounds) != bounds {
+            msg!(e, "setDepthTestMinBound:maxBound:", bounds[0] => f32, bounds[1] => f32; ());
         }
     }
     pub fn blend_factor(&mut self, e: Id, factor: [f32; 4]) {
@@ -1596,7 +1619,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if gs.is_none() && self.bound.stages[GEOMETRY].shader.as_ref().is_some_and(|s| !joinable(s)) {
             return None;
         }
-        if self.bound.viewports.is_empty() || self.bound.sample_mask == 0 {
+        if self.bound.viewports.is_empty() || self.bound.sample_mask & u32::MAX >> (32 - self.bound.samples()) == 0 {
             return None;
         }
         let e = match &self.encoder {
@@ -1620,7 +1643,8 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     let dual = source == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
                     let role = if dual { Role::DualSource } else { Role::Usual };
                     if let Some(shader) = self.bound.stages[source].shader.clone() {
-                        self.bind_code(e, source, target, &shader.code, role);
+                        let code = if source == PIXEL { shader.code.without_samples(self.bound.hidden()) } else { shader.code.clone() };
+                        self.bind_code(e, source, target, &code, role);
                     }
                 }
             }
@@ -1680,7 +1704,8 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             strides: [0; VERTEX_BUFFERS],
             colors: std::array::from_fn(|i| b.targets[i].as_ref().map_or(0, |t| t.pixel)),
             depth: b.depth_target.as_ref().map_or(0, |t| t.pixel),
-            samples: b.targets.iter().chain([&b.depth_target]).flatten().next().map_or(1, |t| t.resource.desc.samples),
+            samples: b.samples(),
+            hidden: b.hidden(),
             topology,
             generated: from_vertex.unwrap_or(0),
         };
@@ -1719,7 +1744,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let recipe = Recipe {
                 key: key.clone(),
                 vertex: vertex_code,
-                pixel: pixel.map(|p| p.code.clone()),
+                pixel: pixel.map(|p| p.code.without_samples(b.hidden())),
                 geometry: geometry.map(|g| g.code.clone()),
                 attributes: if tess_active || gs_active { None } else { b.layout.as_ref().map(|l| l.attributes.clone()) },
                 blend: blend.desc,
@@ -2120,7 +2145,8 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let Some(shader) = self.bound.stages[stage].shader.clone() else { return };
         let dual_source = stage == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
         let role = if dual_source { Role::DualSource } else { Role::Usual };
-        self.bind_code(e, stage, stage, &shader.code, role);
+        let code = if stage == PIXEL { shader.code.without_samples(self.bound.hidden()) } else { shader.code.clone() };
+        self.bind_code(e, stage, stage, &code, role);
     }
     /// Binds the resources of a shader of one Direct3D stage to an encoder of another.
     fn bind_code(&mut self, e: Id, source: usize, target: usize, code: &Arc<Code>, role: Role) {
@@ -3921,6 +3947,9 @@ pub fn new_pipeline(recipe: &Recipe) -> Result<Obj, String> {
     if let Some(pixel) = pixel {
         let role = if *dual_source { Role::DualSource } else { Role::Usual };
         msg!(d.0, "setFragmentFunction:", pixel.compiled(role).ok_or_else(broken)?.function.0 => Id; ());
+    } else if key.hidden != 0 {
+        let source = format!("struct Out {{ uint samples [[sample_mask]]; }};\nfragment Out hide() {{ return Out {{ 0x{:x}u }}; }}", !key.hidden);
+        msg!(d.0, "setFragmentFunction:", metal::compile(&source, "hide")?.0 => Id; ());
     }
 
     // --- Vertices ---

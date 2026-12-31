@@ -69,6 +69,7 @@ struct Set {
     scissors: Vec<[i32; 4]>,
     blend_factor: [f32; 4],
     stencil_reference: u32,
+    depth_bounds: [f32; 2],
     /// The buffer and MTLIndexType.
     indices: Option<(Place, usize)>,
     vertices: [Option<(Place, u32)>; VERTEX_BUFFERS],
@@ -91,6 +92,7 @@ impl Default for Set {
             scissors: Vec::new(),
             blend_factor: [1.0; 4],
             stencil_reference: 0,
+            depth_bounds: ALL_DEPTHS,
             indices: None,
             vertices: [const { None }; VERTEX_BUFFERS],
             targets: [None; TARGETS + 1],
@@ -132,6 +134,8 @@ pub struct Player {
     clear_rect_shaders: HashMap<(usize, u8), Option<Obj>>,
     /// Pipelines that paint one value into a part of a target.
     fill_pipelines: HashMap<(u32, u32, u8, bool, bool), Option<(Obj, Option<Obj>)>>,
+    /// For `resolve_by_drawing`.
+    resolve_pipelines: HashMap<(u32, bool, u8, bool, u32), Option<(Obj, Option<Obj>)>>,
     helpers: HashMap<&'static str, Option<Obj>>,
     show: Show,
     /// An MTLFence that every encoder passes on to the next one. It exists as soon as a shader
@@ -177,6 +181,7 @@ impl Player {
             clear_shaders: HashMap::new(),
             clear_rect_shaders: HashMap::new(),
             fill_pipelines: HashMap::new(),
+            resolve_pipelines: HashMap::new(),
             helpers: HashMap::new(),
             show: Show::default(),
             order: None,
@@ -448,9 +453,10 @@ impl Player {
                     self.copy_all(to, from);
                 }
             }
-            Command::Resolve { to, from, predicated } => {
+            Command::DepthBounds(bounds) => self.change(|s| s.depth_bounds = *bounds),
+            Command::Resolve { to, from, how, predicated } => {
                 if !*predicated || self.set.predicate_allows {
-                    self.resolve(to, from);
+                    self.resolve(to, from, *how);
                 }
             }
             Command::Write(address, value) => {
@@ -665,7 +671,11 @@ impl Player {
                     msg!(e, "setStencilReferenceValue:", value as u32 => u32; ());
                 }
             } else {
-                let values = color.map(f32::to_bits);
+                let values = match target.kind {
+                    Numbers::Float => color.map(f32::to_bits),
+                    Numbers::Uint => color.map(|v| v as u32),
+                    Numbers::Sint => color.map(|v| v as i32 as u32),
+                };
                 msg!(e, "setFragmentBytes:length:atIndex:", values.as_ptr() => *const u32, 16 => usize, 0 => usize; ());
             }
             for r in rects {
@@ -869,7 +879,16 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                     let len = ap.row as usize * ap.height.div_ceil(f.block) as usize * ap.depth as usize;
                     return self.copy_bytes(&(a.clone(), ap.offset), &(b.clone(), bp.offset), len);
                 }
-                once("copying a part of a texture between buffers is not supported".into());
+                let Some(f) = format(ap.format) else { return };
+                let r = region.unwrap_or(Region { left: 0, top: 0, front: 0, right: bp.width, bottom: bp.height, back: bp.depth });
+                let len = (r.right.saturating_sub(r.left)).div_ceil(f.block) as usize * f.bytes as usize;
+                for z in 0..r.back.saturating_sub(r.front) {
+                    for y in (0..r.bottom.saturating_sub(r.top)).step_by(f.block as usize) {
+                        let to_at = place(ap, &f, [corner[0], corner[1] + y, corner[2] + z]) as u64;
+                        let from_at = place(bp, &f, [r.left, r.top + y, r.front + z]) as u64;
+                        self.copy_bytes(&(a.clone(), to_at), &(b.clone(), from_at), len);
+                    }
+                }
             }
             (Location::Texture(body, sub), Location::Buffer(buffer, p)) => {
                 let all = Region { left: 0, top: 0, front: 0, right: p.width, bottom: p.height, back: p.depth };
@@ -986,16 +1005,25 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
             }
         }
     }
-    fn resolve(&mut self, to: &(Arc<Body>, Sub), from: &(Arc<Body>, Sub)) {
+    fn resolve(&mut self, to: &(Arc<Body>, Sub), from: &(Arc<Body>, Sub), how: Resolving) {
         let (Some(a), Some(b)) = (to.0.texture(to.1.plane), from.0.texture(from.1.plane)) else { return };
         if msg!(b, "sampleCount"; usize) == 1 {
             let Some((right, bottom, back)) = level_size(&from.0, from.1) else { return };
-            let all = Region { left: 0, top: 0, front: 0, right, bottom, back };
-            return self.copy_part(&to.0, to.1, [0; 3], &from.0, from.1, all);
+            let mut all = Region { left: 0, top: 0, front: 0, right, bottom, back };
+            if let Some(part) = how.region {
+                let [left, top, right, bottom] = part.map(|n| n.max(0) as u32);
+                all = Region { left, top, right: right.min(all.right), bottom: bottom.min(all.bottom), ..all };
+            }
+            return self.copy_part(&to.0, to.1, [how.corner[0], how.corner[1], 0], &from.0, from.1, all);
         }
         let pixel = msg!(a, "pixelFormat"; usize);
-        if pixel != msg!(b, "pixelFormat"; usize) || format::is_depth(pixel as u32) {
-            return once("resolving between these formats is not supported".into());
+        const TARGET: usize = 4;
+        let is_whole = how.region.is_none() && how.corner == [0; 2] && how.mode == Resolving::AVERAGE;
+        let is_number = from.0.desc().and_then(|d| format(d.format)).is_none_or(|f| f.kind != Numbers::Float);
+        if !is_whole || is_number || pixel != msg!(b, "pixelFormat"; usize) || format::is_depth(pixel as u32)
+            || msg!(a, "usage"; usize) & TARGET == 0
+        {
+            return self.resolve_by_drawing(a, to.1, b, from.1, from.0.desc().map_or(0, |d| d.format), how);
         }
         self.end_encoder();
         self.finish_clears();
@@ -1014,6 +1042,91 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
         self.started(e, true);
         self.end(e, true);
+    }
+
+    /// Resolves with a shader, in the ways that Metal does not have.
+    fn resolve_by_drawing(&mut self, to: Id, to_sub: Sub, from: Id, from_sub: Sub, from_format: u32, how: Resolving) {
+        const MULTISAMPLE_ARRAY: usize = 8;
+        const TARGET: usize = 4;
+        let [to_pixel, from_pixel] = [to, from].map(|t| msg!(t, "pixelFormat"; usize) as u32);
+        if to_sub.plane != 0 || from_sub.plane != 0 {
+            return once("resolving the stencil is not supported".into());
+        }
+        let kind = format(from_format).map_or(Numbers::Float, |f| f.kind);
+        let is_array = msg!(from, "textureType"; usize) == MULTISAMPLE_ARRAY;
+        let key = (to_pixel, format::is_depth(from_pixel), kind as u8, is_array, how.mode);
+        let shader = self.resolve_pipelines.entry(key).or_insert_with(|| resolve_pipeline(to_pixel, format::is_depth(from_pixel), kind, is_array, how.mode));
+        let Some((shader, depth_state)) = shader.clone() else { return };
+
+        let size = |t: Id, level: u32| [msg!(t, "width"; usize), msg!(t, "height"; usize)].map(|n| (n >> level).max(1) as u32);
+        let (source, target) = (size(from, 0), size(to, to_sub.level));
+        let [left, top, right, bottom] = how.region.unwrap_or([0, 0, i32::MAX, i32::MAX]).map(|n| n.max(0) as u32);
+        let [x, y] = how.corner;
+        let width = right.min(source[0]).saturating_sub(left).min(target[0].saturating_sub(x));
+        let height = bottom.min(source[1]).saturating_sub(top).min(target[1].saturating_sub(y));
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.end_encoder();
+        self.finish_clears();
+        // A texture that nothing may draw to gets a copy.
+        let between = if msg!(to, "usage"; usize) & TARGET != 0 { None } else {
+            const PRIVATE: usize = 2;
+            let d = msg!(metal::class(c"MTLTextureDescriptor"), "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+                to_pixel as usize => usize, target[0] as usize => usize, target[1] as usize => usize, false => bool; Id);
+            msg!(d, "setUsage:", TARGET => usize; ());
+            msg!(d, "setStorageMode:", PRIVATE => usize; ());
+            let Some(made) = metal::device().and_then(|gpu| Obj::owned(msg!(gpu, "newTextureWithDescriptor:", d => Id; Id))) else { return };
+            Some(made)
+        };
+        let (texture, level, slice) = match &between {
+            Some(t) => (t.0, 0, 0),
+            None => (to, to_sub.level as usize, to_sub.slice as usize),
+        };
+        const LOAD: usize = 1;
+        const STORE: usize = 1;
+        let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+        let mut attachments = Vec::new();
+        if format::is_depth(to_pixel) {
+            attachments.push(msg!(pass, "depthAttachment"; Id));
+            if format::has_stencil(to_pixel) {
+                attachments.push(msg!(pass, "stencilAttachment"; Id));
+            }
+        } else {
+            attachments.push(msg!(msg!(pass, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id));
+        }
+        for c in attachments {
+            msg!(c, "setTexture:", texture => Id; ());
+            msg!(c, "setLevel:", level => usize; ());
+            msg!(c, "setSlice:", slice => usize; ());
+            msg!(c, "setLoadAction:", LOAD => usize; ());
+            msg!(c, "setStoreAction:", STORE => usize; ());
+        }
+        let commands = self.commands();
+        let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+        self.started(e, true);
+        msg!(e, "setRenderPipelineState:", shader.0 => Id; ());
+        if let Some(state) = &depth_state {
+            msg!(e, "setDepthStencilState:", state.0 => Id; ());
+        }
+        let z = 0.0f32;
+        msg!(e, "setVertexBytes:length:atIndex:", &z => *const f32, 4 => usize, 0 => usize; ());
+        let at = [left.wrapping_sub(x), top.wrapping_sub(y), from_sub.slice, 0];
+        msg!(e, "setFragmentBytes:length:atIndex:", at.as_ptr() => *const u32, 16 => usize, 0 => usize; ());
+        msg!(e, "setFragmentTexture:atIndex:", from => Id, 0 => usize; ());
+        let scissor = metal::ScissorRect { x: x as usize, y: y as usize, width: width as usize, height: height as usize };
+        msg!(e, "setScissorRect:", scissor => metal::ScissorRect; ());
+        msg!(e, "drawPrimitives:vertexStart:vertexCount:", 3 => usize, 0 => usize, 3 => usize; ());
+        self.end(e, true);
+        self.changed = true;
+        if let Some(made) = between {
+            let blit = self.blit();
+            let size = Size { width: width as usize, height: height as usize, depth: 1 };
+            msg!(blit,
+                "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
+                made.0 => Id, 0 => usize, 0 => usize, origin([x, y, 0]) => Origin, size => Size,
+                to => Id, to_sub.slice as usize => usize, to_sub.level as usize => usize, origin([x, y, 0]) => Origin; ());
+        }
     }
 
     // --- Queries ---
@@ -1189,6 +1302,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         let depth = if set.targets[TARGETS].is_some() { &graphics.depth } else { &self.no_depth };
         self.told.raster(e, &graphics.raster);
         self.told.depth(e, depth.0, set.stencil_reference);
+        self.told.depth_bounds(e, if graphics.has_bounds { set.depth_bounds } else { ALL_DEPTHS });
         self.told.blend_factor(e, set.blend_factor);
         self.told.viewports(e, &set.viewports, Some(&set.scissors), self.pass_size);
         self.bind(e, if graphics.is_mesh { MESH } else { VERTEX }, GRAPHICS, &pipeline, &graphics.vertex);
@@ -1219,6 +1333,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
             colors: std::array::from_fn(|i| pixel(&set.targets[i])),
             depth: pixel(&set.targets[TARGETS]),
             samples: set.targets.iter().flatten().next().map_or(1, |t| t.samples),
+            hidden: graphics.hidden,
             topology: graphics.topology,
             generated: 0,
         };
@@ -1808,6 +1923,66 @@ fragment float4 fill_depth() { return float4(0.0); }
         return None;
     }
     Some((Obj::owned(made)?, depth_state))
+}
+/// A pipeline that makes one value out of the samples of each texel.
+fn resolve_pipeline(to: u32, from_depth: bool, kind: Numbers, is_array: bool, mode: u32) -> Option<(Obj, Option<Obj>)> {
+    let ty = match kind {
+        Numbers::Uint => "uint",
+        Numbers::Sint => "int",
+        Numbers::Float => "float",
+    };
+    let class = if from_depth { "depth" } else { "texture" };
+    let array = if is_array { "_array" } else { "" };
+    let place = if is_array { "xy, uint(at.z)" } else { "xy" };
+    let (more, end) = match mode {
+        Resolving::MIN => ("value = min(value, next);", ""),
+        Resolving::MAX => ("value = max(value, next);", ""),
+        // Whole numbers have no average, so the first sample stands for all.
+        Resolving::AVERAGE if kind == Numbers::Float => ("value += next;", "value /= float(count);"),
+        _ => ("", ""),
+    };
+    let (result, attribute) = if format::is_depth(to) { ("float".into(), "[[depth(any)]]") } else { (format!("{ty}4"), "[[color(0)]]") };
+    let part = if format::is_depth(to) { "value.x" } else { "value" };
+    let source = format!("\
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 corner(uint i [[vertex_id]], constant float& z [[buffer(0)]]) {{
+    return float4(i == 1u ? 3.0 : -1.0, i == 2u ? 3.0 : -1.0, z, 1.0);
+}}
+struct Out {{ {result} value {attribute}; }};
+fragment Out resolve(float4 position [[position]], {class}2d_ms{array}<{ty}, access::read> t [[texture(0)]],
+                     constant int4& at [[buffer(0)]]) {{
+    uint2 xy = uint2(int2(position.xy) + at.xy);
+    uint count = t.get_num_samples();
+    {ty}4 value = {ty}4(t.read({place}, 0u));
+    for (uint i = 1u; i < count; i++) {{ {ty}4 next = {ty}4(t.read({place}, i)); {more} }}
+    {end}
+    return Out {{ {part} }};
+}}
+");
+    let vertex = metal::compile(&source, "corner").map_err(once).ok()?;
+    let fragment = metal::compile(&source, "resolve").map_err(once).ok()?;
+    let d = metal::new(c"MTLRenderPipelineDescriptor");
+    msg!(d.0, "setVertexFunction:", vertex.0 => Id; ());
+    msg!(d.0, "setFragmentFunction:", fragment.0 => Id; ());
+    let mut depth_state = None;
+    if format::is_depth(to) {
+        msg!(d.0, "setDepthAttachmentPixelFormat:", to as usize => usize; ());
+        if format::has_stencil(to) {
+            msg!(d.0, "setStencilAttachmentPixelFormat:", to as usize => usize; ());
+        }
+        // The same as for clearing the depth only.
+        depth_state = Some(fill_pipeline(to, 1, Numbers::Float, true, false)?.1?);
+    } else {
+        let c = msg!(msg!(d.0, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+        msg!(c, "setPixelFormat:", to as usize => usize; ());
+    }
+    let mut problem: Id = std::ptr::null_mut();
+    let made = Obj::owned(msg!(metal::device()?, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id));
+    if made.is_none() {
+        once(format!("a shader for resolving cannot be used: {}", metal::error(problem)));
+    }
+    Some((made?, depth_state))
 }
 fn copy_buffer(blit: Id, from: (Id, usize), to: (Id, usize), len: usize) {
     msg!(blit, "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",

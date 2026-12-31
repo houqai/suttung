@@ -44,6 +44,7 @@ pub fn init() {
             sync::set_event(event, true);
         },
         clock: kernel32::performance_counter,
+        allocation: kernel32::allocation,
         blocking: |f| {
             let _blocking = Blocking::enter();
             f();

@@ -136,13 +136,18 @@ impl Program {
         }
     }
 }
+/// The samples that the sample mask of a pipeline leaves out, as bits.
+pub fn hidden_samples(mask: u32, samples: u32) -> u32 {
+    !mask & (u32::MAX >> (32 - samples.clamp(1, 32)))
+}
 /// The part of a shader that background threads work on.
 pub struct Code {
     stage: Stage,
     parsed: Option<Arc<Program>>,
-    /// The registers of a vertex shader whose vertices have `PACKED_UINT`, as bits.
+    /// The registers of a vertex shader whose vertices have `PACKED_UINT`, as bits. For a pixel shader these are the
+    /// samples that it must not draw.
     packed: u32,
-    /// The same shader for other vertices, by those bits.
+    /// The same shader for other vertices or samples, by those bits.
     others: Mutex<HashMap<u32, Arc<Code>>>,
     /// None if it cannot be used. There is one for each `Role`.
     compiled: [OnceLock<Option<Compiled>>; 6],
@@ -240,6 +245,13 @@ impl Code {
     pub fn for_layout(self: &Arc<Code>, layout: &[Attribute]) -> Arc<Code> {
         let is_packed = |e: &&Element| layout.iter().any(|a| a.is(e) && a.dxgi == PACKED_UINT);
         let packed = self.inputs.iter().filter(is_packed).fold(0, |all, e| all | 1 << e.register);
+        self.other(packed)
+    }
+    /// The pixel shader that leaves these samples as they are. Metal has no mask of samples outside of shaders.
+    pub fn without_samples(self: &Arc<Code>, hidden: u32) -> Arc<Code> {
+        self.other(hidden)
+    }
+    fn other(self: &Arc<Code>, packed: u32) -> Arc<Code> {
         if packed == self.packed {
             return self.clone();
         }

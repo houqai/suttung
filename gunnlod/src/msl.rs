@@ -1407,6 +1407,7 @@ pub fn output_vertex(shader: &Shader, vertices_per_instance: Option<u32>) -> Res
         "{HELPERS}struct Out {{\n{fields}}};\nvertex Out {ENTRY}(const device uint* vertices [[buffer(0)]], uint vid [[vertex_id]]{instance}) {{\n    Out out;\n{finish}    return out;\n}}\n"
     ))
 }
+/// `packed` are the registers of vertices that `attribute` takes apart, or the samples that a pixel shader leaves out.
 pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
     let hull = shader.stage == Stage::Hull;
     let domain = shader.stage == Stage::Domain;
@@ -1944,13 +1945,16 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
                 File::OutputDepthLessEqual => "less",
                 File::OutputCoverage => {
                     let _ = writeln!(start, "    uint4 o_coverage = ~0u;");
-                    output("uint", "coverage", "sample_mask", "o_coverage.x");
+                    output("uint", "coverage", "sample_mask", &format!("o_coverage.x & 0x{:x}u", !packed));
                     continue;
                 }
                 _ => continue,
             };
             let _ = writeln!(start, "    uint4 o_depth = 0u;");
             output("float", "depth", &format!("depth({how})"), "as_type<float>(o_depth.x)");
+        }
+        if packed != 0 && !declared_outputs.iter().any(|o| o.file == File::OutputCoverage) {
+            output("uint", "coverage", "sample_mask", &format!("0x{:x}u", !packed));
         }
     }
         has_output = !fields.is_empty();

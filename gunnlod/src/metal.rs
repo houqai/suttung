@@ -115,6 +115,26 @@ pub fn error(error: Id) -> String {
     if error.is_null() { "unknown error".into() } else { text(msg!(error, "localizedDescription"; Id)) }
 }
 
+/// Whether drawing can depend on the depth that is already there. It came with macOS 26, but the driver ends the program
+/// on graphics cards that cannot do it, such as the A18 Pro of the family 9.
+pub fn has_depth_bounds() -> bool {
+    #[repr(C)]
+    struct Version {
+        major: isize,
+        minor: isize,
+        patch: isize,
+    }
+    const APPLE_10: usize = 1010;
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        if !device().is_some_and(|d| msg!(d, "supportsFamily:", APPLE_10 => usize; bool)) {
+            return false;
+        }
+        let process = msg!(class(c"NSProcessInfo"), "processInfo"; Id);
+        let least = Version { major: 26, minor: 0, patch: 0 };
+        msg!(process, "isOperatingSystemAtLeastVersion:", least => Version; bool)
+    })
+}
 /// Whether shaders can store the greater or the lesser one of two numbers with 64 bits.
 pub fn has_long_atomics() -> bool {
     const APPLE_9: usize = 1009;

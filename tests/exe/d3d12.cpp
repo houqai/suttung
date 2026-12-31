@@ -1506,6 +1506,170 @@ template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE KIND, typename T> struct alignas(8
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE kind = KIND;
     T value;
 };
+/// Depth bounds, the less usual ways of resolving, heaps in memory of the program, and copies between buffers with rows.
+static void rarer() {
+    Shader v{VERTEX, {{"POSITION", 0, 0, 3, 0, 0xf0f}}, {{"SV_Position", 0, 1, 3, 0, 15}}};
+    v.op(95, {to(INPUTS, 0)}).op(103, {to(OUTPUT, 0)}, {1}).op(MOV, {to(OUTPUT, 0), from(INPUTS, 0)}).op(RET);
+    Shader p{PIXEL, {{"SV_Position", 0, 1, 3, 0, 15}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.constants(0, 1).op(101, {to(OUTPUT, 0)}).op(MOV, {to(OUTPUT, 0), cb(0, 0)}).op(RET);
+    std::string vs = v.build(), ps = p.build();
+    RootSignature signature = root({numbers(0, 4)});
+    D3D12_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0};
+    Ptr<ID3D12Device2> second;
+    CHECK(device->QueryInterface(OUT(second)) == S_OK);
+    auto pipeline = [&](UINT samples, UINT mask, bool has_bounds, bool has_pixels = true) {
+        struct {
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature *> root;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> vs;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC> input;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> raster;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> depth;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depth_format;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> formats;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> samples;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> mask;
+            Part<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE> topology;
+        } all = {};
+        all.root.value = signature, all.vs.value = {vs.data(), vs.size()};
+        if (has_pixels) all.ps.value = {ps.data(), ps.size()};
+        all.input.value = {&element, 1};
+        all.raster.value.FillMode = D3D12_FILL_MODE_SOLID, all.raster.value.CullMode = D3D12_CULL_MODE_NONE;
+        all.depth.value.DepthEnable = TRUE, all.depth.value.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        all.depth.value.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS, all.depth.value.DepthBoundsTestEnable = has_bounds;
+        all.depth_format.value = DXGI_FORMAT_D32_FLOAT;
+        all.formats.value.NumRenderTargets = 1, all.formats.value.RTFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        all.samples.value.Count = samples, all.mask.value = mask, all.topology.value = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(all), &all};
+        Pipeline made;
+        CHECK(second->CreatePipelineState(&stream, OUT(made)) == S_OK);
+        return made;
+    };
+    float corners[3][4] = {{-1, 1, 0.75f, 1}, {3, 1, 0.75f, 1}, {-1, -3, 0.75f, 1}};
+    Resource vertex = upload(corners, sizeof(corners));
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1), dsv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+    auto draw = [&](auto *list, ID3D12PipelineState *with, float red) {
+        D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv), ds = start(dsv);
+        list->OMSetRenderTargets(1, &rt, FALSE, &ds);
+        list->SetGraphicsRootSignature(signature), list->SetPipelineState(with);
+        float color[4] = {red, 0, 0, 1};
+        list->SetGraphicsRoot32BitConstants(0, 4, color, 0);
+        D3D12_VERTEX_BUFFER_VIEW vb = {vertex->GetGPUVirtualAddress(), sizeof(corners), 16};
+        list->IASetVertexBuffers(0, 1, &vb), list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+        D3D12_RECT rect = {0, 0, 4, 4};
+        list->RSSetViewports(1, &viewport), list->RSSetScissorRects(1, &rect);
+        list->DrawInstanced(3, 1, 0, 0);
+    };
+    float black[4] = {}, two[4] = {2, 2, 2, 2};
+
+    // --- Depth bounds ---
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 options;
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &options, sizeof(options)) == S_OK);
+    if (options.DepthBoundsTestSupported) {
+        Resource target = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        Resource depth = texture(4, 4, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        device->CreateRenderTargetView(target, nullptr, start(rtv)), device->CreateDepthStencilView(depth, nullptr, start(dsv));
+        Pipeline bounded = pipeline(1, ~0u, true), free = pipeline(1, ~0u, false);
+        for (bool uses_bounds : {true, false}) {
+            run([&](auto *list) {
+                Ptr<ID3D12GraphicsCommandList1> newer;
+                CHECK(list->QueryInterface(OUT(newer)) == S_OK);
+                D3D12_RECT left = {0, 0, 2, 4};
+                list->ClearRenderTargetView(start(rtv), black, 0, nullptr);
+                list->ClearDepthStencilView(start(dsv), D3D12_CLEAR_FLAG_DEPTH, 0.9f, 0, 0, nullptr);
+                list->ClearDepthStencilView(start(dsv), D3D12_CLEAR_FLAG_DEPTH, 0.3f, 0, 1, &left);
+                newer->OMSetDepthBounds(0.2f, 0.5f);
+                draw(list, uses_bounds ? bounded : free, 7);
+            });
+            auto t = read_texture(target);
+            CHECK(t[0] == bits(7.0f) && t[3 * 4] == (uses_bounds ? 0 : bits(7.0f)));
+        }
+    }
+
+    // --- Resolving the least and the greatest sample, and a part ---
+    Resource mixed = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, 1, 4);
+    Resource mixed_depth = texture(4, 4, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 1, 1, 4);
+    device->CreateRenderTargetView(mixed, nullptr, start(rtv)), device->CreateDepthStencilView(mixed_depth, nullptr, start(dsv));
+    Pipeline one_sample = pipeline(4, 2, false), other_sample = pipeline(4, 8, false, false);
+    const D3D12_RESOLVE_MODE MODES[] = {D3D12_RESOLVE_MODE_MIN, D3D12_RESOLVE_MODE_MAX, D3D12_RESOLVE_MODE_AVERAGE};
+    const float COLORS[] = {2, 10, 4}, DEPTHS[] = {0.25f, 0.75f, 0.5f};
+    for (int i = 0; i < 3; i++) {
+        Resource color = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, i ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE);
+        Resource depth = texture(4, 4, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        auto clear = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+        device->CreateDepthStencilView(depth, nullptr, start(clear));
+        std::vector<float> zeros(4 * 256 / 4);
+        Resource nothing = upload(zeros.data(), zeros.size() * 4);
+        run([&](auto *list) {
+            Ptr<ID3D12GraphicsCommandList1> newer;
+            CHECK(list->QueryInterface(OUT(newer)) == S_OK);
+            D3D12_TEXTURE_COPY_LOCATION a = {color, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX}, b = {nothing, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            b.PlacedFootprint = {0, {DXGI_FORMAT_R32G32B32A32_FLOAT, 4, 4, 1, 256}};
+            list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
+            list->ClearDepthStencilView(start(clear), D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, nullptr);
+            list->ClearRenderTargetView(start(rtv), two, 0, nullptr);
+            list->ClearDepthStencilView(start(dsv), D3D12_CLEAR_FLAG_DEPTH, 0.25f, 0, 0, nullptr);
+            draw(list, one_sample, 10);
+            draw(list, other_sample, 0); // only the depth, because there is no pixel shader
+            D3D12_RECT part = {0, 0, 2, 2};
+            newer->ResolveSubresourceRegion(color, 0, 1, 2, mixed, 0, &part, DXGI_FORMAT_R32G32B32A32_FLOAT, MODES[i]);
+            newer->ResolveSubresourceRegion(depth, 0, 0, 0, mixed_depth, 0, nullptr, DXGI_FORMAT_R32_FLOAT, MODES[i]);
+        });
+        auto c = read_texture(color), d = read_texture(depth);
+        CHECK(c[(2 * 4 + 1) * 4] == bits(COLORS[i]) && c[(3 * 4 + 2) * 4] == bits(COLORS[i]));
+        CHECK(c[0] == 0 && c[(1 * 4 + 1) * 4] == 0 && c[(2 * 4 + 3) * 4] == 0);
+        CHECK(d[0] == bits(DEPTHS[i]) && d[15] == bits(DEPTHS[i]));
+    }
+
+    // --- Clearing a part of whole numbers ---
+    Resource whole = texture(4, 4, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    device->CreateRenderTargetView(whole, nullptr, start(rtv));
+    run([&](auto *list) {
+        D3D12_RECT part = {1, 1, 3, 3};
+        float nine[4] = {9};
+        list->ClearRenderTargetView(start(rtv), two, 0, nullptr);
+        list->ClearRenderTargetView(start(rtv), nine, 1, &part);
+    });
+    auto w = read_texture(whole);
+    CHECK(w[0] == 2 && w[5] == 9 && w[15] == 2);
+
+    // --- A heap in memory of the program ---
+    Ptr<ID3D12Device3> third;
+    CHECK(device->QueryInterface(OUT(third)) == S_OK);
+    auto *own = (uint32_t *)VirtualAlloc(nullptr, 1 << 17, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Ptr<ID3D12Heap> around;
+    CHECK(third->OpenExistingHeapFromAddress(own + 100, OUT(around)) == E_INVALIDARG);
+    CHECK(third->OpenExistingHeapFromAddress(own, OUT(around)) == S_OK);
+    D3D12_HEAP_DESC hd;
+    around->GetDesc(&hd);
+    CHECK(hd.SizeInBytes == 1 << 17 && (hd.Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER));
+    D3D12_RESOURCE_DESC bd = buffer_desc(1 << 16, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+    Resource inside;
+    CHECK(device->CreatePlacedResource(around, 1 << 16, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, OUT(inside)) == S_OK);
+    uint32_t data[64 * 4];
+    for (uint32_t i = 0; i < 64 * 4; i++) data[i] = i;
+    Resource source = upload(data, sizeof(data));
+    run([&](auto *list) {
+        Ptr<ID3D12GraphicsCommandList2> newer;
+        CHECK(list->QueryInterface(OUT(newer)) == S_OK);
+        list->CopyBufferRegion(inside, 0, source, 4, 8);
+        newer->AtomicCopyBufferUINT(inside, 8, source, 40, 0, nullptr, nullptr);
+        newer->AtomicCopyBufferUINT64(inside, 16, source, 80, 0, nullptr, nullptr);
+        // Two texels of two rows, from rows of 256 bytes to rows of 512.
+        D3D12_TEXTURE_COPY_LOCATION a = {inside, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, b = {source, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        a.PlacedFootprint = {1024, {DXGI_FORMAT_R32_UINT, 8, 8, 1, 512}}, b.PlacedFootprint = {0, {DXGI_FORMAT_R32_UINT, 8, 4, 1, 256}};
+        D3D12_BOX box = {3, 1, 0, 5, 3, 1};
+        list->CopyTextureRegion(&a, 1, 2, 0, &b, &box);
+    });
+    uint32_t *there = own + (1 << 14), *rows = there + 256;
+    CHECK(there[0] == 1 && there[1] == 2 && there[2] == 10 && there[4] == 20 && there[5] == 21);
+    CHECK(rows[2 * 128] == 0 && rows[2 * 128 + 1] == 64 + 3 && rows[2 * 128 + 2] == 64 + 4 && rows[2 * 128 + 3] == 0);
+    CHECK(rows[3 * 128 + 1] == 128 + 3 && rows[4 * 128 + 1] == 0);
+    Resource gone;
+    std::swap(gone.p, inside.p);
+}
+
 /// What the newer interfaces add.
 static void newer() {
     Ptr<ID3D12Device10> d;
@@ -4614,7 +4778,7 @@ int main(int argc, char **argv) {
     spaces();
     copies();
     predication();
-    partial_clears();
+    partial_clears(), rarer();
     indirect_arguments();
     stream_output_5();
     tessellation_5();

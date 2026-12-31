@@ -9,6 +9,7 @@ use super::tiles::CopyTiles;
 use super::debug::{is_enabled, report};
 use super::*;
 use crate::context::{Region, VERTEX_BUFFERS};
+use crate::metal;
 use crate::msl::Kind;
 use crate::once;
 use std::collections::HashMap;
@@ -85,7 +86,8 @@ pub enum Command {
     CopyBytes { to: (Arc<Body>, u64), from: (Arc<Body>, u64), len: u64 },
     CopyTexture { to: Location, corner: [u32; 3], from: Location, region: Option<Region> },
     CopyAll { to: Arc<Body>, from: Arc<Body> },
-    Resolve { to: (Arc<Body>, Sub), from: (Arc<Body>, Sub), predicated: bool },
+    Resolve { to: (Arc<Body>, Sub), from: (Arc<Body>, Sub), how: Resolving, predicated: bool },
+    DepthBounds([f32; 2]),
     Topology(u32),
     Viewports(Vec<[f32; 6]>),
     Scissors(Vec<[i32; 4]>),
@@ -193,7 +195,7 @@ impl Class for List {
                 IASetIndexBuffer IASetVertexBuffers SOSetTargets OMSetRenderTargets ClearDepthStencilView
                 ClearRenderTargetView ClearUnorderedAccessViewUint ClearUnorderedAccessViewFloat DiscardResource
                 BeginQuery EndQuery ResolveQueryData SetPredication SetMarker SetMarker EndEvent ExecuteIndirect
-                "AtomicCopyBufferUINT" "AtomicCopyBufferUINT64" OMSetDepthBounds "SetSamplePositions"
+                (AtomicCopyBuffer::<4>) (AtomicCopyBuffer::<8>) OMSetDepthBounds "SetSamplePositions"
                 ResolveSubresourceRegion "SetViewInstanceMask" WriteBufferImmediate
                 SetProtectedResourceSession
                 BeginRenderPass EndRenderPass "InitializeMetaCommand" "ExecuteMetaCommand"
@@ -982,6 +984,12 @@ unsafe extern "win64" fn CopyBufferRegion(
     }
     this.note(Command::CopyBytes { to: (to.body.clone(), to_offset), from: (from.body.clone(), from_offset), len });
 }
+/// Copies one number. Copies run in their order here, so there is no need to wait for the other resources.
+unsafe extern "win64" fn AtomicCopyBuffer<const BYTES: u64>(
+    this: L, to: This<Resource>, to_offset: u64, from: This<Resource>, from_offset: u64, _count: u32, _others: usize, _ranges: usize,
+) {
+    CopyBufferRegion(this, to, to_offset, from, from_offset, BYTES);
+}
 /// D3D12_TEXTURE_COPY_LOCATION. A number of a part shares its place with the footprint.
 #[repr(C)]
 struct LocationDesc {
@@ -1017,21 +1025,36 @@ unsafe extern "win64" fn CopyResource(this: L, to: This<Resource>, from: This<Re
 unsafe extern "win64" fn ResolveSubresource(
     this: L, to: This<Resource>, to_sub: u32, from: This<Resource>, from_sub: u32, _format: u32,
 ) {
+    resolve(this, to, to_sub, from, from_sub, Resolving::ALL);
+}
+fn resolve(this: L, to: This<Resource>, to_sub: u32, from: This<Resource>, from_sub: u32, how: Resolving) {
     let (Some(to), Some(from)) = (to.get(), from.get()) else { return };
     this.check_use("resolve destination", STATE_RESOLVE_DEST, this.texture_state(&to.body, to_sub));
     this.check_use("resolve source", STATE_RESOLVE_SOURCE, this.texture_state(&from.body, from_sub));
     let (Some(a), Some(b)) = (to.body.desc(), from.body.desc()) else { return };
     let (a, b) = (Sub::of(a, to_sub), Sub::of(b, from_sub));
-    this.note(Command::Resolve { to: (to.body.clone(), a), from: (from.body.clone(), b), predicated: true });
+    this.note(Command::Resolve { to: (to.body.clone(), a), from: (from.body.clone(), b), how, predicated: true });
 }
 unsafe extern "win64" fn ResolveSubresourceRegion(
-    this: L, to: This<Resource>, to_sub: u32, _x: u32, _y: u32, from: This<Resource>, from_sub: u32, region: usize,
-    format: u32, _mode: u32,
+    this: L, to: This<Resource>, to_sub: u32, x: u32, y: u32, from: This<Resource>, from_sub: u32, region: *const [i32; 4],
+    _format: u32, mode: u32,
 ) {
-    if region != 0 {
-        once("resolving a part of a texture resolves all of it".into());
-    }
-    ResolveSubresource(this, to, to_sub, from, from_sub, format);
+    resolve(this, to, to_sub, from, from_sub, Resolving { corner: [x, y], region: region.as_ref().copied(), mode });
+}
+/// What is resolved, and how.
+#[derive(Clone, Copy)]
+pub struct Resolving {
+    pub corner: [u32; 2],
+    /// Left, top, right and bottom in the source, if it is not all of it.
+    pub region: Option<[i32; 4]>,
+    /// D3D12_RESOLVE_MODE
+    pub mode: u32,
+}
+impl Resolving {
+    pub const MIN: u32 = 1;
+    pub const MAX: u32 = 2;
+    pub const AVERAGE: u32 = 3;
+    const ALL: Resolving = Resolving { corner: [0; 2], region: None, mode: Resolving::AVERAGE };
 }
 /// D3D12_WRITEBUFFERIMMEDIATE_PARAMETER
 #[repr(C)]
@@ -1067,10 +1090,13 @@ unsafe extern "win64" fn OMSetBlendFactor(this: L, factor: *const [f32; 4]) {
 unsafe extern "win64" fn OMSetStencilRef(this: L, reference: u32) {
     this.note(Command::StencilReference(reference));
 }
-unsafe extern "win64" fn OMSetDepthBounds(_this: L, near: f32, far: f32) {
-    if (near, far) != (0.0, 1.0) {
-        once("depth bounds are not supported".into());
+unsafe extern "win64" fn OMSetDepthBounds(this: L, near: f32, far: f32) {
+    if !metal::has_depth_bounds() {
+        return if (near, far) != (0.0, 1.0) { once("this graphics card has no depth bounds".into()) };
     }
+    // Metal wants them in this order, and numbers from 0 to 1.
+    let near = near.clamp(0.0, 1.0);
+    this.note(Command::DepthBounds([near, far.clamp(near, 1.0)]));
 }
 unsafe extern "win64" fn SetPipelineState(this: L, pipeline: This<Pipeline>) {
     let pipeline = pipeline.get();
@@ -1355,17 +1381,17 @@ impl Beginning {
 impl Ending {
     unsafe fn resolves(&self) -> Vec<Command> {
         const RESOLVE: u32 = 2;
-        const AVERAGE: [u32; 2] = [0, 3]; // decompressing is the same for us
         if self.kind != RESOLVE || self.parts.is_null() {
             return Vec::new();
-        }
-        if !AVERAGE.contains(&self.mode) && self.mode != 0 {
-            once(format!("resolving in the way {} is not supported, this averages", self.mode));
         }
         let (Some(to), Some(from)) = (self.to.get(), self.from.get()) else { return Vec::new() };
         let (Some(a), Some(b)) = (to.body.desc(), from.body.desc()) else { return Vec::new() };
         numbers(self.parts, self.count).iter().map(|part| Command::Resolve {
-            to: (to.body.clone(), Sub::of(a, part[1])), from: (from.body.clone(), Sub::of(b, part[0])), predicated: false,
+            to: (to.body.clone(), Sub::of(a, part[1])), from: (from.body.clone(), Sub::of(b, part[0])),
+            how: Resolving {
+                corner: [part[2], part[3]], region: Some([part[4], part[5], part[6], part[7]].map(|n| n as i32)), mode: self.mode,
+            },
+            predicated: false,
         }).collect()
     }
 }
