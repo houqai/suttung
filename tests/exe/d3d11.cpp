@@ -1165,6 +1165,16 @@ static void order_of_commands() {
     set_viewport(4, 1);
     context->DrawInstancedIndirect(indirect, 4);
     CHECK(read(target)[2] == 0xff0000ff);
+
+    // Clears between copies stay between them.
+    Texture copies = texture(4, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+    for (UINT i = 0; i < 4; i++) {
+        float shade[4] = {(i + 1) / 5.0f, 0, 0, 1};
+        context->ClearRenderTargetView(rtv, shade);
+        context->CopySubresourceRegion(copies, 0, i, 0, 0, target, 0, &(const D3D11_BOX &)D3D11_BOX{0, 0, 0, 1, 1, 1});
+    }
+    out = read(copies);
+    for (UINT i = 0; i < 4; i++) CHECK(out[i] == (0xff000000 | (i + 1) * 51));
     context->ClearState();
 }
 

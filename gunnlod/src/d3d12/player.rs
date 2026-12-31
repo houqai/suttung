@@ -256,6 +256,7 @@ impl Player {
         let Some(commands) = self.commands.take() else { return };
         update_reachable();
         crate::hud::watch(commands.0);
+        crate::watch::sent(commands.0);
         msg!(commands.0, "commit"; ());
         const ERROR: usize = 5;
         if let Some(last) = self.last.replace(commands) {
@@ -264,8 +265,15 @@ impl Player {
             }
         }
     }
+    /// Only for debugging: what follows gets a command buffer of its own.
+    fn split(&mut self) {
+        if crate::watch::is_on() {
+            self.commit();
+        }
+    }
     fn blit(&mut self) -> Id {
-        if let Encoder::Blit(e) = &self.encoder {
+        // Clears that still wait belong before what comes next.
+        if let (Encoder::Blit(e), true) = (&self.encoder, self.clears.is_empty()) {
             return e.0;
         }
         self.end_encoder();
@@ -278,7 +286,7 @@ impl Player {
         id
     }
     fn compute(&mut self) -> Id {
-        if let Encoder::Compute(e) = &self.encoder {
+        if let (Encoder::Compute(e), true) = (&self.encoder, self.clears.is_empty()) {
             return e.0;
         }
         self.end_encoder();
@@ -1076,6 +1084,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         let (mine, others): (Vec<Clear>, _) = std::mem::take(&mut self.clears).into_iter().partition(is_mine);
         self.clears = others;
         self.finish_clears();
+        self.split();
 
         let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
         let (mut width, mut height, mut slices) = (u32::MAX, u32::MAX, u32::MAX);
@@ -1128,7 +1137,8 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
     /// Whether the vertex shader has to run as a compute shader.
     fn captures(&self) -> bool {
         let work = self.set.pipeline.as_ref().map(|p| &p.work);
-        matches!(work, Some(Work::Graphics(g)) if g.tessellation.is_some() || g.streams.is_some())
+        matches!(work, Some(Work::Graphics(g))
+            if g.tessellation.is_some() || g.streams.is_some() || g.expansion.is_some())
     }
     fn has_mesh(&self) -> bool {
         matches!(self.set.pipeline.as_ref().map(|p| &p.work), Some(Work::Graphics(g)) if g.is_mesh)
@@ -1231,6 +1241,10 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         let patience = if can_wait { Some(&mut self.patience) } else { None };
         let name = if can_wait { "waiting for an object" } else { "waiting for an effect" };
         let made = crate::timed(name, || later.get(patience))??;
+        crate::watch::note(|| {
+            let name = |part: &Part| part.compiled().map_or(0, |c| c.function.0 as usize);
+            format!("draw {:x}+{:x}", name(&graphics.vertex), graphics.pixel.as_ref().map_or(0, name))
+        });
         msg!(e, "setRenderPipelineState:", made.0 => Id; ());
         self.current_pipeline = Some(new);
         Some(())
@@ -1260,6 +1274,8 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         if self.order.is_none() && part.chooses() {
             self.keep_order()?;
         }
+        self.split();
+        crate::watch::note(|| format!("compute {:x}", compiled.function.0 as usize));
         let e = self.compute();
         msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
         self.bind(e, crate::context::COMPUTE, COMPUTE, &pipeline, part);
@@ -1349,7 +1365,10 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                             continue;
                         }
                     }
-                    let (buffer, offset, _) = bytes().unwrap_or((zeros, 0, 0));
+                    let (buffer, offset, len) = bytes().unwrap_or((zeros, 0, 0));
+                    if stage == crate::context::COMPUTE {
+                        crate::watch::uses(index, buffer, offset, len);
+                    }
                     self.told.buffer(e, stage, index, buffer, offset);
                 }
                 Kind::Scene => {
@@ -1369,6 +1388,9 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                 Kind::Buffer | Kind::UavBuffer => {
                     let (buffer, offset, len) = bytes().unwrap_or((zeros, 0, 0));
                     sizes.push((len / 4).min(u32::MAX as usize) as u32);
+                    if stage == crate::context::COMPUTE {
+                        crate::watch::uses(index, buffer, offset, len);
+                    }
                     self.told.buffer(e, stage, index, buffer, offset);
                 }
                 Kind::Counter => {
@@ -1452,6 +1474,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                 }
                 Indirect::Dispatch => {
                     let Some((e, threads)) = self.prepare_compute() else { return };
+                    crate::watch::uses(99, buffer, at, 12);
                     msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
                         buffer => Id, at => usize, threads => Size; ());
                 }

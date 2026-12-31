@@ -50,6 +50,8 @@ impl Player {
             self.run_helper("ray_counts", &[(block.buffer.0, at), (counts.0.buffer.0, counts.1), (buffer, offset)], &[], 1);
             groups = Some(counts);
         }
+        self.split();
+        crate::watch::note(|| "rays".into());
         let e = self.compute();
         msg!(e, "setComputePipelineState:", pipeline.object.0 => Id; ());
         msg!(e, "setBuffer:offset:atIndex:", block.buffer.0 => Id, at => usize, 0 => usize; ());

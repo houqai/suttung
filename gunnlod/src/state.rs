@@ -261,12 +261,16 @@ impl Code {
     /// The function of a vertex shader together with the geometry shader after it. It needs the
     /// same resources as the vertex shader alone.
     pub fn joined(&self, geometry: &Code)-> Result<Obj, String> {
-        let (own, other) = match (self.parsed.as_deref(), geometry.parsed.as_deref()) {
-            (Some(Program::Tokens(own)), Some(Program::Tokens(other))) => (own, other),
-            (Some(_), Some(_)) => return Err("geometry shaders of model 6 are not supported".into()),
+        let Translated { source, .. } = match (self.parsed.as_deref(), geometry.parsed.as_deref()) {
+            (Some(Program::Tokens(own)), Some(Program::Tokens(other))) => {
+                msl::translate(&dxbc::join(own, other)?, Role::Usual, self.packed)?
+            }
+            (Some(Program::Bitcode(own)), Some(Program::Bitcode(other))) => {
+                dxil::translate(&dxil::join(own, other)?, Role::Usual, self.packed)?
+            }
+            (Some(_), Some(_)) => return Err("shaders of models 5 and 6 cannot work together".into()),
             _ => return Err("a shader could not be read".into()),
         };
-        let Translated { source, .. } = msl::translate(&dxbc::join(own, other)?, Role::Usual, self.packed)?;
         if std::env::var_os("GUNNLOD_DUMP").is_some() {
             eprintln!("{source}");
         }
@@ -276,8 +280,40 @@ impl Code {
     pub fn geometry(&self) -> Option<dxbc::Gs> {
         match self.parsed.as_deref() {
             Some(Program::Tokens(shader)) => shader.gs,
-            _ => None,
+            Some(Program::Bitcode(shader)) => shader.gs,
+            None => None,
         }
+    }
+    /// Whether a geometry shader only copies triangles, so that `joined` can do without it.
+    pub fn joins(&self, geometry: &Code) -> bool {
+        match (self.parsed.as_deref(), geometry.parsed.as_deref()) {
+            (Some(Program::Tokens(own)), Some(Program::Tokens(other))) => dxbc::join(own, other).is_ok(),
+            (Some(Program::Bitcode(own)), Some(Program::Bitcode(other))) => dxil::join(own, other).is_ok(),
+            _ => false,
+        }
+    }
+    /// How many registers of 16 bytes come in and go out in memory.
+    pub fn registers(&self) -> [u32; 2] {
+        let count = |list: &[Element]| list.iter().map(|e| e.register).filter(|r| *r != u32::MAX).max().map_or(0, |r| r + 1);
+        match self.parsed.as_deref() {
+            Some(Program::Tokens(shader)) => [count(&shader.inputs), count(&shader.outputs)],
+            Some(Program::Bitcode(shader)) => dxil::registers(shader),
+            None => [0; 2],
+        }
+    }
+    /// For each component of the registers that come in: where another shader puts it in captured memory, or u32::MAX.
+    pub fn mapping(&self, before: &Code) -> Vec<u32> {
+        let mut mapping = vec![u32::MAX; self.registers()[0] as usize * 4];
+        for input in self.inputs.iter().filter(|e| e.register != u32::MAX) {
+            for (n, c) in (0..4).filter(|c| input.mask >> c & 1 != 0).enumerate() {
+                if let (Some(to), Some(from)) = (
+                    mapping.get_mut(input.register as usize * 4 + c), before.place_component(&input.name, input.index, n as u32),
+                ) {
+                    *to = from;
+                }
+            }
+        }
+        mapping
     }
     /// The vertex function that reads a shader's output registers from a captured buffer.
     pub fn output_vertex(&self, vertices_per_instance: Option<u32>) -> Result<String, String> {
@@ -296,6 +332,7 @@ impl Code {
                     eprintln!("{source}");
                 }
                 let function = metal::compile(&source, msl::ENTRY)?;
+                crate::watch::keep(function.0, &source);
                 let mut pipeline = None;
                 if matches!(self.stage, Stage::Compute | Stage::Hull | Stage::Geometry)
                     || role == Role::DomainBuffer

@@ -281,6 +281,43 @@ pub fn new_texture_in_heap(device: Id, desc: &Desc, heap: Id, offset: usize) -> 
 }
 fn new_texture_with(device: Id, desc: &Desc, is_sparse: bool, heap: Option<(Id, usize)>) -> Option<Vec<Obj>> {
     let _pool = Pool::new();
+    let mut end = heap.map_or(0, |(_, offset)| offset);
+    let make = |d: Obj| Obj::owned(match heap {
+        Some((heap, _)) => {
+            let room = size_in_heap(device, &d);
+            let offset = end.next_multiple_of(room.align.max(1));
+            end = offset + room.size;
+            msg!(heap, "newTextureWithDescriptor:offset:", d.0 => Id, offset => usize; Id)
+        }
+        None => msg!(device, "newTextureWithDescriptor:", d.0 => Id; Id),
+    });
+    descriptors(desc, is_sparse, heap.is_some())?.into_iter().map(make).collect()
+}
+/// MTLSizeAndAlign
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Room {
+    size: usize,
+    align: usize,
+}
+fn size_in_heap(device: Id, descriptor: &Obj) -> Room {
+    msg!(device, "heapTextureSizeAndAlignWithDescriptor:", descriptor.0 => Id; Room)
+}
+/// The size and the alignment of a texture in a heap. Metal needs more than the texels take, and does not notice
+/// when a texture reaches into what comes after it.
+pub fn room_in_heap(desc: &Desc) -> Option<(usize, usize)> {
+    let _pool = Pool::new();
+    let device = crate::metal::device()?;
+    let (mut end, mut align) = (0usize, 1);
+    for d in descriptors(desc, false, true)? {
+        let room = size_in_heap(device, &d);
+        end = end.next_multiple_of(room.align.max(1)) + room.size;
+        align = align.max(room.align);
+    }
+    Some((end, align))
+}
+/// Describes a texture for each plane.
+fn descriptors(desc: &Desc, is_sparse: bool, is_shared: bool) -> Option<Vec<Obj>> {
     let mut planes = Vec::new();
     for plane in 0..desc.planes() {
         let mut pixel = desc.plane_format(plane).pixel;
@@ -325,16 +362,12 @@ fn new_texture_with(device: Id, desc: &Desc, is_sparse: bool, heap: Option<(Id, 
         msg!(d.0, "setMipmapLevelCount:", desc.mips as usize => usize; ());
         msg!(d.0, "setSampleCount:", desc.samples as usize => usize; ());
         msg!(d.0, "setArrayLength:", desc.array as usize => usize; ());
-        msg!(d.0, "setStorageMode:", if heap.is_some() { SHARED } else { PRIVATE } => usize; ());
+        msg!(d.0, "setStorageMode:", if is_shared { SHARED } else { PRIVATE } => usize; ());
         msg!(d.0, "setUsage:", usage => usize; ());
         if is_sparse {
             msg!(d.0, "setPlacementSparsePageSize:", crate::metal::PAGE_64_KB => usize; ());
         }
-        let texture = match heap {
-            Some((heap, offset)) => msg!(heap, "newTextureWithDescriptor:offset:", d.0 => Id, offset => usize; Id),
-            None => msg!(device, "newTextureWithDescriptor:", d.0 => Id; Id),
-        };
-        planes.push(Obj::owned(texture)?);
+        planes.push(d);
     }
     Some(planes)
 }

@@ -405,6 +405,10 @@ impl Heap {
             msg!(d.0, "setType:", PLACEMENT => usize; ());
             msg!(d.0, "setStorageMode:", SHARED => usize; ());
             msg!(d.0, "setSize:", rounded => usize; ());
+            // Without this, passes would not wait for the ones before them that write to the same resource. It also
+            // covers resources that share memory, since Metal then tracks the heap as a whole.
+            const TRACKED: usize = 2;
+            msg!(d.0, "setHazardTrackingMode:", TRACKED => usize; ());
             msg!(d.0, "setMaxCompatiblePlacementSparsePageSize:", metal::PAGE_64_KB => usize; ());
             let heap = Obj::owned(msg!(device, "newHeapWithDescriptor:", d.0 => Id; Id))?;
             let buffer = Obj::owned(msg!(heap.0, "newBufferWithLength:options:offset:",
@@ -716,9 +720,10 @@ pub unsafe fn allocation<'a>(
     const SAMPLES: u64 = 0x40_0000;
     let (mut end, mut most) = (0u64, SMALL);
     for (i, desc) in descs.enumerate() {
-        let size = match desc.read() {
-            _ if desc.dimension == BUFFER => desc.width,
-            Some(texture) => texture.linear_size() as u64 * u64::from(texture.samples),
+        let room = if desc.dimension == BUFFER { None } else { desc.read().and_then(|t| crate::resource::room_in_heap(&t)) };
+        let (size, least) = match room {
+            _ if desc.dimension == BUFFER => (desc.width, 1),
+            Some((size, align)) => (size as u64, align as u64),
             None => {
                 *out = [u64::MAX, NORMAL];
                 return out;
@@ -726,8 +731,8 @@ pub unsafe fn allocation<'a>(
         };
         let alignment = match desc.alignment {
             _ if desc.samples[0] > 1 => SAMPLES,
-            SMALL if size <= NORMAL && desc.dimension != BUFFER => SMALL,
-            _ => NORMAL,
+            SMALL if size <= NORMAL && least <= SMALL && desc.dimension != BUFFER => SMALL,
+            _ => NORMAL.max(least),
         };
         let (start, size) = (end.next_multiple_of(alignment), size.next_multiple_of(alignment));
         if !each.is_null() {

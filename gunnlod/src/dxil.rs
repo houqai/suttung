@@ -100,6 +100,7 @@ struct Range {
     count: u32,
     what: What,
 }
+#[derive(Clone)]
 struct Parameter {
     id: i64,
     name: String,
@@ -152,6 +153,8 @@ pub struct Shader {
     mesh: Option<Mesh>,
     /// What it does for ray tracing.
     ray: Option<Ray>,
+    /// What a geometry shader takes and makes.
+    pub gs: Option<dxbc::Gs>,
 }
 /// The kinds of shaders for ray tracing, in the order of DXIL::ShaderKind.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -381,6 +384,7 @@ pub fn parse_library(container: &[u8]) -> Result<Vec<(String, Shader)>> {
         all.push((name, Shader {
             stage: Stage::Rays, inputs: Vec::new(), module: with_calls(&module, main)?, main, ranges: ranges.clone(),
             signature: Default::default(), threads: [1; 3], early_tests: false, patch: None, mesh: None, ray: Some(ray),
+            gs: None,
         }));
     }
     Ok(all)
@@ -434,6 +438,7 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
     let mut threads = [1; 3];
     let mut early_tests = false;
     let (mut patch, mut mesh) = (None, None);
+    let mut gs = None;
     let mut read_threads = |node: Option<usize>| {
         for (n, i) in threads.iter_mut().zip(module.node(node)) {
             *n = module.int(*i).unwrap_or(1) as u32;
@@ -443,6 +448,17 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
         match module.int(pair[0]) {
             Some(0) => early_tests = module.int(pair[1]).unwrap_or(0) & 8 != 0,
             Some(4) => read_threads(pair[1]),
+            // Geometry shaders: the primitive, the most vertices, the streams, what comes out, and the instances.
+            Some(1) => {
+                let fields: Vec<_> = module.node(pair[1]).iter().map(|i| module.int(*i).unwrap_or(0) as u32).collect();
+                let [input, most, streams, output, instances] = fields[..] else {
+                    return Err("a geometry shader is described badly".into());
+                };
+                if streams != 1 {
+                    return Err("geometry shaders of model 6 with several streams are not supported".into());
+                }
+                gs = Some(dxbc::Gs { input, output, most, instances: instances.max(1) });
+            }
             // Mesh and amplification shaders.
             Some(kind @ (9 | 10)) => {
                 let fields = module.node(pair[1]);
@@ -479,7 +495,99 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
         }
     }
     let inputs = dxbc::inputs(container).unwrap_or_default();
-    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, mesh, ray: None, module: Arc::new(module) })
+    Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, mesh, ray: None, gs, module: Arc::new(module) })
+}
+
+/// Joins a geometry shader that only copies each triangle, perhaps to another layer, with the vertex shader before it,
+/// like `dxbc::join`. Unreal Engine fills volumes with such shaders.
+pub fn join(vertex: &Shader, geometry: &Shader) -> Result<Shader> {
+    let refuse = |why: &str| Err(format!("geometry shaders of model 6 that {why} are not supported"));
+    const TRIANGLES: u32 = 3;
+    const TRIANGLE_STRIP: u32 = 5;
+    if !geometry.gs.is_some_and(|gs| gs.input == TRIANGLES && gs.output == TRIANGLE_STRIP && gs.instances == 1) {
+        return refuse("change the kind of primitive");
+    }
+    let module = &geometry.module;
+    let function = &module.functions[geometry.main];
+    let [body] = &function.blocks[..] else { return refuse("calculate") };
+    let number = |id: ValueId| match module.value(function, id) {
+        Ok(Value::Constant(_, Constant::Int(n))) => Some(*n),
+        Ok(Value::Constant(_, Constant::Null | Constant::Undefined)) => Some(0),
+        _ => None,
+    };
+    // Inputs, as the parameter, the row, the column and the vertex.
+    let mut loaded: BTreeMap<ValueId, [i64; 4]> = BTreeMap::new();
+    // For each vertex and each number that comes out: the input it is.
+    let mut sources: [BTreeMap<[i64; 3], [i64; 3]>; 3] = Default::default();
+    let mut vertices = 0;
+    let mut has_cut = false;
+    for i in body {
+        let arguments = match &i.operation {
+            Operation::Call(f, arguments) => {
+                let Value::Function(_, f) = module.value(function, *f)? else { return refuse("call functions") };
+                if module.functions[*f].name.starts_with("llvm.") { continue; }
+                arguments
+            }
+            Operation::Return(_) => break,
+            _ => return refuse("calculate"),
+        };
+        let numbers: Vec<Option<i64>> = arguments.iter().map(|a| number(*a)).collect();
+        match numbers[..] {
+            [Some(4), Some(sig), Some(row), Some(column), Some(corner)] => {
+                loaded.insert(i.result.ok_or("an input goes nowhere")?, [sig, row, column, corner]);
+            }
+            [Some(5), Some(sig), Some(row), Some(column), _] if vertices < 3 && !has_cut => {
+                match loaded.get(&arguments[4]) {
+                    Some(&[from, from_row, from_column, corner]) if corner == vertices as i64 => {
+                        sources[vertices].insert([sig, row, column], [from, from_row, from_column]);
+                    }
+                    _ => return refuse("calculate"),
+                }
+            }
+            [Some(97), _] => vertices += 1,
+            [Some(98), _] if vertices == 3 => has_cut = true,
+            [Some(99), _] if vertices == 2 => (vertices, has_cut) = (3, true),
+            _ => return refuse("calculate"),
+        }
+    }
+    if vertices != 3 {
+        return refuse("add or remove vertices");
+    }
+    if sources[0] != sources[1] || sources[0] != sources[2] {
+        return refuse("treat vertices differently");
+    }
+
+    // The vertex shader keeps its own numbers of outputs, but they get the names and meanings of the later ones.
+    let mut outputs = vertex.signature[1].clone();
+    for p in &mut outputs {
+        // Nobody reads what the geometry shader drops.
+        (p.system, p.name) = (0, format!("DROPPED{}", p.id));
+    }
+    let mut taken = std::collections::BTreeSet::new();
+    for p in &geometry.signature[1] {
+        let from: Vec<[i64; 3]> = sources[0].range([p.id, 0, 0]..[p.id + 1, 0, 0]).map(|(to, from)| {
+            // Whole parameters are copied, so rows and columns stay.
+            if to[1..] == from[1..] { Ok(*from) } else { Err(()) }
+        }).collect::<std::result::Result<_, ()>>().map_err(|()| "geometry shaders that reorder numbers are not supported")?;
+        let Some(first) = from.first() else { return refuse("leave an output open") };
+        if from.iter().any(|f| f[0] != first[0]) {
+            return refuse("mix parameters");
+        }
+        let input = geometry.signature[0].iter().find(|i| i.id == first[0]).ok_or("an unknown input")?;
+        let is_same = |o: &&Parameter| (o.register, o.first_column, o.indices.len()) == (input.register, input.first_column, input.indices.len());
+        let own = vertex.signature[1].iter().find(is_same).ok_or("a geometry shader reads what no vertex shader writes")?;
+        if own.indices.len() != p.indices.len() || !taken.insert(own.id) {
+            return refuse("copy a parameter twice");
+        }
+        let to = outputs.iter_mut().find(|o| o.id == own.id).unwrap();
+        *to = Parameter { id: own.id, base: own.base, columns: own.columns, ..p.clone() };
+    }
+    Ok(Shader {
+        stage: vertex.stage, inputs: vertex.inputs.clone(), module: vertex.module.clone(), main: vertex.main,
+        ranges: vertex.ranges.clone(), signature: [vertex.signature[0].clone(), outputs, vertex.signature[2].clone()],
+        threads: vertex.threads, early_tests: vertex.early_tests, patch: vertex.patch, mesh: vertex.mesh, ray: vertex.ray,
+        gs: None,
+    })
 }
 
 /// Whether a function calls another one that is not built in.
@@ -2014,6 +2122,15 @@ impl Writer<'_> {
                 let owner = format!("in_patch * info[6] + {}", self.plain(*a.get(3).ok_or("too few arguments")?)?);
                 return self.stored(id, 0, "points", "info[5]", &owner, a);
             }
+            Stage::Geometry => {
+                let (sig, column) = (self.number(a[0])?, self.number(a[2])? as u32 & 3);
+                let shader = self.shader;
+                let p = shader.signature[0].iter().find(|p| p.id == sig).ok_or("an unknown input")?;
+                let corner = self.plain(*a.get(3).ok_or("too few arguments")?)?;
+                let (row, letter) = (self.plain(a[1])?, LETTERS[(p.first_column + column) as usize & 3]);
+                let value = format!("{}(as_type<{}>(v[{corner}][{}u + {row}].{letter}))", self.name_of(id)?, p.base.name(), p.register);
+                return self.set(id, &value);
+            }
             _ => {}
         }
         let (sig, column) = (self.number(a[0])?, self.number(a[2])? as usize & 3);
@@ -2105,6 +2222,32 @@ impl Writer<'_> {
             }
             107 => self.set(id, "in_grid.x"),
             108 if matches!(self.shader.stage, Stage::Hull | Stage::Domain) => self.set(id, "in_patch % info[3]"),
+
+            // --- Geometry shaders ---
+
+            100 => self.set(id, "in_grid.z"),
+            108 if self.shader.stage == Stage::Geometry => self.set(id, "primitive_ids[in_grid.x]"),
+            97..=99 => {
+                let shader = self.shader;
+                let gs = shader.gs.ok_or("only geometry shaders emit vertices")?;
+                if op != 98 {
+                    self.line("gs_slot = gs_base + gs_emitted;");
+                    let registers = register_count(&shader.signature[1]);
+                    for p in shader.signature[1].iter().filter(|p| p.register != u32::MAX) {
+                        for (row, column) in (0..p.indices.len() as u32).flat_map(|r| (0..p.columns as u32).map(move |c| (r, c))) {
+                            let place = (p.register + row) * 4 + p.first_column + column;
+                            let from = format!("o{}[{row}].{}", p.id, LETTERS[column as usize]);
+                            self.line(&format!("points[gs_slot * {}u + {place}u] = as_type<uint>({from});", registers * 4));
+                        }
+                    }
+                    let lines = crate::msl::emitted(gs.output).ok_or("this geometry shader output is not supported")?;
+                    lines.iter().for_each(|text| self.line(text));
+                }
+                if op != 97 {
+                    self.line("gs_strip = 0u;");
+                }
+                Ok(())
+            }
             5 | 106 => {
                 let (sig, column) = (self.number(a[0])?, self.number(a[2])? as usize & 3);
                 let shader = self.shader;
@@ -2779,6 +2922,10 @@ struct Ray {
 };
 ";
 
+/// How many registers of 16 bytes a signature takes.
+fn register_count(parameters: &[Parameter]) -> u32 {
+    parameters.iter().filter(|p| p.register != u32::MAX).map(|p| p.register + p.indices.len() as u32).max().unwrap_or(0)
+}
 /// The fields of what a stage hands on, and the code that fills them from `o<id>`.
 fn handed_on(parameters: &[Parameter], dual_source: bool) -> (String, String) {
     let (mut fields, mut finish) = (String::new(), String::new());
@@ -2971,9 +3118,6 @@ static bool bool_shuffle(bool x, ushort lane) { return simd_shuffle(uint(x), lan
 ";
 /// `packed` are the registers of vertices that `unpacked` takes apart, as bits.
 pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated> {
-    if shader.stage == Stage::Geometry {
-        return Err("geometry shaders of model 6 are not supported".into());
-    }
     if role == Role::DomainBuffer && shader.stage != Stage::Domain {
         return Err("only a domain shader evaluates tessellated points".into());
     }
@@ -3044,7 +3188,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             }
         }
     }
-    let (fields, finish) = if to_memory || shader.mesh.is_some() { Default::default() } else { handed_on(outputs, dual_source) };
+    let is_geometry = shader.stage == Stage::Geometry;
+    let (fields, finish) = if to_memory || is_geometry || shader.mesh.is_some() { Default::default() } else { handed_on(outputs, dual_source) };
     let has_output = !fields.is_empty();
     let mut mesh_types = String::new();
     let epilogue = if let Some(mesh) = &shader.mesh {
@@ -3052,6 +3197,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         mesh_types = types;
         start = variables;
         format!("{{ {end}return; }}")
+    } else if is_geometry {
+        "{ counts[gs_invocation] = gs_index_slot; return; }".into()
     } else if has_output {
         format!("{{ Out out; {finish}return out; }}")
     } else if to_memory {
@@ -3163,6 +3310,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Info, "constant uint* info"), (Memory::Points, "const device uint* points"),
             (Memory::Patches, "const device uint* patches"),
         ],
+        (Stage::Geometry, _) => crate::msl::GEOMETRY_MEMORY,
         _ => &[],
     };
     for (which, text) in memory {
@@ -3207,6 +3355,15 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             parameters.push(format!("{ty} in_domain [[position_in_patch]]"));
             parameters.push("uint in_patch [[patch_id]]".into());
         }
+        (Stage::Geometry, _) => {
+            let gs = shader.gs.ok_or("a geometry shader does not describe itself")?;
+            let corners = gs.input_vertices().ok_or("this geometry shader input primitive is not supported")?;
+            let region = gs.index_region().ok_or("this geometry shader output is not supported")?;
+            let registers = register_count(&shader.signature[0]).max(1);
+            let own = crate::msl::geometry_start(gs, registers, corners, region);
+            start.insert_str(0, &format!("    uint4 v[{corners}][{registers}] = {{}};\n{own}"));
+            parameters.push("uint3 in_grid [[thread_position_in_grid]]".into());
+        }
         _ => {}
     }
     if !sized.is_empty() {
@@ -3220,7 +3377,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     // --- Inputs ---
 
     let mut inputs = String::new();
-    for p in shader.signature[0].iter().filter(|_| patch.is_none()) {
+    for p in shader.signature[0].iter().filter(|_| patch.is_none() && !is_geometry) {
         let is_vertex = shader.stage == Stage::Vertex;
         let is_own = match p.system {
             semantic::VERTEX_ID | semantic::INSTANCE_ID => !is_vertex,
@@ -3305,6 +3462,10 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     Ok(Translated { source, bindings, threads: shader.threads, registers: Some(registers), stride })
 }
 
+/// How many registers come in and go out in memory.
+pub fn registers(shader: &Shader) -> [u32; 2] {
+    [register_count(&shader.signature[0]), register_count(&shader.signature[1])]
+}
 /// The vertex function that reads a domain shader's outputs from a captured buffer.
 pub fn output_vertex(shader: &Shader, vertices_per_instance: Option<u32>) -> Result<String> {
     let parameters = &shader.signature[1];
@@ -3723,6 +3884,8 @@ mod tests {
             }
             let shader = parse(&container).unwrap_or_else(|e| panic!("{path:?}: {e}"));
             let roles: &[Role] = match shader.stage {
+                // Without a position it only works before a geometry shader.
+                Stage::Vertex if shader.place("SV_Position", 0).is_none() => &[Role::Capture],
                 Stage::Vertex => &[Role::Usual, Role::Capture],
                 Stage::Hull => &[Role::Usual, Role::Patch],
                 Stage::Domain if shader.patch.is_some_and(|p| p.domain == 1) => &[Role::DomainBuffer],

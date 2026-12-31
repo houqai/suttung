@@ -27,6 +27,7 @@ mod resource;
 mod screen;
 mod state;
 mod tessellation;
+mod watch;
 mod work;
 
 pub use d3d12::{

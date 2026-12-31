@@ -960,7 +960,8 @@ impl State {
         self.targets_changed = true;
     }
     fn blit(&mut self) -> Id {
-        if let Encoder::Blit(e) = &self.encoder {
+        // Clears that still wait belong before what comes next.
+        if let (Encoder::Blit(e), true) = (&self.encoder, self.clears.is_empty()) {
             return e.0;
         }
         self.end_encoder();
@@ -972,7 +973,7 @@ impl State {
         id
     }
     fn compute(&mut self) -> Id {
-        if let Encoder::Compute(e) = &self.encoder {
+        if let (Encoder::Compute(e), true) = (&self.encoder, self.clears.is_empty()) {
             return e.0;
         }
         self.end_encoder();

@@ -116,6 +116,7 @@ unsafe extern "win64" fn Wait(this: This<Queue>, fence: This<Fence>, value: u64)
     player.end_encoder();
     let commands = player.commands();
     msg!(commands, "encodeWaitForEvent:value:", fence.event.0 => Id, value => u64; ());
+    crate::watch::waits(fence.event.0, value);
     S_OK
 }
 unsafe extern "win64" fn GetTimestampFrequency(_this: This<Queue>, out: *mut u64) -> Hresult {

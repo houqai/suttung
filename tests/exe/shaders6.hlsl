@@ -478,3 +478,60 @@ void cs_groups(uint3 group : SV_GroupID, uint i : SV_GroupIndex) {
     raw.InterlockedMax(0, old);
     numbers[i] = WaveActiveSum(i) + WavePrefixCountBits(i > 2) + WaveReadLaneFirst(group.x) + common[(i + 1) & 15];
 }
+
+// Like Unreal Engine fills volumes: the geometry shader only copies, and names the layer.
+struct Slice {
+    float2 uv : TEXCOORD0;
+    float4 position : SV_Position;
+    uint layer : TEXCOORD1;
+};
+struct Placed {
+    float2 uv : TEXCOORD0;
+    float4 position : SV_Position;
+    uint layer : SV_RenderTargetArrayIndex;
+};
+Slice vs_slice(uint i : SV_VertexID, uint instance : SV_InstanceID) {
+    Slice v;
+    v.uv = float2(i == 1 ? 2 : 0, i == 2 ? 2 : 0);
+    v.position = float4(v.uv * 2 - 1, 0, 1);
+    v.layer = instance;
+    return v;
+}
+[maxvertexcount(3)]
+void gs_slice(triangle Slice v[3], inout TriangleStream<Placed> stream) {
+    Placed a = {v[0].uv, v[0].position, v[0].layer};
+    Placed b = {v[1].uv, v[1].position, v[1].layer};
+    Placed c = {v[2].uv, v[2].position, v[2].layer};
+    stream.Append(a);
+    stream.Append(b);
+    stream.Append(c);
+}
+float4 ps_slice(Placed p) : SV_Target { return float4(p.uv, p.layer, 1); }
+
+// A geometry shader that makes squares from points, one texel each, and leaves out some.
+struct Spot {
+    float value : VALUE;
+    uint2 place : PLACE;
+};
+struct Square {
+    float4 position : SV_Position;
+    nointerpolation float4 color : COLOR;
+};
+Spot vs_spot(uint i : SV_VertexID, uint instance : SV_InstanceID) {
+    Spot s = {i * 0.5 + 1, uint2(i, instance * 2)};
+    return s;
+}
+[maxvertexcount(6)]
+[instance(2)]
+void gs_squares(point Spot spots[1], uint primitive : SV_PrimitiveID, uint again : SV_GSInstanceID, inout TriangleStream<Square> stream) {
+    if (primitive == 2) return;
+    Square s;
+    s.color = float4(spots[0].value, primitive, again, 1);
+    float2 corner = float2(spots[0].place.x, spots[0].place.y + again);
+    for (uint i = 0; i < 4; i++) {
+        s.position = float4((corner + float2(i & 1, i >> 1)) / float2(4, 4) * float2(2, -2) + float2(-1, 1), 0, 1);
+        stream.Append(s);
+    }
+    stream.RestartStrip();
+}
+float4 ps_square(Square s) : SV_Target { return s.color; }

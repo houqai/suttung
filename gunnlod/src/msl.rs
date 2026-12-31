@@ -378,67 +378,8 @@ impl Writer {
             );
             self.line(&text);
         }
-        match geometry.output {
-            1 => {
-                self.line("indices[gs_index_base + gs_index_slot] = gs_slot;");
-                self.line("gs_index_slot += 1u;");
-                self.line("gs_emitted += 1u;");
-            }
-            2 => {
-                self.line("gs_strip += 1u;");
-                self.line("if (gs_strip == 2u) {");
-                self.indent += 1;
-                self.line("indices[gs_index_base + gs_index_slot] = gs_slot - 1u;");
-                self.line("indices[gs_index_base + gs_index_slot + 1u] = gs_slot;");
-                self.line("gs_index_slot += 2u;");
-                self.line("gs_strip = 0u;");
-                self.indent -= 1;
-                self.line("}");
-                self.line("gs_emitted += 1u;");
-            }
-            3 => {
-                self.line("gs_strip += 1u;");
-                self.line("if (gs_strip >= 2u) {");
-                self.indent += 1;
-                self.line("indices[gs_index_base + gs_index_slot] = gs_slot - 1u;");
-                self.line("indices[gs_index_base + gs_index_slot + 1u] = gs_slot;");
-                self.line("gs_index_slot += 2u;");
-                self.indent -= 1;
-                self.line("}");
-                self.line("gs_emitted += 1u;");
-            }
-            4 => {
-                self.line("gs_strip += 1u;");
-                self.line("if (gs_strip == 3u) {");
-                self.indent += 1;
-                self.line("indices[gs_index_base + gs_index_slot] = gs_slot - 2u;");
-                self.line("indices[gs_index_base + gs_index_slot + 1u] = gs_slot - 1u;");
-                self.line("indices[gs_index_base + gs_index_slot + 2u] = gs_slot;");
-                self.line("gs_index_slot += 3u;");
-                self.line("gs_strip = 0u;");
-                self.indent -= 1;
-                self.line("}");
-                self.line("gs_emitted += 1u;");
-            }
-            5 => {
-                self.line("gs_strip += 1u;");
-                self.line("if (gs_strip >= 3u) {");
-                self.indent += 1;
-                self.line("uint gs_tri = gs_strip - 3u;");
-                self.line("uint gs_a = gs_slot - 2u;");
-                self.line("uint gs_b = gs_slot - 1u;");
-                self.line("uint gs_c = gs_slot;");
-                self.line("if (gs_tri & 1u) { uint gs_t = gs_b; gs_b = gs_c; gs_c = gs_t; }");
-                self.line("indices[gs_index_base + gs_index_slot] = gs_a;");
-                self.line("indices[gs_index_base + gs_index_slot + 1u] = gs_b;");
-                self.line("indices[gs_index_base + gs_index_slot + 2u] = gs_c;");
-                self.line("gs_index_slot += 3u;");
-                self.indent -= 1;
-                self.line("}");
-                self.line("gs_emitted += 1u;");
-            }
-            _ => return Err("this geometry shader output is not supported".into()),
-        }
+        let lines = emitted(geometry.output).ok_or("this geometry shader output is not supported")?;
+        lines.iter().for_each(|text| self.line(text));
         if i.op == EMITTHENCUT || i.op == EMITTHENCUT_STREAM {
             self.line("gs_strip = 0u;");
         }
@@ -1265,6 +1206,105 @@ fn vertex_output_fields(outputs: &[Element], value: impl Fn(u32) -> String) -> (
     }
     (fields, finish)
 }
+/// The memory that geometry shaders use, and how it is declared.
+pub const GEOMETRY_MEMORY: &[(Memory, &str)] = &[
+    (Memory::Info, "constant uint* info"),
+    (Memory::Vertices, "const device uint* vertices"),
+    (Memory::Points, "device uint* points"),
+    (Memory::Indices, "device uint* indices"),
+    (Memory::Counts, "device uint* counts"),
+    (Memory::PrimitiveIds, "const device uint* primitive_ids"),
+];
+/// What follows after a geometry shader has written the vertex `gs_slot`: the indices of points, lines or triangles.
+pub fn emitted(output: u32) -> Option<&'static [&'static str]> {
+    Some(match output {
+        1 => &[
+            "indices[gs_index_base + gs_index_slot] = gs_slot;",
+            "gs_index_slot += 1u;",
+            "gs_emitted += 1u;",
+        ],
+        2 => &[
+            "gs_strip += 1u;",
+            "if (gs_strip == 2u) {",
+            "    indices[gs_index_base + gs_index_slot] = gs_slot - 1u;",
+            "    indices[gs_index_base + gs_index_slot + 1u] = gs_slot;",
+            "    gs_index_slot += 2u;",
+            "    gs_strip = 0u;",
+            "}",
+            "gs_emitted += 1u;",
+        ],
+        3 => &[
+            "gs_strip += 1u;",
+            "if (gs_strip >= 2u) {",
+            "    indices[gs_index_base + gs_index_slot] = gs_slot - 1u;",
+            "    indices[gs_index_base + gs_index_slot + 1u] = gs_slot;",
+            "    gs_index_slot += 2u;",
+            "}",
+            "gs_emitted += 1u;",
+        ],
+        4 => &[
+            "gs_strip += 1u;",
+            "if (gs_strip == 3u) {",
+            "    indices[gs_index_base + gs_index_slot] = gs_slot - 2u;",
+            "    indices[gs_index_base + gs_index_slot + 1u] = gs_slot - 1u;",
+            "    indices[gs_index_base + gs_index_slot + 2u] = gs_slot;",
+            "    gs_index_slot += 3u;",
+            "    gs_strip = 0u;",
+            "}",
+            "gs_emitted += 1u;",
+        ],
+        5 => &[
+            "gs_strip += 1u;",
+            "if (gs_strip >= 3u) {",
+            "    uint gs_tri = gs_strip - 3u;",
+            "    uint gs_a = gs_slot - 2u;",
+            "    uint gs_b = gs_slot - 1u;",
+            "    uint gs_c = gs_slot;",
+            "    if (gs_tri & 1u) { uint gs_t = gs_b; gs_b = gs_c; gs_c = gs_t; }",
+            "    indices[gs_index_base + gs_index_slot] = gs_a;",
+            "    indices[gs_index_base + gs_index_slot + 1u] = gs_b;",
+            "    indices[gs_index_base + gs_index_slot + 2u] = gs_c;",
+            "    gs_index_slot += 3u;",
+            "}",
+            "gs_emitted += 1u;",
+        ],
+        _ => return None,
+    })
+}
+/// Where a geometry shader finds its vertices in `v` and puts its own ones. `info` starts with the size of a vertex, the
+/// vertices of an instance, its primitives and the vertices from one primitive to the next. Then comes the place of each
+/// component of the input registers, and the stream.
+pub fn geometry_start(gs: crate::dxbc::Gs, input_registers: u32, geometry_inputs: u32, region: u32) -> String {
+    let mut start = String::new();
+    let _ = writeln!(start, "    uint gs_invocation = (in_grid.y * info[2] + in_grid.x) * {}u + in_grid.z;",
+        gs.instances);
+    let _ = writeln!(start, "    uint gs_stream = info[{}u];", 4 + input_registers * 4);
+    let _ = writeln!(start, "    uint gs_first = in_grid.x * info[3];");
+    let _ = writeln!(start, "    uint gs_captured = in_grid.y * info[1] + gs_first;");
+    let _ = writeln!(start, "    uint gs_at = gs_captured * info[0];");
+    for r in 0..input_registers {
+        let _ = writeln!(start, "    uint4 gs_map_{r} = ((constant uint4*)info)[{}u];", r + 1);
+    }
+    // Every other triangle of a strip has its last two vertices the other way round, so that all face the same side.
+    let _ = writeln!(start, "    bool gs_turned = {} && info[3] == 1u && (in_grid.x & 1u) != 0u;", geometry_inputs == 3);
+    for c in 0..geometry_inputs {
+        let from = if c == 0 { "0u".into() } else { format!("(gs_turned ? {}u : {c}u) * info[0]", 3 - c.min(3)) };
+        for r in 0..input_registers {
+            for component in 0..4 {
+                let letter = LETTERS[component];
+                let _ = writeln!(start,
+                    "    v[{c}][{r}].{letter} = gs_map_{r}.{letter} == 0xffffffffu ? 0u : vertices[gs_at + {from} + gs_map_{r}.{letter}];");
+            }
+        }
+    }
+    let _ = writeln!(start, "    uint gs_base = 1u + gs_invocation * {}u;", gs.most);
+    let _ = writeln!(start, "    uint gs_index_base = gs_invocation * {region}u;");
+    let _ = writeln!(start, "    uint gs_emitted = 0u;");
+    let _ = writeln!(start, "    uint gs_strip = 0u;");
+    let _ = writeln!(start, "    uint gs_index_slot = 0u;");
+    let _ = writeln!(start, "    uint gs_slot = 0u;");
+    start
+}
 /// The vertex function that reads a shader's output registers from a captured buffer.
 pub fn output_vertex(shader: &Shader, vertices_per_instance: Option<u32>) -> Result<String> {
     let registers = shader.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| e.register + 1).max().unwrap_or(0);
@@ -1537,14 +1577,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Patches, "const device uint* patches"),
         ]
     } else if shader.stage == Stage::Geometry {
-        &[
-            (Memory::Info, "constant uint* info"),
-            (Memory::Vertices, "const device uint* vertices"),
-            (Memory::Points, "device uint* points"),
-            (Memory::Indices, "device uint* indices"),
-            (Memory::Counts, "device uint* counts"),
-            (Memory::PrimitiveIds, "const device uint* primitive_ids"),
-        ]
+        GEOMETRY_MEMORY
     } else {
         &[]
     };
@@ -1683,30 +1716,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         let gs = shader.gs.ok_or("a geometry shader has no declarations")?;
         let region = gs.index_region().ok_or("this geometry shader output is not supported")?;
         parameters.push("uint3 in_grid [[thread_position_in_grid]]".into());
-        let _ = writeln!(start, "    uint gs_invocation = (in_grid.y * info[2] + in_grid.x) * {}u + in_grid.z;",
-            gs.instances);
-        let _ = writeln!(start, "    uint gs_stream = info[{}u];", 4 + input_registers * 4);
-        let _ = writeln!(start, "    uint gs_first = in_grid.x * info[3];");
-        let _ = writeln!(start, "    uint gs_captured = in_grid.y * info[1] + gs_first;");
-        let _ = writeln!(start, "    uint gs_at = gs_captured * info[0];");
-        for r in 0..input_registers {
-            let _ = writeln!(start, "    uint4 gs_map_{r} = ((constant uint4*)info)[{}u];", r + 1);
-        }
-        for c in 0..geometry_inputs {
-            for r in 0..input_registers {
-                for component in 0..4 {
-                    let letter = LETTERS[component];
-                    let _ = writeln!(start,
-                        "    v[{c}][{r}].{letter} = gs_map_{r}.{letter} == 0xffffffffu ? 0u : vertices[gs_at + {c}u * info[0] + gs_map_{r}.{letter}];");
-                }
-            }
-        }
-        let _ = writeln!(start, "    uint gs_base = 1u + gs_invocation * {}u;", gs.most);
-        let _ = writeln!(start, "    uint gs_index_base = gs_invocation * {region}u;");
-        let _ = writeln!(start, "    uint gs_emitted = 0u;");
-        let _ = writeln!(start, "    uint gs_strip = 0u;");
-        let _ = writeln!(start, "    uint gs_index_slot = 0u;");
-        let _ = writeln!(start, "    uint gs_slot = 0u;");
+        start.push_str(&geometry_start(gs, input_registers, geometry_inputs, region));
     }
     if !fields.is_empty() {
         let _ = writeln!(globals, "struct In {{\n{fields}}};");

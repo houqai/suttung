@@ -553,7 +553,7 @@ fn processor_seconds() -> f64 {
     seconds(0) + seconds(2)
 }
 /// Bytes, as Activity Monitor counts them.
-fn memory() -> u64 {
+pub fn memory() -> u64 {
     const FOOTPRINT: usize = 9;
     let mut all = [0; 12];
     if unsafe { proc_pid_rusage(getpid(), 0, &mut all) } != 0 { 0 } else { all[FOOTPRINT] }

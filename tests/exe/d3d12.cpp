@@ -359,6 +359,71 @@ static void copies() {
     for (uint32_t word : raw) shares_memory |= word != 0;
     CHECK(shares_memory);
 
+    // Programs put the next resource right behind a texture, as far away as GetResourceAllocationInfo says.
+    for (auto [w, h, mips, format] : {std::tuple(450u, 450u, 1, DXGI_FORMAT_R32G32B32A32_FLOAT), {300u, 180u, 1, DXGI_FORMAT_R8G8B8A8_UNORM},
+                                      {520u, 130u, 5, DXGI_FORMAT_R16G16B16A16_FLOAT}}) {
+        D3D12_RESOURCE_DESC wide = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, UINT16(mips), format, {1, 0},
+                                    D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        D3D12_RESOURCE_ALLOCATION_INFO room;
+        device->GetResourceAllocationInfo(&room, 0, 1, &wide);
+        D3D12_HEAP_DESC exact = {room.SizeInBytes, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_NONE};
+        D3D12_HEAP_DESC roomy = {room.SizeInBytes + 0x100000, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_NONE};
+        Ptr<ID3D12Heap> tight, neighbours;
+        CHECK(device->CreateHeap(&exact, OUT(tight)) == S_OK && device->CreateHeap(&roomy, OUT(neighbours)) == S_OK);
+        Resource alone, first, next;
+        CHECK(device->CreatePlacedResource(tight, 0, &wide, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(alone)) == S_OK);
+        CHECK(device->CreatePlacedResource(neighbours, 0, &wide, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(first)) == S_OK);
+        D3D12_RESOURCE_DESC behind = buffer_desc(0x100000);
+        CHECK(device->CreatePlacedResource(neighbours, room.SizeInBytes, &behind, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(next)) == S_OK);
+        auto views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 5);
+        UINT size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        run([&](auto *list) {
+            for (UINT i = 0; i < UINT(mips); i++) {
+                D3D12_RENDER_TARGET_VIEW_DESC view = {format, D3D12_RTV_DIMENSION_TEXTURE2D};
+                view.Texture2D.MipSlice = i;
+                D3D12_CPU_DESCRIPTOR_HANDLE to = {start(views).ptr + i * size};
+                device->CreateRenderTargetView(first, &view, to);
+                float white[4] = {1, 1, 1, 1};
+                list->ClearRenderTargetView(to, white, 0, nullptr);
+            }
+        });
+        size_t written = 0;
+        for (uint32_t word : read(next)) written += word != 0;
+        CHECK(written == 0);
+    }
+
+    // A pass waits for the one before it that writes to the same resource, also if that is in a heap.
+    {
+        const UINT SIDE = 4096, ROUNDS = 24;
+        D3D12_RESOURCE_DESC big = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, SIDE, SIDE, 1, 1, DXGI_FORMAT_R32_UINT, {1, 0},
+                                   D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        D3D12_RESOURCE_ALLOCATION_INFO room;
+        device->GetResourceAllocationInfo(&room, 0, 1, &big);
+        D3D12_HEAP_DESC desc = {room.SizeInBytes, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_NONE};
+        Ptr<ID3D12Heap> memory;
+        Resource canvas;
+        CHECK(device->CreateHeap(&desc, OUT(memory)) == S_OK);
+        CHECK(device->CreatePlacedResource(memory, 0, &big, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(canvas)) == S_OK);
+        auto view = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+        device->CreateRenderTargetView(canvas, nullptr, start(view));
+        Resource seen = resource(D3D12_HEAP_TYPE_READBACK, buffer_desc(ROUNDS * 512));
+        run([&](auto *list) {
+            for (UINT i = 0; i < ROUNDS; i++) {
+                float value[4] = {float(i + 1)};
+                D3D12_RECT all = {0, 0, LONG(SIDE), LONG(SIDE)};
+                list->ClearRenderTargetView(start(view), value, 1, &all);
+                D3D12_TEXTURE_COPY_LOCATION to = {seen, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, from = {canvas, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                to.PlacedFootprint = {i * 512, {DXGI_FORMAT_R32_UINT, 1, 1, 1, 256}};
+                D3D12_BOX last = {SIDE - 1, SIDE - 1, 0, SIDE, SIDE, 1};
+                list->CopyTextureRegion(&to, 0, 0, 0, &from, &last);
+            }
+        });
+        auto values = words(seen, ROUNDS * 512);
+        UINT wrong = 0;
+        for (UINT i = 0; i < ROUNDS; i++) wrong += values[i * 128] != i + 1;
+        CHECK(wrong == 0);
+    }
+
     // A region from the middle of a buffer to the second slice of an array, and to another format.
     std::vector<uint32_t> texels(256 / 4 * 4);
     for (size_t i = 0; i < texels.size(); i++) texels[i] = i;
@@ -1002,7 +1067,80 @@ static uint32_t jumps(uint32_t x, uint32_t y, uint32_t z, const uint32_t *raw) {
     if (sum > 30 && (z == 1 || raw[3] == 2)) sum += 5000;
     return sum;
 }
+/// A geometry shader that copies triangles to other layers.
+static void layers_6(const std::string &version) {
+    RootSignature signature = root({});
+    std::string vs = file("vs_slice" + version), gs = file("gs_slice" + version), ps = file("ps_slice" + version);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}};
+    d.GS = {gs.data(), gs.size()};
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
+    d.SampleMask = ~0u;
+    d.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, d.SampleDesc.Count = 1;
+    Pipeline p;
+    CHECK(device->CreateGraphicsPipelineState(&d, OUT(p)) == S_OK);
+    Resource target = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1, 3);
+    auto view = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(view));
+    run([&](auto *list) {
+        float black[4] = {};
+        D3D12_CPU_DESCRIPTOR_HANDLE to = start(view);
+        D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+        D3D12_RECT scissor = {0, 0, 4, 4};
+        list->ClearRenderTargetView(to, black, 0, nullptr);
+        list->OMSetRenderTargets(1, &to, FALSE, nullptr);
+        list->RSSetViewports(1, &viewport), list->RSSetScissorRects(1, &scissor);
+        list->SetGraphicsRootSignature(signature), list->SetPipelineState(p);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 3, 0, 0);
+    });
+    for (UINT layer = 0; layer < 3; layer++) {
+        auto texels = read_texture(target, layer);
+        CHECK(texels[0] == bits(0.125f) && texels[1] == bits(0.875f) && texels[2] == bits(float(layer)) && texels[3] == bits(1.0f));
+    }
+}
+/// A geometry shader that makes something else than it gets.
+static void squares_6(const std::string &version) {
+    RootSignature signature = root({});
+    std::string vs = file("vs_spot" + version), gs = file("gs_squares" + version), ps = file("ps_square" + version);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}};
+    d.GS = {gs.data(), gs.size()};
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
+    d.SampleMask = ~0u;
+    d.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK};
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, d.SampleDesc.Count = 1;
+    Pipeline p;
+    CHECK(device->CreateGraphicsPipelineState(&d, OUT(p)) == S_OK);
+    Resource target = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto view = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(view));
+    run([&](auto *list) {
+        float black[4] = {};
+        D3D12_CPU_DESCRIPTOR_HANDLE to = start(view);
+        D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+        D3D12_RECT scissor = {0, 0, 4, 4};
+        list->ClearRenderTargetView(to, black, 0, nullptr);
+        list->OMSetRenderTargets(1, &to, FALSE, nullptr);
+        list->RSSetViewports(1, &viewport), list->RSSetScissorRects(1, &scissor);
+        list->SetGraphicsRootSignature(signature), list->SetPipelineState(p);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+        list->DrawInstanced(4, 2, 0, 0);
+    });
+    auto texels = read_texture(target);
+    for (UINT y = 0; y < 4; y++) {
+        for (UINT x = 0; x < 4; x++) {
+            const uint32_t *t = &texels[(y * 4 + x) * 4];
+            bool is_empty = x == 2;
+            CHECK(t[0] == (is_empty ? 0 : bits(x * 0.5f + 1)) && t[1] == (is_empty ? 0 : bits(float(x))));
+            CHECK(t[2] == (is_empty ? 0 : bits(float(y & 1))) && t[3] == (is_empty ? 0 : bits(1.0f)));
+        }
+    }
+}
 static void model_6(const std::string &version) {
+    layers_6(version);
+    squares_6(version);
     // --- Calculating ---
     RootSignature signature = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 1)});
     auto dispatch = [&](const char *name, ID3D12Resource *a, ID3D12Resource *b) {
@@ -1293,7 +1431,9 @@ static void newer() {
     D3D12_RESOURCE_ALLOCATION_INFO all;
     D3D12_RESOURCE_ALLOCATION_INFO1 each[2];
     d->GetResourceAllocationInfo2(&all, 0, 2, descs, each);
-    CHECK(all.SizeInBytes == 5 * 65536 && each[1].Offset == 65536 && each[1].SizeInBytes == 4 * 65536);
+    // How much a texture needs beyond its texels depends on the graphics card.
+    CHECK(all.SizeInBytes == 65536 + each[1].SizeInBytes && each[1].Offset == 65536);
+    CHECK(each[1].SizeInBytes >= 4 * 65536 && each[1].SizeInBytes % 65536 == 0);
     D3D12_HEAP_PROPERTIES properties = {D3D12_HEAP_TYPE_DEFAULT};
     Ptr<ID3D12Resource2> made;
     CHECK(d->CreateCommittedResource3(&properties, D3D12_HEAP_FLAG_NONE, &descs[1], D3D12_BARRIER_LAYOUT_COMMON, nullptr, nullptr, 0,

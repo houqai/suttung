@@ -3,7 +3,7 @@ use super::memory::has_mesh_shaders;
 use super::root::{self, new_root_signature, Register, RootSignature, Source};
 use super::*;
 use crate::context::{describe_vertices, new_pipeline, PipelineKey, Recipe, TARGETS, VERTEX_BUFFERS};
-use crate::dxbc::Stage;
+use crate::dxbc::{Gs, Stage};
 use crate::dxil::Class as Chosen;
 use crate::format::{self, format};
 use crate::metal::{self, Id, Obj};
@@ -128,6 +128,35 @@ impl Streams {
         Ok(Streams { capture: capture.then(|| Capture::new(vertex)), words, draws: d.stream != NOT_DRAWN })
     }
 }
+/// A geometry shader that runs as a compute shader between the vertex shader and drawing.
+pub struct Expansion {
+    pub capture: Capture,
+    pub part: Part,
+    pub gs: Gs,
+    /// Where the inputs are in the captured vertices.
+    pub mapping: Vec<u32>,
+    /// The register of the position.
+    pub position: u32,
+    /// The vertex shader that reads what it has written.
+    pub reader: String,
+}
+impl Expansion {
+    fn new(vertex: &Arc<Code>, geometry: Arc<Code>) -> Result<Expansion, String> {
+        let gs = geometry.geometry().ok_or("a geometry shader does not describe itself")?;
+        if gs.input_vertices().is_none() || gs.index_region().is_none_or(|n| n == 0) || !(1..=32).contains(&gs.instances) {
+            return Err("this geometry shader takes or makes something unknown".into());
+        }
+        let position = geometry.place_component("SV_Position", 0, 0).ok_or("geometry shaders without a position are not supported")?;
+        Ok(Expansion {
+            capture: Capture::new(vertex.clone()),
+            gs,
+            mapping: geometry.mapping(vertex),
+            position: position / 4,
+            reader: geometry.output_vertex(None)?,
+            part: Part::new(geometry, Role::Usual, root::GEOMETRY),
+        })
+    }
+}
 /// A vertex shader that writes to memory.
 pub struct Capture {
     pub part: Part,
@@ -180,7 +209,10 @@ pub struct Graphics {
     pub amplification: Option<Part>,
     pub streams: Option<Streams>,
     pub pixel: Option<Part>,
+    /// One that only copies triangles becomes a part of the vertex shader.
     geometry: Option<Arc<Code>>,
+    /// Any other geometry shader.
+    pub expansion: Option<Expansion>,
     pub attributes: Arc<Vec<Attribute>>,
     blend: BlendDesc<TargetBlend>,
     dual_source: bool,
@@ -666,6 +698,14 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         streams = read.and_then(|v| Streams::read(&d.streams, v, tessellation.is_none()))
             .map_err(|e| once(format!("vertices are not written: {e}"))).ok();
     }
+    let mut geometry = geometry;
+    let mut expansion = None;
+    if let (Some(v), Some(g), None) = (&vertex, &geometry, &tessellation) {
+        if !is_mesh && !v.joins(g) {
+            let made = geometry.take().ok_or(String::new()).and_then(|g| Expansion::new(v, g));
+            expansion = Some(made.map_err(|e| once(format!("a geometry shader does not work: {e}"))).map_err(|()| E_NOTIMPL)?);
+        }
+    }
     let visibility = match tessellation {
         Some(_) => root::DOMAIN,
         None if is_mesh => root::MESH,
@@ -673,6 +713,8 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     };
     let vertex_role = if tessellation.as_ref().is_some_and(|t| !matches!(t.patch.primitive, 3 | 4)) {
         Role::DomainBuffer
+    } else if expansion.is_some() {
+        Role::Capture
     } else {
         Role::Usual
     };
@@ -685,6 +727,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         streams,
         pixel: pixel.map(|p| Part::new(p, colors, root::PIXEL)),
         geometry,
+        expansion,
         attributes: Arc::new(attributes),
         blend: d.blend,
         dual_source,
@@ -703,7 +746,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     };
 
     // What the program will most likely draw with it, so that the pipeline is ready by then.
-    if d.topology < 4 {
+    if d.topology < 4 && work.expansion.is_none() {
         let mut strides = [0; VERTEX_BUFFERS];
         for a in work.attributes.iter() {
             let stride: &mut u32 = &mut strides[a.slot as usize];

@@ -97,6 +97,7 @@ pub const ALL: u32 = 0;
 pub const VERTEX: u32 = 1;
 pub const HULL: u32 = 2;
 pub const DOMAIN: u32 = 3;
+pub const GEOMETRY: u32 = 4;
 pub const PIXEL: u32 = 5;
 pub const AMPLIFICATION: u32 = 6;
 pub const MESH: u32 = 7;

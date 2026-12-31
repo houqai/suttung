@@ -4,7 +4,7 @@
 //! vertex shaders and hull shaders run as compute shaders that leave their outputs in memory, and
 //! the domain shader is the vertex shader of the pass.
 use super::*;
-use crate::d3d12::pipeline::{Capture, Streams, Tessellation};
+use crate::d3d12::pipeline::{Capture, Expansion, Streams, Tessellation};
 use crate::msl::Memory;
 
 /// What a draw command says. The first index and the base vertex count from the start of buffers.
@@ -21,6 +21,11 @@ pub struct Vertices {
 #[derive(Default)]
 pub struct Handed {
     pub info: [u32; 8],
+    /// Instead of `info` for a geometry shader, see `msl::geometry_start`.
+    geometry: Vec<u32>,
+    /// What each invocation of a geometry shader has counted, and the numbers of its primitives.
+    counts: Option<(Arc<Block>, usize)>,
+    primitive_ids: Option<(Arc<Block>, usize)>,
     places: [Option<(Arc<Block>, usize)>; 4],
     /// The domain coordinates that a domain shader evaluates.
     coordinates: Option<(Arc<Block>, usize)>,
@@ -36,11 +41,11 @@ impl Handed {
             Memory::Points => 1,
             Memory::Patches => 2,
             Memory::Factors => 3,
-            Memory::Counts => return None,
+            Memory::Counts => return self.counts.as_ref().map(|(block, offset)| (block.buffer.0, *offset)),
             Memory::Coordinates => {
                 return self.coordinates.as_ref().map(|(block, offset)| (block.buffer.0, *offset));
             }
-            Memory::PrimitiveIds => return None,
+            Memory::PrimitiveIds => return self.primitive_ids.as_ref().map(|(block, offset)| (block.buffer.0, *offset)),
         };
         self.places[n].as_ref().map(|(block, offset)| (block.buffer.0, *offset))
     }
@@ -73,6 +78,9 @@ impl Player {
     }
     /// Tells a shader about memory that stages share.
     pub(super) fn bind_handed(&mut self, e: Id, stage: usize, index: usize, memory: Memory) {
+        if memory == Memory::Info && !self.handed.geometry.is_empty() {
+            return self.told.numbers(e, stage, index, &self.handed.geometry);
+        }
         if memory == Memory::Info {
             return self.told.numbers(e, stage, index, &self.handed.info);
         }
@@ -99,6 +107,11 @@ impl Player {
         }
         if let Some(t) = &graphics.tessellation {
             self.draw_patches(&pipeline, graphics, t, v);
+            return false;
+        }
+        if let Some(x) = &graphics.expansion {
+            self.draw_expanded(&pipeline, graphics, x, v);
+            self.handed.geometry.clear();
             return false;
         }
         if let Some(streams) = &graphics.streams {
@@ -193,6 +206,74 @@ impl Player {
             self.told.buffer(e, crate::context::COMPUTE, vertex_index(a.slot), buffer, offset);
         }
         self.run_part(pipeline, &capture.part, state.0, [v.count as usize, v.instances as usize])
+    }
+    /// Runs the vertex shader and the geometry shader as compute shaders, and draws what they leave in memory.
+    fn draw_expanded(&mut self, pipeline: &Pipeline, graphics: &Graphics, x: &Expansion, v: Vertices) -> Option<()> {
+        let gs = x.gs;
+        // The primitives, and the vertices from one to the next.
+        let (primitives, step) = match (self.set.topology, gs.input) {
+            (1, 1) => (v.count, 1),
+            (2, 2) => (v.count / 2, 2),
+            (3, 2) => (v.count.saturating_sub(1), 1),
+            (4, 3) => (v.count / 3, 3),
+            (5, 3) => (v.count.saturating_sub(2), 1),
+            (10, 6) => (v.count / 4, 4),
+            (11, 6) => (v.count.saturating_sub(3), 1),
+            (12, 7) => (v.count / 6, 6),
+            (13, 7) => (v.count.saturating_sub(4) / 2, 2),
+            (topology, input) => {
+                once(format!("a geometry shader for {input} with the topology {topology} is not supported"));
+                return None;
+            }
+        };
+        if primitives == 0 || v.instances == 0 {
+            return Some(());
+        }
+        if self.order.is_none() && (x.capture.part.chooses() || x.part.chooses()) {
+            self.keep_order()?;
+        }
+        let compiled = x.part.compiled()?;
+        let region = gs.index_region()?;
+        let row = x.part.code.registers()[1] as usize * 16;
+        let all = primitives.checked_mul(v.instances)?.checked_mul(gs.instances)? as usize;
+        const MOST_BYTES: usize = 1 << 30;
+        let (points, indices) = ((all * gs.most as usize + 1) * row, all * region as usize * 4);
+        if points + indices > MOST_BYTES {
+            once("a geometry shader makes too much for one draw".into());
+            return None;
+        }
+        self.capture(pipeline, graphics, &x.capture, v)?;
+        let (vertices, first) = self.scratch(points)?;
+        let (list, list_at) = self.scratch(indices)?;
+        let (ids, ids_at) = self.scratch(primitives as usize * 4)?;
+        unsafe {
+            // Unused indices point to the first vertex, and that is outside of everything visible.
+            std::ptr::write_bytes((vertices.contents + first) as *mut u8, 0, row);
+            let far = (vertices.contents + first + x.position as usize * 16) as *mut [f32; 4];
+            far.write([10.0, 10.0, 10.0, 1.0]);
+            std::ptr::write_bytes((list.contents + list_at) as *mut u8, 0, indices);
+            let numbers = std::slice::from_raw_parts_mut((ids.contents + ids_at) as *mut u32, primitives as usize);
+            numbers.iter_mut().enumerate().for_each(|(i, n)| *n = i as u32);
+        }
+        self.handed.geometry = [self.handed.info[0], v.count, primitives, step].into_iter().chain(x.mapping.iter().copied()).chain([0]).collect();
+        self.handed.places[1] = Some((vertices.clone(), first));
+        self.handed.indices = Some((list.buffer.0, list_at));
+        self.handed.counts = Some(self.scratch(all * 4)?);
+        self.handed.primitive_ids = Some((ids, ids_at));
+        let e = self.compute();
+        msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
+        self.bind(e, crate::context::COMPUTE, GRAPHICS, pipeline, &x.part);
+        let threads = Size { width: primitives as usize, height: v.instances as usize, depth: gs.instances as usize };
+        let group = Size { width: threads.width.min(32), height: 1, depth: 1 };
+        msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+
+        // MTLPrimitiveType, and what a pipeline calls the same.
+        let corners = gs.output_vertices()?;
+        let (primitive, class) = match corners { 1 => (0, 1), 2 => (1, 2), _ => (3, 3) };
+        let e = self.captured_pass(pipeline, graphics, class, x.reader.clone(), (vertices.buffer.0, first))?;
+        msg!(e, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+            primitive => usize, all * region as usize => usize, 1 => usize, list.buffer.0 => Id, list_at => usize; ());
+        Some(())
     }
     fn draw_patches(&mut self, pipeline: &Pipeline, graphics: &Graphics, t: &Tessellation, mut v: Vertices) -> Option<()> {
         // Patches with 1 to 32 vertices follow the other kinds of primitives.
@@ -305,7 +386,8 @@ impl Player {
                     self.write_captured(streams, &v, 0, corners, false, Some(buffer))?;
                     if !streams.draws { continue }
                 }
-                let e = self.captured_pass(pipeline, graphics, corners as usize, (buffer, start))?;
+                let source = graphics.vertex.code.output_vertex(None).map_err(once).ok()?;
+                let e = self.captured_pass(pipeline, graphics, corners as usize, source, (buffer, start))?;
                 msg!(e, "drawPrimitives:indirectBuffer:indirectBufferOffset:",
                     corners as usize - 1 => usize, buffer => Id, 0 => usize; ());
             }
@@ -376,7 +458,8 @@ impl Player {
             };
             if raster {
                 let from = (vertices.buffer.0, vertices_at);
-                let e = self.captured_pass(pipeline, graphics, 1, from)?;
+                let source = graphics.vertex.code.output_vertex(None).map_err(once).ok()?;
+                let e = self.captured_pass(pipeline, graphics, 1, source, from)?;
                 msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
                     0 => usize, 0 => usize, vertex_count as usize => usize, 1 => usize, instance as usize => usize; ());
             }
@@ -388,8 +471,7 @@ impl Player {
         Some(())
     }
     /// Draws captured vertices with a vertex shader made for this shader's outputs.
-    fn captured_pass(&mut self, pipeline: &Pipeline, graphics: &Graphics, class: usize, from: (Id, usize)) -> Option<Id> {
-        let source = graphics.vertex.code.output_vertex(None).map_err(once).ok()?;
+    fn captured_pass(&mut self, pipeline: &Pipeline, graphics: &Graphics, class: usize, source: String, from: (Id, usize)) -> Option<Id> {
         let e = self.begin_pass()?;
         self.set_generated_pipeline(e, graphics, class, source)?;
         let set = &self.set;
