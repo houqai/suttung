@@ -5,7 +5,7 @@ use crate::format::{self, format};
 use crate::metal::{self, Id, Obj, Pool};
 use crate::once;
 use super::tiles::TILE;
-use crate::resource::{bind, new_texture, new_texture_of, Desc, Dimension};
+use crate::resource::{bind, new_texture, new_texture_in_heap, new_texture_of, Desc, Dimension};
 use std::collections::{BTreeMap, HashMap};
 use super::rays::forget_structures;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
@@ -106,6 +106,16 @@ impl Block {
     /// One that shaders can reach with addresses.
     pub fn reachable(size: usize) -> Option<Arc<Block>> {
         let block = Block::new(size)?;
+        block.reached.get_or_init(|| Reached::new(block.buffer.0));
+        Some(block)
+    }
+    /// A buffer that already has its memory, such as one placed in a heap.
+    pub fn from_buffer(buffer: Obj) -> Option<Arc<Block>> {
+        let contents = msg!(buffer.0, "contents"; usize);
+        if contents == 0 {
+            return None;
+        }
+        let block = Arc::new(Block { reached: OnceLock::new(), buffer, contents });
         block.reached.get_or_init(|| Reached::new(block.buffer.0));
         Some(block)
     }
@@ -334,12 +344,17 @@ pub struct HeapDesc {
     alignment: u64,
     flags: u32,
 }
-/// Buffers in a heap share its memory. Textures get memory of their own, so they do not
-/// overlap with anything.
+/// The memory of a heap: an MTLHeap of placed resources, and a buffer over all of it, so that
+/// buffers and textures share it, as in Direct3D.
+struct HeapMemory {
+    _reached: Reached,
+    heap: Obj,
+    body: Arc<Body>,
+}
 pub struct Heap {
     device: Back<Device>,
     desc: HeapDesc,
-    body: OnceLock<Option<Arc<Body>>>,
+    memory: OnceLock<Option<Arc<HeapMemory>>>,
     tiles: OnceLock<Option<Arc<Tiles>>>,
 }
 /// The memory for tiles in a heap, an MTLHeap. It is not the same as that for buffers.
@@ -375,25 +390,39 @@ pub unsafe extern "win64" fn CreateHeap(this: This<Device>, desc: *const HeapDes
     if desc.alignment == 0 {
         desc.alignment = 0x1_0000;
     }
-    give(Ref::new(Heap { device: Back::new(&this.object()), desc, body: OnceLock::new(), tiles: OnceLock::new() }), id, out)
+    give(Ref::new(Heap { device: Back::new(&this.object()), desc, memory: OnceLock::new(), tiles: OnceLock::new() }), id, out)
 }
 impl Heap {
-    /// All of its memory, which exists only if there are buffers in it.
+    /// All of its memory, which exists only if something is placed in it.
+    fn memory(&self) -> Option<&Arc<HeapMemory>> {
+        let make = || {
+            let device = metal::device()?;
+            let size = usize::try_from(self.desc.size).ok()?;
+            let rounded = size.next_multiple_of(TILE);
+            let d = metal::new(c"MTLHeapDescriptor");
+            const PLACEMENT: usize = 1;
+            const SHARED: usize = 0;
+            msg!(d.0, "setType:", PLACEMENT => usize; ());
+            msg!(d.0, "setStorageMode:", SHARED => usize; ());
+            msg!(d.0, "setSize:", rounded => usize; ());
+            msg!(d.0, "setMaxCompatiblePlacementSparsePageSize:", metal::PAGE_64_KB => usize; ());
+            let heap = Obj::owned(msg!(device, "newHeapWithDescriptor:", d.0 => Id; Id))?;
+            let buffer = Obj::owned(msg!(heap.0, "newBufferWithLength:options:offset:",
+                rounded => usize, SHARED => usize, 0 => usize; Id))?;
+            let block = Block::from_buffer(buffer)?;
+            let body = Body::new(Storage::Buffer { block, offset: 0, size: rounded }, None, true);
+            Some(Arc::new(HeapMemory { _reached: Reached::new(heap.0), heap, body }))
+        };
+        self.memory.get_or_init(make).as_ref()
+    }
+    /// The memory as a buffer, for the addresses of placed buffers.
     fn body(&self) -> Option<&Arc<Body>> {
-        let size = self.desc.size as usize;
-        let make = || Some(Body::new(Storage::Buffer { block: Block::reachable(size)?, offset: 0, size }, None, true));
-        self.body.get_or_init(make).as_ref()
+        self.memory().map(|m| &m.body)
     }
     pub fn tiles(&self) -> Option<&Arc<Tiles>> {
-        const PLACEMENT: usize = 1;
-        const PRIVATE: usize = 2;
         let make = || {
-            let d = metal::new(c"MTLHeapDescriptor");
-            msg!(d.0, "setType:", PLACEMENT => usize; ());
-            msg!(d.0, "setStorageMode:", PRIVATE => usize; ());
-            msg!(d.0, "setSize:", (self.desc.size as usize).next_multiple_of(TILE) => usize; ());
-            msg!(d.0, "setMaxCompatiblePlacementSparsePageSize:", metal::PAGE_64_KB => usize; ());
-            let heap = Obj::owned(msg!(metal::device()?, "newHeapWithDescriptor:", d.0 => Id; Id))?;
+            let memory = self.memory()?;
+            let heap = memory.heap.clone();
             Some(Arc::new(Tiles { _reached: Reached::new(heap.0), heap }))
         };
         self.tiles.get_or_init(make).as_ref()
@@ -493,7 +522,16 @@ pub fn new_resource(
     } else {
         let texture = desc.read().ok_or(E_INVALIDARG)?;
         desc.mips = texture.mips as u16;
-        let planes = metal::device().and_then(|d| new_texture(d, &texture)).ok_or(E_OUTOFMEMORY)?;
+        let planes = match heap {
+            Some((heap, offset)) => {
+                let memory = heap.memory().ok_or(E_OUTOFMEMORY)?;
+                whole = Some(memory.body.clone());
+                metal::device()
+                    .and_then(|d| new_texture_in_heap(d, &texture, memory.heap.0, offset as usize))
+                    .ok_or(E_OUTOFMEMORY)?
+            }
+            None => metal::device().and_then(|d| new_texture(d, &texture)).ok_or(E_OUTOFMEMORY)?,
+        };
         Storage::Texture { _reached: planes.iter().map(|p| Reached::new(p.0)).collect(), planes, desc: texture }
     };
     let is_alone = whole.is_none();

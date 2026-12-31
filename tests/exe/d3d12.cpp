@@ -336,6 +336,29 @@ static void copies() {
     run([&](auto *list) { list->CopyBufferRegion(all, 0x10000, from, 0, 32); });
     CHECK(read(part)[1] == 0x07060504);
 
+    // Two textures in one heap can share the heap's memory.
+    D3D12_HEAP_DESC heap_desc = {0x10000, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_NONE};
+    Ptr<ID3D12Heap> mixed;
+    CHECK(device->CreateHeap(&heap_desc, OUT(mixed)) == S_OK);
+    Resource picture, same_picture, alias_buffer;
+    D3D12_RESOURCE_DESC picture_desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 4, 4, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                        {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+    D3D12_RESOURCE_DESC alias_desc = buffer_desc(64);
+    CHECK(device->CreatePlacedResource(mixed, 0, &picture_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(picture)) == S_OK);
+    CHECK(device->CreatePlacedResource(mixed, 0, &picture_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(same_picture)) == S_OK);
+    CHECK(device->CreatePlacedResource(mixed, 0, &alias_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(alias_buffer)) == S_OK);
+    auto picture_rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(picture, nullptr, start(picture_rtv));
+    run([&](auto *list) {
+        float color[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+        list->ClearRenderTargetView(start(picture_rtv), color, 0, nullptr);
+    });
+    CHECK(read_texture(picture) == read_texture(same_picture));
+    auto raw = read(alias_buffer);
+    bool shares_memory = false;
+    for (uint32_t word : raw) shares_memory |= word != 0;
+    CHECK(shares_memory);
+
     // A region from the middle of a buffer to the second slice of an array, and to another format.
     std::vector<uint32_t> texels(256 / 4 * 4);
     for (size_t i = 0; i < texels.size(); i++) texels[i] = i;
@@ -2073,6 +2096,9 @@ static void tiles() {
     D3D12_HEAP_DESC hd = {16 * TILE, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_NONE};
     Ptr<ID3D12Heap> pool;
     CHECK(device->CreateHeap(&hd, OUT(pool)) == S_OK);
+    Resource place_alias;
+    D3D12_RESOURCE_DESC alias_desc = buffer_desc(TILE);
+    CHECK(device->CreatePlacedResource(pool, 5 * TILE, &alias_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(place_alias)) == S_OK);
     std::vector<uint32_t> numbers(4 * TILE / 4);
     for (size_t i = 0; i < numbers.size(); i++) numbers[i] = i + 1;
     Resource from = upload(numbers.data(), 4 * TILE);
@@ -2087,6 +2113,8 @@ static void tiles() {
     run([&](auto *list) { list->CopyBufferRegion(buffer, 0, from, 0, 4 * TILE); });
     auto first = [&](UINT tile) { return read(buffer)[tile * TILE / 4]; };
     CHECK(first(0) == 1 && first(1) == 0 && first(2) == 2 * TILE / 4 + 1 && first(3) == 0);
+    auto placed = read(place_alias);
+    CHECK(placed[0] == 1 && placed[TILE / 4 - 1] == TILE / 4);
     // Two tiles in the same place, one that is left alone, and one that loses its memory.
     D3D12_TILED_RESOURCE_COORDINATE start = {1};
     D3D12_TILE_REGION_SIZE size = {3};

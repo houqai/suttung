@@ -273,6 +273,13 @@ pub fn new_texture(device: Id, desc: &Desc) -> Option<Vec<Obj>> {
 }
 /// A sparse texture has no memory until tiles of a heap are mapped to it.
 pub fn new_texture_of(device: Id, desc: &Desc, is_sparse: bool) -> Option<Vec<Obj>> {
+    new_texture_with(device, desc, is_sparse, None)
+}
+/// A texture whose memory is placed in a heap.
+pub fn new_texture_in_heap(device: Id, desc: &Desc, heap: Id, offset: usize) -> Option<Vec<Obj>> {
+    new_texture_with(device, desc, false, Some((heap, offset)))
+}
+fn new_texture_with(device: Id, desc: &Desc, is_sparse: bool, heap: Option<(Id, usize)>) -> Option<Vec<Obj>> {
     let _pool = Pool::new();
     let mut planes = Vec::new();
     for plane in 0..desc.planes() {
@@ -307,6 +314,7 @@ pub fn new_texture_of(device: Id, desc: &Desc, is_sparse: bool) -> Option<Vec<Ob
         if format::is_typeless(desc.format) || format::is_depth(pixel) {
             usage |= VIEWS;
         }
+        const SHARED: usize = 0;
         const PRIVATE: usize = 2;
         let d = crate::metal::new(c"MTLTextureDescriptor");
         msg!(d.0, "setTextureType:", desc.metal_type() => usize; ());
@@ -317,12 +325,16 @@ pub fn new_texture_of(device: Id, desc: &Desc, is_sparse: bool) -> Option<Vec<Ob
         msg!(d.0, "setMipmapLevelCount:", desc.mips as usize => usize; ());
         msg!(d.0, "setSampleCount:", desc.samples as usize => usize; ());
         msg!(d.0, "setArrayLength:", desc.array as usize => usize; ());
-        msg!(d.0, "setStorageMode:", PRIVATE => usize; ());
+        msg!(d.0, "setStorageMode:", if heap.is_some() { SHARED } else { PRIVATE } => usize; ());
         msg!(d.0, "setUsage:", usage => usize; ());
         if is_sparse {
             msg!(d.0, "setPlacementSparsePageSize:", crate::metal::PAGE_64_KB => usize; ());
         }
-        planes.push(Obj::owned(msg!(device, "newTextureWithDescriptor:", d.0 => Id; Id))?);
+        let texture = match heap {
+            Some((heap, offset)) => msg!(heap, "newTextureWithDescriptor:offset:", d.0 => Id, offset => usize; Id),
+            None => msg!(device, "newTextureWithDescriptor:", d.0 => Id; Id),
+        };
+        planes.push(Obj::owned(texture)?);
     }
     Some(planes)
 }
