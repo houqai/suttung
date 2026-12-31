@@ -800,6 +800,7 @@ fn leave(hwnd: Hwnd) {
         let next = [owner].iter().chain(&state.order).find(usable).copied();
         if captured {
             state.queues.get_mut(&thread).unwrap().capture = 0;
+            state.input.set_captured(false);
         }
         (active, focus, next)
     };

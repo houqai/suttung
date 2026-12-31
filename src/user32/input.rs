@@ -144,6 +144,10 @@ pub(super) struct Shared {
     software: Option<usize>,
     /// The program has moved the cursor back while it was hidden, as games do that turn a camera.
     steered: bool,
+    /// A window has captured the mouse.
+    captured: bool,
+    /// The window in front draws with Direct3D and covers the whole screen.
+    full: bool,
     /// The cursor set by the program, and how often it was shown minus how often it was hidden.
     shape: usize,
     shown: i32,
@@ -159,8 +163,13 @@ pub(super) struct Shared {
 }
 impl Default for Shared {
     fn default() -> Shared {
+        Shared::new(cocoa::cursor_position())
+    }
+}
+impl Shared {
+    fn new(cursor: Point) -> Shared {
         Shared {
-            cursor: cocoa::cursor_position(),
+            cursor,
             keys: [0; 256],
             clip: None,
             active: false,
@@ -168,6 +177,8 @@ impl Default for Shared {
             held: false,
             software: None,
             steered: false,
+            captured: false,
+            full: false,
             shape: CURSORS + ARROW,
             shown: 0,
             applied: None,
@@ -295,7 +306,7 @@ pub fn deliver(root: Hwnd, event: Event) {
             let old = state.input.cursor;
             let (x, y) = if !held || injected {
                 (x, y)
-            } else if state.input.software.is_some() {
+            } else if state.input.software.is_some() || state.input.turns() {
                 pointer_move(old, (dx, dy), cocoa::scale(), cocoa::screen())
             } else {
                 (old.0 + dx.round() as i32, old.1 + dy.round() as i32)
@@ -891,14 +902,22 @@ unsafe extern "win64" fn SetCapture(hwnd: Hwnd) -> Hwnd {
     if !is_own(hwnd) {
         return 0;
     }
-    let previous = std::mem::replace(&mut own_queue(&mut state()).capture, hwnd);
+    let previous = {
+        let mut state = state();
+        state.input.set_captured(true);
+        std::mem::replace(&mut own_queue(&mut state).capture, hwnd)
+    };
     if previous != 0 {
         send(previous, WM_CAPTURECHANGED, 0, hwnd as isize, true);
     }
     previous
 }
 unsafe extern "win64" fn ReleaseCapture() -> Bool {
-    let previous = std::mem::take(&mut own_queue(&mut state()).capture);
+    let previous = {
+        let mut state = state();
+        state.input.set_captured(false);
+        std::mem::take(&mut own_queue(&mut state).capture)
+    };
     if previous != 0 {
         send(previous, WM_CAPTURECHANGED, 0, 0, true);
     }
@@ -1051,6 +1070,7 @@ impl Shared {
     }
     /// Keeps the cursor where the program wants it. Games that turn a camera choose a single point, or hide it and
     /// put it back again and again: then only the movements count, and the real cursor is held where it is.
+    /// Others hide it and read the movements as raw input, see `turns`.
     /// A visible software cursor also uses relative movements. Being hidden is not enough, since some
     /// programs hide it for a moment only, and it would get stuck.
     fn hold_cursor(&mut self) {
@@ -1058,7 +1078,11 @@ impl Shared {
         let is_point = |r: &Rect| r.width() <= 1 && r.height() <= 1;
         let was_held = self.held;
         self.steered &= clip.is_some() && !self.is_cursor_shown();
-        self.held = self.software.is_some() || clip.as_ref().is_some_and(|r| is_point(r) || self.steered);
+        let turns = self.turns();
+        self.held = turns || self.software.is_some() || clip.as_ref().is_some_and(|r| is_point(r) || self.steered);
+        if turns && !was_held && !cocoa::hidden() {
+            self.cursor = cocoa::cursor_position();
+        }
         cocoa::hold_cursor(self.held);
         if was_held && !self.held && self.active {
             cocoa::move_cursor(self.cursor.0, self.cursor.1);
@@ -1073,6 +1097,17 @@ impl Shared {
         }
         if let Some(front) = self.front {
             cocoa::confine_cursor(front, clip.filter(|_| !self.held));
+        }
+    }
+    /// Whether the hidden cursor only stands for the movements of the mouse. It would open the menu bar of macOS at the
+    /// top of the screen, and stop there. The program still sees it move while it is held.
+    fn turns(&self) -> bool {
+        (self.active || cocoa::hidden()) && !self.is_cursor_shown() && self.raw_mouse.is_some()
+            && (self.clip.is_some() || self.captured || self.full)
+    }
+    pub(super) fn set_captured(&mut self, on: bool) {
+        if std::mem::replace(&mut self.captured, on) != on {
+            self.hold_cursor();
         }
     }
     fn release_layer(&mut self, layer: usize) {
@@ -1123,6 +1158,15 @@ fn pointer_uses_retina_pixels_and_stops_at_the_edges() {
     assert_eq!(movement((0, 1625), (1.0, -1.0)), (2, 1623));
 }
 #[test]
+fn a_hidden_cursor_is_held_while_a_game_reads_raw_movements() {
+    let raw = RawTarget { hwnd: 0, replaces: false };
+    let input = |shape, full, captured| Shared { shape, full, captured, active: true, raw_mouse: Some(raw), ..Shared::new((0, 0)) };
+    assert!(input(0, true, false).turns() && input(0, false, true).turns());
+    // A visible cursor, a window that is left by it, and a game that only reads the usual messages.
+    assert!(!input(1, true, true).turns() && !input(0, false, false).turns());
+    assert!(!Shared { raw_mouse: None, ..input(0, true, true) }.turns());
+}
+#[test]
 fn software_cursor_needs_no_game_profile() {
     // No Windows executable is loaded in this test.
     let disabled = std::env::var_os("SUTTUNG_SOFTWARE_CURSOR").is_some_and(|value| value == "0");
@@ -1139,13 +1183,16 @@ pub fn release_cursor(layer: usize) {
 }
 /// Only a full screen window can keep the real pointer still without trapping it in a window.
 pub fn frame_cursor(hwnd: Hwnd, layer: usize, can_draw: bool) -> Option<gunnlod::Cursor> {
-    if !software_cursor_enabled() {
-        return None;
-    }
     let mut state = state();
     let screen = cocoa::screen();
     let full = state.foreground == hwnd && state.client_on_screen(hwnd) == screen;
     let input = &mut state.input;
+    if std::mem::replace(&mut input.full, full) != full {
+        input.hold_cursor();
+    }
+    if !software_cursor_enabled() {
+        return None;
+    }
     let picture = if full && can_draw && input.active && input.is_cursor_shown() {
         cursors::picture(input.shape)
     } else { None };
@@ -1318,6 +1365,7 @@ unsafe extern "win64" fn RegisterRawInputDevices(list: *const RawDevice, n: u32,
             _ => {} // game controllers and others never report anything
         }
     }
+    state.input.hold_cursor();
     1
 }
 unsafe extern "win64" fn GetRawInputData(handle: usize, what: u32, out: *mut u8, size: *mut u32, _header: u32) -> u32 {
