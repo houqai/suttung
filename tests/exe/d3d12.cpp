@@ -1700,7 +1700,8 @@ struct Scene {
         CHECK(read(sizes)[0] >= 256 && read(sizes)[1] == 0);
     }
 };
-/// Triangle geometry for rays with normalized signed vertices.
+/// Triangle geometry for rays with normalized signed vertices. They come after something else in each element,
+/// so the last element ends before a whole stride does.
 static void ray_snorm() {
     Ptr<ID3D12Device5> device5;
     CHECK(device->QueryInterface(OUT(device5)) == S_OK);
@@ -1708,13 +1709,13 @@ static void ray_snorm() {
         uint32_t status, count, instance, id, geometry, primitive, contribution, front;
         float t, where[2], origin[3], direction[3], moved[3];
     };
-    int8_t corners[3][4] = {{0, 0, 0, 127}, {127, 0, 0, 127}, {0, 127, 0, 127}};
+    int8_t corners[3][2][4] = {{{9}, {0, 0, 0, 127}}, {{9}, {127, 0, 0, 127}}, {{9}, {0, 127, 0, 127}}};
     Resource vertices = upload(corners, sizeof(corners));
     D3D12_RAYTRACING_GEOMETRY_DESC geometry = {};
     geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
     geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
     geometry.Triangles = {0, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_SNORM, 0, 3, 0,
-                          {vertices->GetGPUVirtualAddress(), 4}};
+                          {vertices->GetGPUVirtualAddress() + 4, 8}};
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS bottom = {};
     bottom.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
     bottom.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
@@ -1792,6 +1793,12 @@ static void ray_queries(const std::string &version) {
         uint32_t status, count, instance, id, geometry, primitive, contribution, front;
         float t, where[2], origin[3], direction[3], moved[3];
     };
+    // Programs with stored structures ask first whether these fit. From then on, structures keep their inputs.
+    D3D12_SERIALIZED_DATA_DRIVER_MATCHING_IDENTIFIER foreign = {};
+    Ptr<ID3D12Device5> asked;
+    CHECK(device->QueryInterface(OUT(asked)) == S_OK);
+    CHECK(asked->CheckDriverMatchingIdentifier(D3D12_SERIALIZED_DATA_RAYTRACING_ACCELERATION_STRUCTURE, &foreign)
+        == D3D12_DRIVER_MATCHING_IDENTIFIER_UNRECOGNIZED);
     Scene scene;
     bool has_table = version.empty();
     D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 2, 0};

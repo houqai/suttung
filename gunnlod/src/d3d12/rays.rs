@@ -29,6 +29,14 @@ pub fn has_rays() -> bool {
     })
 }
 
+/// Whether structures keep what they were built from. That takes about as much memory as the structures, so it
+/// starts when a program first asks about stored structures.
+static KEEPS_INPUTS: AtomicBool = AtomicBool::new(false);
+pub fn keeps_inputs() -> bool {
+    static IS_WANTED: OnceLock<bool> = OnceLock::new();
+    KEEPS_INPUTS.load(SeqCst) || *IS_WANTED.get_or_init(|| std::env::var_os("GUNNLOD_KEEP_RAYS").is_some_and(|v| v == "1"))
+}
+
 /// `Scene` in dxil.rs.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -78,6 +86,10 @@ impl Structure {
     }
     pub fn remember(&self, inputs: Inputs, flags: u32) {
         *self.definition.lock().unwrap() = Some(Definition { inputs, flags });
+    }
+    pub fn forget_inputs(&self) {
+        *self.definition.lock().unwrap() = None;
+        self.owned.lock().unwrap().clear();
     }
     pub fn definition(&self) -> Option<Definition> {
         self.definition.lock().unwrap().clone()
@@ -296,7 +308,7 @@ fn geometry(g: &Geometry) -> Result<Obj, String> {
 // --- Storing structures in files ---
 
 const DRIVER_GUID: Guid = guid(0x51c3_5a5e, 0x2c11, 0x4b44, 0xa1f0_7c6d5e4b3a29);
-const DRIVER_VERSION: [u8; 16] = *b"gunnlod-2026-001";
+const DRIVER_VERSION: [u8; 16] = *b"gunnlod-2026-002";
 const STORED_MAGIC: u32 = u32::from_le_bytes(*b"GAS1");
 const STORED_VERSION: u32 = 1;
 const STORED_HEADER: usize = 56;
@@ -346,6 +358,11 @@ fn instance_data(inputs: &Inputs) -> Result<Vec<u8>, String> {
     }
     Ok(all)
 }
+/// The bytes from the start of the first element to the end of the last one. Other data may come between them, but
+/// a buffer may end right after the last one.
+fn span(count: usize, stride: usize, last: usize) -> Option<usize> {
+    count.checked_sub(1)?.checked_mul(stride)?.checked_add(last)
+}
 impl Geometry {
     /// The address fields that hold data for this geometry, and how many bytes each uses.
     fn segments(&self) -> Result<Vec<(usize, usize)>, String> {
@@ -369,10 +386,8 @@ impl Geometry {
                 all.push((3, index_count.checked_mul(bytes).ok_or("too many indices")?));
             }
             if vertex_count > 0 {
-                if stride == 0 {
-                    return Err("the vertices of a structure have no stride".into());
-                }
-                all.push((4, vertex_count.checked_mul(stride).ok_or("too many vertices")?));
+                let last = format(high(self.n[1]) as u32).map_or(stride, |f| f.bytes as usize);
+                all.push((4, span(vertex_count, stride, last).ok_or("too many vertices")?));
             }
             Ok(all)
         } else {
@@ -380,10 +395,9 @@ impl Geometry {
             let stride = usize::try_from(self.n[2]).map_err(|_| "the boxes of a structure are too large")?;
             if count == 0 {
                 Ok(Vec::new())
-            } else if stride == 0 {
-                Err("the boxes of a structure have no stride".into())
             } else {
-                Ok(vec![(1, count.checked_mul(stride).ok_or("too many boxes")?)])
+                const BOX: usize = 24;
+                Ok(vec![(1, span(count, stride, BOX).ok_or("too many boxes")?)])
             }
         }
     }
@@ -433,7 +447,9 @@ fn bottom_size(all: &[Geometry]) -> Result<usize, String> {
 }
 /// How many bytes the serialized form needs, and how many bottom-level structures it names.
 pub fn serialization_info(structure: &Structure) -> Result<(u64, u64), String> {
-    let definition = structure.definition().ok_or("the structure has nothing to store")?;
+    const MISSING: &str = "a structure was built before the program asked about storing, so it cannot be stored. \
+        GUNNLOD_KEEP_RAYS=1 keeps what is needed from the start";
+    let definition = structure.definition().ok_or(MISSING)?;
     let (payload, pointers) = match &definition.inputs {
         Inputs::Bottom(all) => (bottom_size(all)?, 0usize),
         Inputs::Top { .. } => {
@@ -637,6 +653,7 @@ pub unsafe extern "win64" fn CheckDriverMatchingIdentifier(_this: This<Device>, 
     if kind != 0 {
         return UNSUPPORTED_TYPE;
     }
+    KEEPS_INPUTS.store(true, SeqCst);
     if id == 0 {
         return UNRECOGNIZED;
     }
@@ -658,6 +675,10 @@ pub struct InfoDesc {
 }
 /// What programs want to know about finished structures.
 unsafe fn note_info(list: &List, d: &InfoDesc, structures: &[u64]) {
+    const SERIALIZATION: u32 = 2;
+    if d.kind == SERIALIZATION {
+        KEEPS_INPUTS.store(true, SeqCst);
+    }
     list.note(Command::StructureInfo { to: d.to, kind: d.kind, structures: structures.to_vec() });
 }
 pub unsafe extern "win64" fn BuildRaytracingAccelerationStructure(
@@ -692,6 +713,9 @@ pub unsafe extern "win64" fn CopyRaytracingAccelerationStructure(this: This<List
     const COMPACT: u32 = 1;
     const SERIALIZE: u32 = 3;
     const DESERIALIZE: u32 = 4;
+    if matches!(mode, SERIALIZE | DESERIALIZE) {
+        KEEPS_INPUTS.store(true, SeqCst);
+    }
     match mode {
         CLONE | COMPACT | SERIALIZE | DESERIALIZE => this.note(Command::CopyStructure { to, from, mode }),
         _ => once("storing structures for ray tracing is not supported".into()),

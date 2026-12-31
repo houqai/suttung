@@ -19,6 +19,12 @@ pub(crate) fn is_enabled() -> bool {
     ENABLED.load(SeqCst)
 }
 
+/// Whether it has ever been. Turning it off does not change devices that are there already.
+static WAS_ENABLED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn lists_objects() -> bool {
+    WAS_ENABLED.load(SeqCst)
+}
+
 pub(crate) const ID3D12_DEBUG: Guid = guid(0x344488b7, 0x6846, 0x474b, 0xb989_f027448245e0);
 pub(crate) const ID3D12_DEBUG1: Guid = guid(0xaffaa4ca, 0x63fe, 0x4d8e, 0xb8ad_159000af4304);
 pub(crate) const ID3D12_DEBUG2: Guid = guid(0x93a665c4, 0xa3b2, 0x4e5d, 0xb692_a26ae14e3374);
@@ -49,6 +55,7 @@ impl Class for Debug {
 }
 pub(crate) unsafe extern "win64" fn EnableDebugLayer(_this: This<Debug>) {
     ENABLED.store(true, SeqCst);
+    WAS_ENABLED.store(true, SeqCst);
 }
 pub(crate) unsafe extern "win64" fn SetEnableGPUBasedValidation(_this: This<Debug>, enable: i32) {
     if enable != 0 {

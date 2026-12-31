@@ -2,7 +2,7 @@
 use super::*;
 use crate::d3d12::state_object::StateObject;
 use crate::d3d12::rays::{
-    children, descriptor, deserialize, pending_structures, put_structure, serialization_info, serialize, structure,
+    children, descriptor, deserialize, keeps_inputs, pending_structures, put_structure, serialization_info, serialize, structure,
     Build, Header, Inputs, RaysDesc, Structure, INSTANCE, SIZE,
 };
 
@@ -162,40 +162,48 @@ impl Player {
                     new.object.0 => Id, d.0 => Id, scratch.buffer.0 => Id, at => usize; ());
             }
         });
-        let mut inputs = build.inputs.clone();
-        // Deserialized structures already own their inputs. Ordinary builds must survive
-        // both writes to the source buffers and their destruction after the build fence.
-        let mut owned = Vec::new();
-        if let Some(saved) = saved {
-            owned = saved;
-        } else {
-            inputs.snapshot(|address, len, indirect| {
-                if len == 0 {
-                    return Ok(0);
-                }
-                let source = find(address).ok_or("missing build input")?;
-                let bytes = if indirect { len / 64 * 8 } else { len };
-                if bytes > source.body.size() - source.offset {
-                    return Err("short build input".into());
-                }
-                let block = Block::new(len).ok_or("no memory for build inputs")?;
-                let body = Body::listed(block.clone(), len);
-                if indirect {
-                    let (buffer, at) = source.body.buffer().ok_or("missing instances")?;
-                    self.helper("gather_instances").ok_or("cannot gather instance descriptors")?;
-                    self.run_helper("gather_instances", &[(block.buffer.0, 0), (buffer, at + source.offset)], &[], len / 64);
-                } else {
-                    self.copy_bytes(&(body.clone(), 0), &(source.body, source.offset as u64), len);
-                }
-                let address = body.address;
-                owned.push(body);
-                Ok(address)
-            })?;
-        }
         new.set_pending(false);
-        new.remember(inputs, build.flags);
-        new.set_owned(owned);
+        new.forget_inputs();
+        // Loaded structures own their inputs already. The program may change or release those of others.
+        let kept = match saved {
+            Some(owned) => Some((build.inputs.clone(), owned)),
+            None if keeps_inputs() => self.keep_inputs(&build.inputs)
+                .map_err(|e| once(format!("a structure for ray tracing cannot be stored: {e}"))).ok(),
+            None => None,
+        };
+        if let Some((inputs, owned)) = kept {
+            new.remember(inputs, build.flags);
+            new.set_owned(owned);
+        }
         self.put(build.to, new)
+    }
+    /// Copies what a structure is built from, so that it can be stored later.
+    fn keep_inputs(&mut self, inputs: &Inputs) -> Result<(Inputs, Vec<Arc<Body>>), String> {
+        let mut inputs = inputs.clone();
+        let mut owned = Vec::new();
+        inputs.snapshot(|address, len, indirect| {
+            if len == 0 {
+                return Ok(0);
+            }
+            let source = find(address).ok_or("missing build input")?;
+            let bytes = if indirect { len / 64 * 8 } else { len };
+            if bytes > source.body.size() - source.offset {
+                return Err("short build input".into());
+            }
+            let block = Block::new(len).ok_or("no memory for build inputs")?;
+            let body = Body::listed(block.clone(), len);
+            if indirect {
+                let (buffer, at) = source.body.buffer().ok_or("missing instances")?;
+                self.helper("gather_instances").ok_or("cannot gather instance descriptors")?;
+                self.run_helper("gather_instances", &[(block.buffer.0, 0), (buffer, at + source.offset)], &[], len / 64);
+            } else {
+                self.copy_bytes(&(body.clone(), 0), &(source.body, source.offset as u64), len);
+            }
+            let address = body.address;
+            owned.push(body);
+            Ok(address)
+        })?;
+        Ok((inputs, owned))
     }
     /// Makes an encoder for commands with structures.
     fn with_structures(&mut self, how: impl FnOnce(Id)) {
@@ -381,7 +389,7 @@ impl Player {
         for address in structures {
             if kind == SERIALIZATION {
                 let (size, bottom) = match structure(*address) {
-                    Some(structure) => serialization_info(&structure).unwrap_or_default(),
+                    Some(structure) => serialization_info(&structure).map_err(once).unwrap_or_default(),
                     None => (0, 0),
                 };
                 bytes.extend(size.to_le_bytes());

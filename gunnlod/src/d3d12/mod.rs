@@ -40,6 +40,10 @@ trait Child: Class {
     /// Only count objects that the application still references. Holding a reference
     /// here would keep the device alive after the last application release.
     fn track(&self, yes: bool, id: u32, name: &'static str) where Self: Sized {
+        // Programs make and release objects from many threads at once, so only the debug layer pays for the list.
+        if !debug::lists_objects() {
+            return self.device().used(yes);
+        }
         let device = self.device().get();
         self.device().used(yes);
         let address = self as *const Self as usize;

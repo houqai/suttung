@@ -255,7 +255,8 @@ in the game frame by default. This keeps the macOS pointer still while the mouse
 Windowed games and standard Windows pointers use macOS cursors. Set `SUTTUNG_SOFTWARE_CURSOR=0`
 to use macOS cursors everywhere.
 
-`GUNNLOD_RAYS=0` hides ray tracing from programs.
+`GUNNLOD_RAYS=0` hides ray tracing from programs. Structures for ray tracing can be stored if the program asks
+about that before it builds them. `GUNNLOD_KEEP_RAYS=1` makes that work for all of them, which takes more memory.
 
 `GUNNLOD_DUMP=1` prints every shader after its translation. `GUNNLOD_FRAMES=folder` saves one
 picture of each second there. `GUNNLOD_TIMES=1` reports what frames cost, once a second,
