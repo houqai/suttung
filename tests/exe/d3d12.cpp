@@ -2061,6 +2061,40 @@ static void ray_library_descriptions(const std::string &version, bool exported) 
     CHECK(read(out)[0] == 123);
 }
 
+/// Ray tracing shaders that call functions which the compiler did not inline.
+static void ray_functions(const std::string &version) {
+    Ptr<ID3D12Device5> device5;
+    CHECK(device->QueryInterface(OUT(device5)) == S_OK);
+    RootSignature signature = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)});
+    std::string code = file("lib_functions" + version);
+    D3D12_DXIL_LIBRARY_DESC library = {{code.data(), code.size()}, 0, nullptr};
+    D3D12_STATE_SUBOBJECT part = {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library};
+    D3D12_STATE_OBJECT_DESC object_desc = {D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 1, &part};
+    Ptr<ID3D12StateObject> object;
+    CHECK(device5->CreateStateObject(&object_desc, OUT(object)) == S_OK);
+    if (!object.p) return;
+    Ptr<ID3D12StateObjectProperties> properties;
+    CHECK(object->QueryInterface(OUT(properties)) == S_OK);
+    const void *id = properties->GetShaderIdentifier(L"rg_main");
+    CHECK(id != nullptr);
+    uint8_t record[32] = {};
+    if (id) memcpy(record, id, 32);
+    Resource table = upload(record, sizeof(record));
+    D3D12_DISPATCH_RAYS_DESC rays = {};
+    rays.RayGenerationShaderRecord = {table->GetGPUVirtualAddress(), sizeof(record)};
+    rays.Width = 1, rays.Height = 1, rays.Depth = 1;
+    Resource out = storage(4);
+    run([&](auto *list) {
+        Ptr<ID3D12GraphicsCommandList4> list4;
+        CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+        list->SetComputeRootSignature(signature);
+        list->SetComputeRootUnorderedAccessView(0, out->GetGPUVirtualAddress());
+        list4->SetPipelineState1(object);
+        list4->DispatchRays(&rays);
+    });
+    CHECK(read(out)[0] == 12);
+}
+
 /// Vertices that go to buffers.
 static void stream_output(const std::string &version) {
     float places[4][3] = {{1, 2, 3}, {4, 5, 6}, {7, 8, 9}, {10, 11, 12}};
@@ -2870,6 +2904,7 @@ int main(int argc, char **argv) {
         ray_queries(""), ray_queries("_66"), ray_pipelines(""), ray_pipelines("_66");
         ray_library_descriptions("", false), ray_library_descriptions("_66", false);
         ray_library_descriptions("", true), ray_library_descriptions("_66", true);
+        ray_functions(""), ray_functions("_66");
     }
     else puts("no ray tracing");
     pipeline_libraries();

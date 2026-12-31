@@ -175,9 +175,10 @@ neither do games that need protection against cheating.
   Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and of
   tessellated vertices, and tessellation of patches into triangles, points and lines. From macOS 15
   on also shaders up to model 6.6 (DXIL), with descriptors chosen by the shader, waves, numbers of
-  16 bits, mesh and amplification shaders, tessellation into triangles, points and lines, and ray tracing
-  of tier 1.1 with static samplers in local root signatures, descriptions inside libraries, and
-  acceleration structures that can be stored in files.
+  16 bits, functions that are not inlined, mesh and amplification shaders, tessellation into
+  triangles, points and lines, and ray tracing of tier 1.1 with static samplers in local root
+  signatures, descriptions inside libraries, and acceleration structures that can be stored in
+  files.
 
 ## What is missing
 
@@ -190,7 +191,6 @@ neither do games that need protection against cheating.
   to textures, recording, and cameras.
 - In shaders of model 6: numbers of type `double`, geometry shaders, and atomic functions with 64 bits, except
   for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
-- In ray tracing: libraries with functions that are not inlined.
 - In Direct3D 12: reserved resources need macOS 26.4, only have two dimensions, and shaders always
   see them as fully mapped. The debug layer does not check resource states or most misuse of the API.
 - OpenGL, and all other versions of Direct3D.

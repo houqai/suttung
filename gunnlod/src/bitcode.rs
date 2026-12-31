@@ -354,6 +354,7 @@ pub struct Instruction {
     pub operation: Operation,
 }
 
+#[derive(Clone)]
 pub struct Variable {
     pub name: String,
     /// What it holds. The type of the value is a pointer to that.
@@ -361,7 +362,7 @@ pub struct Variable {
     pub space: u32,
     pub value: Option<ValueId>,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Function {
     pub name: String,
     pub ty: TypeId,
@@ -381,7 +382,7 @@ pub enum Metadata {
     /// Something for a debugger.
     Other,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Module {
     pub types: Vec<Type>,
     pub values: Vec<Value>,

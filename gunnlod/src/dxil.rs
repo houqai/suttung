@@ -379,7 +379,7 @@ pub fn parse_library(container: &[u8]) -> Result<Vec<(String, Shader)>> {
         };
         let name = module.text(name).unwrap_or(&module.functions[main].name).to_string();
         all.push((name, Shader {
-            stage: Stage::Rays, inputs: Vec::new(), module: module.clone(), main, ranges: ranges.clone(),
+            stage: Stage::Rays, inputs: Vec::new(), module: with_calls(&module, main)?, main, ranges: ranges.clone(),
             signature: Default::default(), threads: [1; 3], early_tests: false, patch: None, mesh: None, ray: Some(ray),
         }));
     }
@@ -388,7 +388,7 @@ pub fn parse_library(container: &[u8]) -> Result<Vec<(String, Shader)>> {
 
 pub fn parse(container: &[u8]) -> Result<Shader> {
     let part = dxbc::part(container, b"DXIL").ok_or("the shader has no code")?;
-    let module = Module::read(in_part(part)?)?;
+    let mut module = Module::read(in_part(part)?)?;
     let list = |name: &str| module.names.get(name).and_then(|ids| ids.first()).copied();
     let kind = module.node(list("dx.shaderModel"));
     let stage = match kind.first().and_then(|i| module.text(*i)) {
@@ -470,8 +470,216 @@ pub fn parse(container: &[u8]) -> Result<Shader> {
             _ => {}
         }
     }
+    if calls_functions(&module, main)? {
+        inline_calls(&mut module, main)?;
+    }
+    if let Some(f) = patch.as_ref().and_then(|p| p.function) {
+        if f != main && calls_functions(&module, f)? {
+            inline_calls(&mut module, f)?;
+        }
+    }
     let inputs = dxbc::inputs(container).unwrap_or_default();
     Ok(Shader { stage, inputs, main, ranges, signature, threads, early_tests, patch, mesh, ray: None, module: Arc::new(module) })
+}
+
+/// Whether a function calls another one that is not built in.
+fn calls_functions(module: &Module, which: usize) -> Result<bool> {
+    let function = &module.functions[which];
+    for body in &function.blocks {
+        for i in body {
+            let Operation::Call(f, _) = &i.operation else { continue };
+            let Value::Function(_, callee) = module.value(function, *f)? else { continue };
+            let name = &module.functions[*callee].name;
+            if !name.starts_with("dx.op.") && !name.starts_with("llvm.") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Copies the code of each called function into the one that calls it.
+///
+/// The code of a function is a set of blocks that starts at the first one, and the call is a
+/// place where the blocks of the caller continue after the callee. The call itself has no place:
+/// the value it returns comes from the block in which the callee returns, taken by a phi node.
+fn inline_calls(module: &mut Module, main: usize) -> Result<()> {
+    inline_called(module, main, &mut Vec::new())
+}
+
+fn inline_called(module: &mut Module, which: usize, stack: &mut Vec<usize>) -> Result<()> {
+    if stack.contains(&which) {
+        return Err("recursive functions are not supported".into());
+    }
+    stack.push(which);
+    loop {
+        let mut found = None;
+        {
+            let function = &module.functions[which];
+            'search: for (at, body) in function.blocks.iter().enumerate() {
+                for (n, i) in body.iter().enumerate() {
+                    let Operation::Call(f, arguments) = &i.operation else { continue };
+                    let Value::Function(_, callee) = module.value(function, *f)? else { continue };
+                    let name = &module.functions[*callee].name;
+                    if name.starts_with("dx.op.") || name.starts_with("llvm.") { continue; }
+                    found = Some((at, n, *callee, i.result, arguments.clone()));
+                    break 'search;
+                }
+            }
+        }
+        let Some((block, at, callee, result, arguments)) = found else { break };
+        inline_called(module, callee, stack)?;
+
+        let code = module.functions[callee].clone();
+        if code.blocks.is_empty() {
+            stack.pop();
+            return Err(format!("the function {} has no code", code.name));
+        }
+        let count = match &module.types[code.ty] {
+            Type::Function(_, parameters) => parameters.len(),
+            _ => {
+                stack.pop();
+                return Err("a function without a type is called".into());
+            }
+        };
+        if count != arguments.len() {
+            stack.pop();
+            return Err(format!("the function {} is called with the wrong number of arguments", code.name));
+        }
+        if code.values.len() < count {
+            stack.pop();
+            return Err(format!("the function {} is missing its parameters", code.name));
+        }
+        let base = module.values.len();
+        let mut places: HashMap<ValueId, ValueId> = HashMap::new();
+        for (i, argument) in arguments.iter().enumerate() {
+            places.insert(base + i, *argument);
+        }
+        let first = module.functions[which].blocks.len();
+        {
+            let caller = &mut module.functions[which];
+            let mut placed = Vec::with_capacity(code.values.len() - count);
+            for (i, value) in code.values.iter().enumerate().skip(count) {
+                let at = caller.values.len();
+                caller.values.push(match value {
+                    Value::Local(ty) => Value::Local(*ty),
+                    other => other.clone(),
+                });
+                places.insert(base + i, base + at);
+                placed.push((i, at));
+            }
+            // Constants may name other values of their function.
+            for (i, at) in placed {
+                if let Value::Constant(ty, constant) = &code.values[i] {
+                    caller.values[at] = Value::Constant(*ty, remap_constant(constant, base, &places)?);
+                }
+            }
+            // The code of the callee goes before the rest of the block that calls it.
+            let body = &mut caller.blocks[block];
+            body.remove(at);
+            let suffix = body.split_off(at);
+            for code_block in &code.blocks {
+                let mut copy = Vec::with_capacity(code_block.len());
+                for i in code_block {
+                    let operation = remap_operation(&i.operation, base, &places, first)?;
+                    let result = match i.result {
+                        Some(id) if id < base => Some(id),
+                        Some(id) => Some(*places.get(&id).ok_or("a value of a called function has no place")?),
+                        None => None,
+                    };
+                    copy.push(Instruction { result, operation });
+                }
+                caller.blocks.push(copy);
+            }
+            let after = caller.blocks.len();
+            caller.blocks.push(suffix);
+            let join = result.map(|_| after + 1);
+            let mut sources = Vec::new();
+            for b in first..after {
+                if let Some(i) = caller.blocks[b].last_mut() {
+                    if let Operation::Return(value) = &i.operation {
+                        let value = *value;
+                        if result.is_some() {
+                            let value = value.ok_or("a function without a value is called for one")?;
+                            sources.push((value, b));
+                        }
+                        i.operation = Operation::Jump(join.unwrap_or(after));
+                    }
+                }
+            }
+            caller.blocks[block].push(Instruction { result: None, operation: Operation::Jump(first) });
+            if let Some(id) = result {
+                caller.blocks.push(vec![
+                    Instruction { result: Some(id), operation: Operation::Phi(sources) },
+                    Instruction { result: None, operation: Operation::Jump(after) },
+                ]);
+            }
+        }
+    }
+    stack.pop();
+    Ok(())
+}
+
+fn remap_constant(constant: &Constant, base: usize, places: &HashMap<ValueId, ValueId>) -> Result<Constant> {
+    let value = |id: ValueId| -> Result<ValueId> {
+        if id < base { Ok(id) } else { places.get(&id).copied().ok_or_else(|| "a value of a called function has no place".into()) }
+    };
+    Ok(match constant {
+        Constant::List(all) => Constant::List(all.iter().map(|v| value(*v)).collect::<Result<_>>()?),
+        Constant::Cast(kind, from) => Constant::Cast(*kind, value(*from)?),
+        Constant::Address(path) => Constant::Address(path.iter().map(|v| value(*v)).collect::<Result<_>>()?),
+        other => other.clone(),
+    })
+}
+
+fn remap_operation(operation: &Operation, base: usize, places: &HashMap<ValueId, ValueId>, first: BlockId) -> Result<Operation> {
+    let value = |id: ValueId| -> Result<ValueId> {
+        if id < base { Ok(id) } else { places.get(&id).copied().ok_or_else(|| "a value of a called function has no place".into()) }
+    };
+    let block = |id: BlockId| first + id;
+    Ok(match operation {
+        Operation::Binary(kind, a, b) => Operation::Binary(*kind, value(*a)?, value(*b)?),
+        Operation::Cast(kind, a) => Operation::Cast(*kind, value(*a)?),
+        Operation::Compare(predicate, a, b) => Operation::Compare(*predicate, value(*a)?, value(*b)?),
+        Operation::Select(c, a, b) => Operation::Select(value(*c)?, value(*a)?, value(*b)?),
+        Operation::Extract(a, indices) => Operation::Extract(value(*a)?, indices.clone()),
+        Operation::ExtractElement(v, i) => Operation::ExtractElement(value(*v)?, value(*i)?),
+        Operation::InsertElement(v, e, i) => Operation::InsertElement(value(*v)?, value(*e)?, value(*i)?),
+        Operation::Shuffle(a, b, mask) => Operation::Shuffle(value(*a)?, value(*b)?, value(*mask)?),
+        Operation::InsertValue => Operation::InsertValue,
+        Operation::Phi(all) => Operation::Phi(all.iter().map(|(v, b)| Ok((value(*v)?, block(*b)))).collect::<Result<_>>()?),
+        Operation::Allocate(ty) => Operation::Allocate(*ty),
+        Operation::Load(a) => Operation::Load(value(*a)?),
+        Operation::Store(a, v) => Operation::Store(value(*a)?, value(*v)?),
+        Operation::Address(all) => Operation::Address(all.iter().map(|v| value(*v)).collect::<Result<_>>()?),
+        Operation::Call(f, args) => {
+            Operation::Call(value(*f)?, args.iter().map(|v| value(*v)).collect::<Result<_>>()?)
+        }
+        Operation::Atomic(op, a, v) => Operation::Atomic(*op, value(*a)?, value(*v)?),
+        Operation::Exchange(a, e, n) => Operation::Exchange(value(*a)?, value(*e)?, value(*n)?),
+        Operation::Fence => Operation::Fence,
+        Operation::Return(v) => Operation::Return(match v {
+            Some(v) => Some(value(*v)?),
+            None => None,
+        }),
+        Operation::Jump(b) => Operation::Jump(block(*b)),
+        Operation::Branch(c, a, b) => Operation::Branch(value(*c)?, block(*a), block(*b)),
+        Operation::Switch(v, default, cases) => Operation::Switch(
+            value(*v)?, block(*default),
+            cases.iter().map(|(v, b)| Ok((value(*v)?, block(*b)))).collect::<Result<_>>()?,
+        ),
+        Operation::Unreachable => Operation::Unreachable,
+    })
+}
+
+/// A module for a shader that calls functions, with the calls written out.
+fn with_calls(module: &Arc<Module>, main: usize) -> Result<Arc<Module>> {
+    if !calls_functions(module, main)? {
+        return Ok(module.clone());
+    }
+    let mut copy = (**module).clone();
+    inline_calls(&mut copy, main)?;
+    Ok(Arc::new(copy))
 }
 
 impl Shader {
@@ -3433,7 +3641,16 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy().to_string();
             if name.starts_with("lib_") {
                 match compile_library(&container) {
-                    Ok(shaders) => assert_eq!(shaders, if name.contains("subobjects") { 2 } else { 8 }),
+                    Ok(shaders) => {
+                        let expected = if name.contains("subobjects") {
+                            2
+                        } else if name.contains("functions") {
+                            1
+                        } else {
+                            8
+                        };
+                        assert_eq!(shaders, expected);
+                    }
                     Err(e) => problems.push(format!("{path:?}: {e}")),
                 }
                 continue;
