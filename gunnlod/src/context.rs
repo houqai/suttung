@@ -15,7 +15,7 @@ use crate::resource::*;
 use crate::screen::Screen;
 use crate::state::{query_kind, *};
 use crate::work::Later;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -80,8 +80,10 @@ struct TessState {
     factors: Memory,
     /// Where a domain shader writes its vertices when it runs as a compute kernel.
     output: Option<Memory>,
-    /// The coordinates that the kernel evaluates, one for each of those vertices.
+    /// The domain coordinates that a tessellated draw evaluates or records.
     coordinates: Option<Memory>,
+    /// How many corners Metal's tessellator has written to the output buffer.
+    counts: Option<Memory>,
 }
 /// The vertices and indices that a geometry shader produced for one draw.
 #[derive(Clone)]
@@ -384,6 +386,10 @@ pub struct State {
     pipelines: HashMap<PipelineKey, Later<Option<Obj>>>,
     /// Compute pipelines for vertex capture, by shader, layout, strides and index kind.
     capture_states: HashMap<(u64, u64, [u32; VERTEX_BUFFERS], Option<usize>), Option<Obj>>,
+    /// Render pipelines that capture tessellated points, by domain and hull shader.
+    patch_capture_states: HashMap<(u64, u64), Option<Obj>>,
+    /// A small target for passes that only run a vertex function.
+    capture_target: Option<Obj>,
     /// How many vertices the program's buffers received from stream output.
     pub stream_counts: HashMap<usize, u32>,
     tess: Option<TessState>,
@@ -490,6 +496,8 @@ impl Context {
             told: Told::default(),
             pipelines: HashMap::new(),
             capture_states: HashMap::new(),
+            patch_capture_states: HashMap::new(),
+            capture_target: None,
             stream_counts: HashMap::new(),
             tess: None,
             gs: None,
@@ -967,6 +975,27 @@ impl State {
         let id = e.0;
         self.encoder = Encoder::Compute(e);
         id
+    }
+    /// Starts a pass whose vertex function writes memory and draws nothing.
+    fn capture_encoder(&mut self) -> Option<Id> {
+        const BGRA8_UNORM: u32 = 80;
+        self.end_encoder();
+        self.finish_clears();
+        if self.capture_target.is_none() {
+            self.capture_target = spare_texture(self.gpu.device, (1, 1, BGRA8_UNORM));
+        }
+        let texture = self.capture_target.as_ref()?.0;
+        let pass = metal::new(c"MTLRenderPassDescriptor");
+        let c = msg!(msg!(pass.0, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+        msg!(c, "setTexture:", texture => Id; ());
+        msg!(c, "setLoadAction:", 0 => usize; ());
+        msg!(c, "setStoreAction:", 0 => usize; ());
+        let commands = self.commands();
+        let e = Obj::retain(msg!(commands, "renderCommandEncoderWithDescriptor:", pass.0 => Id; Id))?;
+        let id = e.0;
+        self.encoder = Encoder::Render(e);
+        self.told = Told::default();
+        Some(id)
     }
 
     // --- Clearing ---
@@ -2177,12 +2206,15 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     }
                     let memory = tess.as_ref().and_then(|t| match which {
                         Shared::Info => None,
-                        Shared::Vertices if role == Role::DomainBuffer => t.output.as_ref(),
+                        Shared::Vertices if matches!(role, Role::DomainBuffer | Role::DomainCapture) => {
+                            t.output.as_ref()
+                        }
                         Shared::Vertices => Some(&t.capture),
                         Shared::Points => Some(&t.points),
                         Shared::Patches => Some(&t.patches),
                         Shared::Factors => Some(&t.factors),
                         Shared::Coordinates => t.coordinates.as_ref(),
+                        Shared::Counts if role == Role::DomainCapture => t.counts.as_ref(),
                         Shared::Indices => None,
                         Shared::Counts => None,
                     });
@@ -2214,7 +2246,13 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let domain = self.bound.stages[DOMAIN].shader.clone()?;
         let hull = hull_shader.hull.clone()?;
         let isoline = hull.tess.domain == 1;
-        let domain_role = if isoline { Role::DomainBuffer } else { Role::Usual };
+        let domain_role = if isoline {
+            Role::DomainBuffer
+        } else if hull.tess.primitive == 1 {
+            Role::DomainCapture
+        } else {
+            Role::Usual
+        };
         if domain.code.compiled(domain_role).is_none() {
             return None;
         }
@@ -2273,7 +2311,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         }
         let info = [capture_stride, count, 0, patches_per_instance, input_count, output_count, control_stride, patch_stride];
         self.tess = Some(TessState {
-            info, capture: capture.clone(), points, patches, factors, output: None, coordinates: None,
+            info, capture: capture.clone(), points, patches, factors, output: None, coordinates: None, counts: None,
         });
         {
             let e = self.compute();
@@ -2385,6 +2423,121 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             msg!(e,
                 "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
                 primitive => usize, indices.len() => usize, 1 => usize, state.indices.buffer() => Id,
+                state.indices.offset => usize; ());
+            self.changed |= changed::VERTICES;
+            return Some(());
+        }
+        if hull.tess.primitive == 1 {
+            // Triangles and quads are made by Metal's tessellator. A vertex function that writes
+            // memory collects each corner it makes; the duplicate domain locations are dropped
+            // here, and the point list is then drawn from the remaining vertices.
+            let patch = crate::dxil::Patch::new(
+                hull.tess.input_count, hull.tess.output_count, hull.tess.domain, hull.tess.partition,
+                hull.tess.primitive, hull.tess.most,
+            );
+            let compiled = domain.code.compiled(Role::DomainCapture)?;
+            let key = (domain.id, hull_shader.id);
+            let pipeline = match self.patch_capture_states.get(&key) {
+                Some(pipeline) => pipeline.clone(),
+                None => {
+                    let made = patch_capture_pipeline(self.gpu.device, compiled, &patch).map_err(once).ok();
+                    self.patch_capture_states.insert(key, made.clone());
+                    made
+                }
+            };
+            let Some(pipeline) = pipeline else { return None; };
+            let stride = compiled.stride as usize;
+            let edge = hull.tess.most.clamp(1.0, 64.0).ceil() as u32;
+            let grid = edge.checked_add(5)?;
+            // Metal calls the vertex function for every corner of every tessellated triangle.
+            // Eight times the points of a grid is enough for all of them.
+            let per_patch = grid.checked_mul(grid)?.checked_mul(8)?;
+            let capacity = total_patches.checked_mul(per_patch)?;
+            let vertices_size = (capacity as usize).checked_mul(stride)?.checked_mul(4)?;
+            let Some(vertices) = self.gpu.allocate_short(vertices_size) else {
+                once("the tessellated point buffer is too large".into());
+                return None;
+            };
+            let keys_size = (capacity as usize).checked_mul(16)?;
+            let Some(keys) = self.gpu.allocate_short(keys_size) else {
+                once("the tessellated point buffer is too large".into());
+                return None;
+            };
+            let counts = self.gpu.allocate_short(4)?;
+            unsafe { counts.contents().write_bytes(0, 4); }
+            {
+                let state = self.tess.as_mut()?;
+                state.info[0] = stride as u32;
+                state.info[2] = capacity;
+                state.output = Some(vertices.clone());
+                state.counts = Some(counts.clone());
+                state.coordinates = Some(keys.clone());
+            }
+            let e = self.capture_encoder()?;
+            msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
+            self.bind_code(e, DOMAIN, VERTEX, &domain.code, Role::DomainCapture);
+            let factors = self.tess.as_ref()?.factors.clone();
+            msg!(e, "setTessellationFactorBuffer:offset:instanceStride:", factors.buffer() => Id,
+                factors.offset => usize, 0 => usize; ());
+            msg!(e,
+                "drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:",
+                output_count as usize => usize, 0 => usize, total_patches as usize => usize,
+                std::ptr::null_mut() => Id, 0 => usize, 1 => usize, 0 => usize; ());
+            let serial = self.gpu.open.load(SeqCst);
+            self.commit();
+            self.gpu.wait(serial);
+            let written = unsafe { (counts.contents() as *const u32).read_volatile() };
+            let invocations = written.min(capacity);
+            if written > capacity {
+                once("the tessellator made more corners than the capture buffer can hold".into());
+            }
+            if invocations == 0 {
+                self.tess = None;
+                return Some(());
+            }
+            // One point for each domain location, whichever corner first produced it.
+            let key_words = keys.contents() as *const u32;
+            let mut seen = HashSet::new();
+            let mut unique = Vec::new();
+            for slot in 0..invocations {
+                let at = slot as usize * 4;
+                let key = unsafe {
+                    [
+                        key_words.add(at).read_volatile(),
+                        key_words.add(at + 1).read_volatile(),
+                        key_words.add(at + 2).read_volatile(),
+                        key_words.add(at + 3).read_volatile(),
+                    ]
+                };
+                if seen.insert(key) {
+                    unique.push(slot);
+                }
+            }
+            if unique.is_empty() {
+                self.tess = None;
+                return Some(());
+            }
+            let indices = self.gpu.allocate_short(unique.len() * 4)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(unique.as_ptr(), indices.contents() as *mut u32, unique.len());
+            }
+            self.tess = None;
+            self.gs = Some(GsState {
+                info: Vec::new(),
+                capture,
+                vertices,
+                indices,
+                counts: self.zeros.clone(),
+                output: Gs { output: 1, ..Gs::default() },
+                from_vertex: None,
+                source: Some(domain),
+            });
+            let (e, primitive) = self.prepare()?;
+            let state = self.gs.clone()?;
+            self.tell_buffer(e, VERTEX, 0, &state.vertices, 0);
+            msg!(e,
+                "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
+                primitive => usize, unique.len() => usize, 1 => usize, state.indices.buffer() => Id,
                 state.indices.offset => usize; ());
             self.changed |= changed::VERTICES;
             return Some(());
@@ -3397,6 +3550,28 @@ fn capture_pipeline(
     Obj::owned(msg!(device, "newComputePipelineStateWithDescriptor:options:reflection:error:",
         d.0 => Id, 0 => usize, null => Id, &mut problem => *mut Id; Id))
         .ok_or_else(|| format!("Metal cannot make a pipeline for vertices: {}", metal::error(problem)))
+}
+/// Makes a render pipeline whose tessellation vertex function writes its outputs to memory.
+fn patch_capture_pipeline(
+    device: Id, compiled: &Compiled, patch: &crate::dxil::Patch,
+) -> Result<Obj, String> {
+    const PARTITIONS: [usize; 5] = [1, 1, 0, 2, 3];
+    const BGRA8_UNORM: usize = 80;
+    let d = metal::new(c"MTLRenderPipelineDescriptor");
+    msg!(d.0, "setRasterizationEnabled:", false => bool; ());
+    msg!(d.0, "setVertexFunction:", compiled.function.0 => Id; ());
+    msg!(d.0, "setTessellationPartitionMode:", PARTITIONS[patch.partition.min(4) as usize] => usize; ());
+    msg!(d.0, "setTessellationFactorStepFunction:", 1 => usize; ());
+    msg!(d.0, "setTessellationOutputWindingOrder:", (patch.primitive == 3) as usize => usize; ());
+    msg!(d.0, "setMaxTessellationFactor:", most_factor(patch) => usize; ());
+    // The pass needs one target, even though the vertex function writes nothing into it.
+    let colors = msg!(d.0, "colorAttachments"; Id);
+    let c = msg!(colors, "objectAtIndexedSubscript:", 0 => usize; Id);
+    msg!(c, "setPixelFormat:", BGRA8_UNORM => usize; ());
+    let mut problem: Id = std::ptr::null_mut();
+    Obj::owned(msg!(device, "newRenderPipelineStateWithDescriptor:error:", d.0 => Id,
+        &mut problem => *mut Id; Id))
+        .ok_or_else(|| format!("Metal cannot make a tessellation capture pipeline: {}", metal::error(problem)))
 }
 /// Writes captured vertices to one stream output buffer.
 fn stream_pipeline() -> Option<&'static Obj> {

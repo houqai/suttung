@@ -1876,6 +1876,117 @@ static void isoline_tessellation() {
     context->ClearState();
 }
 
+/// Triangle and quad patches with point output, from tests/exe/tess_point_*. All factors are two,
+/// so a triangle gives seven points and a quad nine. Each point adds its domain coordinate to the
+/// target, which shows whether the tessellator made a point once or several times.
+static void tessellation_points() {
+    Texture target = texture(32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}}, {{"SV_Position", 0, 1, 3, 0, 15}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0), flt(0, 0, 0, 1)}).op(RET);
+    Shader p{PIXEL, {{"TEXCOORD", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    Buffer params = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    set_color(params, 2, 2, 0, 0.25f);
+    context->VSSetShader(vs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->HSSetConstantBuffers(0, 1, &params.p);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(32, 32);
+    D3D11_BLEND_DESC bd = {};
+    bd.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                          D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL};
+    Ptr<ID3D11BlendState> add;
+    CHECK(device->CreateBlendState(&bd, &add) == S_OK);
+    context->OMSetBlendState(add, nullptr, ~0u);
+    std::string tri_hs_code = file("tess_point_tri_hs.dxbc"), tri_ds_code = file("tess_point_tri_ds.dxbc");
+    std::string quad_hs_code = file("tess_point_quad_hs.dxbc"), quad_ds_code = file("tess_point_quad_ds.dxbc");
+    Ptr<ID3D11HullShader> tri_hs, quad_hs;
+    Ptr<ID3D11DomainShader> tri_ds, quad_ds;
+    CHECK(device->CreateHullShader(tri_hs_code.data(), tri_hs_code.size(), nullptr, &tri_hs) == S_OK);
+    CHECK(device->CreateHullShader(quad_hs_code.data(), quad_hs_code.size(), nullptr, &quad_hs) == S_OK);
+    CHECK(device->CreateDomainShader(tri_ds_code.data(), tri_ds_code.size(), nullptr, &tri_ds) == S_OK);
+    CHECK(device->CreateDomainShader(quad_ds_code.data(), quad_ds_code.size(), nullptr, &quad_ds) == S_OK);
+    const int tri_expected[7][2] = {
+        {255, 0}, {0, 255}, {0, 0}, {128, 128}, {128, 0}, {0, 128}, {85, 85},
+    };
+    const int quad_expected[9][2] = {
+        {0, 0}, {128, 0}, {255, 0}, {0, 128}, {128, 128}, {255, 128}, {0, 255}, {128, 255}, {255, 255},
+    };
+    auto check = [&](const std::vector<uint32_t> &out, const int expected[][2], int count) {
+        bool seen[9] = {};
+        for (uint32_t pixel : out) {
+            if (pixel == 0) {
+                continue;
+            }
+            int red = pixel & 0xff, green = pixel >> 8 & 0xff, blue = pixel >> 16 & 0xff;
+            CHECK(abs(blue - 64) <= 2 && (pixel >> 24) == 255);
+            bool known = false;
+            for (int i = 0; i < count; i++) {
+                if (abs(red - expected[i][0]) <= 2 && abs(green - expected[i][1]) <= 2) {
+                    seen[i] = known = true;
+                }
+            }
+            CHECK(known);
+        }
+        for (int i = 0; i < count; i++) {
+            CHECK(seen[i]);
+        }
+    };
+    auto count = [&](const std::vector<uint32_t> &out, int expected) {
+        std::vector<uint32_t> colors;
+        for (uint32_t pixel : out) {
+            if (pixel == 0) {
+                continue;
+            }
+            CHECK(abs((int)(pixel >> 16 & 0xff) - 64) <= 2 && (pixel >> 24) == 255);
+            uint32_t color = pixel & 0xffffff;
+            bool seen = false;
+            for (uint32_t other : colors) {
+                seen |= other == color;
+            }
+            if (!seen) {
+                colors.push_back(color);
+            }
+        }
+        CHECK((int)colors.size() == expected);
+    };
+    float zero[4] = {};
+    context->HSSetShader(tri_hs, nullptr, 0);
+    context->DSSetShader(tri_ds, nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(3, 0);
+    check(read(target), tri_expected, 7);
+    context->HSSetShader(quad_hs, nullptr, 0);
+    context->DSSetShader(quad_ds, nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(4, 0);
+    check(read(target), quad_expected, 9);
+    // A factor of three makes twelve points on a triangle and sixteen on a quad.
+    set_color(params, 3, 3, 0, 0.25f);
+    context->HSSetShader(tri_hs, nullptr, 0);
+    context->DSSetShader(tri_ds, nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(3, 0);
+    count(read(target), 12);
+    context->HSSetShader(quad_hs, nullptr, 0);
+    context->DSSetShader(quad_ds, nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(4, 0);
+    count(read(target), 16);
+    context->ClearState();
+}
+
 /// A geometry shader from tests/exe/gs_quad.dxbc, compiled by FXC from a triangle stream that turns
 /// each point into a quad and also writes one vertex after a cut. The vertex shader here puts its
 /// outputs in the opposite registers to the geometry shader's input signature, so they have to be
@@ -2509,6 +2620,7 @@ int main(int argc, char **argv) {
     hdr_swap_chain();
     tessellation();
     isoline_tessellation();
+    tessellation_points();
     CHECK(context->Release() == 0);
     CHECK(device->Release() == 0);
     puts(failures ? "failed" : "done");

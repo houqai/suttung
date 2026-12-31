@@ -45,7 +45,7 @@ pub enum Memory {
     Patches,
     /// How finely Metal divides each patch.
     Factors,
-    /// Where a tessellated draw puts its domain coordinates.
+    /// Domain coordinates that a tessellated draw hands to, or takes from, memory.
     Coordinates,
 }
 /// What a shader is translated for.
@@ -60,6 +60,8 @@ pub enum Role {
     Patch,
     /// A domain shader writes to memory, one thread for each tessellated point.
     DomainBuffer,
+    /// A domain shader writes its outputs for every corner that Metal's tessellator makes.
+    DomainCapture,
 }
 /// The start of a vertex shader that writes to memory.
 pub const CAPTURE_START: &str = "\
@@ -1303,9 +1305,18 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             return Err("tessellated points are only read on lines".into());
         }
     }
+    if role == Role::DomainCapture {
+        if shader.stage != Stage::Domain {
+            return Err("only a domain shader captures tessellated points".into());
+        }
+        if shader.tess.is_some_and(|t| !matches!(t.domain, 2 | 3)) {
+            return Err("Metal tessellates only triangle and quad patches".into());
+        }
+    }
     let capture = role == Role::Capture;
     let domain_buffer = role == Role::DomainBuffer;
-    if domain && !domain_buffer && shader.tess.is_some_and(|t| t.domain == 1) {
+    let domain_capture = role == Role::DomainCapture;
+    if domain && !domain_buffer && !domain_capture && shader.tess.is_some_and(|t| t.domain == 1) {
         return Err("tessellated lines do not run as a patch".into());
     }
     let dual_source = role == Role::DualSource;
@@ -1492,6 +1503,15 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Patches, "const device uint* patches"),
             (Memory::Vertices, "device uint* vertices"),
             (Memory::Coordinates, "const device float4* coordinates"),
+        ]
+    } else if domain_capture {
+        &[
+            (Memory::Info, "constant uint* info"),
+            (Memory::Points, "const device uint* points"),
+            (Memory::Patches, "const device uint* patches"),
+            (Memory::Vertices, "device uint* vertices"),
+            (Memory::Counts, "device atomic_uint* counts"),
+            (Memory::Coordinates, "device uint4* keys"),
         ]
     } else if hull && role == Role::Patch {
         &[
@@ -1716,12 +1736,21 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         let _ = writeln!(finish, "out.{name} = {value};");
     };
     let mut has_output = false;
-    if capture || domain_buffer {
+    if capture || domain_buffer || domain_capture {
         let mut stores = String::new();
         for e in shader.outputs.iter().filter(|e| e.register != u32::MAX) {
-            for c in components(e.mask) {
-                let _ = writeln!(stores, "vertices[at + {}u] = o[{}].{};", e.register * 4 + c as u32,
-                    e.register, LETTERS[c]);
+            if domain_capture {
+                // The generated vertex shader reads whole registers, including components that
+                // the output signature leaves unused.
+                for c in 0..4 {
+                    let _ = writeln!(stores, "vertices[at + {}u] = o[{}].{};", e.register * 4 + c,
+                        e.register, LETTERS[c as usize]);
+                }
+            } else {
+                for c in components(e.mask) {
+                    let _ = writeln!(stores, "vertices[at + {}u] = o[{}].{};", e.register * 4 + c as u32,
+                        e.register, LETTERS[c]);
+                }
             }
         }
         w.epilogue = format!("{{ {stores}return; }}\n");
@@ -1843,6 +1872,13 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         start.insert_str(0, "    uint in_patch = as_type<uint>(coordinates[in_grid].z);\n");
         start.insert_str(0, "    float2 in_domain = coordinates[in_grid].xy;\n");
         parameters.push("uint in_grid [[thread_position_in_grid]]".into());
+    } else if domain_capture {
+        let ty = if w.domain == 3 { "float2" } else { "float3" };
+        parameters.push("uint in_patch [[patch_id]]".into());
+        parameters.push(format!("{ty} in_domain [[position_in_patch]]"));
+        start.insert_str(0, "    uint at = slot * info[0];\n");
+        start.insert_str(0, "    keys[slot] = uint4(uint(rint(in_domain.x * 65536.0)), uint(rint(in_domain.y * 65536.0)), in_patch, 0u);\n");
+        start.insert_str(0, "    uint slot = min(atomic_fetch_add_explicit(counts, 1u, memory_order_relaxed), info[2] - 1u);\n");
     } else if hull {
         start.insert_str(0, HULL_START);
         parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
@@ -1881,7 +1917,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
     let source = format!(
         "{HELPERS}{globals}{early}{kind} {result} {ENTRY}({}) {{\n{start}{}}}\n", parameters.join(", "), w.body
     );
-    let stride = if capture || hull || domain_buffer {
+    let stride = if capture || hull || domain_buffer || domain_capture {
         shader.outputs.iter().filter(|e| e.register != u32::MAX).map(|e| (e.register + 1) * 4).max().unwrap_or(4)
     } else {
         0

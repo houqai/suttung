@@ -138,7 +138,7 @@ pub struct Code {
     /// The same shader for other vertices, by those bits.
     others: Mutex<HashMap<u32, Arc<Code>>>,
     /// None if it cannot be used. There is one for each `Role`.
-    compiled: [OnceLock<Option<Compiled>>; 5],
+    compiled: [OnceLock<Option<Compiled>>; 6],
     pub inputs: Vec<Element>,
     pub outputs: Vec<Element>,
 }
