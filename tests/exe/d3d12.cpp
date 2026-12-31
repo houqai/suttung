@@ -2946,6 +2946,22 @@ static void debug_checks() {
     auto render_targets = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
     D3D12_CPU_DESCRIPTOR_HANDLE rtv = start(render_targets);
     device->CreateRenderTargetView(render_target, nullptr, rtv);
+    Resource depth_target = texture(8, 8, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    auto depth_targets = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+    D3D12_CPU_DESCRIPTOR_HANDLE dsv = start(depth_targets);
+    device->CreateDepthStencilView(depth_target, nullptr, dsv);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gdd = gd;
+    gdd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    gdd.DepthStencilState.DepthEnable = TRUE;
+    gdd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    gdd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    Pipeline depth_drawing;
+    CHECK(device->CreateGraphicsPipelineState(&gdd, OUT(depth_drawing)) == S_OK);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gdd_off = gdd;
+    gdd_off.DepthStencilState.DepthEnable = FALSE;
+    gdd_off.DepthStencilState.StencilEnable = FALSE;
+    Pipeline depth_ignored;
+    CHECK(device->CreateGraphicsPipelineState(&gdd_off, OUT(depth_ignored)) == S_OK);
     queue->ClearStoredMessages();
     record([&](auto *list) {
         list->SetPipelineState(drawing);
@@ -3214,6 +3230,60 @@ static void debug_checks() {
                                               D3D12_RESOURCE_STATE_RENDER_TARGET);
         list->ResourceBarrier(1, &b);
         list->ClearRenderTargetView(rtv, clear_color, 0, nullptr);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+
+    // The states of depth stencil targets used by drawing and clearing.
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(depth_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(depth_drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(depth_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(depth_drawing);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(depth_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+        list->SetPipelineState(depth_ignored);
+        list->SetGraphicsRootSignature(same_graphics);
+        list->IASetVertexBuffers(0, 1, &good_vertices);
+        list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        list->DrawInstanced(3, 1, 0, 0);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(depth_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &b);
+        list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER b = transition(depth_target, D3D12_RESOURCE_STATE_COMMON,
+                                              D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        list->ResourceBarrier(1, &b);
+        list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
     });
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_INVALID_SUBRESOURCE_STATE));
 

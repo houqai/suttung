@@ -34,6 +34,8 @@ const STATE_RESOLVE_SOURCE: u32 = 0x2000;
 const STATE_VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
 const STATE_INDEX_BUFFER: u32 = 0x2;
 const STATE_RENDER_TARGET: u32 = 0x4;
+const STATE_DEPTH_WRITE: u32 = 0x10;
+const STATE_DEPTH_READ: u32 = 0x20;
 
 pub const GRAPHICS: usize = 0;
 pub const COMPUTE: usize = 1;
@@ -135,6 +137,8 @@ pub struct List {
     textures: Mutex<HashMap<usize, TextureStates>>,
     /// The color render targets that the program last bound.
     targets: Mutex<Vec<Option<Arc<Descriptor>>>>,
+    /// The depth stencil target that the program last bound.
+    depth_target: Mutex<Option<Arc<Descriptor>>>,
     /// A bundle may change the state in ways that a list cannot see while it records.
     has_bundle: AtomicBool,
 }
@@ -425,6 +429,18 @@ impl List {
             report(&device, 9, 1, 0x21a, &text);
         }
     }
+    /// Reports a command that needs a resource in one of several states.
+    fn check_use_any(&self, what: &str, allowed: u32, state: Option<u32>) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(state) = state else { return };
+        if state != 0 && state & allowed == 0 {
+            let device = self.device.get();
+            let text = format!("The {what} needs a state in 0x{allowed:x}, but the resource is in state 0x{state:x}.");
+            report(&device, 9, 1, 0x21a, &text);
+        }
+    }
     /// The same for a resource that the command uses whole.
     fn check_resource_use(&self, body: &Arc<Body>, required: u32, what: &str) {
         if body.desc().is_none() {
@@ -487,6 +503,25 @@ impl List {
             self.check_use(what, required, self.texture_state(&body, view.attachment.level + slice * mips));
         }
     }
+    /// The same for a target that may be in one of several states.
+    fn check_target_use_any(&self, target: &Descriptor, allowed: u32, what: &str) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(view) = target.target else { return };
+        let Some(body) = target.body() else { return };
+        let Some(desc) = body.desc() else { return };
+        if view.attachment.is_3d {
+            self.check_use_any(what, allowed, self.texture_state(&body, view.attachment.level));
+            return;
+        }
+        let mips = desc.mips.max(1);
+        let first = view.attachment.slice;
+        let end = first.saturating_add(view.slices);
+        for slice in first..end {
+            self.check_use_any(what, allowed, self.texture_state(&body, view.attachment.level + slice * mips));
+        }
+    }
     /// Reports the bound color render targets that the current pipeline uses in the wrong state.
     fn check_targets(&self) {
         if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
@@ -494,12 +529,14 @@ impl List {
         }
         let Some(pipeline) = self.pipeline.lock().unwrap().clone() else { return };
         let Work::Graphics(graphics) = &pipeline.work else { return };
-        if graphics.target_count == 0 {
-            return;
-        }
         let targets = self.targets.lock().unwrap().clone();
         for target in targets.into_iter().take(graphics.target_count).flatten() {
             self.check_target_use(&target, STATE_RENDER_TARGET, "render target");
+        }
+        if graphics.has_depth {
+            if let Some(target) = self.depth_target.lock().unwrap().clone() {
+                self.check_target_use_any(&target, STATE_DEPTH_WRITE | STATE_DEPTH_READ, "depth stencil");
+            }
         }
     }
 }
@@ -519,6 +556,7 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
         vertices: Mutex::new([(0, 0, 0); VERTEX_BUFFERS]), indices: Mutex::new(None),
         states: Mutex::default(), textures: Mutex::default(),
         targets: Mutex::default(),
+        depth_target: Mutex::default(),
         has_bundle: AtomicBool::new(false),
     })
 }
@@ -546,6 +584,7 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     this.states.lock().unwrap().clear();
     this.textures.lock().unwrap().clear();
     this.targets.lock().unwrap().clear();
+    *this.depth_target.lock().unwrap() = None;
     this.has_bundle.store(false, SeqCst);
     S_OK
 }
@@ -822,7 +861,9 @@ unsafe extern "win64" fn OMSetRenderTargets(this: L, count: u32, targets: *const
     let handle = |i: usize| if is_range != 0 { *targets + i * super::descriptors::STEP } else { *targets.add(i) };
     let targets: Vec<Option<Arc<Descriptor>>> = (0..count as usize).map(|i| read(handle(i))).collect();
     *this.targets.lock().unwrap() = targets.clone();
-    this.note(Command::Targets(targets, depth.as_ref().and_then(|d| read(*d))));
+    let depth_target = depth.as_ref().and_then(|d| read(*d));
+    *this.depth_target.lock().unwrap() = depth_target.clone();
+    this.note(Command::Targets(targets, depth_target));
 }
 unsafe fn covers_all(target: &Descriptor, count: u32, rects: *const [i32; 4]) -> bool {
     let Some(t) = &target.target else { return false };
@@ -867,6 +908,11 @@ unsafe extern "win64" fn ClearDepthStencilView(
     this: L, handle: usize, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const [i32; 4],
 ) {
     let (depth, stencil) = ((flags & 1 != 0).then_some(depth), (flags & 2 != 0).then_some(stencil));
+    if depth.is_some() || stencil.is_some() {
+        if let Some(target) = read(handle) {
+            this.check_target_use(&target, STATE_DEPTH_WRITE, "depth stencil clear");
+        }
+    }
     clear(this, handle, [0.0; 4], depth, stencil, count, rects);
 }
 unsafe fn clear_access(
@@ -971,6 +1017,7 @@ unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const Pa
         let depth = first.clears().then_some(first.values[0]);
         let stencil = second.clears().then_some(second.values[1].to_bits() as u8);
         if let Some(target) = depth_target.clone().filter(|_| depth.is_some() || stencil.is_some()) {
+            this.check_target_use(&target, STATE_DEPTH_WRITE, "depth stencil clear");
             this.note(Command::Clear {
                 target, color: [0.0; 4], depth, stencil, rects: Vec::new(), predicated: false,
             });
@@ -979,10 +1026,12 @@ unsafe extern "win64" fn BeginRenderPass(this: L, count: u32, targets: *const Pa
     }
     let bound: Vec<Option<Arc<Descriptor>>> = targets.iter().map(|t| read(t.handle)).collect();
     *this.targets.lock().unwrap() = bound.clone();
+    *this.depth_target.lock().unwrap() = depth_target.clone();
     this.note(Command::Targets(bound, depth_target));
 }
 unsafe extern "win64" fn EndRenderPass(this: L) {
     this.targets.lock().unwrap().clear();
+    *this.depth_target.lock().unwrap() = None;
     let resolves = std::mem::take(&mut *this.resolves.lock().unwrap());
     this.commands().extend(resolves);
 }

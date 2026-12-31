@@ -748,6 +748,10 @@ impl DepthDesc {
     };
     /// Neither tests nor writes.
     pub const OFF: DepthDesc = DepthDesc { enabled: 0, ..DepthDesc::DEFAULT };
+    /// Whether the depth or the stencil takes part in drawing.
+    pub fn uses_depth(&self) -> bool {
+        self.enabled != 0 || self.stencil != 0
+    }
     /// From D3D12_DEPTH_STENCIL_DESC2, whose faces have masks of their own. We only have one mask.
     pub fn from_second(words: &[u32; 15]) -> DepthDesc {
         let [enabled, writes, compare, stencil, a, b, c, d, masks, e, f, g, h, ..] = *words;

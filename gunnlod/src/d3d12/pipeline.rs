@@ -182,6 +182,8 @@ pub struct Graphics {
     pub sample_mask: u32,
     /// How many render targets the pipeline state names.
     pub target_count: usize,
+    /// Whether drawing uses the depth or the stencil.
+    pub has_depth: bool,
     pub raster: RasterDesc,
     pub depth: Obj,
     /// MTLPrimitiveTopologyClass
@@ -575,6 +577,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         dual_source,
         sample_mask: d.sample_mask,
         target_count: d.target_count as usize,
+        has_depth: depth.uses_depth(),
         raster,
         depth: depth.object(gpu).ok_or(E_FAIL)?,
         // Patches become triangles.
