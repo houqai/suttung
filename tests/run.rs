@@ -177,6 +177,54 @@ fn rare_functions() {
 }
 
 #[test]
+fn first_runtime_load() {
+    // A single uncompressed file in a CAB, nested as in the redistributable.
+    fn cabinet(name: &str, data: &[u8]) -> Vec<u8> {
+        let offset = 61 + name.len();
+        let size = offset + 8 + data.len();
+        let mut cab = b"MSCF\0\0\0\0".to_vec();
+        for word in [size, 0, 44, 0, 0x10301, 1, 0, offset, 1, data.len(), 0, 0, 0] {
+            cab.extend((word as u32).to_le_bytes());
+        }
+        cab.extend(name.as_bytes());
+        cab.extend([0; 5]);
+        for _ in 0..2 {
+            cab.extend(u16::try_from(data.len()).unwrap().to_le_bytes());
+        }
+        cab.extend(data);
+        assert_eq!(cab.len(), size);
+        cab
+    }
+    let exe = build("redist", FREESTANDING);
+    let dir = exe.with_extension("home");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let installer = dir.join("steamapps/common/Steamworks Shared/_CommonRedist/vcredist/2022");
+    std::fs::create_dir_all(&installer).unwrap();
+    compile(&dir, "redist.c", &["-ffreestanding", "-DRUNTIME"], "runtime.o");
+    link(&dir, &["-shared", "-nostdlib", "-Wl,--entry=attach,--export-all-symbols,--out-implib,runtime.a",
+        "runtime.o", "-o", "VCRUNTIME140.dll"]);
+    compile(&dir, "redist.c", &["-ffreestanding", "-DPLUGIN"], "plugin.o");
+    link(&dir, &["-shared", "-nostdlib", "-Wl,--entry=attach", "plugin.o", "runtime.a", "-o", "plugin.dll"]);
+    let dll = std::fs::read(dir.join("VCRUNTIME140.dll")).unwrap();
+    std::fs::remove_file(dir.join("VCRUNTIME140.dll")).unwrap();
+    let inner = cabinet("vcruntime140.dll_amd64", &dll);
+    std::fs::write(installer.join("VC_redist.x64.exe"), cabinet("inner", &inner)).unwrap();
+    let cache = dir.join("Library/Application Support/Suttung/visual-c++");
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_suttung")).arg(&exe).current_dir(&dir)
+            .env("HOME", &dir).env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &dir).env("SUTTUNG_HIDDEN", "1")
+            .output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run();
+    std::fs::remove_file(cache.join("vcruntime140.dll")).unwrap();
+    std::fs::write(cache.join("msvcp140.dll"), &dll).unwrap();
+    run();
+}
+
+#[test]
 fn dlls() {
     let dir = &Path::new(env!("CARGO_TARGET_TMPDIR")).join("dll_files");
     std::fs::create_dir_all(dir).unwrap();

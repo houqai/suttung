@@ -12,7 +12,6 @@ const COMMON_REDIST: &str = "Steamworks Shared/_CommonRedist/vcredist";
 
 struct Series {
     subdir: &'static str,
-    sentinel: &'static str,
     families: &'static [&'static str],
     installers: &'static [&'static str],
     local: &'static [&'static str],
@@ -20,28 +19,24 @@ struct Series {
 const SERIES: [Series; 4] = [
     Series {
         subdir: "",
-        sentinel: "vcruntime140.dll",
         families: &["vcruntime140", "msvcp140", "concrt140", "vccorlib140", "vcomp140", "mfc140", "mfcm140", "vcamp140"],
         installers: &["2022/VC_redist.x64.exe", "2019/VC_redist.x64.exe"],
         local: &[],
     },
     Series {
         subdir: "2010",
-        sentinel: "msvcr100.dll",
         families: &["msvcr100", "msvcp100", "atl100", "mfc100", "mfcm100", "vcomp100"],
         installers: &["2010/vcredist_x64.exe"],
         local: &["dependencies/vcredist_x64.exe"],
     },
     Series {
         subdir: "2012",
-        sentinel: "msvcr110.dll",
         families: &["msvcr110", "msvcp110", "atl110", "mfc110", "mfcm110", "vcomp110", "vccorlib110", "vcamp110"],
         installers: &["2012/vcredist_x64.exe"],
         local: &["dependencies/vcredist_x64_2012.exe"],
     },
     Series {
         subdir: "2013",
-        sentinel: "msvcr120.dll",
         families: &["msvcr120", "msvcp120", "atl120", "mfc120", "mfcm120", "vcomp120", "vccorlib120", "vcamp120"],
         installers: &["2013/vcredist_x64.exe"],
         local: &[],
@@ -53,30 +48,38 @@ pub fn folder() -> Option<&'static Path> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     let find = || {
         let support = PathBuf::from(std::env::var_os("HOME")?).join("Library/Application Support");
-        Some(std::fs::canonicalize(support).ok()?.join("Suttung/visual-c++"))
+        // Imports can be resolved before anything has created the user's profile.
+        let root = std::fs::canonicalize(&support).or_else(|_| std::path::absolute(support)).ok()?;
+        Some(root.join("Suttung/visual-c++"))
     };
     FOLDER.get_or_init(find).as_deref()
 }
 
 fn series_for(name: &str) -> Option<usize> {
-    if !name.ends_with(".dll") {
+    if !name.ends_with(".dll") || name.contains(['/', '\\']) {
         return None;
     }
     SERIES.iter().position(|s| s.families.iter().any(|f| name.starts_with(f)))
 }
 
-fn find_installer(series: &Series, program: &Path) -> Option<PathBuf> {
+static ROOTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// Steam and the game can change the environment before loading their first native plugin.
+pub fn prepare() {
+    let _ = folder();
     let mut roots = Vec::new();
-    if let Some(games) = program.ancestors().find(|p| p.ends_with("steamapps/common")) {
-        roots.push(games.join(COMMON_REDIST));
-    }
     if let Some(steam) = std::env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH") {
         roots.push(PathBuf::from(steam).join("steamapps/common").join(COMMON_REDIST));
     }
     if let Some(home) = std::env::var_os("HOME") {
         roots.push(PathBuf::from(home).join("Library/Application Support/Steam/steamapps/common").join(COMMON_REDIST));
     }
-    for root in &roots {
+    let _ = ROOTS.set(roots);
+}
+
+fn find_installer(series: &Series, program: &Path) -> Option<PathBuf> {
+    let local = program.ancestors().find(|p| p.ends_with("steamapps/common")).map(|p| p.join(COMMON_REDIST));
+    for root in local.iter().chain(ROOTS.get().into_iter().flatten()) {
         for rel in series.installers {
             let path = root.join(rel);
             if path.exists() {
@@ -102,14 +105,20 @@ pub fn find(name: &str, program: &Path) -> Option<PathBuf> {
     let series = &SERIES[index];
     let root = folder()?;
     let target = if series.subdir.is_empty() { root.to_path_buf() } else { root.join(series.subdir) };
-    if !target.join(series.sentinel).exists() {
+    let dll = target.join(name);
+    // A previous installation may have only part of this series.
+    if !dll.is_file() {
         UNPACKED[index].get_or_init(|| {
-            if let Some(Err(e)) = find_installer(series, program).map(|i| unpack(&i, &target)) {
+            let installer = find_installer(series, program);
+            if std::env::var_os("SUTTUNG_MISSING").is_some() {
+                eprintln!("suttung: redist requested {name}, installer found {}", installer.is_some());
+            }
+            if let Some(Err(e)) = installer.map(|i| unpack(&i, &target)) {
                 eprintln!("suttung: the DLLs of Visual C++ cannot be unpacked: {e}");
             }
         });
     }
-    Some(target.join(name)).filter(|f| f.exists())
+    dll.is_file().then_some(dll)
 }
 
 fn dll_name(raw: &str) -> Option<String> {
@@ -146,7 +155,9 @@ fn archives(file: &[u8]) -> Vec<&[u8]> {
 fn unpack(installer: &Path, folder: &Path) -> std::io::Result<()> {
     let parent = folder.parent().unwrap_or(folder);
     std::fs::create_dir_all(parent)?;
-    let work = parent.join(format!("visual-c++.{}", std::process::id()));
+    let series = folder.file_name().unwrap().to_string_lossy();
+    let work = parent.join(format!(".visual-c++.{}.{series}", std::process::id()));
+    std::fs::create_dir(&work)?;
     let result = (|| {
         let done = work.join("done");
         std::fs::create_dir_all(&done)?;
@@ -177,17 +188,17 @@ fn unpack(installer: &Path, folder: &Path) -> std::io::Result<()> {
         if std::fs::read_dir(&done)?.next().is_none() {
             return Err(std::io::Error::other("nothing found in the installer"));
         }
-        // If the folder already exists (e.g. a sibling series created visual-c++), move files into it.
-        if folder.exists() {
-            for entry in std::fs::read_dir(&done)?.flatten() {
-                let target = folder.join(entry.file_name());
-                let _ = std::fs::rename(entry.path(), target);
-            }
-            Ok(())
-        } else {
-            // If another program was faster, its folder is as good.
-            std::fs::rename(&done, folder).or_else(|e| if folder.exists() { Ok(()) } else { Err(e) })
+        // A concurrent installation of an older series can create the parent folder first.
+        match std::fs::rename(&done, folder) {
+            Ok(()) => return Ok(()),
+            Err(e) if !folder.is_dir() => return Err(e),
+            Err(_) => {}
         }
+        for entry in std::fs::read_dir(&done)? {
+            let entry = entry?;
+            std::fs::rename(entry.path(), folder.join(entry.file_name()))?;
+        }
+        Ok(())
     })();
     let _ = std::fs::remove_dir_all(&work);
     result

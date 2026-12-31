@@ -83,6 +83,7 @@ fn run() -> Result<std::convert::Infallible, String> {
     }
     let path = args.first().ok_or(USAGE)?;
     drive::choose(std::path::Path::new(path));
+    redist::prepare();
     if let Err(e) = bundle::enter(path) {
         eprintln!("suttung: no name and icon for the Dock: {e}");
     }
