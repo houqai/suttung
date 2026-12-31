@@ -10,7 +10,7 @@ use crate::modules::api;
 use crate::{sync, thread};
 use std::arch::asm;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::thread::Thread;
 use std::time::Instant;
@@ -90,12 +90,12 @@ fn unpark_all(address: usize) {
 /// The Windows layout. `state` is LockCount: static initializers set it to -1.
 #[repr(C)]
 struct CriticalSection {
-    debug: usize,
-    state: AtomicI32,
-    recursion: AtomicI32,
-    owner: AtomicUsize,
-    semaphore: usize,
-    spin: usize,
+    debug: [u8; 8],
+    state: Word32,
+    recursion: Word32,
+    owner: Word,
+    semaphore: [u8; 8],
+    spin: [u8; 8],
 }
 const FREE: i32 = -1;
 const LOCKED: i32 = 0;
@@ -107,13 +107,13 @@ impl CriticalSection {
     }
     fn try_enter(&self) -> bool {
         let me = thread::current_id() as usize;
-        if self.owner.load(SeqCst) != me {
-            if self.state.compare_exchange(FREE, LOCKED, SeqCst, SeqCst).is_err() {
+        if self.owner.load() != me {
+            if !self.state.replace(FREE, LOCKED) {
                 return false;
             }
-            self.owner.store(me, SeqCst);
+            self.owner.store(me);
         }
-        self.recursion.fetch_add(1, SeqCst);
+        self.recursion.fetch_add(1);
         true
     }
     fn enter(&self) {
@@ -124,18 +124,18 @@ impl CriticalSection {
             std::hint::spin_loop();
         }
         // From here on, tell the owner that it has to wake somebody.
-        while self.state.swap(CONTENDED, SeqCst) != FREE {
-            park(self.address(), None, || self.state.load(SeqCst) == CONTENDED);
+        while self.state.swap(CONTENDED) != FREE {
+            park(self.address(), None, || self.state.fetch_add(0) == CONTENDED);
         }
-        self.owner.store(thread::current_id() as usize, SeqCst);
-        self.recursion.store(1, SeqCst);
+        self.owner.store(thread::current_id() as usize);
+        self.recursion.swap(1);
     }
     fn leave(&self) {
-        if self.recursion.fetch_sub(1, SeqCst) != 1 {
+        if self.recursion.fetch_add(-1) != 1 {
             return;
         }
-        self.owner.store(0, SeqCst);
-        if self.state.swap(FREE, SeqCst) == CONTENDED {
+        self.owner.store(0);
+        if self.state.swap(FREE) == CONTENDED {
             unpark_one(self.address());
         }
     }
@@ -143,12 +143,12 @@ impl CriticalSection {
 
 unsafe extern "win64" fn InitializeCriticalSection(cs: *mut CriticalSection) {
     cs.write(CriticalSection {
-        debug: usize::MAX, // "no debug information"
-        state: AtomicI32::new(FREE),
-        recursion: AtomicI32::new(0),
-        owner: AtomicUsize::new(0),
-        semaphore: 0,
-        spin: 0,
+        debug: [0xff; 8], // "no debug information"
+        state: Word32(UnsafeCell::new(FREE.to_le_bytes())),
+        recursion: Word32(UnsafeCell::new([0; 4])),
+        owner: Word(UnsafeCell::new([0; 8])),
+        semaphore: [0; 8],
+        spin: [0; 8],
     });
 }
 unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(cs: *mut CriticalSection, _spin: u32) -> Bool {
@@ -174,10 +174,30 @@ unsafe extern "win64" fn LeaveCriticalSection(cs: *const CriticalSection) {
 unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
     // Some C runtimes still enter it while the program ends, so it stays free.
     InitializeCriticalSection(cs);
-    (*cs).debug = 0;
+    (*cs).debug = [0; 8];
 }
 
 // --- Words that may be unaligned ---
+
+/// Critical sections in packed structures still need atomic access to each 32-bit counter.
+#[repr(transparent)]
+struct Word32(UnsafeCell<[u8; 4]>);
+
+impl Word32 {
+    fn fetch_add(&self, mut v: i32) -> i32 {
+        unsafe { asm!("lock xadd [{}], {:e}", in(reg) self, inout(reg) v, options(nostack)) };
+        v
+    }
+    fn swap(&self, mut v: i32) -> i32 {
+        unsafe { asm!("xchg [{}], {:e}", in(reg) self, inout(reg) v, options(nostack)) };
+        v
+    }
+    fn replace(&self, expected: i32, new: i32) -> bool {
+        let mut seen = expected;
+        unsafe { asm!("lock cmpxchg [{}], {:e}", in(reg) self, in(reg) new, inout("eax") seen, options(nostack)) };
+        seen == expected
+    }
+}
 
 /// An atomic 64-bit word at any address. Windows programs may put SRW locks and condition
 /// variables in packed structures, while Rust atomics must be aligned.
@@ -185,6 +205,9 @@ unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
 struct Word(UnsafeCell<[u8; 8]>);
 
 impl Word {
+    fn store(&self, v: usize) {
+        unsafe { asm!("xchg [{}], {}", in(reg) self, inout(reg) v => _, options(nostack)) };
+    }
     fn load(&self) -> usize {
         self.fetch_add(0)
     }

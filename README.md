@@ -93,11 +93,13 @@ neither do games that need protection against cheating.
 - Resources of programs, asynchronous file access, completion ports, timers.
 - Visual C++ runtime DLLs that a program brings along. If it does not, they come from the Microsoft
   Visual C++ 2010–2022 installers that Steam downloads with many games. They are unpacked once, into
-  `~/Library/Application Support/Suttung/visual-c++`, and never run.
+  `~/Library/Application Support/Suttung/visual-c++`, and never run. Missing DLLs are unpacked again
+  when needed, even if the game changes its environment before loading a plugin.
 - The network: TCP and UDP sockets for IPv4 and IPv6 that wait, do not wait, report events, or work in the
   background with events, completion ports and `AcceptEx`/`ConnectEx`; names, network adapters, and WinHTTP.
   macOS checks the certificates for HTTPS, and programs that check them on their own find the authorities of
-  macOS in the store `ROOT`.
+  macOS in the store `ROOT`. Programs can add encoded certificates to private memory stores.
+  This leaves the macOS keychain and the authorities trusted by Schannel unchanged.
 - SSPI package discovery, credential queries and Schannel client streams. TLS 1.2 works with
   Secure Transport. Clients that allow TLS 1.3 use the system LibreSSL when its x86-64
   `/usr/lib/libssl.48.dylib` interface is available. A TLS 1.3-only request fails if it is unavailable.

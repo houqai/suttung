@@ -16,12 +16,14 @@ api! {
     CertOpenStore CertOpenSystemStoreW CertOpenSystemStoreA CertCloseStore CertEnumCertificatesInStore
     CertFindCertificateInStore CertGetIssuerCertificateFromStore CertCreateCertificateContext
     CertFreeCertificateContext CertDuplicateCertificateContext CertGetCertificateContextProperty
+    CertAddEncodedCertificateToStore
     CertNameToStrA CertNameToStrW
     CryptQueryObject CryptMsgOpenToDecode CryptMsgUpdate CryptMsgGetParam CryptMsgClose CryptDecodeObjectEx
     CryptMemAlloc CryptMemRealloc CryptMemFree CryptProtectData CryptUnprotectData
 }
 
 const ERROR_MORE_DATA: u32 = 234;
+const CRYPT_E_EXISTS: u32 = 0x8009_2005;
 const CRYPT_E_INVALID_MSG_TYPE: u32 = 0x8009_1004;
 const CRYPT_E_INVALID_INDEX: u32 = 0x8009_1008;
 const CRYPT_E_BAD_ENCODE: u32 = 0x8009_2002;
@@ -140,6 +142,7 @@ pub(crate) struct Certificate {
     info: *const u64,
     store: Handle,
     users: AtomicU32,
+    index: usize,
     bytes: Vec<u8>,
     _info: Vec<u64>,
 }
@@ -191,10 +194,17 @@ fn file_time(time: &Item) -> Option<u64> {
 }
 
 struct Store {
-    certificates: Vec<Vec<u8>>,
+    certificates: Mutex<Vec<Vec<u8>>>,
+    writable: bool,
 }
-unsafe extern "win64" fn CertOpenStore(provider: usize, _encoding: u32, _key: usize, _flags: u32, parameter: usize) -> Handle {
+fn new_store(list: Vec<Vec<u8>>, writable: bool) -> Handle {
+    let store = Store { certificates: Mutex::new(list), writable };
+    sync::create(None, sync::Kind::Other(Arc::new(store)))
+}
+unsafe extern "win64" fn CertOpenStore(provider: usize, _encoding: u32, _key: usize, flags: u32, parameter: usize) -> Handle {
     const OF_MESSAGE: usize = 1;
+    const MEMORY: usize = 2;
+    const READ_ONLY: u32 = 0x8000;
     const OF_PKCS7: usize = 5;
     const SYSTEM_A: usize = 9;
     const SYSTEM_W: usize = 10;
@@ -204,6 +214,7 @@ unsafe extern "win64" fn CertOpenStore(provider: usize, _encoding: u32, _key: us
             Some(message) => store_of(&message.0.lock().unwrap()),
             None => fail(ERROR_INVALID_HANDLE, 0),
         },
+        MEMORY => new_store(Vec::new(), flags & READ_ONLY == 0),
         OF_PKCS7 if parameter != 0 => store_of((*(parameter as *const Blob)).get()),
         SYSTEM_A if parameter != 0 => system_store(&str_a(parameter as *const i8)),
         SYSTEM_W | SYSTEM_REGISTRY_W if parameter != 0 => system_store(&str_w(parameter as *const u16)),
@@ -217,15 +228,15 @@ fn system_store(name: &str) -> Handle {
         return empty_store();
     }
     let certificates = ROOTS.get_or_init(crate::wintrust::authorities).clone();
-    sync::create(None, sync::Kind::Other(Arc::new(Store { certificates })))
+    new_store(certificates, false)
 }
 fn store_of(message: &[u8]) -> Handle {
     let Some(signed) = Signed::new(message) else { return fail(CRYPT_E_BAD_ENCODE, 0) };
     let certificates = signed.certificates.iter().map(|c| c.to_vec()).collect();
-    sync::create(None, sync::Kind::Other(Arc::new(Store { certificates })))
+    new_store(certificates, false)
 }
 fn empty_store() -> Handle {
-    sync::create(None, sync::Kind::Other(Arc::new(Store { certificates: Vec::new() })))
+    new_store(Vec::new(), false)
 }
 unsafe extern "win64" fn CertOpenSystemStoreW(_provider: usize, name: *const u16) -> Handle {
     system_store(&str_w(name))
@@ -235,6 +246,71 @@ unsafe extern "win64" fn CertOpenSystemStoreA(_provider: usize, name: *const i8)
 }
 unsafe extern "win64" fn CertCloseStore(store: Handle, _flags: u32) -> Bool {
     if store == 0 || sync::close(store) { 1 } else { fail(ERROR_INVALID_HANDLE, 0) }
+}
+/// The issuer and serial number identify a certificate even if its encoding changes.
+fn identity(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let parts = fields(bytes)?;
+    let serial = parts.first()?.body;
+    let zeros = serial.iter().take_while(|b| **b == 0).count();
+    Some((parts.get(2)?.all, &serial[zeros..]))
+}
+unsafe extern "win64" fn CertAddEncodedCertificateToStore(
+    handle: Handle, encoding: u32, encoded: *const u8, len: u32, disposition: u32,
+    context: *mut *mut Certificate,
+) -> Bool {
+    const NEW: u32 = 1;
+    const USE_EXISTING: u32 = 2;
+    const ALWAYS: u32 = 4;
+    const NEWER: u32 = 6;
+    const NEWER_INHERIT: u32 = 7;
+    if !context.is_null() {
+        *context = std::ptr::null_mut();
+    }
+    if encoding & 0xffff != 1 || !(NEW..=NEWER_INHERIT).contains(&disposition) {
+        return fail(crate::kernel32::ERROR_INVALID_PARAMETER, 0);
+    }
+    if encoded.is_null() || len == 0 {
+        return fail(CRYPT_E_BAD_ENCODE, 0);
+    }
+    let mut bytes = std::slice::from_raw_parts(encoded, len as usize).to_vec();
+    let Some(mut info) = certificate_info(&bytes) else { return fail(CRYPT_E_BAD_ENCODE, 0) };
+    let mut index = 0;
+    if handle != 0 {
+        let Some(store) = sync::other::<Store>(handle) else { return fail(ERROR_INVALID_HANDLE, 0) };
+        if !store.writable {
+            return fail(5, 0); // ERROR_ACCESS_DENIED
+        }
+        let mut list = store.certificates.lock().unwrap();
+        let id = identity(&bytes);
+        let existing = if disposition == ALWAYS { None } else { list.iter().position(|c| identity(c) == id) };
+        if let Some(i) = existing {
+            index = i;
+            match disposition {
+                NEW => return fail(CRYPT_E_EXISTS, 0),
+                USE_EXISTING => {
+                    bytes = list[i].clone();
+                    info = certificate_info(&bytes).unwrap();
+                }
+                _ => {
+                    // NotBefore follows the issuer blob in CERT_INFO. Only encoded data is stored.
+                    if matches!(disposition, NEWER | NEWER_INHERIT) {
+                        let old = certificate_info(&list[i]).unwrap();
+                        if info[INFO_ISSUER + 2] <= old[INFO_ISSUER + 2] {
+                            return fail(CRYPT_E_EXISTS, 0);
+                        }
+                    }
+                    list[i] = bytes.clone();
+                }
+            }
+        } else {
+            index = list.len();
+            list.push(bytes.clone());
+        }
+    }
+    if !context.is_null() {
+        *context = make_context(handle, index, encoding, bytes, info);
+    }
+    1
 }
 unsafe extern "win64" fn CertEnumCertificatesInStore(store: Handle, previous: *mut Certificate) -> *mut Certificate {
     next_certificate(store, previous, |_| true)
@@ -292,18 +368,24 @@ unsafe extern "win64" fn CertGetIssuerCertificateFromStore(
 unsafe fn next_certificate(handle: Handle, previous: *mut Certificate, fits: impl Fn(&[u8]) -> bool) -> *mut Certificate {
     let none = std::ptr::null_mut();
     let Some(store) = sync::other::<Store>(handle) else { return fail(ERROR_INVALID_HANDLE, none) };
-    let list = &store.certificates;
-    let start = if previous.is_null() { 0 } else { list.iter().position(|c| *c == (*previous).bytes).map_or(list.len(), |i| i + 1) };
+    // ADD_ALWAYS can leave identical certificates at different positions.
+    let start = if previous.is_null() { 0 } else { (*previous).index + 1 };
     CertFreeCertificateContext(previous);
-    let found = list[start..].iter().filter(|c| fits(c)).find_map(|c| Some((c.clone(), certificate_info(c)?)));
-    let Some((bytes, info)) = found else { return fail(CRYPT_E_NOT_FOUND, none) };
+    let list = store.certificates.lock().unwrap();
+    let found = list.iter().enumerate().skip(start).filter(|(_, c)| fits(c))
+        .find_map(|(i, c)| Some((i, c.clone(), certificate_info(c)?)));
+    let Some((index, bytes, info)) = found else { return fail(CRYPT_E_NOT_FOUND, none) };
+    make_context(handle, index, X509_AND_PKCS7, bytes, info)
+}
+fn make_context(handle: Handle, index: usize, encoding: u32, bytes: Vec<u8>, info: Vec<u64>) -> *mut Certificate {
     Box::into_raw(Box::new(Certificate {
-        encoding: X509_AND_PKCS7,
+        encoding,
         encoded: bytes.as_ptr(),
         len: bytes.len() as u32,
         info: info.as_ptr(),
         store: handle,
         users: AtomicU32::new(1),
+        index,
         bytes,
         _info: info,
     }))
@@ -317,16 +399,7 @@ pub(crate) unsafe extern "win64" fn CertCreateCertificateContext(
     }
     let bytes = std::slice::from_raw_parts(encoded, len as usize).to_vec();
     let Some(info) = certificate_info(&bytes) else { return fail(CRYPT_E_BAD_ENCODE, none) };
-    Box::into_raw(Box::new(Certificate {
-        encoding: if encoding == 0 { X509_AND_PKCS7 } else { encoding },
-        encoded: bytes.as_ptr(),
-        len: bytes.len() as u32,
-        info: info.as_ptr(),
-        store: 0,
-        users: AtomicU32::new(1),
-        bytes,
-        _info: info,
-    }))
+    make_context(0, 0, if encoding == 0 { X509_AND_PKCS7 } else { encoding }, bytes, info)
 }
 pub(crate) unsafe extern "win64" fn CertFreeCertificateContext(certificate: *mut Certificate) -> Bool {
     if !certificate.is_null() && (*certificate).users.fetch_sub(1, SeqCst) == 1 {

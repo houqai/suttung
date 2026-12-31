@@ -116,6 +116,15 @@ __attribute__((section(".CRT$XLY"), used)) static PIMAGE_TLS_CALLBACK early = be
 static DWORD WINAPI sleeper(void *arg) { return SleepEx(INFINITE, TRUE); }
 
 int main(void) {
+    // Some games put a critical section after a two-byte field in a packed structure.
+    unsigned char storage[sizeof(CRITICAL_SECTION) + 8] __attribute__((aligned(8)));
+    CRITICAL_SECTION *packed = (CRITICAL_SECTION *)(storage + 2);
+    InitializeCriticalSection(packed);
+    EnterCriticalSection(packed);
+    CHECK(TryEnterCriticalSection(packed));
+    LeaveCriticalSection(packed);
+    LeaveCriticalSection(packed);
+    DeleteCriticalSection(packed);
     HANDLE h[THREADS], pair[2];
     DWORD id, code;
     CHECK(early_calls == 1);
