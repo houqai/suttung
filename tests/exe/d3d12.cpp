@@ -2147,6 +2147,74 @@ static void ray_library_descriptions(const std::string &version, bool exported) 
     CHECK(read(out)[0] == 123);
 }
 
+/// Local root signatures inside a library, associated with exports by their names.
+static void ray_named_associations(const std::string &version, bool in_collection, bool renamed) {
+    Ptr<ID3D12Device5> device5;
+    CHECK(device->QueryInterface(OUT(device5)) == S_OK);
+    Scene scene;
+    std::string code = file("lib_subobjects_named" + version);
+    D3D12_EXPORT_DESC exports[] = {
+        {L"ray_start", L"rg_first"}, {L"ray_miss", L"miss_second"},
+        {L"MyGlobal"}, {L"PairLocal", L"FirstLocal"}, {L"SecondLocal"},
+    };
+    D3D12_DXIL_LIBRARY_DESC library = {{code.data(), code.size()}, renamed ? 5u : 0u, renamed ? exports : nullptr};
+    D3D12_STATE_SUBOBJECT parts[3] = {};
+    Ptr<ID3D12StateObject> collection;
+    D3D12_EXISTING_COLLECTION_DESC existing = {};
+    if (in_collection) {
+        D3D12_STATE_SUBOBJECT library_part = {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library};
+        D3D12_STATE_OBJECT_DESC collection_desc = {D3D12_STATE_OBJECT_TYPE_COLLECTION, 1, &library_part};
+        CHECK(device5->CreateStateObject(&collection_desc, OUT(collection)) == S_OK);
+        existing = {collection, 0, nullptr};
+        parts[0] = {D3D12_STATE_SUBOBJECT_TYPE_EXISTING_COLLECTION, &existing};
+    } else {
+        parts[0] = {D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY, &library};
+    }
+    const WCHAR *first_export = renamed ? L"ray_start" : L"rg_first";
+    const WCHAR *miss_export = renamed ? L"ray_miss" : L"miss_second";
+    const WCHAR *first_exports[] = {first_export};
+    const WCHAR *second_exports[] = {miss_export};
+    D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION first = {renamed ? L"PairLocal" : L"FirstLocal", 1, first_exports};
+    D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION second = {L"SecondLocal", 1, second_exports};
+    parts[1] = {D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION, &first};
+    parts[2] = {D3D12_STATE_SUBOBJECT_TYPE_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION, &second};
+    D3D12_STATE_OBJECT_DESC object_desc = {D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE, 3, parts};
+    Ptr<ID3D12StateObject> object;
+    CHECK(device5->CreateStateObject(&object_desc, OUT(object)) == S_OK);
+    if (!object.p) return;
+    Ptr<ID3D12StateObjectProperties> properties;
+    CHECK(object->QueryInterface(OUT(properties)) == S_OK);
+    uint8_t ray_record[40] = {}, miss_record[40] = {};
+    const void *ray_id = properties->GetShaderIdentifier(first_export);
+    const void *miss_id = properties->GetShaderIdentifier(miss_export);
+    CHECK(ray_id != nullptr && miss_id != nullptr);
+    if (ray_id) memcpy(ray_record, ray_id, 32);
+    if (miss_id) memcpy(miss_record, miss_id, 32);
+    uint32_t first_value = 11, second_value = 22;
+    memcpy(ray_record + 32, &first_value, sizeof(first_value));
+    memcpy(miss_record + 32, &second_value, sizeof(second_value));
+    Resource ray_table = upload(ray_record, sizeof(ray_record));
+    Resource miss_table = upload(miss_record, sizeof(miss_record));
+    D3D12_DISPATCH_RAYS_DESC rays = {};
+    rays.RayGenerationShaderRecord = {ray_table->GetGPUVirtualAddress(), sizeof(ray_record)};
+    rays.MissShaderTable = {miss_table->GetGPUVirtualAddress(), sizeof(miss_record), sizeof(miss_record)};
+    rays.Width = 1, rays.Height = 1, rays.Depth = 1;
+    RootSignature signature = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                                    address(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 2)});
+    Resource out = storage(8);
+    run([&](auto *list) {
+        Ptr<ID3D12GraphicsCommandList4> list4;
+        CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+        list->SetComputeRootSignature(signature);
+        list->SetComputeRootUnorderedAccessView(0, out->GetGPUVirtualAddress());
+        list->SetComputeRootShaderResourceView(1, scene.top->GetGPUVirtualAddress());
+        list4->SetPipelineState1(object);
+        list4->DispatchRays(&rays);
+    });
+    auto words = read(out);
+    CHECK(words[0] == 11 && words[1] == 22);
+}
+
 /// Ray tracing shaders that call functions which the compiler did not inline.
 static void ray_functions(const std::string &version) {
     Ptr<ID3D12Device5> device5;
@@ -3848,6 +3916,10 @@ int main(int argc, char **argv) {
         ray_queries(""), ray_queries("_66"), ray_pipelines(""), ray_pipelines("_66");
         ray_library_descriptions("", false), ray_library_descriptions("_66", false);
         ray_library_descriptions("", true), ray_library_descriptions("_66", true);
+        ray_named_associations("", false, false), ray_named_associations("", true, false);
+        ray_named_associations("", false, true), ray_named_associations("", true, true);
+        ray_named_associations("_66", false, false), ray_named_associations("_66", true, false);
+        ray_named_associations("_66", false, true), ray_named_associations("_66", true, true);
         ray_functions(""), ray_functions("_66");
     }
     else puts("no ray tracing");

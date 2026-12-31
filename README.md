@@ -181,8 +181,8 @@ neither do games that need protection against cheating.
   on also shaders up to model 6.6 (DXIL), with descriptors chosen by the shader, waves, numbers of
   16 bits, functions that are not inlined, mesh and amplification shaders, tessellation into
   triangles, points and lines, and ray tracing of tier 1.1 with static samplers in local root
-  signatures, descriptions inside libraries, and acceleration structures that can be stored in
-  files.
+  signatures, descriptions inside libraries and their named associations, and acceleration
+  structures that can be stored in files.
 
 ## What is missing
 

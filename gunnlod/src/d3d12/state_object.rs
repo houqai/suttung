@@ -47,6 +47,8 @@ pub struct StateObject {
     device: Back<Device>,
     exports: Vec<Export>,
     groups: Vec<Group>,
+    /// Named descriptions of libraries, with the root signatures among them.
+    named_roots: HashMap<String, Option<(bool, Ref<RootSignature>)>>,
     identifiers: HashMap<String, Box<Identifier>>,
     /// The local root signatures whose static samplers follow the global arguments of a dispatch.
     pub local_samplers: Vec<Ref<RootSignature>>,
@@ -155,6 +157,13 @@ struct AssociationDesc {
     count: u32,
     exports: *const *const u16,
 }
+/// D3D12_DXIL_SUBOBJECT_TO_EXPORTS_ASSOCIATION
+#[repr(C)]
+struct NamedAssociationDesc {
+    subobject: *const u16,
+    count: u32,
+    exports: *const *const u16,
+}
 /// D3D12_HIT_GROUP_DESC
 #[repr(C)]
 struct GroupDesc {
@@ -193,6 +202,8 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
     }
     let mut associations = Vec::new();
     let mut library_associations = Vec::new();
+    let mut named_roots = base.as_ref().map_or_else(HashMap::new, |base| base.named_roots.clone());
+    let mut named_associations = Vec::new();
     let (mut depth, mut flags) = (1, 0);
     let (mut has_config, mut library_config) = (false, None);
     let parts = all(desc.parts, desc.count);
@@ -268,6 +279,9 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
                 for s in &subs {
                     let Some(new_name) = included(s) else { continue };
                     let original = sub_name(s);
+                    for name in [&new_name, &original].into_iter().flatten() {
+                        named_roots.entry(name.clone()).or_insert(None);
+                    }
                     match s {
                         dxil::Subobject::GlobalRoot { bytes, .. } | dxil::Subobject::LocalRoot { bytes, .. } => {
                             let is_local = matches!(s, dxil::Subobject::LocalRoot { .. });
@@ -300,6 +314,11 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
                             }
                         }
                         dxil::Subobject::State { .. } | dxil::Subobject::ShaderConfig { .. } => {}
+                    }
+                }
+                for (new_name, original, is_local, signature) in &roots {
+                    for name in [new_name, original].into_iter().flatten() {
+                        named_roots.insert(name.clone(), Some((*is_local, signature.clone())));
                     }
                 }
                 let mut associated = Vec::new();
@@ -337,9 +356,16 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
                 if d.count == 0 {
                     exports.extend(object.exports.iter().cloned());
                     groups.extend(object.groups.iter().cloned());
+                    for (name, value) in &object.named_roots {
+                        named_roots.entry(name.clone()).or_insert_with(|| value.clone());
+                    }
                 }
                 for (name, old) in all(d.exports, d.count).iter().filter_map(|e| e.names()) {
                     exports.extend(object.exports.iter().filter(|e| e.name == old).map(|e| Export { name: name.clone(), ..e.clone() }));
+                    if let Some(value) = object.named_roots.get(&old) {
+                        named_roots.insert(name.clone(), value.clone());
+                        named_roots.insert(old.clone(), value.clone());
+                    }
                     for g in object.groups.iter().filter(|g| g.name == old) {
                         groups.push(Group { name: name.clone(), ..g.clone() });
                         // The shaders of the group come along.
@@ -351,7 +377,13 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
                     }
                 }
             }
-            NAMED_ASSOCIATION => once("descriptions for ray tracing inside of libraries are not supported".into()),
+            NAMED_ASSOCIATION => {
+                let d = &*(part.desc as *const NamedAssociationDesc);
+                let Some(name) = text(d.subobject).map(|n| plain_name(&n).to_string()) else { continue };
+                let names = all(d.exports, d.count).iter()
+                    .filter_map(|n| Some(plain_name(&text(*n)?).to_string())).collect();
+                named_associations.push((name, names));
+            }
             PIPELINE_CONFIG => {
                 depth = *(part.desc as *const u32);
                 has_config = true;
@@ -370,6 +402,15 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
         }
     }
 
+    for (name, names) in named_associations {
+        match named_roots.get(&name) {
+            Some(Some((is_local, signature))) => associations.push(Association {
+                signature: signature.clone(), is_local: *is_local, names, library: false,
+            }),
+            Some(None) => {}
+            None => once(format!("a named association refers to an unknown description {name}")),
+        }
+    }
     associations.extend(library_associations);
     if !has_config {
         if let Some((library_depth, library_flags)) = library_config {
@@ -427,7 +468,8 @@ unsafe fn new_state_object(device: &Ref<Device>, desc: &StateObjectDesc, base: O
         pipeline = Some(crate::timed("a pipeline for ray tracing", || new_pipeline(&table, depth, flags))?);
     }
     Ok(Ref::new(StateObject {
-        device: Back::new(device), exports, groups, identifiers, local_samplers, pipeline, stack: AtomicU64::new(0),
+        device: Back::new(device), exports, groups, named_roots, identifiers, local_samplers, pipeline,
+        stack: AtomicU64::new(0),
     }))
 }
 /// The local root signatures in the order that their samplers come after the global ones.
