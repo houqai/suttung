@@ -2997,6 +2997,46 @@ static void debug_checks() {
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_FORMAT_INVALID));
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_TOO_SMALL));
 
+    auto transition = [](ID3D12Resource *resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = resource;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+        return b;
+    };
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(vertices, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(vertices, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(vertices, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                   D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+    // After a transition back to COMMON, any before state is allowed as a promotion.
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(vertices, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(vertices, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        D3D12_RESOURCE_BARRIER third = transition(vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                                                  D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+        list->ResourceBarrier(1, &third);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+
     // The root arguments that a setter can write.
     uint32_t constants[4] = {};
     queue->ClearStoredMessages();

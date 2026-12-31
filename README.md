@@ -171,9 +171,9 @@ neither do games that need protection against cheating.
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
   tables, root signatures 1.0 and 1.1, render passes, predication, clearing parts of targets,
   indirect drawing that can change arguments, pipeline libraries, the debug layer's checks of
-  pipeline state, root signatures and their arguments, vertex and index buffers, and its message
-  queue, queries, resources in tiles that shaders can check for missing memory, and memory shared
-  by the resources of a heap.
+  pipeline state, root signatures and their arguments, vertex and index buffers, buffer
+  transitions, and its message queue, queries, resources in tiles that shaders can check for
+  missing memory, and memory shared by the resources of a heap.
   Vertex, pixel and compute shaders up to model 5.1, with stream output of vertex shaders and of
   tessellated vertices, and tessellation of patches into triangles, points and lines. From macOS 15
   on also shaders up to model 6.6 (DXIL), with descriptors chosen by the shader, waves, numbers of
@@ -196,8 +196,8 @@ neither do games that need protection against cheating.
 - In Direct3D 12: reserved resources need macOS 26.4 and only have two dimensions. Shaders see
   whether all accessed tiles of a reserved texture are mapped, but always see those of a buffer as
   mapped. The debug layer reports missing or mismatched pipeline and root signature state, invalid
-  root arguments, and missing or invalid vertex and index buffers, but does not check resource
-  states or most other misuse of the API.
+  root arguments, missing or invalid vertex and index buffers, and inconsistent buffer transitions
+  within a command list, but does not check texture states or most other misuse of the API.
 - OpenGL, and all other versions of Direct3D.
 - In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program

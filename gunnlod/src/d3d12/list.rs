@@ -10,6 +10,7 @@ use super::debug::{is_enabled, report};
 use super::*;
 use crate::context::{Region, VERTEX_BUFFERS};
 use crate::once;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -113,6 +114,8 @@ pub struct List {
     vertices: Mutex<[(u64, u32, u32); VERTEX_BUFFERS]>,
     /// Address, size and format of the index buffer.
     indices: Mutex<Option<(u64, u32, u32)>>,
+    /// The state that the last buffer transition of this command list ended in.
+    states: Mutex<HashMap<usize, (Arc<Body>, u32)>>,
     /// A bundle may change the state in ways that a list cannot see while it records.
     has_bundle: AtomicBool,
 }
@@ -289,6 +292,28 @@ impl List {
             report(&device, 6, 1, id, text);
         }
     }
+    /// Reports a buffer transition that does not start where the previous one ended.
+    fn check_transition(&self, body: &Arc<Body>, before: u32, after: u32) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let key = Arc::as_ptr(body) as usize;
+        let (previous, mismatch) = {
+            let mut states = self.states.lock().unwrap();
+            let previous = states.get(&key).map(|(_, state)| *state);
+            let mismatch = previous.is_some_and(|value| value != 0 && before != value);
+            states.insert(key, (body.clone(), after));
+            (previous, mismatch)
+        };
+        if mismatch {
+            let device = self.device.get();
+            let text = format!(
+                "A buffer transition starts from 0x{before:x} but the previous one ended in 0x{:x}.",
+                previous.unwrap_or(0)
+            );
+            report(&device, 8, 1, 0x20f, &text);
+        }
+    }
 }
 type L = This<List>;
 
@@ -304,6 +329,7 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
         device: Back::new(device), kind, commands: Mutex::new(commands), is_open: AtomicBool::new(is_open),
         resolves: Mutex::default(), pipeline: Mutex::new(pipeline), roots: Mutex::new([None, None]),
         vertices: Mutex::new([(0, 0, 0); VERTEX_BUFFERS]), indices: Mutex::new(None),
+        states: Mutex::default(),
         has_bundle: AtomicBool::new(false),
     })
 }
@@ -328,6 +354,7 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     *this.roots.lock().unwrap() = [None, None];
     *this.vertices.lock().unwrap() = [(0, 0, 0); VERTEX_BUFFERS];
     *this.indices.lock().unwrap() = None;
+    this.states.lock().unwrap().clear();
     this.has_bundle.store(false, SeqCst);
     S_OK
 }
@@ -821,6 +848,19 @@ unsafe extern "win64" fn ResourceBarrier(this: L, count: u32, barriers: *const O
     let mut ends_writes = false;
     for i in 0..count as usize {
         let b = &*barriers.add(i);
+        if b.kind == TRANSITION {
+            if let Some(resource) = b.resource.get() {
+                if resource.body.desc().is_none() {
+                    if b.flags == 0 {
+                        this.check_transition(&resource.body, b.before, b.after);
+                    } else {
+                        this.states.lock().unwrap().remove(&(Arc::as_ptr(&resource.body) as usize));
+                    }
+                }
+            }
+        } else if b.kind == ALIASING {
+            this.states.lock().unwrap().clear();
+        }
         match b.kind {
             TRANSITION if b.flags & BEGIN_ONLY != 0 => {}
             TRANSITION if b.before & TARGET != 0 => {
