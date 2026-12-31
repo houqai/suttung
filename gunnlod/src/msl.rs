@@ -47,6 +47,9 @@ pub enum Memory {
     Factors,
     /// Domain coordinates that a tessellated draw hands to, or takes from, memory.
     Coordinates,
+    /// Which patch each input primitive came from. Direct3D keeps the same primitive number for
+    /// all primitives of one patch.
+    PrimitiveIds,
 }
 /// What a shader is translated for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -303,7 +306,7 @@ impl Writer {
             File::InputCoverage => "v_coverage".into(),
             // Direct3D resets the primitive number for each instance.
             File::PrimitiveId if self.stage == Stage::Hull => "uint4(in_grid.y % info[3])".into(),
-            File::PrimitiveId if self.stage == Stage::Geometry => "uint4(in_grid.x % info[2])".into(),
+            File::PrimitiveId if self.stage == Stage::Geometry => "uint4(primitive_ids[in_grid.x])".into(),
             File::PrimitiveId if self.stage == Stage::Domain => "uint4(in_patch % info[3])".into(),
             File::Other(37) if self.stage == Stage::Geometry => "uint4(in_grid.z)".into(),
             File::PrimitiveId => "v_primitive".into(),
@@ -1540,6 +1543,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Points, "device uint* points"),
             (Memory::Indices, "device uint* indices"),
             (Memory::Counts, "device uint* counts"),
+            (Memory::PrimitiveIds, "const device uint* primitive_ids"),
         ]
     } else {
         &[]

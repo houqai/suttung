@@ -2079,6 +2079,248 @@ static void geometry_after_points() {
     context->ClearState();
 }
 
+/// A geometry shader after triangle tessellation reads SV_PrimitiveID. Direct3D numbers patches,
+/// not the triangles inside one, so all triangles of the two patches must show two colors.
+static void geometry_after_tessellation_ids() {
+    Texture target = texture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}},
+             {{"SV_Position", 0, 1, 3, 0, 15}, {"PLACE", 0, 0, 3, 1, 7}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1, "xyz")}).temps(2);
+    // Two clockwise triangles: (-1,-1), (-1,0), (0,-1) and (0,0), (0,1), (1,0).
+    v.op(MOV, {rw(1, "x"), from(INPUTS, 0, "x")});
+    v.op(IGE, {rw(0, "x"), r(1, "x"), imm(3)});
+    v.op(AND, {rw(0, "x"), r(0, "x"), imm(1)});
+    v.op(IMAD, {rw(0, "y"), r(0, "x"), imm(-3), r(1, "x")});
+    v.op(IEQ, {rw(0, "z"), r(0, "y"), imm(2)});
+    v.op(IEQ, {rw(0, "w"), r(0, "y"), imm(1)});
+    v.op(AND, {rw(0, "z"), r(0, "z"), imm(1)});
+    v.op(AND, {rw(0, "w"), r(0, "w"), imm(1)});
+    v.op(ITOF, {rw(0), r(0)});
+    v.op(ADD, {rw(1, "x"), r(0, "x"), r(0, "z")});
+    v.op(ADD, {rw(1, "y"), r(0, "x"), r(0, "w")});
+    v.op(ADD, {to(OUTPUT, 0, "xy"), r(1, "xy"), flt(-1, -1, 0, 0)});
+    v.op(MOV, {to(OUTPUT, 0, "zw"), flt(0, 0, 0, 1)});
+    v.op(MOV, {to(OUTPUT, 1, "xyz"), flt(0.25f, 0.25f, 0.25f, 0)}).op(RET);
+    Shader p{PIXEL, {{"COLOR", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    Buffer params = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    set_color(params, 2, 2, 0, 0);
+    std::string hs_code = file("tess_hs.dxbc"), ds_code = file("tess_tri_ds.dxbc");
+    std::string gs_code = file("gs_tess_primitive_id.dxbc");
+    Ptr<ID3D11HullShader> hs;
+    Ptr<ID3D11DomainShader> ds;
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateHullShader(hs_code.data(), hs_code.size(), nullptr, &hs) == S_OK);
+    CHECK(device->CreateDomainShader(ds_code.data(), ds_code.size(), nullptr, &ds) == S_OK);
+    CHECK(device->CreateGeometryShader(gs_code.data(), gs_code.size(), nullptr, &gs) == S_OK);
+    context->VSSetShader(vs, nullptr, 0);
+    context->HSSetShader(hs, nullptr, 0);
+    context->DSSetShader(ds, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->HSSetConstantBuffers(0, 1, &params.p);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(64, 64);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(6, 0);
+    auto out = read(target);
+    int lit = 0, first = 0, second = 0;
+    for (uint32_t pixel : out) {
+        if (pixel == 0) {
+            continue;
+        }
+        lit++;
+        CHECK((pixel >> 24) == 255);
+        int red = pixel & 0xff, green = pixel >> 8 & 0xff, blue = pixel >> 16 & 0xff;
+        bool low = abs(red - 32) <= 3 && abs(green - 32) <= 3 && abs(blue - 32) <= 3;
+        bool high = abs(red - 159) <= 3 && abs(green - 32) <= 3 && abs(blue - 32) <= 3;
+        CHECK(low || high);
+        first += low;
+        second += high;
+    }
+    CHECK(lit > 800);
+    CHECK(first > 200 && second > 200);
+    context->ClearState();
+}
+
+/// A geometry shader after triangle tessellation. The hull makes the edge and inside factors two,
+/// the domain shader gives every vertex its barycentric location as PLACE, and the geometry shader
+/// keeps each input triangle but fills it with the average of its three corners. Six triangles
+/// must reach it. Without the geometry shader the target stays clear.
+static void geometry_after_triangles() {
+    Texture target = texture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}},
+             {{"SV_Position", 0, 1, 3, 0, 15}, {"PLACE", 0, 0, 3, 1, 7}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1, "xyz")}).temps(2);
+    // The first three vertices are the lower left triangle (-1,-1), (-1,0), (0,-1).
+    v.op(MOV, {rw(1, "x"), from(INPUTS, 0, "x")});
+    v.op(IGE, {rw(0, "x"), r(1, "x"), imm(3)});
+    v.op(AND, {rw(0, "x"), r(0, "x"), imm(1)});
+    v.op(IMAD, {rw(0, "y"), r(0, "x"), imm(-3), r(1, "x")});
+    v.op(IEQ, {rw(0, "z"), r(0, "y"), imm(2)});
+    v.op(IEQ, {rw(0, "w"), r(0, "y"), imm(1)});
+    v.op(AND, {rw(0, "z"), r(0, "z"), imm(1)});
+    v.op(AND, {rw(0, "w"), r(0, "w"), imm(1)});
+    v.op(ITOF, {rw(0), r(0)});
+    v.op(ADD, {rw(1, "x"), r(0, "x"), r(0, "z")});
+    v.op(ADD, {rw(1, "y"), r(0, "x"), r(0, "w")});
+    v.op(ADD, {to(OUTPUT, 0, "xy"), r(1, "xy"), flt(-1, -1, 0, 0)});
+    // A nonzero place keeps the shader simpler to read than a constant one.
+    v.op(MOV, {to(OUTPUT, 0, "zw"), flt(0, 0, 0, 1)});
+    v.op(MOV, {to(OUTPUT, 1, "xyz"), flt(0.25f, 0.25f, 0.25f, 0)}).op(RET);
+    Shader p{PIXEL, {{"COLOR", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    Buffer params = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    set_color(params, 2, 2, 0, 0);
+    std::string hs_code = file("tess_hs.dxbc"), ds_code = file("tess_tri_ds.dxbc");
+    std::string gs_code = file("gs_tess_tri.dxbc");
+    Ptr<ID3D11HullShader> hs;
+    Ptr<ID3D11DomainShader> ds;
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateHullShader(hs_code.data(), hs_code.size(), nullptr, &hs) == S_OK);
+    CHECK(device->CreateDomainShader(ds_code.data(), ds_code.size(), nullptr, &ds) == S_OK);
+    CHECK(device->CreateGeometryShader(gs_code.data(), gs_code.size(), nullptr, &gs) == S_OK);
+    context->VSSetShader(vs, nullptr, 0);
+    context->HSSetShader(hs, nullptr, 0);
+    context->DSSetShader(ds, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->HSSetConstantBuffers(0, 1, &params.p);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(64, 64);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(3, 0);
+    auto out = read(target);
+    int lit = 0, colors = 0, counts[64] = {};
+    uint32_t seen[64] = {};
+    for (uint32_t pixel : out) {
+        if (pixel == 0) {
+            continue;
+        }
+        lit++;
+        CHECK((pixel >> 24) == 255);
+        int match = -1;
+        for (int i = 0; i < colors; i++) {
+            if (abs((int)(pixel & 0xff) - (int)(seen[i] & 0xff)) <= 2
+                && abs((int)(pixel >> 8 & 0xff) - (int)(seen[i] >> 8 & 0xff)) <= 2
+                && abs((int)(pixel >> 16 & 0xff) - (int)(seen[i] >> 16 & 0xff)) <= 2) {
+                match = i;
+                break;
+            }
+        }
+        if (match < 0) {
+            CHECK(colors < 64);
+            if (colors < 64) {
+                seen[colors] = pixel & 0xffffff;
+                counts[colors] = 1;
+                colors++;
+            }
+        } else {
+            counts[match]++;
+        }
+    }
+    CHECK(lit > 300);
+    CHECK(colors == 6);
+    for (int i = 0; i < colors; i++) {
+        CHECK(counts[i] > 50);
+    }
+    context->ClearState();
+}
+
+/// A geometry shader after quad tessellation. The hull uses factors of two, the domain shader
+/// covers the target and gives each vertex its quad location, and the geometry shader fills every
+/// input triangle with the average of its corners. Eight different triangles must reach it.
+static void geometry_after_quads() {
+    Texture target = texture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}},
+             {{"SV_Position", 0, 1, 3, 0, 15}, {"PLACE", 0, 0, 3, 1, 7}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1, "xyz")}).temps(1);
+    v.op(MOV, {to(OUTPUT, 0), flt(0, 0, 0, 1)});
+    v.op(MOV, {to(OUTPUT, 1, "xyz"), flt(0.25f, 0.25f, 0.25f, 0)}).op(RET);
+    Shader p{PIXEL, {{"COLOR", 0, 0, 3, 0, 7}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    auto vs = vertex_shader(v);
+    auto ps = pixel_shader(p);
+    std::string hs_code = file("tess_quad_tri_hs.dxbc"), ds_code = file("tess_quad_tri_ds.dxbc");
+    std::string gs_code = file("gs_tess_tri.dxbc");
+    Ptr<ID3D11HullShader> hs;
+    Ptr<ID3D11DomainShader> ds;
+    Ptr<ID3D11GeometryShader> gs;
+    CHECK(device->CreateHullShader(hs_code.data(), hs_code.size(), nullptr, &hs) == S_OK);
+    CHECK(device->CreateDomainShader(ds_code.data(), ds_code.size(), nullptr, &ds) == S_OK);
+    CHECK(device->CreateGeometryShader(gs_code.data(), gs_code.size(), nullptr, &gs) == S_OK);
+    context->VSSetShader(vs, nullptr, 0);
+    context->HSSetShader(hs, nullptr, 0);
+    context->DSSetShader(ds, nullptr, 0);
+    context->GSSetShader(gs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    D3D11_RASTERIZER_DESC rd = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+    Ptr<ID3D11RasterizerState> raster;
+    CHECK(device->CreateRasterizerState(&rd, &raster) == S_OK);
+    context->RSSetState(raster);
+    set_viewport(64, 64);
+    float zero[4] = {};
+    context->ClearRenderTargetView(rtv, zero);
+    context->Draw(4, 0);
+    auto out = read(target);
+    int lit = 0, colors = 0, counts[64] = {};
+    uint32_t seen[64] = {};
+    for (uint32_t pixel : out) {
+        if (pixel == 0) {
+            continue;
+        }
+        lit++;
+        CHECK((pixel >> 24) == 255);
+        int match = -1;
+        for (int i = 0; i < colors; i++) {
+            if (abs((int)(pixel & 0xff) - (int)(seen[i] & 0xff)) <= 2
+                && abs((int)(pixel >> 8 & 0xff) - (int)(seen[i] >> 8 & 0xff)) <= 2
+                && abs((int)(pixel >> 16 & 0xff) - (int)(seen[i] >> 16 & 0xff)) <= 2) {
+                match = i;
+                break;
+            }
+        }
+        if (match < 0) {
+            CHECK(colors < 64);
+            if (colors < 64) {
+                seen[colors] = pixel & 0xffffff;
+                counts[colors] = 1;
+                colors++;
+            }
+        } else {
+            counts[match]++;
+        }
+    }
+    CHECK(lit > 3000);
+    CHECK(colors == 8);
+    for (int i = 0; i < colors; i++) {
+        CHECK(counts[i] > 50);
+    }
+    context->ClearState();
+}
+
 /// Triangle and quad patches with point output, from tests/exe/tess_point_*. All factors are two,
 /// so a triangle gives seven points and a quad nine. Each point adds its domain coordinate to the
 /// target, which shows whether the tessellator made a point once or several times.
@@ -2826,6 +3068,9 @@ int main(int argc, char **argv) {
     geometry_after_isoline();
     geometry_after_isoline_points();
     geometry_after_points();
+    geometry_after_triangles();
+    geometry_after_quads();
+    geometry_after_tessellation_ids();
     tessellation_points();
     CHECK(context->Release() == 0);
     CHECK(device->Release() == 0);

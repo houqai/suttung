@@ -36,6 +36,7 @@ impl Handed {
             Memory::Factors => 3,
             Memory::Counts => return None,
             Memory::Coordinates => return None,
+            Memory::PrimitiveIds => return None,
         };
         self.places[n].as_ref().map(|(block, offset)| (block.buffer.0, *offset))
     }

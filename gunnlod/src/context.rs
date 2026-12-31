@@ -15,7 +15,7 @@ use crate::resource::*;
 use crate::screen::Screen;
 use crate::state::{query_kind, *};
 use crate::work::Later;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -95,6 +95,8 @@ struct GsState {
     vertices: Memory,
     indices: Memory,
     counts: Memory,
+    /// One entry for each input primitive, holding its geometry shader primitive number.
+    primitive_ids: Option<Memory>,
     output: Gs,
     /// The vertices of one instance if the buffer holds captured vertex shader outputs.
     from_vertex: Option<u32>,
@@ -2197,6 +2199,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                             Shared::Points => self.told.buffer(e, target, index, gs.vertices.buffer(), gs.vertices.offset),
                             Shared::Indices => self.told.buffer(e, target, index, gs.indices.buffer(), gs.indices.offset),
                             Shared::Counts => self.told.buffer(e, target, index, gs.counts.buffer(), gs.counts.offset),
+                            Shared::PrimitiveIds => {
+                                let ids = gs.primitive_ids.clone().unwrap_or_else(|| self.zeros.clone());
+                                self.told.buffer(e, target, index, ids.buffer(), ids.offset);
+                            }
                             _ => {
                                 let zeros = self.zeros.clone();
                                 self.told.buffer(e, target, index, zeros.buffer(), zeros.offset);
@@ -2217,6 +2223,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                         Shared::Counts if role == Role::DomainCapture => t.counts.as_ref(),
                         Shared::Indices => None,
                         Shared::Counts => None,
+                        Shared::PrimitiveIds => None,
                     });
                     match (which, memory) {
                         (Shared::Info, _) => {
@@ -2246,9 +2253,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let domain = self.bound.stages[DOMAIN].shader.clone()?;
         let hull = hull_shader.hull.clone()?;
         let isoline = hull.tess.domain == 1;
+        let geometry_shader = self.bound.stages[GEOMETRY].shader.clone();
         let domain_role = if isoline {
             Role::DomainBuffer
-        } else if hull.tess.primitive == 1 {
+        } else if hull.tess.primitive == 1 || geometry_shader.is_some() {
             Role::DomainCapture
         } else {
             Role::Usual
@@ -2256,15 +2264,21 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if domain.code.compiled(domain_role).is_none() {
             return None;
         }
-        let geometry_shader = self.bound.stages[GEOMETRY].shader.clone();
         if let Some(shader) = &geometry_shader {
-            if !isoline && hull.tess.primitive != 1 {
-                once("geometry shaders after triangle or quad tessellation are not supported".into());
-                return None;
-            }
             if shader.code.geometry().is_none() {
                 once("stream output from a domain shader is not supported".into());
                 return None;
+            }
+            if !isoline && !matches!(hull.tess.primitive, 1 | 3 | 4) {
+                once("geometry shaders after tessellation into lines are not supported".into());
+                return None;
+            }
+            if !isoline && hull.tess.primitive != 1 {
+                let Some(gs) = shader.code.geometry() else { return None; };
+                if gs.input != 3 || gs.input_vertices() != Some(3) {
+                    once("the geometry shader input does not match the tessellation output".into());
+                    return None;
+                }
             }
         }
         if isoline && !matches!(hull.tess.primitive, 1 | 2) {
@@ -2349,6 +2363,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let halves = factors.contents() as *const u16;
             let mut coordinates: Vec<f32> = Vec::new();
             let mut indices: Vec<u32> = Vec::new();
+            let mut primitive_patches: Vec<u32> = Vec::new();
             for patch in 0..total_patches {
                 let density = half_to_float(unsafe { halves.add(patch as usize * 2).read_volatile() });
                 let detail = half_to_float(unsafe { halves.add(patch as usize * 2 + 1).read_volatile() });
@@ -2368,6 +2383,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 if hull.tess.primitive == 1 {
                     for i in 0..density.checked_mul(points_per_line)? {
                         indices.push(base.checked_add(i)?);
+                        primitive_patches.push(patch % patches_per_instance);
                     }
                 } else {
                     for line in 0..density {
@@ -2375,6 +2391,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                         for i in 0..points_per_line.saturating_sub(1) {
                             indices.push(start.checked_add(i)?);
                             indices.push(start.checked_add(i + 1)?);
+                            primitive_patches.push(patch % patches_per_instance);
                         }
                     }
                 }
@@ -2437,8 +2454,13 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 let Some(gs) = shader.code.geometry() else { return None; };
                 let mapping = geometry_mapping(shader, &domain.code.outputs);
                 let count = u32::try_from(indices.len()).ok()?;
+                let ids = self.gpu.allocate_short(primitive_patches.len() * 4)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(primitive_patches.as_ptr(), ids.contents() as *mut u32,
+                        primitive_patches.len());
+                }
                 return self.run_geometry(
-                    shader, gs, vertices, stride as u32, count, count / step, step, &mapping, 1,
+                    shader, gs, vertices, stride as u32, count, count / step, step, &mapping, 1, Some(ids),
                 );
             }
             self.gs = Some(GsState {
@@ -2447,6 +2469,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 vertices,
                 indices: indices_memory,
                 counts: self.zeros.clone(),
+                primitive_ids: None,
                 output: Gs { output: hull.tess.primitive, ..Gs::default() },
                 from_vertex: None,
                 source: Some(domain),
@@ -2461,10 +2484,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             self.changed |= changed::VERTICES;
             return Some(());
         }
-        if hull.tess.primitive == 1 {
+        if hull.tess.primitive == 1 || geometry_shader.is_some() {
             // Triangles and quads are made by Metal's tessellator. A vertex function that writes
             // memory collects each corner it makes; the duplicate domain locations are dropped
-            // here, and the point list is then drawn from the remaining vertices.
+            // here. Points are then drawn, or the unique points are joined into triangles for a
+            // geometry shader.
             let patch = crate::dxil::Patch::new(
                 hull.tess.input_count, hull.tess.output_count, hull.tess.domain, hull.tess.partition,
                 hull.tess.primitive, hull.tess.most,
@@ -2551,6 +2575,76 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 self.tess = None;
                 return Some(());
             }
+            if hull.tess.primitive != 1 {
+                let Some(shader) = geometry_shader.as_ref() else { return None; };
+                let Some(gs) = shader.code.geometry() else { return None; };
+                let mut groups: BTreeMap<u32, Vec<([u32; 4], u32)>> = BTreeMap::new();
+                for &slot in &unique {
+                    let at = slot as usize * 4;
+                    let key = unsafe {
+                        [
+                            key_words.add(at).read_volatile(),
+                            key_words.add(at + 1).read_volatile(),
+                            key_words.add(at + 2).read_volatile(),
+                            key_words.add(at + 3).read_volatile(),
+                        ]
+                    };
+                    groups.entry(key[2]).or_default().push((key, slot));
+                }
+                let mut expanded = Vec::<u32>::new();
+                let mut primitive_patches = Vec::<u32>::new();
+                for (patch, group) in groups.iter_mut() {
+                    group.sort_by_key(|(key, _)| (key[1], key[0]));
+                    let points: Vec<[i64; 2]> = group.iter().map(|(key, _)| [key[0] as i64, key[1] as i64])
+                        .collect();
+                    let Some(mesh) = crate::tessellation::triangulate(hull.tess.domain, &points) else {
+                        once("the tessellated triangles could not be built".into());
+                        return None;
+                    };
+                    for triangle in mesh {
+                        primitive_patches.push(*patch % patches_per_instance);
+                        let triangle = if hull.tess.primitive == 4 {
+                            [triangle[0], triangle[2], triangle[1]]
+                        } else {
+                            triangle
+                        };
+                        for corner in triangle {
+                            expanded.push(group[corner as usize].1);
+                        }
+                    }
+                }
+                let Some(vertices_count) = u32::try_from(expanded.len()).ok() else {
+                    once("the tessellated triangle buffer is too large".into());
+                    return None;
+                };
+                let Some(expanded_size) = (vertices_count as usize).checked_mul(stride)?.checked_mul(4) else {
+                    once("the tessellated triangle buffer is too large".into());
+                    return None;
+                };
+                let Some(expanded_vertices) = self.gpu.allocate_short(expanded_size) else {
+                    once("the tessellated triangle buffer is too large".into());
+                    return None;
+                };
+                unsafe {
+                    let source = vertices.contents() as *const u32;
+                    let target = expanded_vertices.contents() as *mut u32;
+                    for (i, &slot) in expanded.iter().enumerate() {
+                        std::ptr::copy_nonoverlapping(source.add(slot as usize * stride),
+                            target.add(i * stride), stride);
+                    }
+                }
+                let mapping = geometry_mapping(shader, &domain.code.outputs);
+                let ids = self.gpu.allocate_short(primitive_patches.len() * 4)?;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(primitive_patches.as_ptr(), ids.contents() as *mut u32,
+                        primitive_patches.len());
+                }
+                self.tess = None;
+                return self.run_geometry(
+                    shader, gs, expanded_vertices, stride as u32, vertices_count, vertices_count / 3, 3,
+                    &mapping, 1, Some(ids),
+                );
+            }
             if let Some(shader) = geometry_shader.as_ref() {
                 let Some(gs) = shader.code.geometry() else { return None; };
                 if gs.input != 1 || gs.input_vertices() != Some(1) {
@@ -2572,8 +2666,18 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 }
                 let mapping = geometry_mapping(shader, &domain.code.outputs);
                 let count = u32::try_from(unique.len()).ok()?;
+                let ids = self.gpu.allocate_short(unique.len() * 4)?;
+                unsafe {
+                    let target = ids.contents() as *mut u32;
+                    for (i, &slot) in unique.iter().enumerate() {
+                        let patch = key_words.add(slot as usize * 4 + 2).read_volatile();
+                        *target.add(i) = patch % patches_per_instance;
+                    }
+                }
                 self.tess = None;
-                return self.run_geometry(shader, gs, compact, stride as u32, count, count, 1, &mapping, 1);
+                return self.run_geometry(
+                    shader, gs, compact, stride as u32, count, count, 1, &mapping, 1, Some(ids),
+                );
             }
             let indices = self.gpu.allocate_short(unique.len() * 4)?;
             unsafe {
@@ -2586,6 +2690,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 vertices,
                 indices,
                 counts: self.zeros.clone(),
+                primitive_ids: None,
                 output: Gs { output: 1, ..Gs::default() },
                 from_vertex: None,
                 source: Some(domain),
@@ -2683,13 +2788,14 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let (capture, capture_stride) = self.capture_vertices(count, first, base, instances, first_instance, indexed)?;
         let mapping = geometry_mapping(geometry_shader, &vertex.code.outputs);
         self.run_geometry(
-            geometry_shader, gs, capture, capture_stride, count, primitives, step, &mapping, instances,
+            geometry_shader, gs, capture, capture_stride, count, primitives, step, &mapping, instances, None,
         )
     }
     /// Runs a geometry shader over input vertices that are already in memory.
     fn run_geometry(
         &mut self, geometry_shader: &Ref<Shader>, gs: Gs, capture: Memory, capture_stride: u32,
         count: u32, primitives: u32, step: u32, mapping: &[u32], instances: u32,
+        primitive_ids: Option<Memory>,
     ) -> Option<()> {
         if gs.instances == 0 || gs.instances > 32 {
             once("this geometry shader instance count is not supported".into());
@@ -2719,9 +2825,29 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let mut info = vec![capture_stride, count, primitives, step];
         info.extend_from_slice(mapping);
         info.push(0);
+        let primitive_ids = match primitive_ids {
+            Some(ids) => ids,
+            None => {
+                let ids = self.gpu.allocate_short(primitives as usize * 4)?;
+                unsafe {
+                    for i in 0..primitives {
+                        *(ids.contents() as *mut u32).add(i as usize) = i;
+                    }
+                }
+                ids
+            }
+        };
         self.tess = None;
         self.gs = Some(GsState {
-            info, capture, vertices, indices, counts, output: gs, from_vertex: None, source: None,
+            info,
+            capture,
+            vertices,
+            indices,
+            counts,
+            primitive_ids: Some(primitive_ids),
+            output: gs,
+            from_vertex: None,
+            source: None,
         });
         self.dispatch_geometry(geometry_shader, pipeline, primitives, instances, gs.instances);
         if let Some(streams) = geometry_shader.streams.as_ref() {
@@ -2743,6 +2869,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                     vertices,
                     indices,
                     counts,
+                    primitive_ids: stream0.primitive_ids.clone(),
                     output: gs,
                     from_vertex: None,
                     source: None,
@@ -2908,6 +3035,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             vertices: capture.clone(),
             indices,
             counts: capture,
+            primitive_ids: None,
             output: Gs { output, ..Gs::default() },
             from_vertex: Some(count),
             source: None,
