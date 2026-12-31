@@ -61,6 +61,22 @@ void cs_atomics(uint3 id : SV_DispatchThreadID) {
     InterlockedMax(numbers[0], old + id.x);
 }
 
+Texture2D<float> tiled : register(t30);
+SamplerState tiled_sampler : register(s0);
+
+[numthreads(1, 1, 1)]
+void cs_tiles(uint3 id : SV_DispatchThreadID) {
+    uint mapped, unmapped, sampled_mapped, sampled_unmapped;
+    tiled.Load(int3(0, 0, 0), int2(0, 0), mapped);
+    tiled.Load(int3(160, 0, 0), int2(0, 0), unmapped);
+    tiled.SampleLevel(tiled_sampler, float2(0.25, 0.5), 0, int2(0, 0), sampled_mapped);
+    tiled.SampleLevel(tiled_sampler, float2(0.70, 0.5), 0, int2(0, 0), sampled_unmapped);
+    numbers[0] = CheckAccessFullyMapped(mapped);
+    numbers[1] = CheckAccessFullyMapped(unmapped);
+    numbers[2] = CheckAccessFullyMapped(sampled_mapped);
+    numbers[3] = CheckAccessFullyMapped(sampled_unmapped);
+}
+
 #if __SHADER_TARGET_MINOR >= 6
 cbuffer Heap : register(b1) { uint first; };
 

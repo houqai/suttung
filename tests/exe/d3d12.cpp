@@ -2167,6 +2167,52 @@ static void queues() {
     CHECK(words(to, 4)[0] == 77);
 }
 
+/// Whether shaders can see that a tile of a reserved texture is not mapped.
+static void tiles_status(const std::string &version) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS options;
+    CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)) == S_OK);
+    if (options.TiledResourcesTier < D3D12_TILED_RESOURCES_TIER_2) return;
+    const UINT TILE = 65536;
+    D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 128, 1, 1, DXGI_FORMAT_R32_FLOAT, {1, 0},
+                              D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, D3D12_RESOURCE_FLAG_NONE};
+    Resource picture;
+    CHECK(device->CreateReservedResource(&td, D3D12_RESOURCE_STATE_COMMON, nullptr, OUT(picture)) == S_OK);
+    D3D12_HEAP_DESC heap = {TILE, {D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_NONE};
+    Ptr<ID3D12Heap> pool;
+    CHECK(device->CreateHeap(&heap, OUT(pool)) == S_OK);
+    D3D12_TILED_RESOURCE_COORDINATE start = {0};
+    UINT place = 0;
+    queue->UpdateTileMappings(picture, 1, &start, nullptr, pool, 1, nullptr, &place, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+    D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 30, 0, 0};
+    D3D12_STATIC_SAMPLER_DESC sampler = {D3D12_FILTER_MIN_MAG_MIP_POINT, D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+                                         D3D12_TEXTURE_ADDRESS_MODE_WRAP, D3D12_TEXTURE_ADDRESS_MODE_WRAP};
+    RootSignature signature = root({address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0), table(&range, 1)}, &sampler);
+    Pipeline pipeline = compute(signature, "cs_tiles" + version);
+    Resource out = storage(16);
+    device->CreateShaderResourceView(picture, nullptr, cpu(30));
+    run([&](auto *list) {
+        list->SetComputeRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        list->SetComputeRootUnorderedAccessView(0, out->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(1, gpu(30));
+        list->Dispatch(1, 1, 1);
+    });
+    auto status = read(out);
+    CHECK(status[0] == 1 && status[1] == 0 && status[2] == 1 && status[3] == 0);
+    // A texture with memory always reports both texels as mapped.
+    Resource normal = texture(256, 128, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    device->CreateShaderResourceView(normal, nullptr, cpu(30));
+    run([&](auto *list) {
+        list->SetComputeRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        list->SetComputeRootUnorderedAccessView(0, out->GetGPUVirtualAddress());
+        list->SetComputeRootDescriptorTable(1, gpu(30));
+        list->Dispatch(1, 1, 1);
+    });
+    status = read(out);
+    CHECK(status[0] == 1 && status[1] == 1 && status[2] == 1 && status[3] == 1);
+}
+
 /// Resources that get their memory in tiles, from places in a heap.
 static void tiles() {
     D3D12_FEATURE_DATA_D3D12_OPTIONS options;
@@ -2893,6 +2939,7 @@ int main(int argc, char **argv) {
         packed_vertices();
         for (std::string version : {"", "_66"}) packed_vertices(file("vs_packed" + version), file("ps_color" + version), {1023, 5, 20700, 1});
         newer(), tessellation(""), tessellation("_66"), stream_output(""), stream_output("_66");
+        tiles_status(""), tiles_status("_66");
     }
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7 = {};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7)) == S_OK);

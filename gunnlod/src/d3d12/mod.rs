@@ -24,6 +24,11 @@ pub use root::{D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature
 
 use crate::com::*;
 
+/// Whether reserved resources can exist, and shaders can see which of their tiles are mapped.
+pub(crate) fn supports_tiles() -> bool {
+    tiles::has_tiles()
+}
+
 const ID3D12_OBJECT: Guid = guid(0xc4fec28f, 0x7966, 0x4e95, 0x9f94_f431cb56c3b8);
 const ID3D12_DEVICE_CHILD: Guid = guid(0x905db94b, 0xa00c, 0x4140, 0x9df5_2b64ca9ea357);
 const ID3D12_PAGEABLE: Guid = guid(0x63ee58fb, 0x1268, 0x4835, 0x86da_f008ce62f0d6);

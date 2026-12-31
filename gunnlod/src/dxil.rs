@@ -782,6 +782,8 @@ struct Writer<'a> {
     arguments: Vec<TypeId>,
     /// The variables of the module that the shader writes to. Each thread has its own.
     changed: BTreeSet<usize>,
+    /// Whether the pages that a texture read or sample touched were all mapped.
+    resident: HashMap<ValueId, String>,
 }
 
 /// How the blocks of a function belong together.
@@ -1155,6 +1157,13 @@ impl Writer<'_> {
         self.written.insert(id, Written::Vector(format!("v{id}"), n));
         Ok(())
     }
+    /// Reads a texture and remembers whether every page that it touched was mapped.
+    fn sparse_access(&mut self, id: ValueId, ty: &str, call: &str) -> String {
+        let name = self.temporary();
+        self.line(&format!("sparse_color<{ty}> {name} = {call};"));
+        self.resident.insert(id, format!("uint({name}.resident())"));
+        format!("{name}.value()")
+    }
     fn set_pair(&mut self, id: ValueId, first: &str, second: &str) -> Result {
         let Type::Struct(all) = &self.module.types[self.type_of(id)?] else { return Err("a result has no parts".into()) };
         let [a, b] = all[..] else { return Err("a result has a wrong number of parts".into()) };
@@ -1400,7 +1409,7 @@ impl Writer<'_> {
                 let text = match self.written.get(from) {
                     Some(Written::Vector(name, count)) if n < *count => format!("{name}.{}", LETTERS[n]),
                     // Whether all of the texture is in memory.
-                    Some(Written::Vector(..)) => "1u".into(),
+                    Some(Written::Vector(..)) => self.resident.get(from).cloned().unwrap_or_else(|| "1u".into()),
                     Some(Written::Vectors(name)) => format!("{name}[{}].{}", n / 4, LETTERS[n % 4]),
                     Some(Written::Pair(a, b)) => if n == 0 { a.clone() } else { b.clone() },
                     _ => return Err("a part of an unknown value".into()),
@@ -1729,7 +1738,7 @@ impl Writer<'_> {
         let [srv, sampler, rest @ ..] = a else { return Err("too few arguments".into()) };
         let (srv, sampler) = (self.handle(*srv)?, self.handle(*sampler)?);
         let compares = matches!(op, 64 | 65 | 74 | 224);
-        let (t, shape, _, depth) = self.texture(&srv, Use { reads: true, compares, ..Use::default() })?;
+        let (t, shape, base, depth) = self.texture(&srv, Use { reads: true, compares, ..Use::default() })?;
         let s = self.resource(&sampler, "sampler", Use::default());
         let gathers = matches!(op, 73 | 74);
         let offsets = if gathers { 2 } else { 3 };
@@ -1794,6 +1803,22 @@ impl Writer<'_> {
                 }
             }
         };
+        let value = if shape != Shape::Buffer && base != Base::Long && crate::d3d12::supports_tiles() {
+            let method = if gathers {
+                if compares { "gather_compare" } else { "gather" }
+            } else if compares {
+                "sample_compare"
+            } else {
+                "sample"
+            };
+            let call = value.replacen(
+                &format!("{t}.{method}("), &format!("{t}.sparse_{method}("), 1,
+            );
+            let ty = if gathers || !depth { format!("{}4", base.name()) } else { base.name().to_string() };
+            self.sparse_access(id, &ty, &call)
+        } else {
+            value
+        };
         let value = if depth && !gathers { format!("float4({value}, 0, 0, 1)") } else { value };
         self.set_vector(id, 4, &value)
     }
@@ -1807,12 +1832,19 @@ impl Writer<'_> {
         let (t, shape, base, depth) = self.texture(h, Use { reads: true, ..Use::default() })?;
         let place = self.texel(shape, at, offset)?;
         let is_view = h.class == Class::Access;
-        let value = match shape {
-            Shape::Buffer => format!("({place} < {t}.get_width() ? {t}.read({place}) : {}4(0))", base.name()),
-            _ => match level.filter(|l| !is_view && !self.is_undefined(*l)) {
-                Some(level) => format!("{t}.read({place}, {})", self.plain(level)?),
-                None => format!("{t}.read({place})"),
-            },
+        let level = level.filter(|l| !is_view && !self.is_undefined(*l)).map(|l| self.plain(l)).transpose()?;
+        let read = |name: &str| match &level {
+            Some(level) => format!("{t}.{name}({place}, {level})"),
+            None => format!("{t}.{name}({place})"),
+        };
+        let value = if shape == Shape::Buffer {
+            format!("({place} < {t}.get_width() ? {t}.read({place}) : {}4(0))", base.name())
+        } else if base != Base::Long && crate::d3d12::supports_tiles() {
+            let ty = if depth { base.name().to_string() } else { format!("{}4", base.name()) };
+            let call = read("sparse_read");
+            self.sparse_access(id, &ty, &call)
+        } else {
+            read("read")
         };
         let value = match base {
             Base::Long => format!("uint4(as_type<uint2>({value}.x), 0, 1)"),
@@ -2500,7 +2532,10 @@ impl Writer<'_> {
                 };
                 self.set(id, &value)
             }
-            71 => self.set(id, "true"),
+            71 => {
+                let status = x(self, 0)?;
+                self.set(id, &format!("({status} != 0u)"))
+            }
             72 => {
                 let h = self.handle(a[0])?;
                 self.size(id, &h, a[1])
@@ -2852,6 +2887,7 @@ fn write<'a>(
         payload: None,
         arguments: Vec::new(),
         changed: BTreeSet::new(),
+        resident: HashMap::new(),
     };
     let arguments: &[&str] = match shader.ray {
         Some(Ray::AnyHit | Ray::ClosestHit) => &["payload", "attributes"],
