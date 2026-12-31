@@ -1304,8 +1304,8 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         if shader.stage != Stage::Domain {
             return Err("only a domain shader evaluates tessellated points".into());
         }
-        if shader.tess.is_some_and(|t| t.domain != 1) {
-            return Err("tessellated points are only read on lines".into());
+        if shader.tess.is_some_and(|t| !matches!(t.domain, 1 | 2 | 3)) {
+            return Err("tessellated points need a line, triangle or quad domain".into());
         }
     }
     if role == Role::DomainCapture {
@@ -1505,7 +1505,7 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
             (Memory::Points, "const device uint* points"),
             (Memory::Patches, "const device uint* patches"),
             (Memory::Vertices, "device uint* vertices"),
-            (Memory::Coordinates, "const device float4* coordinates"),
+            (Memory::Coordinates, "const device uint4* coordinates"),
         ]
     } else if domain_capture {
         &[
@@ -1873,8 +1873,13 @@ pub fn translate(shader: &Shader, role: Role, packed: u32) -> Result<Translated>
         parameters.push("uint2 in_grid [[thread_position_in_grid]]".into());
     } else if domain_buffer {
         start.insert_str(0, "    uint at = in_grid * info[0];\n");
-        start.insert_str(0, "    uint in_patch = as_type<uint>(coordinates[in_grid].z);\n");
-        start.insert_str(0, "    float2 in_domain = coordinates[in_grid].xy;\n");
+        if w.domain == 2 {
+            start.insert_str(0, "    float3 in_domain = float3(in_xy, 1.0 - in_xy.x - in_xy.y);\n");
+            start.insert_str(0, "    float2 in_xy = as_type<float2>(coordinates[in_grid].xy);\n");
+        } else {
+            start.insert_str(0, "    float2 in_domain = as_type<float2>(coordinates[in_grid].xy);\n");
+        }
+        start.insert_str(0, "    uint in_patch = coordinates[in_grid].z;\n");
         parameters.push("uint in_grid [[thread_position_in_grid]]".into());
     } else if domain_capture {
         let ty = if w.domain == 3 { "float2" } else { "float3" };

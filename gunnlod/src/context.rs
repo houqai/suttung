@@ -15,7 +15,7 @@ use crate::resource::*;
 use crate::screen::Screen;
 use crate::state::{query_kind, *};
 use crate::work::Later;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -2256,8 +2256,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let geometry_shader = self.bound.stages[GEOMETRY].shader.clone();
         let domain_role = if isoline {
             Role::DomainBuffer
-        } else if hull.tess.primitive == 1 || geometry_shader.is_some() {
+        } else if hull.tess.primitive == 1 {
             Role::DomainCapture
+        } else if geometry_shader.is_some() {
+            Role::DomainBuffer
         } else {
             Role::Usual
         };
@@ -2377,7 +2379,8 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 for line in 0..density {
                     let v = line as f32 / density as f32;
                     for &u in &positions {
-                        coordinates.extend_from_slice(&[u, v, patch as f32, 0.0]);
+                        // The domain kernel reads the patch number from the bits of this float.
+                        coordinates.extend_from_slice(&[u, v, f32::from_bits(patch), 0.0]);
                     }
                 }
                 if hull.tess.primitive == 1 {
@@ -2484,11 +2487,102 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             self.changed |= changed::VERTICES;
             return Some(());
         }
-        if hull.tess.primitive == 1 || geometry_shader.is_some() {
+        if geometry_shader.is_some() && hull.tess.primitive != 1 {
+            let Some(shader) = geometry_shader.as_ref() else { return None; };
+            // A geometry shader sees the fixed function triangles themselves. Metal makes the
+            // points but not their triangles, so the patch is tessellated here and the domain
+            // shader evaluates its triangle corners.
+            let serial = self.gpu.open.load(SeqCst);
+            self.commit();
+            self.gpu.wait(serial);
+            let factors = self.tess.as_ref()?.factors.clone();
+            let halves = factors.contents() as *const u16;
+            let mut coordinates: Vec<f32> = Vec::new();
+            let mut primitive_patches: Vec<u32> = Vec::new();
+            for patch in 0..total_patches {
+                let mut values = [0.0f32; 6];
+                for (i, value) in values.iter_mut().take(factor_count as usize).enumerate() {
+                    *value = half_to_float(unsafe {
+                        halves.add(patch as usize * factor_count as usize + i).read_volatile()
+                    });
+                }
+                let Some(mesh) = crate::tessellation::mesh(
+                    hull.tess.domain, hull.tess.partition, hull.tess.primitive,
+                    &values[..factor_count as usize],
+                ) else {
+                    once("the tessellated triangles are not supported".into());
+                    return None;
+                };
+                for triangle in mesh.indices.chunks_exact(3) {
+                    primitive_patches.push(patch % patches_per_instance);
+                    for &corner in triangle {
+                        let point = mesh.points[corner as usize];
+                        // The domain kernel reads the patch number from the bits of this float.
+                        coordinates.extend_from_slice(&[point[0], point[1], f32::from_bits(patch), 0.0]);
+                    }
+                }
+            }
+            if coordinates.is_empty() {
+                self.tess = None;
+                return Some(());
+            }
+            let Some(vertices_count) = u32::try_from(coordinates.len() / 4).ok() else {
+                once("the tessellated triangle buffer is too large".into());
+                return None;
+            };
+            let Some(gs) = shader.code.geometry() else { return None; };
+            let Some(compiled) = domain.code.compiled(Role::DomainBuffer) else { return None; };
+            let Some(pipeline) = compiled.pipeline.as_ref() else { return None; };
+            let stride = compiled.stride as usize;
+            let Some(coordinate_size) = coordinates.len().checked_mul(4) else { return None; };
+            let Some(vertices_size) = (vertices_count as usize).checked_mul(stride)?.checked_mul(4) else {
+                once("the tessellated triangle buffer is too large".into());
+                return None;
+            };
+            let Some(coordinates_memory) = self.gpu.allocate_short(coordinate_size.max(4)) else {
+                once("the tessellated triangle buffer is too large".into());
+                return None;
+            };
+            let Some(vertices) = self.gpu.allocate_short(vertices_size.max(4)) else {
+                once("the tessellated triangle buffer is too large".into());
+                return None;
+            };
+            unsafe {
+                std::slice::from_raw_parts_mut(coordinates_memory.contents() as *mut f32, coordinates.len())
+                    .copy_from_slice(&coordinates);
+                vertices.contents().write_bytes(0, vertices_size);
+            }
+            {
+                let state = self.tess.as_mut()?;
+                state.info[0] = stride as u32;
+                state.output = Some(vertices.clone());
+                state.coordinates = Some(coordinates_memory);
+            }
+            {
+                let e = self.compute();
+                self.told = Told::default();
+                msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
+                self.bind_code(e, DOMAIN, COMPUTE, &domain.code, Role::DomainBuffer);
+                let threads = Size { width: vertices_count as usize, height: 1, depth: 1 };
+                let group = Size { width: (vertices_count as usize).clamp(1, 32), height: 1, depth: 1 };
+                msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
+            }
+            let mapping = geometry_mapping(shader, &domain.code.outputs);
+            let ids = self.gpu.allocate_short(primitive_patches.len() * 4)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(primitive_patches.as_ptr(), ids.contents() as *mut u32,
+                    primitive_patches.len());
+            }
+            self.tess = None;
+            return self.run_geometry(
+                shader, gs, vertices, stride as u32, vertices_count, vertices_count / 3, 3, &mapping, 1,
+                Some(ids),
+            );
+        }
+        if hull.tess.primitive == 1 {
             // Triangles and quads are made by Metal's tessellator. A vertex function that writes
             // memory collects each corner it makes; the duplicate domain locations are dropped
-            // here. Points are then drawn, or the unique points are joined into triangles for a
-            // geometry shader.
+            // here. Points are then drawn, or sent to a geometry shader as a point list.
             let patch = crate::dxil::Patch::new(
                 hull.tess.input_count, hull.tess.output_count, hull.tess.domain, hull.tess.partition,
                 hull.tess.primitive, hull.tess.most,
@@ -2574,76 +2668,6 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             if unique.is_empty() {
                 self.tess = None;
                 return Some(());
-            }
-            if hull.tess.primitive != 1 {
-                let Some(shader) = geometry_shader.as_ref() else { return None; };
-                let Some(gs) = shader.code.geometry() else { return None; };
-                let mut groups: BTreeMap<u32, Vec<([u32; 4], u32)>> = BTreeMap::new();
-                for &slot in &unique {
-                    let at = slot as usize * 4;
-                    let key = unsafe {
-                        [
-                            key_words.add(at).read_volatile(),
-                            key_words.add(at + 1).read_volatile(),
-                            key_words.add(at + 2).read_volatile(),
-                            key_words.add(at + 3).read_volatile(),
-                        ]
-                    };
-                    groups.entry(key[2]).or_default().push((key, slot));
-                }
-                let mut expanded = Vec::<u32>::new();
-                let mut primitive_patches = Vec::<u32>::new();
-                for (patch, group) in groups.iter_mut() {
-                    group.sort_by_key(|(key, _)| (key[1], key[0]));
-                    let points: Vec<[i64; 2]> = group.iter().map(|(key, _)| [key[0] as i64, key[1] as i64])
-                        .collect();
-                    let Some(mesh) = crate::tessellation::triangulate(hull.tess.domain, &points) else {
-                        once("the tessellated triangles could not be built".into());
-                        return None;
-                    };
-                    for triangle in mesh {
-                        primitive_patches.push(*patch % patches_per_instance);
-                        let triangle = if hull.tess.primitive == 4 {
-                            [triangle[0], triangle[2], triangle[1]]
-                        } else {
-                            triangle
-                        };
-                        for corner in triangle {
-                            expanded.push(group[corner as usize].1);
-                        }
-                    }
-                }
-                let Some(vertices_count) = u32::try_from(expanded.len()).ok() else {
-                    once("the tessellated triangle buffer is too large".into());
-                    return None;
-                };
-                let Some(expanded_size) = (vertices_count as usize).checked_mul(stride)?.checked_mul(4) else {
-                    once("the tessellated triangle buffer is too large".into());
-                    return None;
-                };
-                let Some(expanded_vertices) = self.gpu.allocate_short(expanded_size) else {
-                    once("the tessellated triangle buffer is too large".into());
-                    return None;
-                };
-                unsafe {
-                    let source = vertices.contents() as *const u32;
-                    let target = expanded_vertices.contents() as *mut u32;
-                    for (i, &slot) in expanded.iter().enumerate() {
-                        std::ptr::copy_nonoverlapping(source.add(slot as usize * stride),
-                            target.add(i * stride), stride);
-                    }
-                }
-                let mapping = geometry_mapping(shader, &domain.code.outputs);
-                let ids = self.gpu.allocate_short(primitive_patches.len() * 4)?;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(primitive_patches.as_ptr(), ids.contents() as *mut u32,
-                        primitive_patches.len());
-                }
-                self.tess = None;
-                return self.run_geometry(
-                    shader, gs, expanded_vertices, stride as u32, vertices_count, vertices_count / 3, 3,
-                    &mapping, 1, Some(ids),
-                );
             }
             if let Some(shader) = geometry_shader.as_ref() {
                 let Some(gs) = shader.code.geometry() else { return None; };

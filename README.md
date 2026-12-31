@@ -140,8 +140,6 @@ neither do games that need protection against cheating.
   goes with messages (`WSARecvMsg` gives none).
 - In Media Foundation: sinks that belong to the program, its own sound output, decoding
   to textures, recording, and cameras.
-- In Direct3D 11: the exact triangles of the tessellator under a geometry shader. The same domain
-  points are used, but the diagonals can differ from Direct3D's.
 - In shaders of model 6: numbers of type `double`, geometry shaders, and atomic functions with 64 bits, except
   for the lesser and the greater number without the old value, which work from Apple M3 and A17 Pro on.
 - In ray tracing: storing acceleration structures in files, root signatures and other descriptions
