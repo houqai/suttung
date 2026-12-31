@@ -78,8 +78,10 @@ pub struct Tessellation {
     pub capture: Capture,
     /// Runs once for each point of a patch.
     pub hull: Part,
-    /// Runs once for each patch.
-    pub constants: Part,
+    /// Runs once for each patch, in model 6.
+    pub constants: Option<Part>,
+    /// Patch constant phases of a hull shader before model 6, with their instance counts.
+    pub phases: Vec<(Part, u32)>,
     pub patch: Patch,
 }
 /// Buffers that get the vertices.
@@ -467,16 +469,34 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     let (mut vertex, mut tessellation) = (Some(vertex), None);
     if hull.len != 0 {
         let (hull, domain) = (hull.code(device, Stage::Hull)?, domain.code(device, Stage::Domain)?);
-        let Some(patch) = hull.patch() else {
-            once("tessellation with shaders before model 6 is not supported, what it draws is missing".into());
-            return Err(E_NOTIMPL);
-        };
-        tessellation = vertex.replace(domain).map(|vertex| Tessellation {
-            capture: Capture::new(vertex),
-            hull: Part::new(hull.clone(), Role::Usual, root::HULL),
-            constants: Part::new(hull, Role::Patch, root::HULL),
-            patch,
-        });
+        let Some(original) = vertex.replace(domain) else { return Err(E_INVALIDARG) };
+        if let Some(parts) = hull.hull_parts() {
+            let patch = Patch::new(
+                parts.tess.input_count, parts.tess.output_count, parts.tess.domain,
+                parts.tess.partition, parts.tess.primitive, parts.tess.most,
+            );
+            tessellation = Some(Tessellation {
+                capture: Capture::new(original),
+                hull: Part::new(parts.control, Role::Usual, root::HULL),
+                constants: None,
+                phases: parts.forks.into_iter().chain(parts.joins)
+                    .map(|(code, count)| (Part::new(code, Role::Patch, root::HULL), count))
+                    .collect(),
+                patch,
+            });
+        } else {
+            let Some(patch) = hull.patch() else {
+                once("a hull shader before model 6 has no tessellation description".into());
+                return Err(E_NOTIMPL);
+            };
+            tessellation = Some(Tessellation {
+                capture: Capture::new(original),
+                hull: Part::new(hull.clone(), Role::Usual, root::HULL),
+                constants: Some(Part::new(hull, Role::Patch, root::HULL)),
+                phases: Vec::new(),
+                patch,
+            });
+        }
     }
     let mut streams = None;
     if d.streams.count != 0 {

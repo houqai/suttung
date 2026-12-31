@@ -154,6 +154,8 @@ impl Player {
         self.handed.info[0] = compiled.stride;
         self.handed.info[1] = v.count;
         self.handed.info[2] = kind.map_or(0, |k| k as u32 + 1);
+        self.handed.info[3] = v.first_instance;
+        self.handed.info[4] = if v.is_indexed { v.base as u32 } else { v.first };
         self.handed.indices = indices.map(|(buffer, start, kind)| (buffer, start + v.first as usize * (2 << kind)));
         let e = self.compute();
         for a in graphics.attributes.iter() {
@@ -182,19 +184,44 @@ impl Player {
             return Some(());
         }
         v.count = patches * vertices;
-        if self.order.is_none() && [&t.capture.part, &t.hull, &t.constants].iter().any(|p| p.chooses()) {
+        let chooses = [&t.capture.part, &t.hull].iter().any(|p| p.chooses())
+            || t.constants.as_ref().is_some_and(|p| p.chooses())
+            || t.phases.iter().any(|(p, _)| p.chooses());
+        if self.order.is_none() && chooses {
             self.keep_order()?;
         }
-        let (hull, constants) = (t.hull.compiled()?, t.constants.compiled()?);
+        let hull = t.hull.compiled()?;
+        let mut patch_stride = t.constants.as_ref().map_or(0, |c| c.compiled().map_or(0, |c| c.stride));
+        for (phase, _) in &t.phases {
+            patch_stride = patch_stride.max(phase.compiled()?.stride);
+        }
         let points = t.patch.outputs as usize;
         let factors = if t.patch.domain == 3 { 12 } else { 8 };
         self.capture(pipeline, graphics, &t.capture, v)?;
-        self.handed.info[3..].copy_from_slice(&[patches, vertices, hull.stride, t.patch.outputs, constants.stride]);
+        self.handed.info[3] = patches;
+        self.handed.info[4] = vertices;
+        self.handed.info[7] = patch_stride;
+        // Model 6 uses one patch constant phase, whose indexing puts the stride first.
+        if t.constants.is_some() {
+            self.handed.info[5] = hull.stride;
+            self.handed.info[6] = t.patch.outputs;
+        } else {
+            self.handed.info[5] = t.patch.outputs;
+            self.handed.info[6] = hull.stride;
+        }
         self.handed.places[1] = Some(self.scratch(all * points * hull.stride as usize * 4)?);
-        self.handed.places[2] = Some(self.scratch(all * constants.stride as usize * 4)?);
+        self.handed.places[2] = Some(self.scratch(all * patch_stride as usize * 4)?);
         self.handed.places[3] = Some(self.scratch(all * factors)?);
         self.run_part(pipeline, &t.hull, hull.pipeline.as_ref()?.0, [points, all])?;
-        self.run_part(pipeline, &t.constants, constants.pipeline.as_ref()?.0, [all, 1])?;
+        if let Some(constants) = &t.constants {
+            let compiled = constants.compiled()?;
+            self.run_part(pipeline, constants, compiled.pipeline.as_ref()?.0, [all, 1])?;
+        } else {
+            for (phase, count) in &t.phases {
+                let compiled = phase.compiled()?;
+                self.run_part(pipeline, phase, compiled.pipeline.as_ref()?.0, [(*count).max(1) as usize, all])?;
+            }
+        }
 
         self.changed = true;
         let (e, _) = self.prepare()?;

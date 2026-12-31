@@ -914,6 +914,16 @@ static std::string file(const std::string &name) {
     fclose(f);
     return all;
 }
+static std::string dxbc_file(const std::string &name) {
+    std::string path = std::string(folder) + "/../" + name + ".dxbc", all;
+    FILE *f = fopen(path.c_str(), "rb");
+    CHECK(f);
+    if (!f) return all;
+    char part[4096];
+    for (size_t n; (n = fread(part, 1, sizeof(part), f)) > 0;) all.append(part, n);
+    fclose(f);
+    return all;
+}
 static Pipeline compute(ID3D12RootSignature *root, const std::string &name) {
     std::string code = file(name);
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {root, {code.data(), code.size()}};
@@ -2028,6 +2038,73 @@ static void swap_chain() {
     DestroyWindow(window);
 }
 
+/// Tessellation with hull and domain shaders before model 6.
+static void tessellation_5() {
+    Shader v{VERTEX, {{"SV_VertexID", 0, 6, 1, 0, 0x101}},
+            {{"SV_Position", 0, 1, 3, 0, 15}, {"PLACE", 0, 0, 3, 1, 7}}};
+    v.op(96, {to(INPUTS, 0, "x")}, {6});
+    v.op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1, "xyz")}).temps(2);
+    v.op(MOV, {rw(1, "x"), from(INPUTS, 0, "x")});
+    v.op(IGE, {rw(0, "x"), r(1, "x"), imm(3)});
+    v.op(AND, {rw(0, "x"), r(0, "x"), imm(1)});
+    v.op(IMAD, {rw(0, "y"), r(0, "x"), imm(-3), r(1, "x")});
+    v.op(IEQ, {rw(0, "z"), r(0, "y"), imm(2)});
+    v.op(IEQ, {rw(0, "w"), r(0, "y"), imm(1)});
+    v.op(AND, {rw(0, "z"), r(0, "z"), imm(1)});
+    v.op(AND, {rw(0, "w"), r(0, "w"), imm(1)});
+    v.op(ITOF, {rw(0), r(0)});
+    v.op(ADD, {rw(1, "x"), r(0, "x"), r(0, "z")});
+    v.op(ADD, {rw(1, "y"), r(0, "x"), r(0, "w")});
+    v.op(ADD, {to(OUTPUT, 0, "xy"), r(1, "xy"), flt(-1, -1, 0, 0)});
+    v.op(MOV, {to(OUTPUT, 0, "zw"), flt(0, 0, 0, 1)});
+    v.op(MOV, {to(OUTPUT, 1, "xyz"), flt(0.25f, 0.25f, 0.25f, 0)}).op(RET);
+    Shader p{PIXEL, {{"PLACE", 0, 0, 3, 0, 15}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    p.op(98 | 2 << 11, {to(INPUTS, 0)}).op(101, {to(OUTPUT, 0)});
+    p.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0, "xyz")}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)}).op(RET);
+    std::string vs = v.build(), ps = p.build(), hs = dxbc_file("tess_hs"), ds = dxbc_file("tess_ds");
+    RootSignature signature = root({numbers(0, 4)});
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {
+        signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}, {ds.data(), ds.size()}, {hs.data(), hs.size()}
+    };
+    d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, d.SampleMask = ~0u;
+    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    d.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+    d.RasterizerState.DepthClipEnable = TRUE;
+    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT, d.SampleDesc.Count = 1;
+    Pipeline pipeline;
+    CHECK(device->CreateGraphicsPipelineState(&d, OUT(pipeline)) == S_OK);
+    Resource target = texture(8, 8, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto rtv = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(rtv));
+    uint32_t constants[4] = {bits(2.0f), bits(2.0f), 0, 0};
+    auto draw = [&](UINT instances) {
+        run([&](auto *list) {
+            D3D12_CPU_DESCRIPTOR_HANDLE rt = start(rtv);
+            float black[4] = {};
+            list->ClearRenderTargetView(rt, black, 0, nullptr);
+            list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+            list->SetGraphicsRootSignature(signature);
+            list->SetPipelineState(pipeline);
+            list->SetGraphicsRoot32BitConstants(0, 4, constants, 0);
+            list->IASetPrimitiveTopology((D3D_PRIMITIVE_TOPOLOGY)(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + 2));
+            D3D12_VIEWPORT viewport = {0, 0, 8, 8, 0, 1};
+            D3D12_RECT rect = {0, 0, 8, 8};
+            list->RSSetViewports(1, &viewport);
+            list->RSSetScissorRects(1, &rect);
+            list->DrawInstanced(6, instances, 0, 0);
+        });
+        auto t = read_texture(target);
+        auto at = [&](int x, int y) { return (const float *)&t[(y * 8 + x) * 4]; };
+        auto close = [](float a, float b) { return a - b < 0.01f && b - a < 0.01f; };
+        CHECK(close(at(1, 6)[0], 0.25f) && close(at(1, 6)[1], 0.5f) && close(at(1, 6)[2], 0.25f));
+        CHECK(close(at(5, 2)[0], 0.25f) && close(at(5, 2)[1], 0.5f) && close(at(5, 2)[2], 0.5f));
+        CHECK(at(1, 1)[0] == 0 && at(1, 1)[1] == 0 && at(1, 1)[2] == 0);
+    };
+    draw(1);
+    draw(2);
+}
+
 /// Stream output from a vertex shader of model 5, with a gap in the outputs.
 static void stream_output_5() {
     Shader v{VERTEX, {{"PLACE", 0, 0, 3, 0, 0xf0f}, {"PARTS", 0, 0, 1, 1, 0xf0f}},
@@ -2194,6 +2271,7 @@ int main(int argc, char **argv) {
     partial_clears();
     indirect_arguments();
     stream_output_5();
+    tessellation_5();
     drawing();
     D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_6};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &model, sizeof(model)) == S_OK);

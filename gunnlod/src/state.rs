@@ -68,6 +68,13 @@ pub struct Hull {
     pub joins: Vec<(Arc<Code>, u32)>,
     pub tess: dxbc::Tess,
 }
+/// A hull shader before model 6, split into the phases that run apart from each other.
+pub struct HullParts {
+    pub control: Arc<Code>,
+    pub forks: Vec<(Arc<Code>, u32)>,
+    pub joins: Vec<(Arc<Code>, u32)>,
+    pub tess: dxbc::Tess,
+}
 #[derive(Clone, Debug)]
 pub struct StreamEntry {
     pub name: String,
@@ -175,6 +182,27 @@ impl Class for Shader {
     }
 }
 impl Code {
+    /// Splits a hull shader before model 6 into its control point and patch constant phases.
+    pub fn hull_parts(self: &Arc<Code>) -> Option<HullParts> {
+        let Program::Tokens(shader) = &**self.parsed.as_ref()? else { return None };
+        if shader.stage != Stage::Hull {
+            return None;
+        }
+        let mut control = None;
+        let mut forks = Vec::new();
+        let mut joins = Vec::new();
+        for phase in dxbc::hull_phases(shader).ok()? {
+            let kind = phase.hull_phase;
+            let code = Arc::new(Code::new(Stage::Hull, Some(Program::Tokens(phase))));
+            match kind {
+                Some(dxbc::HullPhase::Control) => control = Some(code),
+                Some(dxbc::HullPhase::Fork(count)) => forks.push((code, count)),
+                Some(dxbc::HullPhase::Join(count)) => joins.push((code, count)),
+                _ => {}
+            }
+        }
+        Some(HullParts { control: control?, forks, joins, tess: shader.tess? })
+    }
     /// Where one component of a named output is in captured memory.
     pub fn place_component(&self, name: &str, index: u32, component: u32) -> Option<u32> {
         match &**self.parsed.as_ref()? {
