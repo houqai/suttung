@@ -1686,6 +1686,92 @@ struct Scene {
         CHECK(read(sizes)[0] >= 256 && read(sizes)[1] == 0);
     }
 };
+/// Triangle geometry for rays with normalized signed vertices.
+static void ray_snorm() {
+    Ptr<ID3D12Device5> device5;
+    CHECK(device->QueryInterface(OUT(device5)) == S_OK);
+    struct Hit {
+        uint32_t status, count, instance, id, geometry, primitive, contribution, front;
+        float t, where[2], origin[3], direction[3], moved[3];
+    };
+    int8_t corners[3][4] = {{0, 0, 0, 127}, {127, 0, 0, 127}, {0, 127, 0, 127}};
+    Resource vertices = upload(corners, sizeof(corners));
+    D3D12_RAYTRACING_GEOMETRY_DESC geometry = {};
+    geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
+    geometry.Triangles = {0, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R8G8B8A8_SNORM, 0, 3, 0,
+                          {vertices->GetGPUVirtualAddress(), 4}};
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS bottom = {};
+    bottom.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
+    bottom.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    bottom.NumDescs = 1;
+    bottom.pGeometryDescs = &geometry;
+    Resource lower = structure(device5, bottom);
+    D3D12_RAYTRACING_INSTANCE_DESC instance = {};
+    instance.Transform[0][0] = 2, instance.Transform[1][1] = 2, instance.Transform[2][2] = 1;
+    instance.InstanceID = 7;
+    instance.InstanceMask = 0xff;
+    instance.AccelerationStructure = lower->GetGPUVirtualAddress();
+    Resource instances = upload(&instance, sizeof(instance));
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS top = {};
+    top.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+    top.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+    top.NumDescs = 1;
+    top.InstanceDescs = instances->GetGPUVirtualAddress();
+    Resource higher = structure(device5, top);
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO bottom_info = {}, top_info = {};
+    device5->GetRaytracingAccelerationStructurePrebuildInfo(&bottom, &bottom_info);
+    device5->GetRaytracingAccelerationStructurePrebuildInfo(&top, &top_info);
+    Resource scratch = storage(std::max(bottom_info.ScratchDataSizeInBytes, top_info.ScratchDataSizeInBytes));
+    std::vector<uint8_t> blank(std::max(bottom_info.ResultDataMaxSizeInBytes, top_info.ResultDataMaxSizeInBytes), 0);
+    Resource zero = upload(blank.data(), blank.size());
+    auto build = [&](ID3D12GraphicsCommandList *list, ID3D12Resource *to,
+                     const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &inputs) {
+        Ptr<ID3D12GraphicsCommandList4> list4;
+        CHECK(list->QueryInterface(OUT(list4)) == S_OK);
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d = {
+            to->GetGPUVirtualAddress(), inputs, 0, scratch->GetGPUVirtualAddress(),
+        };
+        list4->BuildRaytracingAccelerationStructure(&d, 0, nullptr);
+        D3D12_RESOURCE_BARRIER barrier = {D3D12_RESOURCE_BARRIER_TYPE_UAV};
+        barrier.UAV.pResource = to;
+        list->ResourceBarrier(1, &barrier);
+    };
+    run([&](auto *list) {
+        list->CopyBufferRegion(lower, 0, zero, 0, bottom_info.ResultDataMaxSizeInBytes);
+        build(list, lower, bottom);
+    });
+    run([&](auto *list) {
+        list->CopyBufferRegion(higher, 0, zero, 0, top_info.ResultDataMaxSizeInBytes);
+        build(list, higher, top);
+    });
+
+    D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 2, 0};
+    RootSignature signature = root({numbers(0, 8), table(&range, 1), address(D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 2)});
+    std::string code = file("cs_rays");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d = {signature, {code.data(), code.size()}};
+    Pipeline pipeline;
+    CHECK(device->CreateComputePipelineState(&d, OUT(pipeline)) == S_OK);
+    D3D12_SHADER_RESOURCE_VIEW_DESC view = {
+        DXGI_FORMAT_UNKNOWN, D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    };
+    view.RaytracingAccelerationStructure.Location = higher->GetGPUVirtualAddress();
+    device->CreateShaderResourceView(nullptr, &view, cpu(0));
+    Resource out = storage(64 * sizeof(Hit));
+    run([&](auto *list) {
+        uint32_t constants[8] = {0, 0, 0, 0, 0, 0, 1, 100};
+        list->SetComputeRootSignature(signature);
+        list->SetPipelineState(pipeline);
+        list->SetComputeRoot32BitConstants(0, 8, constants, 0);
+        list->SetComputeRootDescriptorTable(1, gpu(0));
+        list->SetComputeRootUnorderedAccessView(2, out->GetGPUVirtualAddress());
+        list->Dispatch(1, 1, 1);
+    });
+    auto words = read(out);
+    CHECK(words[0] == 1 && words[3] == 7);
+}
+
 /// A shader that follows rays itself.
 static void ray_queries(const std::string &version) {
     struct Hit {
@@ -3758,6 +3844,7 @@ int main(int argc, char **argv) {
     D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5 = {};
     CHECK(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)) == S_OK);
     if (options5.RaytracingTier == D3D12_RAYTRACING_TIER_1_1) {
+        ray_snorm();
         ray_queries(""), ray_queries("_66"), ray_pipelines(""), ray_pipelines("_66");
         ray_library_descriptions("", false), ray_library_descriptions("_66", false);
         ray_library_descriptions("", true), ray_library_descriptions("_66", true);
