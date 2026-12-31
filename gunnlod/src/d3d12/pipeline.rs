@@ -117,7 +117,7 @@ impl Streams {
             let name = std::ffi::CStr::from_ptr(e.name).to_string_lossy();
             for component in first..first + count {
                 let place = vertex.place_component(&name, e.index, component)
-                    .ok_or_else(|| format!("{name}{} component {component} is not an output of the vertex shader", e.index))?;
+                    .ok_or_else(|| format!("{name}{} component {component} is not an output of the last shader before", e.index))?;
                 buffer.push(place);
             }
         }
@@ -128,31 +128,36 @@ impl Streams {
         Ok(Streams { capture: capture.then(|| Capture::new(vertex)), words, draws: d.stream != NOT_DRAWN })
     }
 }
-/// A geometry shader that runs as a compute shader between the vertex shader and drawing.
+/// A geometry shader that runs as a compute shader between the vertex or domain shader and drawing.
 pub struct Expansion {
-    pub capture: Capture,
+    /// The vertex shader, unless a domain shader hands on the vertices.
+    pub capture: Option<Capture>,
     pub part: Part,
     pub gs: Gs,
     /// Where the inputs are in the captured vertices.
     pub mapping: Vec<u32>,
-    /// The register of the position.
-    pub position: u32,
-    /// The vertex shader that reads what it has written.
-    pub reader: String,
+    /// The register of the position, and the vertex shader that reads what it has written. None if it only writes to
+    /// buffers.
+    pub drawing: Option<(u32, String)>,
 }
 impl Expansion {
-    fn new(vertex: &Arc<Code>, geometry: Arc<Code>) -> Result<Expansion, String> {
+    /// `before` is the vertex shader or the domain shader.
+    fn new(before: &Arc<Code>, geometry: Arc<Code>, after_domain: bool, draws: bool) -> Result<Expansion, String> {
         let gs = geometry.geometry().ok_or("a geometry shader does not describe itself")?;
         if gs.input_vertices().is_none() || gs.index_region().is_none_or(|n| n == 0) || !(1..=32).contains(&gs.instances) {
             return Err("this geometry shader takes or makes something unknown".into());
         }
-        let position = geometry.place_component("SV_Position", 0, 0).ok_or("geometry shaders without a position are not supported")?;
+        let drawing = if draws {
+            let position = geometry.place_component("SV_Position", 0, 0).ok_or("it draws without a position")?;
+            Some((position / 4, geometry.output_vertex(None)?))
+        } else {
+            None
+        };
         Ok(Expansion {
-            capture: Capture::new(vertex.clone()),
+            capture: (!after_domain).then(|| Capture::new(before.clone())),
             gs,
-            mapping: geometry.mapping(vertex),
-            position: position / 4,
-            reader: geometry.output_vertex(None)?,
+            mapping: geometry.mapping(before),
+            drawing,
             part: Part::new(geometry, Role::Usual, root::GEOMETRY),
         })
     }
@@ -655,7 +660,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
                 parts.tess.input_count, parts.tess.output_count, parts.tess.domain,
                 parts.tess.partition, parts.tess.primitive, parts.tess.most,
             );
-            let domain = if d.streams.count != 0 || !matches!(parts.tess.primitive, 3 | 4) {
+            let domain = if d.streams.count != 0 || geometry.is_some() || !matches!(parts.tess.primitive, 3 | 4) {
                 let code = vertex.clone().ok_or(E_INVALIDARG)?;
                 Some(Part::new(code, Role::DomainBuffer, root::DOMAIN))
             } else {
@@ -676,7 +681,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
                 once("a hull shader before model 6 has no tessellation description".into());
                 return Err(E_NOTIMPL);
             };
-            let domain = if d.streams.count != 0 || !matches!(patch.primitive, 3 | 4) {
+            let domain = if d.streams.count != 0 || geometry.is_some() || !matches!(patch.primitive, 3 | 4) {
                 let code = vertex.clone().ok_or(E_INVALIDARG)?;
                 Some(Part::new(code, Role::DomainBuffer, root::DOMAIN))
             } else {
@@ -694,20 +699,19 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     }
     let mut streams = None;
     if d.streams.count != 0 {
-        let writer = match &tessellation {
-            Some(t) if geometry.is_none() => t.domain.as_ref().map(|p| p.code.clone()),
-            Some(_) => None,
-            None => vertex.clone().filter(|_| geometry.is_none()),
-        };
-        let read = writer.ok_or("stream output from this stage is not supported".into());
-        streams = read.and_then(|v| Streams::read(&d.streams, v, tessellation.is_none()))
+        let is_vertex = geometry.is_none() && tessellation.is_none();
+        let writer = geometry.clone().or_else(|| vertex.clone()).ok_or(String::new());
+        streams = writer.and_then(|w| Streams::read(&d.streams, w, is_vertex))
             .map_err(|e| once(format!("vertices are not written: {e}"))).ok();
     }
     let mut geometry = geometry;
     let mut expansion = None;
-    if let (Some(v), Some(g), None) = (&vertex, &geometry, &tessellation) {
-        if !is_mesh && !v.joins(g) {
-            let made = geometry.take().ok_or(String::new()).and_then(|g| Expansion::new(v, g));
+    if let (Some(v), Some(g), false) = (&vertex, &geometry, is_mesh) {
+        // Metal divides patches of triangles by itself, and can do with a shader for both then.
+        let is_simple = streams.is_none() && tessellation.as_ref().is_none_or(|t| matches!(t.patch.primitive, 3 | 4));
+        if !is_simple || !v.joins(g) {
+            let draws = streams.as_ref().is_none_or(|s| s.draws);
+            let made = geometry.take().ok_or(String::new()).and_then(|g| Expansion::new(v, g, tessellation.is_some(), draws));
             expansion = Some(made.map_err(|e| once(format!("a geometry shader does not work: {e}"))).map_err(|()| E_NOTIMPL)?);
         }
     }
@@ -716,7 +720,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
         None if is_mesh => root::MESH,
         None => root::VERTEX,
     };
-    let vertex_role = if tessellation.as_ref().is_some_and(|t| !matches!(t.patch.primitive, 3 | 4)) {
+    let vertex_role = if tessellation.as_ref().is_some_and(|t| expansion.is_some() || !matches!(t.patch.primitive, 3 | 4)) {
         Role::DomainBuffer
     } else if expansion.is_some() {
         Role::Capture

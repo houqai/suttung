@@ -117,7 +117,6 @@ impl Player {
         }
         if let Some(x) = &graphics.expansion {
             self.draw_expanded(&pipeline, graphics, x, v);
-            self.handed.geometry.clear();
             return false;
         }
         if let Some(streams) = &graphics.streams {
@@ -148,10 +147,10 @@ impl Player {
         }
         self.write_captured(streams, &v, primitives, corners, is_strip, None)
     }
-    /// Writes captured vertices to the buffers of stream output.
-    fn write_captured(&mut self, streams: &Streams, v: &Vertices, primitives: u32, corners: u32,
-        is_strip: bool, indirect: Option<Id>) -> Option<()> {
-        let from = self.handed.at(Memory::Vertices)?;
+    /// The buffers of stream output in use: the buffer, the table of its words, the place with the number of bytes in it,
+    /// the words of a vertex and its size.
+    fn stream_buffers(&mut self, streams: &Streams) -> Option<Vec<([(Id, usize); 3], u32, u32)>> {
+        let mut buffers = Vec::new();
         for (words, [address, size, used]) in streams.words.iter().zip(self.set.streams) {
             let Some(to) = find(address).filter(|_| !words.is_empty()) else { continue };
             let (table, start) = self.scratch(words.len() * 4)?;
@@ -162,17 +161,26 @@ impl Player {
             let place = |p: &Place| p.body.buffer().map(|(buffer, start)| (buffer, start + p.offset));
             let used = find(used).as_ref().and_then(place).unwrap_or((none.buffer.0, none_start));
             let size = size.min((to.body.size() - to.offset) as u64) as u32;
-            let (stride, all) = (words.len() as u32, primitives * v.instances);
+            buffers.push(([place(&to)?, (table.buffer.0, start), used], words.len() as u32, size));
+        }
+        Some(buffers)
+    }
+    /// Writes captured vertices to the buffers of stream output.
+    fn write_captured(&mut self, streams: &Streams, v: &Vertices, primitives: u32, corners: u32,
+        is_strip: bool, indirect: Option<Id>) -> Option<()> {
+        let from = self.handed.at(Memory::Vertices)?;
+        for ([to, table, used], stride, size) in self.stream_buffers(streams)? {
+            let all = primitives * v.instances;
             if let Some(buffer) = indirect {
                 let layout = [self.handed.info[0], stride, corners, size];
-                let buffers = [place(&to)?, from, (table.buffer.0, start), used, (buffer, 0)];
+                let buffers = [to, from, table, used, (buffer, 0)];
                 self.run_helper("output_lines", &buffers, &layout, 256);
                 self.run_helper("advance_lines", &[used, (buffer, 0)], &layout, 1);
                 continue;
             }
             let numbers = [self.handed.info[0], stride, v.count, primitives, corners, is_strip as u32, size / 4];
-            let buffers = [place(&to)?, from, (table.buffer.0, start), used];
-            self.run_helper("stream", &buffers, &numbers, all as usize * corners as usize * words.len());
+            let buffers = [to, from, table, used];
+            self.run_helper("stream", &buffers, &numbers, all as usize * corners as usize * stride as usize);
             self.run_helper("advance", &[used], &[corners * stride * 4, all, size, 0], 1);
         }
         Some(())
@@ -235,50 +243,86 @@ impl Player {
         if primitives == 0 || v.instances == 0 {
             return Some(());
         }
-        if self.order.is_none() && (x.capture.part.chooses() || x.part.chooses()) {
+        let capture = x.capture.as_ref()?;
+        if self.order.is_none() && (capture.part.chooses() || x.part.chooses()) {
             self.keep_order()?;
         }
+        self.capture(pipeline, graphics, capture, v)?;
+        let ids: Vec<u32> = (0..primitives).collect();
+        self.expand(pipeline, graphics, x, [v.count, v.instances, step], &ids)
+    }
+    /// Runs a geometry shader for vertices in memory. There is a number for each primitive of an instance.
+    fn expand(
+        &mut self, pipeline: &Pipeline, graphics: &Graphics, x: &Expansion, [vertices, instances, step]: [u32; 3], ids: &[u32],
+    ) -> Option<()> {
+        // A domain shader that runs again needs the points of its patches.
+        let points = self.handed.places[1].take();
+        let result = self.expand_now(pipeline, graphics, x, [vertices, instances, step], ids);
+        self.handed.geometry.clear();
+        self.handed.places[1] = points;
+        self.changed = true;
+        result
+    }
+    fn expand_now(
+        &mut self, pipeline: &Pipeline, graphics: &Graphics, x: &Expansion, [count, instances, step]: [u32; 3], ids: &[u32],
+    ) -> Option<()> {
+        let gs = x.gs;
+        let primitives = ids.len() as u32;
         let compiled = x.part.compiled()?;
         let region = gs.index_region()?;
         let row = x.part.code.registers()[1] as usize * 16;
-        let all = primitives.checked_mul(v.instances)?.checked_mul(gs.instances)? as usize;
+        let all = primitives.checked_mul(instances)?.checked_mul(gs.instances)? as usize;
         const MOST_BYTES: usize = 1 << 30;
         let (points, indices) = ((all * gs.most as usize + 1) * row, all * region as usize * 4);
         if points + indices > MOST_BYTES {
             once("a geometry shader makes too much for one draw".into());
             return None;
         }
-        self.capture(pipeline, graphics, &x.capture, v)?;
         let (vertices, first) = self.scratch(points)?;
         let (list, list_at) = self.scratch(indices)?;
-        let (ids, ids_at) = self.scratch(primitives as usize * 4)?;
+        let (own_ids, ids_at) = self.scratch(ids.len() * 4)?;
+        let counts = self.scratch(all * 4)?;
         unsafe {
             // Unused indices point to the first vertex, and that is outside of everything visible.
             std::ptr::write_bytes((vertices.contents + first) as *mut u8, 0, row);
-            let far = (vertices.contents + first + x.position as usize * 16) as *mut [f32; 4];
-            far.write([10.0, 10.0, 10.0, 1.0]);
+            if let Some((position, _)) = &x.drawing {
+                let far = (vertices.contents + first + *position as usize * 16) as *mut [f32; 4];
+                far.write([10.0, 10.0, 10.0, 1.0]);
+            }
             std::ptr::write_bytes((list.contents + list_at) as *mut u8, 0, indices);
-            let numbers = std::slice::from_raw_parts_mut((ids.contents + ids_at) as *mut u32, primitives as usize);
-            numbers.iter_mut().enumerate().for_each(|(i, n)| *n = i as u32);
+            std::ptr::copy_nonoverlapping(ids.as_ptr(), (own_ids.contents + ids_at) as *mut u32, ids.len());
         }
-        self.handed.geometry = [self.handed.info[0], v.count, primitives, step].into_iter().chain(x.mapping.iter().copied()).chain([0]).collect();
+        self.handed.geometry = [self.handed.info[0], count, primitives, step].into_iter().chain(x.mapping.iter().copied()).chain([0]).collect();
         self.handed.places[1] = Some((vertices.clone(), first));
         self.handed.indices = Some((list.buffer.0, list_at));
-        self.handed.counts = Some(self.scratch(all * 4)?);
-        self.handed.primitive_ids = Some((ids, ids_at));
+        self.handed.counts = Some(counts.clone());
+        self.handed.primitive_ids = Some((own_ids, ids_at));
         let e = self.compute();
         msg!(e, "setComputePipelineState:", compiled.pipeline.as_ref()?.0 => Id; ());
         self.bind(e, crate::context::COMPUTE, GRAPHICS, pipeline, &x.part);
-        let threads = Size { width: primitives as usize, height: v.instances as usize, depth: gs.instances as usize };
+        let threads = Size { width: primitives as usize, height: instances as usize, depth: gs.instances as usize };
         let group = Size { width: threads.width.min(32), height: 1, depth: 1 };
         msg!(e, "dispatchThreads:threadsPerThreadgroup:", threads => Size, group => Size; ());
 
-        // MTLPrimitiveType, and what a pipeline calls the same.
         let corners = gs.output_vertices()?;
+        let (from, list) = ((vertices.buffer.0, first), (list.buffer.0, list_at));
+        if let Some(streams) = &graphics.streams {
+            let (offsets, start) = self.scratch((all + 1) * 4)?;
+            let offsets = offsets.buffer.0;
+            self.run_helper("geometry_offsets", &[(offsets, start), (counts.0.buffer.0, counts.1)], &[all as u32], 1);
+            for ([to, table, used], stride, size) in self.stream_buffers(streams)? {
+                let layout = [row as u32 / 4, stride, region, corners, size / 4];
+                self.run_helper("stream_geometry", &[to, from, list, (offsets, start), table, used], &layout, all);
+                let layout = [corners * stride * 4, corners, size, 0];
+                self.run_helper("advance_geometry", &[used, (offsets, start + all * 4)], &layout, 1);
+            }
+        }
+        // MTLPrimitiveType, and what a pipeline calls the same.
         let (primitive, class) = match corners { 1 => (0, 1), 2 => (1, 2), _ => (3, 3) };
-        let e = self.captured_pass(pipeline, graphics, class, x.reader.clone(), (vertices.buffer.0, first))?;
+        let Some((_, reader)) = &x.drawing else { return Some(()) };
+        let e = self.captured_pass(pipeline, graphics, class, reader.clone(), from)?;
         msg!(e, "drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:",
-            primitive => usize, all * region as usize => usize, 1 => usize, list.buffer.0 => Id, list_at => usize; ());
+            primitive => usize, all * region as usize => usize, 1 => usize, list.0 => Id, list.1 => usize; ());
         Some(())
     }
     fn draw_patches(&mut self, pipeline: &Pipeline, graphics: &Graphics, t: &Tessellation, mut v: Vertices) -> Option<()> {
@@ -292,7 +336,8 @@ impl Player {
         v.count = patches * vertices;
         let chooses = [&t.capture.part, &t.hull].iter().any(|p| p.chooses())
             || t.constants.as_ref().is_some_and(|p| p.chooses())
-            || t.phases.iter().any(|(p, _)| p.chooses());
+            || t.phases.iter().any(|(p, _)| p.chooses())
+            || t.domain.iter().chain(graphics.expansion.iter().map(|x| &x.part)).any(|p| p.chooses());
         if self.order.is_none() && chooses {
             self.keep_order()?;
         }
@@ -329,7 +374,13 @@ impl Player {
             }
         }
 
-        if matches!(t.patch.primitive, 3 | 4) {
+        if t.patch.domain == 1 {
+            self.draw_isolines(pipeline, graphics, t, v, patches)?;
+        } else if t.patch.primitive == 2 {
+            once("tessellation into lines from triangles and quads is not supported".into());
+        } else if t.patch.primitive == 1 || graphics.expansion.is_some() {
+            self.evaluate_patches(pipeline, graphics, t, v, patches)?;
+        } else {
             if graphics.streams.as_ref().is_none_or(|s| s.draws) {
                 self.changed = true;
                 let (e, _) = self.prepare()?;
@@ -339,12 +390,8 @@ impl Player {
                     points => usize, 0 => usize, all => usize, std::ptr::null_mut() => Id, 0 => usize, 1 => usize, 0 => usize; ());
             }
             if graphics.streams.is_some() {
-                self.write_tessellation_streams(pipeline, graphics, t, v, patches)?;
+                self.evaluate_patches(pipeline, graphics, t, v, patches)?;
             }
-        } else if t.patch.domain == 1 {
-            self.draw_isolines(pipeline, graphics, t, v, patches)?;
-        } else {
-            self.write_tessellation_points(pipeline, graphics, t, v, patches)?;
         }
         Some(())
     }
@@ -388,6 +435,20 @@ impl Player {
                 let threads = Size { width: 32, height: 1, depth: 1 };
                 msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
                     buffer => Id, 16 => usize, threads => Size; ());
+                if let Some(x) = &graphics.expansion {
+                    // How much memory the geometry shader needs depends on the number of lines.
+                    self.wait_for_indirect();
+                    let contents = self.isolines.as_ref()?.0.contents;
+                    let count = unsafe { (contents as *const u32).read_volatile() };
+                    let patch_of = |i: u32| unsafe {
+                        ((contents + offset + (i * corners) as usize * 16) as *const [u32; 4]).read_volatile()[2] % patches
+                    };
+                    let ids: Vec<u32> = (0..count / corners).map(patch_of).collect();
+                    if !ids.is_empty() {
+                        self.expand(pipeline, graphics, x, [count, 1, corners], &ids)?;
+                    }
+                    continue;
+                }
                 if let Some(streams) = &graphics.streams {
                     self.write_captured(streams, &v, 0, corners, false, Some(buffer))?;
                     if !streams.draws { continue }
@@ -401,32 +462,34 @@ impl Player {
         self.changed = true;
         Some(())
     }
-    /// Evaluates points made from triangles and quads, then draws them and writes streams.
-    fn write_tessellation_points(
+    /// Runs the domain shader for triangles and quads as a compute shader. Its vertices are the points or corners of
+    /// triangles in their order, for the geometry shader, for stream output, and for drawing points.
+    fn evaluate_patches(
         &mut self, pipeline: &Pipeline, graphics: &Graphics, t: &Tessellation, v: Vertices, patches: u32,
     ) -> Option<()> {
         let domain = t.domain.as_ref()?;
         let compiled = domain.compiled()?;
         let stride = compiled.stride as usize;
         let state = compiled.pipeline.as_ref()?.0;
-        if t.patch.primitive != 1 {
-            once("tessellation into lines from triangles and quads is not supported".into());
-            return None;
-        }
+        const CLOCKWISE: u32 = 3;
+        // Points have no direction.
+        let (corners, winding) = if t.patch.primitive == 1 { (1, CLOCKWISE) } else { (3, t.patch.primitive) };
         let factor_count = if t.patch.domain == 3 { 6 } else { 4 };
         let (factors, factor_at) = self.handed.places[3].clone()?;
+        // The hull shader wrote the factors. They are read on the processor here.
         self.wait_for_indirect();
         let halves = (factors.contents + factor_at) as *const u16;
-        let streams = graphics.streams.as_ref();
-        let raster = streams.is_none_or(|s| s.draws);
-        let mut coordinates: Vec<f32> = Vec::new();
+        // Flush at patch boundaries. One high-detail patch may itself exceed the budget.
+        let mut coordinates: Vec<[f32; 4]> = Vec::new();
+        let mut ids: Vec<u32> = Vec::new();
         let mut next = 0;
         let total = patches.checked_mul(v.instances)?;
         while next < total {
+            const MOST: usize = 16384;
             let instance = next / patches;
             coordinates.clear();
-            let mut primitives = 0u32;
-            while next / patches == instance && coordinates.len() < 65536 {
+            ids.clear();
+            while next / patches == instance && coordinates.len() < MOST {
                 let patch = next;
                 next += 1;
                 let mut values = [0.0f32; 6];
@@ -435,42 +498,49 @@ impl Player {
                         halves.add(patch as usize * factor_count + i).read_volatile()
                     });
                 }
-                let patch_bits = f32::from_bits(patch);
-                let instance_bits = f32::from_bits(instance);
-                let mesh = crate::tessellation::mesh(t.patch.domain, t.patch.partition, 3, &values[..factor_count])?;
-                for point in &mesh.points {
-                    coordinates.extend_from_slice(&[point[0], point[1], patch_bits, instance_bits]);
-                    primitives += 1;
+                let mesh = crate::tessellation::mesh(t.patch.domain, t.patch.partition, winding, &values[..factor_count])?;
+                let mut add = |point: [f32; 2]| {
+                    coordinates.push([point[0], point[1], f32::from_bits(patch), f32::from_bits(instance)]);
+                };
+                if corners == 1 {
+                    mesh.points.iter().for_each(|p| add([p[0], p[1]]));
+                } else {
+                    mesh.indices.iter().map(|i| mesh.points[*i as usize]).for_each(|p| add([p[0], p[1]]));
                 }
+                ids.resize(coordinates.len() / corners as usize, patch % patches);
             }
             if coordinates.is_empty() {
                 continue;
             }
-            let vertex_count = u32::try_from(coordinates.len() / 4).ok()?;
-            let (coordinates_block, coordinates_at) = self.scratch(coordinates.len() * 4)?;
+            let vertex_count = u32::try_from(coordinates.len()).ok()?;
+            let (coordinates_block, coordinates_at) = self.scratch(coordinates.len() * 16)?;
             unsafe {
-                std::slice::from_raw_parts_mut((coordinates_block.contents + coordinates_at) as *mut f32, coordinates.len())
+                std::slice::from_raw_parts_mut((coordinates_block.contents + coordinates_at) as *mut [f32; 4], coordinates.len())
                     .copy_from_slice(&coordinates);
             }
-            let size = vertex_count as usize * stride * 4;
+            let size = coordinates.len() * stride * 4;
             let (vertices, vertices_at) = self.scratch(size)?;
             unsafe { std::ptr::write_bytes((vertices.contents + vertices_at) as *mut u8, 0, size) };
             self.handed.places[0] = Some((vertices.clone(), vertices_at));
             self.handed.coordinates = Some((coordinates_block, coordinates_at));
             self.handed.info[0] = stride as u32;
-            self.run_part(pipeline, domain, state, [vertex_count as usize, 1])?;
-            let one = Vertices {
-                count: vertex_count, instances: 1, first: 0, base: 0, first_instance: 0, is_indexed: false,
-            };
-            if raster {
-                let from = (vertices.buffer.0, vertices_at);
-                let source = graphics.vertex.code.output_vertex(None).map_err(once).ok()?;
-                let e = self.captured_pass(pipeline, graphics, 1, source, from)?;
-                msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
-                    0 => usize, 0 => usize, vertex_count as usize => usize, 1 => usize, instance as usize => usize; ());
+            self.run_part(pipeline, domain, state, [coordinates.len(), 1])?;
+            if let Some(x) = &graphics.expansion {
+                self.expand(pipeline, graphics, x, [vertex_count, 1, corners], &ids)?;
+                continue;
             }
-            if let Some(streams) = streams {
-                self.write_captured(streams, &one, primitives, 1, false, None)?;
+            // Metal draws the triangles itself.
+            if corners == 1 && graphics.streams.as_ref().is_none_or(|s| s.draws) {
+                let source = graphics.vertex.code.output_vertex(None).map_err(once).ok()?;
+                let e = self.captured_pass(pipeline, graphics, 1, source, (vertices.buffer.0, vertices_at))?;
+                msg!(e, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:",
+                    0 => usize, 0 => usize, coordinates.len() => usize, 1 => usize, instance as usize => usize; ());
+            }
+            if let Some(streams) = &graphics.streams {
+                let one = Vertices {
+                    count: vertex_count, instances: 1, first: 0, base: 0, first_instance: 0, is_indexed: false,
+                };
+                self.write_captured(streams, &one, ids.len() as u32, corners, false, None)?;
             }
         }
         self.changed = true;
@@ -492,73 +562,5 @@ impl Player {
         self.told.buffer(e, VERTEX, 0, from.0, from.1);
         self.changed = true;
         Some(e)
-    }
-    /// Evaluates the domain shader and writes its vertices to stream output buffers.
-    fn write_tessellation_streams(
-        &mut self, pipeline: &Pipeline, graphics: &Graphics, t: &Tessellation, v: Vertices, patches: u32,
-    ) -> Option<()> {
-        let streams = graphics.streams.as_ref()?;
-        let domain = t.domain.as_ref()?;
-        let compiled = domain.compiled()?;
-        let stride = compiled.stride as usize;
-        let state = compiled.pipeline.as_ref()?.0;
-        let factor_count = if t.patch.domain == 3 { 6 } else { 4 };
-        let (factors, factor_at) = self.handed.places[3].clone()?;
-        // The hull shader wrote the factors. They are read on the processor here.
-        self.wait_for_indirect();
-        let halves = (factors.contents + factor_at) as *const u16;
-        // Flush at patch boundaries. One high-detail patch may itself exceed the budget.
-        let mut coordinates: Vec<f32> = Vec::new();
-        let mut next = 0;
-        let total = patches.checked_mul(v.instances)?;
-        while next < total {
-            let instance = next / patches;
-            coordinates.clear();
-            let mut triangles = 0u32;
-            while next / patches == instance && coordinates.len() < 65536 {
-                let patch = next;
-                next += 1;
-                let mut values = [0.0f32; 6];
-                for (i, value) in values.iter_mut().take(factor_count).enumerate() {
-                    *value = crate::context::half_to_float(unsafe {
-                        halves.add(patch as usize * factor_count + i).read_volatile()
-                    });
-                }
-                let mesh = crate::tessellation::mesh(
-                    t.patch.domain, t.patch.partition, t.patch.primitive, &values[..factor_count],
-                )?;
-                for triangle in mesh.indices.chunks_exact(3) {
-                    for &corner in triangle {
-                        let point = mesh.points[corner as usize];
-                        coordinates.extend_from_slice(&[
-                            point[0], point[1], f32::from_bits(patch), f32::from_bits(instance),
-                        ]);
-                    }
-                    triangles = triangles.checked_add(1)?;
-                }
-            }
-            if coordinates.is_empty() {
-                continue;
-            }
-            let vertex_count = u32::try_from(coordinates.len() / 4).ok()?;
-            let (coordinates_block, coordinates_at) = self.scratch(coordinates.len() * 4)?;
-            unsafe {
-                std::slice::from_raw_parts_mut((coordinates_block.contents + coordinates_at) as *mut f32, coordinates.len())
-                    .copy_from_slice(&coordinates);
-            }
-            let size = vertex_count as usize * stride * 4;
-            let (vertices, vertices_at) = self.scratch(size)?;
-            unsafe { std::ptr::write_bytes((vertices.contents + vertices_at) as *mut u8, 0, size) };
-            self.handed.places[0] = Some((vertices.clone(), vertices_at));
-            self.handed.coordinates = Some((coordinates_block, coordinates_at));
-            self.handed.info[0] = stride as u32;
-            self.run_part(pipeline, domain, state, [vertex_count as usize, 1])?;
-            let one = Vertices {
-                count: vertex_count, instances: 1, first: 0, base: 0, first_instance: 0, is_indexed: false,
-            };
-            self.write_captured(streams, &one, triangles, 3, false, None)?;
-        }
-        self.changed = true;
-        Some(())
     }
 }

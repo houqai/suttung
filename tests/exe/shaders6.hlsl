@@ -612,3 +612,20 @@ void cs_longsum(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex) {
     }
 }
 #endif
+
+// Geometry shaders after a vertex shader or a domain shader. The second patch makes everything twice.
+#define ECHO(name, shape, count, Stream) \
+[maxvertexcount(count * 2)] \
+void name(shape Corner corners[count], uint id : SV_PrimitiveID, inout Stream<Corner> stream) { \
+    for (uint n = 0; n < (id == 1 ? 2 : 1); n++) { \
+        for (uint i = 0; i < count; i++) { \
+            Corner c = corners[i]; \
+            c.color = float3(id + 1, i, corners[i].color.x); \
+            stream.Append(c); \
+        } \
+        stream.RestartStrip(); \
+    } \
+}
+ECHO(gs_echo_point, point, 1, PointStream)
+ECHO(gs_echo_line, line, 2, LineStream)
+ECHO(gs_echo_triangle, triangle, 3, TriangleStream)

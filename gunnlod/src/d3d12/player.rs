@@ -829,6 +829,33 @@ kernel void instances_behind(device ToInstance* to [[buffer(0)]], device uint* c
                              const device Behind* from [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     instance(to[i], contributions[i], *from[i].instance);
 }
+// Finds where the vertices of each invocation of a geometry shader start, with the number of all at the end.
+kernel void geometry_offsets(device uint* offsets [[buffer(0)]], const device uint* counts [[buffer(1)]],
+                             constant uint& invocations [[buffer(2)]]) {
+    uint at = 0u;
+    for (uint i = 0u; i < invocations; i++) { offsets[i] = at; at += counts[i]; }
+    offsets[invocations] = at;
+}
+// The indices of each invocation have a region of their own.
+struct Pack { uint from_stride, to_stride, region, corners, room; };
+kernel void stream_geometry(device uint* to [[buffer(0)]], const device uint* from [[buffer(1)]],
+                            const device uint* indices [[buffer(2)]], const device uint* offsets [[buffer(3)]],
+                            const device uint* words [[buffer(4)]], const device uint& used [[buffer(5)]],
+                            constant Pack& s [[buffer(6)]], uint i [[thread_position_in_grid]]) {
+    for (uint v = offsets[i]; v < offsets[i + 1u]; v++) {
+        // Whole primitives only.
+        if (used / 4u + (v / s.corners + 1u) * s.corners * s.to_stride > s.room) return;
+        uint source = indices[i * s.region + (v - offsets[i])];
+        for (uint k = 0u; k < s.to_stride; k++) {
+            if (words[k] != ~0u) to[used / 4u + v * s.to_stride + k] = from[source * s.from_stride + words[k]];
+        }
+    }
+}
+kernel void advance_geometry(device uint& used [[buffer(0)]], const device uint& vertices [[buffer(1)]],
+                             constant uint3& s [[buffer(2)]]) {
+    // Bytes of a primitive, its vertices, and the size of the buffer.
+    used += min(vertices / s.y, used < s.z ? (s.z - used) / s.x : 0u) * s.x;
+}
 kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(1)]]) {
     // Bytes of a primitive, primitives, and the size of the buffer.
     used += min(s.y, used < s.z ? (s.z - used) / s.x : 0u) * s.x;

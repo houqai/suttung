@@ -20,7 +20,7 @@ api! {
     _i64tow_s _ui64tow_s _wcstod_l _strtod_l _strtof_l _strtol_l lgamma lgammaf lgammal _ldclass _mkgmtime64
     _dsign _fdsign _dtest _fdtest _finite _isnan _fpclass _fpclassf lrint lrintf llrint llrintf rint rintf nearbyint
     _dpcomp nan nanf
-    nearbyintf modff expm1 log1p expm1f log1pf copysign copysignf _copysign _hypotf div ldiv lldiv llround llroundf
+    nearbyintf modff expm1 log1p expm1f log1pf copysign copysignf _copysign _hypot _hypotf div ldiv lldiv llround llroundf
     _control87 _controlfp _controlfp_s _clearfp _statusfp
     __sys_nerr __sys_errlist __doserrno _c_exit _getpid _wassert terminate _invoke_watson _invalid_parameter_noinfo
     _invalid_parameter_noinfo_noreturn _register_thread_local_exe_atexit_callback _seh_filter_exe _seh_filter_dll
@@ -594,6 +594,9 @@ unsafe extern "win64" fn copysignf(x: f32, sign: f32) -> f32 {
 }
 unsafe extern "win64" fn _copysign(x: f64, sign: f64) -> f64 {
     x.copysign(sign)
+}
+unsafe extern "win64" fn _hypot(x: f64, y: f64) -> f64 {
+    x.hypot(y)
 }
 unsafe extern "win64" fn _hypotf(x: f32, y: f32) -> f32 {
     x.hypot(y)

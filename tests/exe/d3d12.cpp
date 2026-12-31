@@ -1221,9 +1221,114 @@ static void squares_6(const std::string &version) {
         }
     }
 }
+/// Geometry shaders after vertex shaders and after tessellation, whose vertices are drawn and go to a buffer.
+static void echoes_6(const std::string &version) {
+    // Two triangles that cover the whole target, or three lines.
+    float places[6][3] = {{-1, 1, 0}, {1, 1, 0}, {-1, -1, 0}, {1, 1, 0}, {1, -1, 0}, {-1, -1, 0}};
+    Resource vertices = upload(places, sizeof(places));
+    RootSignature signature = root({numbers(3, 2)});
+    D3D12_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT};
+    D3D12_SO_DECLARATION_ENTRY entries[] = {{0, "COLOR", 0, 0, 3, 0}, {0, "SV_Position", 0, 0, 2, 0}};
+    UINT stride = 20;
+    Resource target = texture(4, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    auto view = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    device->CreateRenderTargetView(target, nullptr, start(view));
+    struct Vertex { float id, corner, before, x, y; };
+    std::vector<uint32_t> memory, texels;
+    // Returns the vertices, for a buffer with room for so many.
+    auto draw = [&](const char *tessellation, const char *geometry, D3D_PRIMITIVE_TOPOLOGY topology, UINT instances, UINT room, bool is_drawn) {
+        std::string vs = file("vs_patch" + version), ps = file("ps_color" + version), hs, ds;
+        std::string gs = file(std::string("gs_echo_") + geometry + version);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {signature, {vs.data(), vs.size()}, {ps.data(), ps.size()}};
+        if (tessellation) {
+            hs = file(std::string("hs_") + tessellation + version), ds = file(std::string("ds_") + tessellation + version);
+            d.HS = {hs.data(), hs.size()}, d.DS = {ds.data(), ds.size()};
+        }
+        d.GS = {gs.data(), gs.size()};
+        d.StreamOutput = {entries, 2, &stride, 1, is_drawn ? 0 : D3D12_SO_NO_RASTERIZED_STREAM};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = 15, d.SampleMask = ~0u;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID, d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.InputLayout = {&element, 1}, d.SampleDesc.Count = 1;
+        d.PrimitiveTopologyType = tessellation ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        if (is_drawn) d.NumRenderTargets = 1, d.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        else d.PS = {};
+        Pipeline pipeline;
+        CHECK(device->CreateGraphicsPipelineState(&d, OUT(pipeline)) == S_OK);
+        const UINT SIZE = 1 << 16;
+        Resource out = storage(SIZE);
+        run([&](auto *list) {
+            float black[4] = {}, factors[2] = {2, 3};
+            D3D12_CPU_DESCRIPTOR_HANDLE to = start(view);
+            list->ClearRenderTargetView(to, black, 0, nullptr);
+            if (is_drawn) list->OMSetRenderTargets(1, &to, FALSE, nullptr);
+            D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
+            D3D12_RECT scissor = {0, 0, 4, 4};
+            list->RSSetViewports(1, &viewport), list->RSSetScissorRects(1, &scissor);
+            list->SetGraphicsRootSignature(signature), list->SetPipelineState(pipeline);
+            list->SetGraphicsRoot32BitConstants(0, 2, factors, 0);
+            D3D12_VERTEX_BUFFER_VIEW vb = {vertices->GetGPUVirtualAddress(), sizeof(places), 12};
+            list->IASetVertexBuffers(0, 1, &vb), list->IASetPrimitiveTopology(topology);
+            UINT64 at = out->GetGPUVirtualAddress();
+            D3D12_STREAM_OUTPUT_BUFFER_VIEW stream = {at, room * stride + 8, at + SIZE - 4};
+            list->SOSetTargets(0, 1, &stream);
+            list->DrawInstanced(6, instances, 0, 0);
+        });
+        memory = read(out), texels = read_texture(target);
+        CHECK(memory.back() % stride == 0);
+        const Vertex *first = (const Vertex *)memory.data();
+        return std::vector<Vertex>(first, first + memory.back() / stride);
+    };
+    auto is_covered = [&] {
+        for (int i = 0; i < 16; i++) {
+            // The diagonal belongs to one of both.
+            int x = i % 4, y = i / 4;
+            if (x + y < 3 && texels[i * 4] != bits(1.0f)) return false;
+            if (x + y > 3 && texels[i * 4] != bits(2.0f)) return false;
+        }
+        return true;
+    };
+    auto area = [](const std::vector<Vertex> &all, float id) {
+        float sum = 0;
+        for (size_t i = 0; i + 2 < all.size(); i += 3) {
+            const Vertex *v = &all[i];
+            if (v->id == id) sum -= ((v[1].x - v->x) * (v[2].y - v->y) - (v[2].x - v->x) * (v[1].y - v->y)) / 2;
+        }
+        return sum;
+    };
+
+    auto all = draw(nullptr, "triangle", D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 2, 1000, true);
+    CHECK(all.size() == 18 && texels[0] == bits(1.0f) && texels[15 * 4] == bits(2.0f));
+    const float IDS[] = {1, 2, 2, 1, 2, 2};
+    const int FIRSTS[] = {0, 3, 3, 0, 3, 3};
+    for (size_t i = 0; i < all.size(); i++) {
+        int from = FIRSTS[i / 3] + i % 3;
+        CHECK(all[i].id == IDS[i / 3] && all[i].corner == i % 3 && all[i].before == from && all[i].x == places[from][0] && all[i].y == places[from][1] + i / 9);
+    }
+    // Only whole triangles, and no drawing.
+    all = draw(nullptr, "triangle", D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 2, 8, false);
+    CHECK(all.size() == 6 && all[5].id == 2 && memory[6 * 5] == 0 && texels[0] == 0);
+
+    all = draw("triangle", "triangle", D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST, 1, 1000, true);
+    CHECK(all.size() > 9 && all.size() % 9 == 0 && is_covered());
+    CHECK(fabsf(area(all, 1) - 2) < 0.001f && fabsf(area(all, 2) - 4) < 0.001f);
+    for (auto &v : all) CHECK(v.before == (v.id == 1 ? 22 : 155));
+
+    all = draw("point", "point", D3D_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST, 1, 1000, true);
+    CHECK(all.size() > 9 && all.size() % 3 == 0 && all[0].id == 1 && all.back().id == 2);
+
+    // Three patches with 2 lines of 3 parts, and those of the second patch twice.
+    all = draw("line", "line", D3D_PRIMITIVE_TOPOLOGY_2_CONTROL_POINT_PATCHLIST, 1, 1000, true);
+    CHECK(all.size() == 2 * (6 + 12 + 6));
+    float lengths[4] = {};
+    for (size_t i = 0; i + 1 < all.size(); i += 2) {
+        CHECK(all[i].corner == 0 && all[i + 1].corner == 1);
+        lengths[int(all[i].id) & 3] += hypotf(all[i + 1].x - all[i].x, all[i + 1].y - all[i].y);
+    }
+    CHECK(fabsf(lengths[1] - 4) < 0.001f && fabsf(lengths[2] - 4 * sqrtf(8)) < 0.001f && fabsf(lengths[3] - 4) < 0.001f);
+}
 static void model_6(const std::string &version) {
     layers_6(version);
-    squares_6(version);
+    squares_6(version), echoes_6(version);
     parts_6(version);
     doubles_6(version);
     long_sums_6(version);
