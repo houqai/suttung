@@ -99,6 +99,13 @@ pub enum Command {
     Write(u64, u32),
 }
 
+/// The states of a texture's subresources in one command list.
+struct TextureStates {
+    _body: Arc<Body>,
+    count: u32,
+    all: Option<u32>,
+    subresources: HashMap<u32, u32>,
+}
 pub struct List {
     device: Back<Device>,
     kind: u32,
@@ -116,6 +123,8 @@ pub struct List {
     indices: Mutex<Option<(u64, u32, u32)>>,
     /// The state that the last buffer transition of this command list ended in.
     states: Mutex<HashMap<usize, (Arc<Body>, u32)>>,
+    /// The same for the subresources of textures.
+    textures: Mutex<HashMap<usize, TextureStates>>,
     /// A bundle may change the state in ways that a list cannot see while it records.
     has_bundle: AtomicBool,
 }
@@ -314,6 +323,58 @@ impl List {
             report(&device, 8, 1, 0x20f, &text);
         }
     }
+    /// Reports a texture transition that does not start where the previous one ended.
+    fn check_texture_transition(&self, body: &Arc<Body>, subresource: u32, before: u32, after: u32) {
+        if !is_enabled() || self.kind == 1 || self.has_bundle.load(SeqCst) {
+            return;
+        }
+        let Some(desc) = body.desc() else { return };
+        let count = desc.mips * desc.array * desc.planes() as u32;
+        if subresource != u32::MAX && subresource >= count {
+            return;
+        }
+        let key = Arc::as_ptr(body) as usize;
+        let text = {
+            let mut textures = self.textures.lock().unwrap();
+            let entry = textures.entry(key).or_insert_with(|| TextureStates {
+                _body: body.clone(), count, all: None, subresources: HashMap::new(),
+            });
+            let mut mismatch = None;
+            if subresource == u32::MAX {
+                if entry.subresources.len() < entry.count as usize {
+                    if let Some(state) = entry.all {
+                        if state != 0 && state != before {
+                            mismatch = Some(state);
+                        }
+                    }
+                }
+                if mismatch.is_none() {
+                    mismatch = entry.subresources.values().copied().find(|state| *state != 0 && *state != before);
+                }
+                entry.all = Some(after);
+                entry.subresources.clear();
+            } else {
+                let current = entry.subresources.get(&subresource).copied().or(entry.all);
+                if let Some(state) = current {
+                    if state != 0 && state != before {
+                        mismatch = Some(state);
+                    }
+                }
+                entry.subresources.insert(subresource, after);
+            }
+            mismatch.map(|state| {
+                if subresource == u32::MAX {
+                    format!("A transition of all texture subresources starts from 0x{before:x} but one is in 0x{state:x}.")
+                } else {
+                    format!("A texture subresource transition starts from 0x{before:x} but subresource {subresource} is in 0x{state:x}.")
+                }
+            })
+        };
+        if let Some(text) = text {
+            let device = self.device.get();
+            report(&device, 8, 1, 0x20f, &text);
+        }
+    }
 }
 type L = This<List>;
 
@@ -329,7 +390,7 @@ pub fn new_list(device: &Ref<Device>, kind: u32, pipeline: Option<Ref<Pipeline>>
         device: Back::new(device), kind, commands: Mutex::new(commands), is_open: AtomicBool::new(is_open),
         resolves: Mutex::default(), pipeline: Mutex::new(pipeline), roots: Mutex::new([None, None]),
         vertices: Mutex::new([(0, 0, 0); VERTEX_BUFFERS]), indices: Mutex::new(None),
-        states: Mutex::default(),
+        states: Mutex::default(), textures: Mutex::default(),
         has_bundle: AtomicBool::new(false),
     })
 }
@@ -355,6 +416,7 @@ unsafe extern "win64" fn Reset(this: L, _allocator: This<Allocator>, pipeline: T
     *this.vertices.lock().unwrap() = [(0, 0, 0); VERTEX_BUFFERS];
     *this.indices.lock().unwrap() = None;
     this.states.lock().unwrap().clear();
+    this.textures.lock().unwrap().clear();
     this.has_bundle.store(false, SeqCst);
     S_OK
 }
@@ -856,10 +918,15 @@ unsafe extern "win64" fn ResourceBarrier(this: L, count: u32, barriers: *const O
                     } else {
                         this.states.lock().unwrap().remove(&(Arc::as_ptr(&resource.body) as usize));
                     }
+                } else if b.flags == 0 {
+                    this.check_texture_transition(&resource.body, b.sub, b.before, b.after);
+                } else {
+                    this.textures.lock().unwrap().remove(&(Arc::as_ptr(&resource.body) as usize));
                 }
             }
         } else if b.kind == ALIASING {
             this.states.lock().unwrap().clear();
+            this.textures.lock().unwrap().clear();
         }
         match b.kind {
             TRANSITION if b.flags & BEGIN_ONLY != 0 => {}

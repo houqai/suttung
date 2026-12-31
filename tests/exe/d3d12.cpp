@@ -2930,6 +2930,8 @@ static void debug_checks() {
 
     // The buffers that a draw uses.
     Resource vertices = storage(256);
+    Resource picture = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, 2, 2);
+    Resource single_picture = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
     D3D12_VERTEX_BUFFER_VIEW good_vertices = {vertices->GetGPUVirtualAddress(), 256, 20};
     D3D12_VERTEX_BUFFER_VIEW narrow_vertices = {vertices->GetGPUVirtualAddress(), 256, 8};
     D3D12_INDEX_BUFFER_VIEW short_index = {vertices->GetGPUVirtualAddress(), 2, DXGI_FORMAT_R16_UINT};
@@ -2997,11 +2999,12 @@ static void debug_checks() {
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_FORMAT_INVALID));
     CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INDEX_BUFFER_TOO_SMALL));
 
-    auto transition = [](ID3D12Resource *resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+    auto transition = [](ID3D12Resource *resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after,
+                         UINT subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES) {
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.pResource = resource;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.Subresource = subresource;
         b.Transition.StateBefore = before;
         b.Transition.StateAfter = after;
         return b;
@@ -3031,6 +3034,85 @@ static void debug_checks() {
         D3D12_RESOURCE_BARRIER second = transition(vertices, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         D3D12_RESOURCE_BARRIER third = transition(vertices, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
                                                   D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+        list->ResourceBarrier(1, &third);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(picture, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                   D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(picture, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0);
+        D3D12_RESOURCE_BARRIER third = transition(picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                  D3D12_RESOURCE_STATE_COPY_SOURCE, 0);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+        list->ResourceBarrier(1, &third);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(picture, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0);
+        D3D12_RESOURCE_BARRIER third = transition(picture, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                  D3D12_RESOURCE_STATE_COPY_DEST, 0);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+        list->ResourceBarrier(1, &third);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(picture, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0);
+        D3D12_RESOURCE_BARRIER third = transition(picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+        list->ResourceBarrier(1, &third);
+    });
+    CHECK(debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(picture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        D3D12_RESOURCE_BARRIER third = transition(picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &first);
+        list->ResourceBarrier(1, &second);
+        list->ResourceBarrier(1, &third);
+    });
+    CHECK(!debug_has_message(queue, D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH));
+
+    queue->ClearStoredMessages();
+    record([&](auto *list) {
+        D3D12_RESOURCE_BARRIER first = transition(single_picture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER second = transition(single_picture, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, 0);
+        D3D12_RESOURCE_BARRIER third = transition(single_picture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                  D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->ResourceBarrier(1, &first);
         list->ResourceBarrier(1, &second);
         list->ResourceBarrier(1, &third);
