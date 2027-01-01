@@ -406,7 +406,48 @@ static void media_timers(void) {
     CHECK(RemoveDirectoryW(folder) && (folder[wcslen(folder) - 2] = 0, RemoveDirectoryW(folder)) && RemoveDirectoryW(above));
 }
 #include "menus.h"
+// Prey asks this way whether it can write into a folder.
+static BOOL may(const char *path, DWORD rights) {
+    PSECURITY_DESCRIPTOR sd = NULL;
+    PSID owner = NULL;
+    PACL list = NULL;
+    HANDLE token = NULL;
+    GENERIC_MAPPING mapping = {FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+    PRIVILEGE_SET privileges;
+    DWORD size = sizeof privileges, granted = 0;
+    BOOL is_allowed = FALSE;
+    DWORD what = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    CHECK(!GetNamedSecurityInfoA((char *)path, SE_FILE_OBJECT, what, &owner, NULL, &list, NULL, &sd));
+    CHECK(IsValidSecurityDescriptor(sd) && IsValidSid(owner) && IsValidAcl(list));
+    CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token) && GetLastError() == ERROR_NO_TOKEN);
+    CHECK(ImpersonateSelf(SecurityImpersonation) && OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token));
+    MapGenericMask(&rights, &mapping);
+    CHECK(AccessCheck(sd, token, rights, &mapping, &privileges, &size, &granted, &is_allowed));
+    CHECK(is_allowed ? granted == rights : !granted);
+    CHECK(CloseHandle(token) && RevertToSelf() && !LocalFree(sd));
+    return is_allowed;
+}
+static void rights_of_files(void) {
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD size = 0;
+    CreateDirectoryA("rights", NULL);
+    CHECK(may("rights", GENERIC_READ) && may("rights", GENERIC_WRITE) && may("rights", GENERIC_READ | DELETE));
+    CHECK(may("Z:\\usr\\bin", GENERIC_READ) && !may("Z:\\usr\\bin", GENERIC_WRITE));
+    CHECK(GetNamedSecurityInfoA("no such file", SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &sd)
+          == ERROR_FILE_NOT_FOUND);
+    CHECK(!GetFileSecurityA("rights", DACL_SECURITY_INFORMATION, NULL, 0, &size) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size);
+    sd = malloc(size);
+    CHECK(GetFileSecurityA("rights", DACL_SECURITY_INFORMATION, sd, size, &size) && IsValidSecurityDescriptor(sd));
+    free(sd);
+    RemoveDirectoryA("rights");
+    char drive[] = "C:\\a\\b", share[] = "\\\\server\\folder\\file", none[] = "a\\b";
+    CHECK(PathStripToRootA(drive) && !strcmp(drive, "C:\\") && PathStripToRootA(share) && !strcmp(share, "\\\\server\\folder"));
+    CHECK(!PathStripToRootA(none) && PathIsRelativeA(none) && !PathIsRelativeA(drive));
+    CHECK(GetProcAddress(LoadLibraryA("comctl32"), "_TrackMouseEvent") != NULL);
+}
+
 int main(void) {
+    rights_of_files();
     languages();
     media_timers();
     test_menus();

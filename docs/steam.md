@@ -9,7 +9,7 @@ cargo run --release -- steam [numbers or addresses of games in the store]
 ```
 
 This starts the Steam of this Mac so that it installs and starts Windows games, with Suttung as a
-compatibility tool, like Proton in Linux. Log in to Steam once and quit it before. All games in
+compatibility tool. Log in to Steam once and quit it before. All games in
 the library that exist for Windows but not for macOS get the tool, as well as the ones that you
 name. New games get it the next time. Always start Steam this way, not from the Dock, as long as
 such games are installed: otherwise Steam may take them for broken and delete their files.

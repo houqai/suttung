@@ -41,7 +41,7 @@ api! {
     MapVirtualKeyA MapVirtualKeyW MapVirtualKeyExA MapVirtualKeyExW VkKeyScanA VkKeyScanW GetKeyNameTextA GetKeyNameTextW
     ToUnicode ToUnicodeEx ToAscii ToAsciiEx GetKeyboardLayout GetKeyboardType GetKeyboardLayoutList
     LoadKeyboardLayoutA LoadKeyboardLayoutW UnloadKeyboardLayout VkKeyScanExA VkKeyScanExW
-    SetCapture ReleaseCapture GetCapture TrackMouseEvent GetDoubleClickTime SwapMouseButton
+    SetCapture ReleaseCapture GetCapture TrackMouseEvent _TrackMouseEvent GetDoubleClickTime SwapMouseButton
     GetCursorPos SetCursorPos ClipCursor GetClipCursor SetCursor GetCursor ShowCursor GetCursorInfo
     LoadCursorA LoadCursorW CreateCursor DestroyCursor
     RegisterRawInputDevices GetRawInputData GetRawInputBuffer GetRawInputDeviceList
@@ -976,6 +976,10 @@ struct TrackMouse {
     hover_time: u32,
 }
 narrow::sized_shape!(TrackMouse { size: u32, flags: u32, hwnd: Hwnd, hover_time: u32 });
+/// The name of the same function in comctl32, from the time when Windows itself did not have it.
+unsafe extern "win64" fn _TrackMouseEvent(t: *mut TrackMouse) -> Bool {
+    TrackMouseEvent(t)
+}
 /// Hovering is not reported.
 unsafe extern "win64" fn TrackMouseEvent(t: *mut TrackMouse) -> Bool {
     const TME_LEAVE: u32 = 2;

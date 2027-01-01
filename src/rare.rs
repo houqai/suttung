@@ -420,7 +420,7 @@ unsafe extern "win64" fn wsprintfW(_out: *mut u16, _format: *const u16) -> c_int
 
 api! {
     lookup_paths: PathCombineA PathCombineW PathCanonicalizeA PathCanonicalizeW PathRenameExtensionW PathStripPathA PathRemoveFileSpecA PathFindExtensionW PathRemoveExtensionW
-    PathStripToRootW PathIsUNCA PathIsUNCW SHStrDupW AssocQueryStringW
+    PathStripToRootA PathStripToRootW PathIsUNCA PathIsUNCW SHStrDupW AssocQueryStringW
 }
 unsafe extern "win64" fn PathIsUNCA(path: *const i8) -> Bool {
     (!path.is_null() && str_a(path).starts_with("\\\\")) as Bool
@@ -556,12 +556,9 @@ unsafe extern "win64" fn PathRemoveExtensionW(path: *mut u16) {
         *ext = 0;
     }
 }
-unsafe extern "win64" fn PathStripToRootW(path: *mut u16) -> Bool {
-    if path.is_null() {
-        return 0;
-    }
-    let text = str_w(path);
-    let end = if text.as_bytes().get(1) == Some(&b':') {
+/// How much of a path is its root, as `C:\` or `\\server\folder`.
+fn root_of(text: &str) -> Option<usize> {
+    Some(if text.as_bytes().get(1) == Some(&b':') {
         if text.as_bytes().get(2).is_some_and(|c| *c == b'\\' || *c == b'/') { 3 } else { 2 }
     } else if text.starts_with("\\\\") {
         let mut slashes = 0;
@@ -577,8 +574,23 @@ unsafe extern "win64" fn PathStripToRootW(path: *mut u16) -> Bool {
         }
         cut
     } else {
+        return None;
+    })
+}
+unsafe extern "win64" fn PathStripToRootA(path: *mut u8) -> Bool {
+    if path.is_null() {
         return 0;
-    };
+    }
+    let Some(end) = root_of(&str_a(path.cast())) else { return 0 };
+    *path.add(end) = 0;
+    1
+}
+unsafe extern "win64" fn PathStripToRootW(path: *mut u16) -> Bool {
+    if path.is_null() {
+        return 0;
+    }
+    let text = str_w(path);
+    let Some(end) = root_of(&text) else { return 0 };
     let units: Vec<u16> = text[..end].encode_utf16().collect();
     std::ptr::copy_nonoverlapping(units.as_ptr(), path, units.len());
     *path.add(units.len()) = 0;

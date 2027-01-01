@@ -32,7 +32,7 @@ What Suttung can do, and what it cannot do yet. It changes quickly.
   A jump to an invalid address reaches Windows exception handlers even after the program clears its stack.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
 - A drive C for each program, for its saved games and settings: in the folder that Steam makes for
-  the game (`steamapps/compatdata/<number>/pfx/drive_c`, as with Proton), or in
+  the game (`steamapps/compatdata/<number>/pfx/drive_c`), or in
   `~/Library/Application Support/Suttung/games/<program>/drive_c`. Steam Cloud loads saved games of
   Windows into the first one.
 - Windows and child windows, messages, timers, keyboard, mouse, raw input, DirectInput, message boxes,

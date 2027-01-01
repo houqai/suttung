@@ -390,6 +390,11 @@ unsafe extern "win64" fn OpenProcessToken(_process: Handle, _access: u32, out: *
 unsafe extern "win64" fn OpenThreadToken(_thread: Handle, _access: u32, _own: Bool, out: *mut Handle) -> Bool {
     const ERROR_NO_TOKEN: u32 = 1008;
     *out = 0;
+    if crate::security::access::is_acting() {
+        // Something that can be closed. AccessCheck knows the user without it.
+        *out = crate::sync::new_event(true);
+        return 1;
+    }
     fail(ERROR_NO_TOKEN, 0)
 }
 unsafe extern "win64" fn DuplicateToken(_token: Handle, _level: u32, out: *mut Handle) -> Bool {

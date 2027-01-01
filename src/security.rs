@@ -5,8 +5,11 @@
 use crate::kernel32::{fail, str_a, str_w, Bool, ERROR_INVALID_PARAMETER};
 use crate::modules::api;
 
+pub mod access;
 mod build;
 mod strings;
+use access::{AccessCheck, GetFileSecurityA, GetFileSecurityW, GetNamedSecurityInfoA, GetNamedSecurityInfoW};
+use access::{ImpersonateSelf, MapGenericMask, RevertToSelf};
 use build::{BuildExplicitAccessWithNameW, BuildSecurityDescriptorW};
 
 api! {
@@ -18,6 +21,8 @@ api! {
     SetSecurityDescriptorOwner SetSecurityDescriptorGroup
     ConvertStringSecurityDescriptorToSecurityDescriptorA ConvertStringSecurityDescriptorToSecurityDescriptorW
     BuildExplicitAccessWithNameW BuildSecurityDescriptorW
+    GetNamedSecurityInfoA GetNamedSecurityInfoW GetFileSecurityA GetFileSecurityW
+    ImpersonateSelf RevertToSelf MapGenericMask AccessCheck
 }
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const ERROR_ALLOTTED_SPACE_EXCEEDED: u32 = 1344;

@@ -10,6 +10,7 @@ const EILSEQ: c_int = 42;
 
 api! {
     _wsetlocale _create_locale _wcreate_locale _free_locale setlocale localeconv ___mb_cur_max_func ___lc_codepage_func mbrtowc wcrtomb mbsrtowcs
+    mbtowc mbsrtowcs_s wcsrtombs_s
     strcoll strxfrm wcscoll wcsxfrm strnlen wcsnlen towupper towlower wctype iswctype __initialize_lconv_for_unsigned_char
 }
 
@@ -105,6 +106,29 @@ unsafe extern "win64" fn mbsrtowcs(out: *mut u16, s: *mut *const u8, n: usize, _
     }
     *s = text.add(n);
     n
+}
+
+unsafe extern "win64" fn mbtowc(out: *mut u16, s: *const u8, n: usize) -> c_int {
+    if s.is_null() || n == 0 { 0 } else { mbrtowc(out, s, n, 0) as c_int }
+}
+// All of the text is converted at once, so nothing is left for a later call.
+unsafe extern "win64" fn mbsrtowcs_s(
+    count: *mut usize, out: *mut u16, room: usize, from: *mut Str, max: usize, _state: usize,
+) -> c_int {
+    let result = super::more::mbstowcs_s(count, out, room, *from, max);
+    if !out.is_null() && result == 0 {
+        *from = std::ptr::null();
+    }
+    result
+}
+unsafe extern "win64" fn wcsrtombs_s(
+    count: *mut usize, out: *mut u8, room: usize, from: *mut *const u16, max: usize, _state: usize,
+) -> c_int {
+    let result = super::more::wcstombs_s(count, out, room, *from, max);
+    if !out.is_null() && result == 0 {
+        *from = std::ptr::null();
+    }
+    result
 }
 
 unsafe extern "win64" fn strcoll(a: Str, b: Str) -> c_int {

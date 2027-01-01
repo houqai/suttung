@@ -93,7 +93,7 @@ static BUILTINS: [Builtin; 66] = [
     dll(&["version"], shell::lookup),
     dll(&["setupapi", "cfgmgr32"], |name| shell::lookup(name).or_else(|| crate::devices::lookup(name)).or_else(|| rare::lookup_devices(name))),
     dll(&["imm32"], |name| shell::lookup(name).or_else(|| rare::lookup_input_methods(name))),
-    Builtin { names: &["comctl32"], lookup: shell::lookup, ordinals: shell::COMCTL32_ORDINALS },
+    Builtin { names: &["comctl32"], lookup: |name| if name == "_TrackMouseEvent" { user32::lookup(name) } else { shell::lookup(name) }, ordinals: shell::COMCTL32_ORDINALS },
     dll(&["riched20", "msftedit"], small::lookup),
     dll(&["ddraw"], graphics::lookup_ddraw),
     dll(&["d3d8"], graphics::lookup_d3d8),

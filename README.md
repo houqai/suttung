@@ -22,8 +22,9 @@
 
 ## What it is
 
-Suttung loads Windows programs and answers their calls to Windows with macOS, like Wine does. It is a separate
-project with its own code. Its graphics part, **Gunnlod**, runs Direct3D 1 to 12 and DirectDraw on Metal.
+Suttung starts Windows games and apps directly on macOS. You do not need Windows or a virtual machine. Windows,
+sound, input, files and the network go through macOS. **Gunnlod**, the graphics part, draws Direct3D 1 to 12 and
+DirectDraw with Metal.
 
 - Programs for x64 and x86
 - Your own games and apps: choose a folder, and Suttung finds the program in it
@@ -46,14 +47,31 @@ softwareupdate --install-rosetta
 
 ## Use
 
-**Your own games.** Click **Add…** and choose the folder of a game, or drop it on the window. Click its icon to play.
+### Your own games
 
-**Steam.** Click **Start Steam**, then install and start Windows games as usual.
+Click **Add…** and choose the folder of a game, or drop it on the window. Click its icon to play.
+
+### Steam
+
+Suttung works with the normal Steam for Mac. You do not need Steam for Windows.
+
+1. Install [Steam for Mac](https://store.steampowered.com/about/), sign in once and quit it.
+2. Open Suttung and click **Start Steam**. Steam opens as usual, but now it can also install games that exist only
+   for Windows.
+3. Install a game and click **Play** in Steam. Steam starts it with Suttung.
+
+If a game exists for both systems and you want its Windows version, add its store link under **Settings**,
+**More games**, before you start Steam.
 
 > [!IMPORTANT]
 > Always start Steam from Suttung while Windows games are installed. Started normally, Steam may delete their files.
 
-**Updates.** Suttung looks for a new version when it opens, and shows a button if there is one. This replaces the
+While Steam runs this way, it cannot install or start games for macOS. To get them back, quit Steam and choose
+**Turn off Steam support** under **Settings**. The Steam overlay does not work yet.
+
+### Updates
+
+Suttung looks for a new version when it opens, and shows a button if there is one. This replaces the
 part that runs Windows programs, so you do not have to download the app again.
 
 ## Games
