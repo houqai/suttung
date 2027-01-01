@@ -204,7 +204,8 @@ pub unsafe fn scan(options: u64, input: &mut Input, fmt: &[u8], mut args: VaList
                 (b'I', b'3', b'2') => (size, i) = (4, i + 3),
                 (b'l', b'l', _) => (size, i) = (8, i + 2),
                 (b'h', b'h', _) => (size, i) = (1, i + 2),
-                (b'I' | b'j' | b'z' | b't', ..) => (size, i) = (8, i + 1),
+                (b'I' | b'z' | b't', ..) => (size, i) = (if narrow::is_on() { 4 } else { 8 }, i + 1),
+                (b'j', ..) => (size, i) = (8, i + 1),
                 (b'h', ..) => (size, i) = (2, i + 1),
                 (b'l' | b'w', ..) => (double, wide, i) = (true, true, i + 1),
                 (b'L', ..) => (double, i) = (true, i + 1),
@@ -239,7 +240,7 @@ pub unsafe fn scan(options: u64, input: &mut Input, fmt: &[u8], mut args: VaList
                 };
                 let Some(v) = integer(input, limit, base) else { return failed(input, stored, converted) };
                 if store {
-                    write_int(args.next(), if conv == b'p' { 8 } else { size }, v);
+                    write_int(args.next(), if conv == b'p' { if narrow::is_on() { 4 } else { 8 } } else { size }, v);
                 }
             }
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => {

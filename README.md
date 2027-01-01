@@ -77,7 +77,7 @@ the library that exist for Windows but not for macOS get the tool, as well as th
 name. New games get it the next time. Always start Steam this way, not from the Dock, as long as
 such games are installed: otherwise Steam may take them for broken and delete their files.
 
-Programs of 32 bits do not work. If Steam picks one in a folder `x86`, the one in the folder `x64` beside it starts.
+If Steam picks a program of 32 bits in a folder `x86`, the one in the folder `x64` beside it starts.
 
 Steam believes to be in Linux then. So games for macOS cannot be installed or started until
 `steam --remove` takes everything back. That deletes the tool and `steam_dev.cfg`, a file that
@@ -167,6 +167,9 @@ neither do games that need protection against cheating.
 - Descriptions of compiled shaders (`D3DReflect` and the functions for signatures). There is no compiler for HLSL,
   so programs that need one must bring `d3dcompiler_47.dll` along.
 - DLLs of C++/CLI, as long as only their machine code is used. There is no .NET.
+- Programs of 32 bits, with the functions that exist for the others.
+- Direct3D 9, 9Ex and 8: the fixed pipeline with lights, fog and texture stages, shaders up to model 3, state
+  blocks, multisampling and queries.
 - Direct3D 11 with feature level 11.0: vertex, geometry, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, atomic functions on textures, reading depth
   and stencil buffers, multisampling, queries, swap chains with HDR10 and scRGB, deferred contexts
@@ -224,6 +227,7 @@ neither do games that need protection against cheating.
   texture transitions within a command list, and copies of resources in the wrong state. It does
   not check most other misuse of the API.
 - OpenGL, and all other versions of Direct3D.
+- In Direct3D 9 and 8: patches, `ProcessVertices`, gamma, and presenting to another window.
 - In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program
   itself and the one that has started it. Memory dumps.
@@ -317,6 +321,7 @@ are drawn in every frame may be missing from a few frames.
 | `gunnlod/src/calls.rs`, `context.rs` | Drawing |
 | `gunnlod/src/work.rs` | Compiling shaders and pipelines in the background |
 | `gunnlod/src/d3d12/` | Direct3D 12: `list.rs` records commands, and `player.rs` gives them to Metal |
+| `gunnlod/src/d3d9/` | Direct3D 9 and 8 on the objects of Direct3D 11 |
 | `gunnlod/src/dxgi.rs` | The graphics card, the screen and swap chains |
 
 ## License

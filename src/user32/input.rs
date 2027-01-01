@@ -152,6 +152,9 @@ pub(super) struct Shared {
     /// The cursor set by the program, and how often it was shown minus how often it was hidden.
     shape: usize,
     shown: i32,
+    /// The cursor of a device of Direct3D 8 or 9, which takes the place of the other one while it is shown.
+    device_shape: usize,
+    device_shown: bool,
     /// What macOS was told last.
     applied: Option<Option<cocoa::Cursor>>,
     hidden_shapes: Vec<usize>,
@@ -182,6 +185,8 @@ impl Shared {
             full: false,
             shape: CURSORS + ARROW,
             shown: 0,
+            device_shape: 0,
+            device_shown: false,
             applied: None,
             hidden_shapes: Vec::new(),
             raw_mouse: None,
@@ -1088,7 +1093,14 @@ fn shape(cursor: usize) -> cocoa::Cursor {
     })
 }
 impl Shared {
+    /// The cursor that counts now.
+    fn current_shape(&self) -> usize {
+        if self.device_shown && self.device_shape != 0 { self.device_shape } else { self.shape }
+    }
     fn is_cursor_shown(&self) -> bool {
+        if self.device_shown && self.device_shape != 0 {
+            return true;
+        }
         let is_drawn = self.shape == CURSORS + ARROW && WITH_OWN_CURSOR.contains(&&crate::loader::program().name[..]);
         self.shape != 0 && self.shown >= 0 && !is_drawn && !self.hidden_shapes.contains(&self.shape)
     }
@@ -1142,7 +1154,7 @@ impl Shared {
         }
     }
     fn apply_cursor(&mut self) {
-        let wanted = self.is_cursor_shown().then(|| shape(self.shape));
+        let wanted = self.is_cursor_shown().then(|| shape(self.current_shape()));
         if self.software.is_some() && matches!(wanted, Some(cocoa::Cursor::Picture(_))) {
             return;
         }
@@ -1218,7 +1230,7 @@ pub fn frame_cursor(hwnd: Hwnd, layer: usize, can_draw: bool) -> Option<gunnlod:
         return None;
     }
     let picture = if full && can_draw && input.active && input.is_cursor_shown() {
-        cursors::picture(input.shape)
+        cursors::picture(input.current_shape())
     } else { None };
     let Some(picture) = picture else {
         input.release_layer(layer);
@@ -1250,6 +1262,23 @@ pub(super) fn set_cursor(cursor: usize) -> usize {
     let old = std::mem::replace(&mut state.input.shape, cursor);
     state.input.apply_cursor();
     old
+}
+/// For Direct3D 8 and 9. The pixels have blue first.
+pub fn set_device_cursor(pixels: &[u8], width: u32, height: u32, hot_x: u32, hot_y: u32) {
+    let shape = cursors::from_pixels(pixels, width as usize, height as usize, (hot_x as usize, hot_y as usize));
+    let mut state = state();
+    state.input.device_shape = shape;
+    state.input.apply_cursor();
+}
+/// Returns whether it was shown before.
+pub fn show_device_cursor(on: bool) -> bool {
+    let mut state = state();
+    let old = std::mem::replace(&mut state.input.device_shown, on);
+    state.input.apply_cursor();
+    old
+}
+pub fn move_device_cursor(x: i32, y: i32) {
+    unsafe { SetCursorPos(x, y) };
 }
 /// Lets the window under the mouse choose the cursor.
 pub(super) fn update_cursor(hwnd: Hwnd, message: u32) {

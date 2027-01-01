@@ -13,6 +13,7 @@ mod calls;
 mod commands;
 mod context;
 mod d3d12;
+pub mod d3d9;
 mod device;
 mod doubles;
 mod dxbc;
@@ -35,6 +36,7 @@ mod work;
 pub use d3d12::{
     D3D12CreateDevice, D3D12GetDebugInterface, D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature,
 };
+
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
 pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2, LUID};
 pub use reflect::{
@@ -68,7 +70,18 @@ pub struct Host {
     pub screen: fn() -> (u32, u32, u32),
     /// All sizes that the screen can have, no matter which one the program has chosen.
     pub screen_sizes: fn() -> Vec<(u32, u32)>,
+    /// Gives the screen another size for the program, or the usual one back.
+    pub set_mode: fn(Option<(u32, u32)>),
     pub monitor: usize,
+    /// Sets a cursor from pixels with blue first, and the point of it that counts.
+    pub set_cursor: fn(pixels: &[u8], width: u32, height: u32, hot_x: u32, hot_y: u32),
+    pub move_cursor: fn(x: i32, y: i32),
+    /// Returns whether it was shown before.
+    pub show_cursor: fn(on: bool) -> bool,
+    /// A device context of GDI with a copy of these rows, which have 16, 24 or 32 bits for each pixel.
+    pub new_dc: fn(pixels: &[u8], width: u32, height: u32, bits: u32, is_565: bool) -> usize,
+    /// Gives the pixels back and deletes the device context.
+    pub end_dc: fn(dc: usize, pixels: &mut [u8]),
     /// The greatest multiple of SDR brightness that the screen can show.
     pub hdr: fn() -> f32,
     /// Makes an event object that stays set.

@@ -33,4 +33,7 @@ void start(void){
  WNDCLASSA wc={0}; wc.lpfnWndProc=proc; wc.lpszClassName="x"; wc.hInstance=GetModuleHandleA(0); CHECK(RegisterClassA(&wc)); order=0;
  HWND h=CreateWindowExA(0,"x","title",WS_OVERLAPPEDWINDOW,10,20,200,100,0,0,0,(void*)0x1234); CHECK(h&&order==100); CHECK(SendMessageA(h,WM_USER,3,4)==7);
  GetWindowTextA(h,buf,300); CHECK(!lstrcmpA(buf,"title")); RECT r; CHECK(GetWindowRect(h,&r)&&r.right-r.left==200); CHECK(DestroyWindow(h));
+ wsprintfA(buf,"%d %s %04X %c",-5,"text",0xab,'z'); CHECK(!lstrcmpA(buf,"-5 text 00AB z"));
+ int (__cdecl*print)(char*,const char*,...)=(void*)GetProcAddress(LoadLibraryA("msvcrt.dll"),"sprintf"); CHECK(print);
+ CHECK(print(buf,"%I64d %.2f %d %p",-5000000000ll,1.5,7,(void*)0x1234)==27); CHECK(!lstrcmpA(buf,"-5000000000 1.50 7 00001234"));
  say(fails?"failed\n":"done\n"); ExitProcess(fails?1:42);}

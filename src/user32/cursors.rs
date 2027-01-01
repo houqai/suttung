@@ -24,6 +24,14 @@ fn add(new: Picture) -> usize {
     });
     PICTURES + at
 }
+/// From pixels with blue first, whose colours are not multiplied by alpha.
+pub fn from_pixels(pixels: &[u8], width: usize, height: usize, hot: (usize, usize)) -> usize {
+    let multiplied = pixels.chunks_exact(4).flat_map(|p| {
+        let by_alpha = |c: u8| (u32::from(c) * u32::from(p[3]) / 255) as u8;
+        [by_alpha(p[2]), by_alpha(p[1]), by_alpha(p[0]), p[3]]
+    });
+    add(Picture::new(width, height, hot, multiplied.collect()))
+}
 pub fn load(path: &str) -> usize {
     const ERROR_FILE_NOT_FOUND: u32 = 2;
     const ERROR_INVALID_DATA: u32 = 13;

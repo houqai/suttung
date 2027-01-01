@@ -31,6 +31,27 @@ pub const R32_UINT: u32 = 42;
 pub const R8G8_UNORM: u32 = 49;
 pub const R16_UINT: u32 = 57;
 pub const NV12: u32 = 103;
+/// Formats that only older versions of Direct3D have. DXGI has no numbers for them.
+pub mod old {
+    pub const L8: u32 = 200;
+    pub const L8_SRGB: u32 = 201;
+    pub const A8L8: u32 = 202;
+    pub const L16: u32 = 203;
+    pub const X8B8G8R8: u32 = 204;
+    pub const X8B8G8R8_SRGB: u32 = 205;
+    pub const X1R5G5B5: u32 = 206;
+    pub const X4R4G4B4: u32 = 207;
+    pub const A2R10G10B10: u32 = 208;
+    pub const R16F: u32 = 209;
+    pub const G16R16: u32 = 210;
+    pub const G16R16F: u32 = 211;
+    pub const R32F: u32 = 212;
+    pub const G32R32F: u32 = 213;
+    pub const V8U8: u32 = 214;
+    pub const V16U16: u32 = 215;
+    /// For vertices.
+    pub const DEC3N: u32 = 216;
+}
 
 pub const DEPTH16: u32 = 250;
 pub const DEPTH32: u32 = 252;
@@ -127,6 +148,24 @@ pub fn format(dxgi: u32) -> Option<Format> {
         99 => packed(153, 16),
         // The first of two planes.
         NV12 => plain(10, 0, 1, Float),
+        // Components that are missing in formats of Direct3D 9 count as one.
+        old::L8 => swizzled(10, 0, 1, Float, [RED, RED, RED, ONE]),
+        old::L8_SRGB => swizzled(11, 0, 1, Float, [RED, RED, RED, ONE]),
+        old::A8L8 => swizzled(30, 0, 2, Float, [RED, RED, RED, GREEN]),
+        old::L16 => swizzled(20, 0, 2, Float, [RED, RED, RED, ONE]),
+        old::X8B8G8R8 => swizzled(70, 0, 4, Float, [RED, GREEN, BLUE, ONE]),
+        old::X8B8G8R8_SRGB => swizzled(71, 0, 4, Float, [RED, GREEN, BLUE, ONE]),
+        old::X1R5G5B5 => swizzled(43, 0, 2, Float, [RED, GREEN, BLUE, ONE]),
+        old::X4R4G4B4 => swizzled(42, 0, 2, Float, [GREEN, BLUE, ALPHA, ONE]),
+        old::A2R10G10B10 => plain(94, 0, 4, Float),
+        old::R16F => swizzled(25, 0, 2, Float, [RED, ONE, ONE, ONE]),
+        old::G16R16 => swizzled(60, 0, 4, Float, [RED, GREEN, ONE, ONE]),
+        old::G16R16F => swizzled(65, 0, 4, Float, [RED, GREEN, ONE, ONE]),
+        old::R32F => swizzled(55, 0, 4, Float, [RED, ONE, ONE, ONE]),
+        old::G32R32F => swizzled(105, 0, 8, Float, [RED, GREEN, ONE, ONE]),
+        old::V8U8 => swizzled(32, 0, 2, Float, [RED, GREEN, ONE, ONE]),
+        old::V16U16 => swizzled(62, 0, 4, Float, [RED, GREEN, ONE, ONE]),
+        old::DEC3N => plain(0, 40, 4, Float),
         // Metal has the components of this one in the opposite order.
         115 => swizzled(42, 0, 2, Float, [GREEN, BLUE, ALPHA, RED]),
         _ => None,

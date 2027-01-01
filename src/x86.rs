@@ -27,9 +27,28 @@ pub fn start(path: &str) {
 
 /// The address of one of our functions for the program. `file` is the source file with its list.
 pub fn publish(name: &str, slot: Option<Slot>, file: &str) -> Option<usize> {
+    let more = crate::ucrt::more::with_list(name).or_else(|| crate::rare::with_list(name));
+    if let Some((slot, fixed)) = more {
+        return Some(with_any_parameters(slot, fixed));
+    }
     let slot = exceptions::slot(name).or(slot)?;
     // The C runtime leaves the parameters on the stack for the caller, all other DLLs remove them.
     Some(if file.contains("ucrt") { slot.cdecl() } else { slot }.publish())
+}
+
+/// A function with any number of parameters, from one that takes the address of a list after its `fixed` ones.
+fn with_any_parameters(slot: Slot, fixed: usize) -> usize {
+    const MOST: usize = 5;
+    assert!(fixed < MOST);
+    unsafe extern "sysv64" fn gather(target: usize, parameters: *const u32) -> u64 {
+        let (slot, fixed) = &*(target as *const (Slot, usize));
+        let mut all = [0u32; MOST];
+        std::ptr::copy_nonoverlapping(parameters, all.as_mut_ptr(), *fixed);
+        all[*fixed] = parameters.add(*fixed) as usize as u32;
+        (slot.adapter)(slot.target, all.as_ptr())
+    }
+    let target = Box::leak(Box::new((slot, fixed))) as *const _ as usize;
+    Slot { adapter: gather, target, pop: 0, is_float: 0 }.publish()
 }
 
 // --- Functions that kernel32 only has in 32 bits. Compilers for 64 bits have instructions for them. ---

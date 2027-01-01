@@ -15,17 +15,29 @@ const STANDARD_ROUNDING: u64 = 0x20;
 /// Not from Windows: arguments may have numbers, as in `%2$s`. Each one takes a slot, so its place is known.
 pub const POSITIONS: u64 = 1 << 63;
 
-/// Win64 va_list: a pointer to 8-byte slots.
+/// The arguments of the program: a pointer to slots of 8 bytes, or of 4 bytes in programs of 32 bits.
 pub struct VaList(pub *const u64);
 impl VaList {
     /// The argument with a number, which starts at 1, or the next one.
     unsafe fn take(&mut self, position: Option<usize>) -> u64 {
         match position {
+            Some(n) if narrow::is_on() => (self.0 as *const u32).add(n - 1).read_unaligned().into(),
             Some(n) => self.0.add(n - 1).read_unaligned(),
             None => self.next(),
         }
     }
+    /// The same for 64 bits, which are two slots in programs of 32 bits. Numbers of arguments do not work with that.
+    unsafe fn take_wide(&mut self, position: Option<usize>) -> u64 {
+        let low = self.take(position);
+        if narrow::is_on() { low | self.take(position.map(|n| n + 1)) << 32 } else { low }
+    }
+    /// The next pointer or number of up to 32 bits.
     pub unsafe fn next(&mut self) -> u64 {
+        if narrow::is_on() {
+            let at = self.0 as *const u32;
+            self.0 = at.add(1) as *const u64;
+            return at.read_unaligned().into();
+        }
         let v = self.0.read_unaligned();
         self.0 = self.0.add(1);
         v
@@ -329,7 +341,8 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
                 (b'I', b'3', b'2') => (bits, i) = (32, i + 3),
                 (b'l', b'l', _) => (bits, i) = (64, i + 2),
                 (b'h', b'h', _) => (bits, short, i) = (8, true, i + 2),
-                (b'I' | b'j' | b'z' | b't', ..) => (bits, i) = (64, i + 1),
+                (b'I' | b'z' | b't', ..) => (bits, i) = (usize::BITS / if narrow::is_on() { 2 } else { 1 }, i + 1),
+                (b'j', ..) => (bits, i) = (64, i + 1),
                 (b'h', ..) => (bits, short, i) = (16, true, i + 1),
                 (b'l' | b'w', ..) => (long, i) = (true, i + 1),
                 (b'T', ..) => (natural, i) = (true, i + 1), // the width of the function
@@ -351,11 +364,13 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
 
         match conv {
             b'd' | b'i' => {
-                let v = (args.take(value_at) as i64) << (64 - bits) >> (64 - bits);
+                let v = if bits == 64 { args.take_wide(value_at) } else { args.take(value_at) };
+                let v = (v as i64) << (64 - bits) >> (64 - bits);
                 spec.integer(&mut out, spec.sign(v < 0), v.unsigned_abs().to_string());
             }
             b'u' | b'o' | b'x' | b'X' => {
-                let v = args.take(value_at) << (64 - bits) >> (64 - bits);
+                let v = if bits == 64 { args.take_wide(value_at) } else { args.take(value_at) };
+                let v = v << (64 - bits) >> (64 - bits);
                 let (prefix, mut digits) = match conv {
                     b'u' => ("", v.to_string()),
                     b'o' => ("", format!("{v:o}")),
@@ -372,11 +387,11 @@ pub unsafe fn format(options: u64, fmt: &[u16], wide: bool, mut args: VaList) ->
                 spec.integer(&mut out, if spec.alt && v != 0 { prefix } else { "" }, digits);
             }
             b'p' => {
-                let digits = format!("{:016X}", args.take(value_at));
+                let digits = format!("{:01$X}", args.take(value_at), if narrow::is_on() { 8 } else { 16 });
                 spec.emit(&mut out, "", &ascii(&digits), false);
             }
             b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => {
-                spec.float(&mut out, options, conv, f64::from_bits(args.take(value_at)));
+                spec.float(&mut out, options, conv, f64::from_bits(args.take_wide(value_at)));
             }
             b'c' | b'C' => {
                 let v = args.take(value_at);

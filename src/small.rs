@@ -1,4 +1,4 @@
-//! System DLLs of which only a few functions exist here: d3d9, dwmapi, uxtheme, uiautomationcore,
+//! System DLLs of which only a few functions exist here: dwmapi, uxtheme, uiautomationcore,
 //! shlwapi, dsound, hid, wininet, avrt, propsys, wtsapi32 and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
@@ -11,7 +11,6 @@ const E_NOTIMPL: u32 = 0x8000_4001;
 const DSERR_NODRIVER: u32 = 0x8878_0078;
 
 api! {
-    Direct3DCreate9 Direct3DCreate9Ex D3DPERF_BeginEvent D3DPERF_EndEvent D3DPERF_SetMarker D3DPERF_GetStatus
     DwmFlush DwmGetCompositionTimingInfo DwmIsCompositionEnabled DwmSetWindowAttribute DwmGetWindowAttribute
     DwmExtendFrameIntoClientArea DwmEnableMMCSS
     IsThemeActive IsAppThemed GetCurrentThemeName SetWindowTheme OpenThemeData CloseThemeData
@@ -41,29 +40,6 @@ pub const DSOUND_ORDINALS: &[(u16, &str)] = &[
     (11, "DirectSoundCreate8"),
     (12, "DirectSoundCaptureCreate8"),
 ];
-
-// --- d3d9: only names for parts of a frame, for debuggers. ---
-
-/// There is no Direct3D 9. Newer programs only ask it about the graphics card, and can do without an answer.
-unsafe extern "win64" fn Direct3DCreate9(_version: u32) -> usize {
-    0
-}
-unsafe extern "win64" fn Direct3DCreate9Ex(_version: u32, out: *mut usize) -> i32 {
-    const D3DERR_NOTAVAILABLE: i32 = 0x8876_086au32 as i32;
-    *out = 0;
-    D3DERR_NOTAVAILABLE
-}
-
-unsafe extern "win64" fn D3DPERF_BeginEvent(_color: u32, _name: usize) -> i32 {
-    0
-}
-unsafe extern "win64" fn D3DPERF_EndEvent() -> i32 {
-    0
-}
-unsafe extern "win64" fn D3DPERF_SetMarker(_color: u32, _name: usize) {}
-unsafe extern "win64" fn D3DPERF_GetStatus() -> u32 {
-    0
-}
 
 // --- dwmapi ---
 

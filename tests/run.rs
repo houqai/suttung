@@ -26,22 +26,26 @@ fn build(name: &str, flags: &[&str]) -> PathBuf {
     exe
 }
 
-/// Compiles with clang, which knows `__try` and real thread-local variables, unlike gcc.
-/// It uses the headers of mingw-w64.
 /// A program of 32 bits without the C runtime.
 fn build_x86(name: &str) -> PathBuf {
+    build_x86_with(name, &[])
+}
+fn build_x86_with(name: &str, flags: &[&str]) -> PathBuf {
     let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.exe"));
     let status = Command::new("i686-w64-mingw32-gcc")
         .args(["-O1", "-w", "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-nostdlib", "-Wl,-e,_start"])
         .arg(format!("{}/tests/exe/{name}.c", env!("CARGO_MANIFEST_DIR")))
         .arg("-o")
         .arg(&exe)
+        .args(flags)
         .args(["-lkernel32", "-luser32", "-lgdi32", "-lgcc"])
         .status()
         .expect("needs mingw-w64: brew install mingw-w64");
     assert!(status.success());
     exe
 }
+/// Compiles with clang, which knows `__try` and real thread-local variables, unlike gcc.
+/// It uses the headers of mingw-w64.
 fn compile(dir: &Path, source: &str, flags: &[&str], object: &str) {
     let root = Command::new("x86_64-w64-mingw32-gcc").arg("-print-sysroot").output().unwrap().stdout;
     let headers = Path::new(String::from_utf8(root).unwrap().trim()).join("x86_64-w64-mingw32/include");
@@ -485,6 +489,22 @@ fn direct3d_12() {
     let exe = build("d3d12.cpp", &["-static", "-std=c++17", "-ld3d12", "-ldxgi", "-lgdi32", "-luser32", "-luuid", "-ldxguid"]);
     let out = suttung(&[exe.to_str().unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe/dxil")]);
     assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
+}
+
+/// The older versions, which programs of 32 bits use most.
+fn draws_with(name: &str, library: &[&str]) {
+    let flags = ["-lgdi32", "-luser32", "-luuid", "-ldxguid"];
+    let exe = build(name, &[library, &flags].concat());
+    assert_eq!(run_ok(&exe, 42), "done\n");
+    assert_eq!(run_ok(&build_x86_with(name, &[library, &flags].concat()), 42), "done\n");
+}
+#[test]
+fn direct3d_9() {
+    draws_with("d3d9", &["-ld3d9"]);
+}
+#[test]
+fn direct3d_8() {
+    draws_with("d3d8", &[]);
 }
 
 #[test]

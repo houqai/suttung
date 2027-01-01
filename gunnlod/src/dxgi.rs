@@ -191,7 +191,7 @@ struct AdapterDesc {
     flags: u32,
     preemption: [u32; 2],
 }
-fn video_memory() -> usize {
+pub fn video_memory() -> usize {
     metal::device().map_or(0, |d| msg!(d, "recommendedMaxWorkingSetSize"; u64)) as usize
 }
 unsafe extern "win64" fn GetAdapterDesc<const LEN: usize>(_this: This<Adapter>, out: *mut u8) -> Hresult {
@@ -275,7 +275,7 @@ fn screen() -> (u32, u32, u32) {
 }
 /// All sizes that the screen can have, and common ones that fit. A smaller size that the program has chosen must not
 /// take the larger ones from this list, or it could never go back.
-fn modes() -> Vec<(u32, u32)> {
+pub fn modes() -> Vec<(u32, u32)> {
     const COMMON: [(u32, u32); 14] = [
         (640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 720), (1280, 800), (1280, 1024), (1366, 768), (1440, 900),
         (1600, 900), (1680, 1050), (1920, 1080), (1920, 1200), (2560, 1440),
@@ -619,6 +619,25 @@ unsafe fn new_chain(source: Source, window: usize, mut desc: SwapDesc1, refresh:
 }
 pub unsafe fn new_swap_chain(device: &Ref<Device>, desc: &SwapDesc) -> Result<Ref<Chain>, Hresult> {
     old_chain(Source::Eleven(device.clone()), desc)
+}
+/// A swap chain that only shows pictures of others, which have their own sizes.
+pub fn new_plain_chain(device: &Ref<Device>, window: usize) -> Result<Ref<Chain>, Hresult> {
+    const SMALL: u32 = 8;
+    let desc = SwapDesc1 {
+        width: SMALL, height: SMALL, format: format::B8G8R8A8_UNORM, stereo: 0, samples: [1, 0], usage: 0x20, count: 1, scaling: 0,
+        effect: 0, alpha: 0, flags: 0,
+    };
+    unsafe { new_chain(Source::Eleven(device.clone()), window, desc, [0, 1]) }
+}
+impl Chain {
+    /// Shows a picture that is not one of its own.
+    pub fn show(&self, picture: &Ref<Resource>, interval: u32) {
+        let Source::Eleven(device) = &self.source else { return };
+        if let Some(screen) = &self.screen {
+            (HOST.get().unwrap().place_layer)(self.window, &screen.layer, &self.layer_place);
+        }
+        device.context().present(picture, self.screen.as_ref(), interval, COLOR_SPACE_SRGB);
+    }
 }
 /// Makes a swap chain from the older description.
 unsafe fn old_chain(source: Source, desc: &SwapDesc) -> Result<Ref<Chain>, Hresult> {

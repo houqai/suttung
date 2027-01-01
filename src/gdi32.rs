@@ -504,6 +504,30 @@ fn draw(dc: Handle, f: impl FnOnce(&mut Dc, &Canvas)) -> Bool {
     })
 }
 
+/// A device context with a copy of pixels, whose rows are padded to 4 bytes.
+pub fn dc_with_pixels(pixels: &[u8], width: u32, height: u32, bits: u32, is_565: bool) -> Handle {
+    const MASKS_565: [u32; 3] = [0xf800, 0x7e0, 0x1f];
+    let masks = match (bits, is_565) {
+        (16, true) => MASKS_565,
+        (16, false) => bitmap::MASKS_555,
+        _ => bitmap::MASKS_888,
+    };
+    let like = View::new(std::ptr::null_mut(), width as i32, height as i32, bits as u16, false, masks, Arc::default());
+    let Some(new) = Bitmap::section(&like, false) else { return 0 };
+    let len = pixels.len().min(new.stride() * height as usize);
+    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), new.bits, len) };
+    new_dc(Target::Memory(0, Arc::new(new)))
+}
+/// Gives the pixels back, and deletes the device context.
+pub fn end_dc_with_pixels(dc: Handle, pixels: &mut [u8]) {
+    with(dc, (), |dc| {
+        if let Target::Memory(0, b) = &dc.target {
+            let len = pixels.len().min(b.stride() * b.height as usize);
+            unsafe { std::ptr::copy_nonoverlapping(b.bits, pixels.as_mut_ptr(), len) };
+        }
+    });
+    delete_dc(dc);
+}
 unsafe extern "win64" fn CreateCompatibleDC(_like: Handle) -> Handle {
     let Some(Object::Bitmap(empty)) = stock(EMPTY_BITMAP - STOCK) else { unreachable!() };
     new_dc(Target::Memory(EMPTY_BITMAP, empty))

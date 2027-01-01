@@ -342,6 +342,19 @@ impl<T: Class> Deref for This<T> {
 pub unsafe fn from_address<T: Class>(address: usize) -> This<T> {
     This { face: address as *const Face, class: PhantomData }
 }
+/// The object that one of our own functions hands out as the program would get it.
+pub fn made<T: Class>(make: impl FnOnce(*mut usize) -> Hresult) -> Result<Ref<T>, Hresult> {
+    let mut address = 0;
+    let result = make(&mut address);
+    if address == 0 {
+        return Err(if result == S_OK { E_FAIL } else { result });
+    }
+    unsafe {
+        let object = from_address::<T>(address).object();
+        release(from_address::<T>(address));
+        Ok(object)
+    }
+}
 /// Reads an array of interface pointers. A null array counts as all null.
 pub unsafe fn list<T: Class>(p: List<This<T>>, count: u32) -> Vec<Option<Ref<T>>> {
     (0..count as usize).map(|i| if p.is_null() { None } else { p.get(i).get() }).collect()

@@ -75,7 +75,7 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| crate::x86::lookup(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 60] = [
+static BUILTINS: [Builtin; 61] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
@@ -95,6 +95,8 @@ static BUILTINS: [Builtin; 60] = [
     dll(&["imm32"], shell::lookup),
     Builtin { names: &["comctl32"], lookup: shell::lookup, ordinals: shell::COMCTL32_ORDINALS },
     dll(&["riched20", "msftedit"], small::lookup),
+    dll(&["d3d8"], graphics::lookup_d3d8),
+    dll(&["d3d9"], graphics::lookup_d3d9),
     dll(&["d3d11"], graphics::lookup_d3d11),
     Builtin { names: &["d3d12"], lookup: graphics::lookup_d3d12, ordinals: graphics::D3D12_ORDINALS },
     dll(&["dxgi"], graphics::lookup_dxgi),
@@ -106,7 +108,6 @@ static BUILTINS: [Builtin; 60] = [
     dll(&["iphlpapi"], net::lookup_adapters),
     dll(&["crypt32"], |name| crate::crypt32::lookup(name).or_else(|| rare::lookup_certificates(name))),
     dll(&["bcrypt"], hashes::lookup),
-    dll(&["d3d9"], small::lookup),
     dll(&["dwmapi"], small::lookup),
     dll(&["uxtheme"], small::lookup),
     dll(&["uiautomationcore"], small::lookup),

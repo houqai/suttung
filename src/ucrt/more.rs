@@ -27,7 +27,7 @@ api! {
     _XcptFilter _amsg_exit _purecall _crt_at_quick_exit quick_exit _set_new_handler _callnewh _get_heap_handle _heapchk
     _get_narrow_winmain_command_line _get_wide_winmain_command_line _calloc_base _malloc_base _free_base _recalloc
     __stdio_common_vfprintf_s __stdio_common_vfwprintf_s __stdio_common_vswprintf_s __stdio_common_vsprintf_p __stdio_common_vswprintf_p _cputs _vsnprintf _vsnwprintf
-    sprintf fprintf printf sscanf sprintf_s swprintf_s _snwprintf_s sscanf_s vsprintf vfprintf vprintf
+    sprintf fprintf printf sscanf sprintf_s _snprintf _snwprintf swprintf_s _snwprintf_s sscanf_s vsprintf vfprintf vprintf
     _wfsopen _fsopen _wfopen_s _get_stream_buffer_pointers fgetpos fsetpos
     _dclass _fdclass _putenv _wputenv _wgetenv _wgetenv_s getenv_s _putenv_s _wdupenv_s _dupenv_s _getcwd _wgetcwd _chdir _wchdir _mkdir _wmkdir _rmdir _wrmdir
     _wremove _wrename _wunlink _access _waccess _fullpath _wfullpath
@@ -818,6 +818,22 @@ unsafe extern "win64" fn vfprintf(f: Ptr, fmt: *const u8, args: *const u64) -> c
 unsafe extern "win64" fn vprintf(fmt: *const u8, args: *const u64) -> c_int {
     vfprintf(__acrt_iob_func(1), fmt, args)
 }
+/// For programs of 32 bits: the function with a list, and how many parameters come before it.
+pub fn with_list(name: &str) -> Option<(narrow::Slot, usize)> {
+    Some(match name {
+        "sprintf" => (narrow::slot!(vsprintf)?, 2),
+        "fprintf" => (narrow::slot!(vfprintf)?, 2),
+        "printf" => (narrow::slot!(vprintf)?, 1),
+        "sscanf" => (narrow::slot!(plain_scan)?, 2),
+        "sscanf_s" => (narrow::slot!(checked_scan)?, 2),
+        "sprintf_s" => (narrow::slot!(checked_format)?, 3),
+        "swprintf_s" => (narrow::slot!(checked_format_wide)?, 3),
+        "_snwprintf_s" => (narrow::slot!(checked_format_most)?, 4),
+        "_snprintf" => (narrow::slot!(_vsnprintf)?, 3),
+        "_snwprintf" => (narrow::slot!(_vsnwprintf)?, 3),
+        _ => return None,
+    })
+}
 /// Puts the arguments that came in registers before the others, which makes a list of them all.
 #[unsafe(naked)]
 unsafe extern "win64" fn sprintf(_buf: *mut u8, _fmt: *const u8) -> c_int {
@@ -868,6 +884,14 @@ unsafe extern "win64" fn sprintf_s(_buf: *mut u8, _size: usize, _fmt: *const u8)
 #[unsafe(naked)]
 unsafe extern "win64" fn swprintf_s(_buf: *mut u16, _size: usize, _fmt: *const u16) -> c_int {
     std::arch::naked_asm!("mov [rsp + 32], r9", "lea r9, [rsp + 32]", "jmp {f}", f = sym checked_format_wide)
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn _snprintf(_buf: *mut u8, _size: usize, _fmt: *const u8) -> c_int {
+    std::arch::naked_asm!("mov [rsp + 32], r9", "lea r9, [rsp + 32]", "jmp {f}", f = sym _vsnprintf)
+}
+#[unsafe(naked)]
+unsafe extern "win64" fn _snwprintf(_buf: *mut u16, _size: usize, _fmt: *const u16) -> c_int {
+    std::arch::naked_asm!("mov [rsp + 32], r9", "lea r9, [rsp + 32]", "jmp {f}", f = sym _vsnwprintf)
 }
 /// The list becomes the fifth argument, which has its place on the stack.
 #[unsafe(naked)]

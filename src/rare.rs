@@ -184,6 +184,14 @@ unsafe extern "win64" fn narrow_format(out: *mut u8, format: *const u8, args: *c
     std::ptr::copy_nonoverlapping(text.as_ptr(), out, n + 1);
     n as c_int
 }
+/// For programs of 32 bits: the function with a list, and how many parameters come before it.
+pub fn with_list(name: &str) -> Option<(narrow::Slot, usize)> {
+    Some(match name {
+        "wsprintfA" => (narrow::slot!(narrow_format)?, 2),
+        "wsprintfW" => (narrow::slot!(wide_format)?, 2),
+        _ => return None,
+    })
+}
 #[unsafe(naked)]
 unsafe extern "win64" fn wsprintfA(_out: *mut u8, _format: *const u8) -> c_int {
     std::arch::naked_asm!(

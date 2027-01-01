@@ -255,6 +255,15 @@ unsafe extern "win64" fn EnumDisplaySettingsExW(device: usize, mode: u32, out: *
 unsafe extern "win64" fn EnumDisplaySettingsExA(device: usize, mode: u32, out: *mut u8, _flags: u32) -> Bool {
     EnumDisplaySettingsA(device, mode, out)
 }
+/// Gives the screen another size for the program, or the usual one back.
+pub fn set_mode(size: Option<(i32, i32)>) {
+    let screen = cocoa::screen();
+    let new = size.unwrap_or_else(cocoa::usual_size);
+    if new != (screen.width(), screen.height()) {
+        cocoa::set_mode(new);
+        screen_changed();
+    }
+}
 /// `at` has the offsets of dmFields and dmPelsWidth in DEVMODE. Without a mode, the screen gets the usual one back.
 unsafe fn change_mode(mode: *const u8, [fields_at, width_at]: [usize; 2], flags: u32) -> i32 {
     const CDS_TEST: u32 = 2;

@@ -1,12 +1,37 @@
-//! d3d11.dll, d3d12.dll, dxgi.dll, and what d3dcompiler_47.dll has for compiled shaders. The work is done by Gunnlod, which gets its windows from here.
+//! d3d8.dll, d3d9.dll, d3d11.dll, d3d12.dll, dxgi.dll, and what d3dcompiler_47.dll has for compiled shaders. The work is done by Gunnlod, which gets its windows from here.
 #![allow(non_snake_case)]
 use crate::modules::api;
 use crate::thread::{self, Blocking};
-use crate::{cocoa, kernel32, sync, user32};
+use crate::{cocoa, gdi32, kernel32, sync, user32};
 use gunnlod::{CreateDXGIFactory, CreateDXGIFactory as CreateDXGIFactory1, CreateDXGIFactory2};
 use gunnlod::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain, Host};
 use gunnlod::{D3D12CreateDevice, D3D12GetDebugInterface, D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature};
 
+use gunnlod::d3d9::{Direct3DCreate8, Direct3DCreate9, Direct3DCreate9Ex};
+api! { lookup_d3d8: Direct3DCreate8 }
+api! {
+    lookup_d3d9: Direct3DCreate9 Direct3DCreate9Ex D3DPERF_BeginEvent D3DPERF_EndEvent D3DPERF_SetMarker D3DPERF_SetRegion
+    D3DPERF_GetStatus D3DPERF_SetOptions D3DPERF_QueryRepeatFrame Direct3DShaderValidatorCreate9
+}
+// Names for parts of a frame, which only debuggers want.
+unsafe extern "win64" fn D3DPERF_BeginEvent(_color: u32, _name: usize) -> i32 {
+    0
+}
+unsafe extern "win64" fn D3DPERF_EndEvent() -> i32 {
+    0
+}
+unsafe extern "win64" fn D3DPERF_SetMarker(_color: u32, _name: usize) {}
+unsafe extern "win64" fn D3DPERF_SetRegion(_color: u32, _name: usize) {}
+unsafe extern "win64" fn D3DPERF_GetStatus() -> u32 {
+    0
+}
+unsafe extern "win64" fn D3DPERF_SetOptions(_options: u32) {}
+unsafe extern "win64" fn D3DPERF_QueryRepeatFrame() -> i32 {
+    0
+}
+unsafe extern "win64" fn Direct3DShaderValidatorCreate9() -> usize {
+    0
+}
 api! { lookup_d3d11: D3D11CreateDevice D3D11CreateDeviceAndSwapChain }
 api! {
     lookup_d3d12: D3D12CreateDevice D3D12GetDebugInterface D3D12SerializeRootSignature D3D12SerializeVersionedRootSignature
@@ -19,6 +44,8 @@ api! {
     lookup_compiler: D3DCreateBlob D3DGetInputAndOutputSignatureBlob D3DGetInputSignatureBlob D3DGetOutputSignatureBlob D3DReflect
 }
 
+// parameters: 1 Direct3DCreate8 Direct3DCreate9
+// parameters: 2 Direct3DCreate9Ex
 // parameters: 2 CreateDXGIFactory CreateDXGIFactory1 D3D12GetDebugInterface D3DCreateBlob
 // parameters: 3 CreateDXGIFactory2 D3DGetInputAndOutputSignatureBlob D3DGetInputSignatureBlob D3DGetOutputSignatureBlob
 // parameters: 3 D3D12SerializeVersionedRootSignature
@@ -44,7 +71,13 @@ pub fn init() {
             ((screen.right - screen.left) as u32, (screen.bottom - screen.top) as u32, cocoa::refresh_rate())
         },
         screen_sizes: || cocoa::screen_sizes().into_iter().map(|(w, h)| (w as u32, h as u32)).collect(),
+        set_mode: |size| user32::system::set_mode(size.map(|(w, h)| (w as i32, h as i32))),
         monitor: user32::graphics::MONITOR,
+        set_cursor: user32::input::set_device_cursor,
+        move_cursor: user32::input::move_device_cursor,
+        show_cursor: user32::input::show_device_cursor,
+        new_dc: gdi32::dc_with_pixels,
+        end_dc: gdi32::end_dc_with_pixels,
         hdr: cocoa::hdr_headroom,
         set_event: || sync::new_event(true),
         signal: |event| {

@@ -370,6 +370,18 @@ pub unsafe fn code(p: *const u8, len: usize) -> Option<&'static [u8]> {
     let size = dxbc::container_size(std::slice::from_raw_parts(p, 32)).ok()?;
     (size <= len).then(|| std::slice::from_raw_parts(p, size))
 }
+impl Shader {
+    /// A shader that Gunnlod has written itself. It starts to compile at once.
+    pub fn from_tokens(device: &Ref<Device>, shader: dxbc::Shader) -> Ref<Shader> {
+        let stage = shader.stage;
+        let code = Arc::new(Code::new(stage, Some(Program::Tokens(shader))));
+        let for_later = code.clone();
+        work::start(false, move || {
+            for_later.compiled(Role::Usual);
+        });
+        Ref::new(Shader { owner: Owner::new(device), id: new_id(), stage, code, streams: None, hull: None })
+    }
+}
 unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usize, out: *mut usize) -> Hresult {
     let Some(code) = code(p, len) else { return E_INVALIDARG };
     let parsed = match dxbc::parse(code) {
@@ -573,7 +585,19 @@ impl Class for InputLayout {
         self.owner.used(yes);
     }
 }
+impl InputLayout {
+    pub fn from_attributes(device: &Ref<Device>, attributes: Vec<Attribute>) -> Ref<InputLayout> {
+        Ref::new(InputLayout { owner: Owner::new(device), id: new_id(), attributes: Arc::new(attributes) })
+    }
+}
 impl Attribute {
+    /// None if vertices cannot have this format.
+    pub fn new(name: &str, index: u32, dxgi: u32, slot: u32, offset: u32, step: Option<u32>) -> Option<Attribute> {
+        let format = format(dxgi).filter(|f| f.vertex != 0)?;
+        Some(Attribute {
+            name: name.into(), index, dxgi, format, slot, offset, per_instance: step.is_some(), step: step.unwrap_or(0),
+        })
+    }
     pub fn hash_layout(&self, key: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
         (&self.name, self.index, self.dxgi, self.slot, self.offset, self.per_instance, self.step).hash(key);
@@ -651,7 +675,7 @@ pub unsafe extern "win64" fn CreateInputLayout(
 
 /// D3D11_RENDER_TARGET_BLEND_DESC1
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetBlend {
     pub enabled: i32,
     pub logic: i32,
@@ -675,7 +699,7 @@ struct TargetBlend0 {
     mask: u8,
 }
 #[repr(C)]
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlendDesc<T> {
     pub alpha_to_coverage: i32,
     pub independent: i32,
@@ -778,16 +802,16 @@ pub unsafe extern "win64" fn CreateBlendState(this: This<Device>, desc: *const u
 
 /// D3D11_DEPTH_STENCIL_DESC
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DepthDesc {
-    enabled: i32,
-    writes: u32,
-    compare: u32,
-    stencil: i32,
-    read_mask: u8,
-    write_mask: u8,
+    pub enabled: i32,
+    pub writes: u32,
+    pub compare: u32,
+    pub stencil: i32,
+    pub read_mask: u8,
+    pub write_mask: u8,
     /// Operations for fail, depth fail and pass, and the comparison. Front faces come first.
-    faces: [[u32; 4]; 2],
+    pub faces: [[u32; 4]; 2],
 }
 narrow::same!(DepthDesc);
 pub struct Depth {

@@ -19,8 +19,8 @@ pub struct View {
     pub palette: Arc<Vec<u32>>,
 }
 
-const MASKS_888: [u32; 3] = [0xff0000, 0xff00, 0xff];
-const MASKS_555: [u32; 3] = [0x7c00, 0x3e0, 0x1f];
+pub const MASKS_888: [u32; 3] = [0xff0000, 0xff00, 0xff];
+pub const MASKS_555: [u32; 3] = [0x7c00, 0x3e0, 0x1f];
 
 /// Rows are padded to 4 bytes.
 pub fn stride_of(width: i32, bpp: u16) -> usize {
@@ -165,7 +165,7 @@ impl View {
         let view = View::new(bits, width, height.abs(), bpp, bottom_up, masks, Arc::new(palette));
         Some((view, bottom_up))
     }
-    fn new(
+    pub fn new(
         bits: *mut u8, width: i32, height: i32, bpp: u16, bottom_up: bool, masks: [u32; 3], palette: Arc<Vec<u32>>,
     ) -> View {
         let stride = stride_of(width, bpp);
