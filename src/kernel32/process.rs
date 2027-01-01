@@ -23,6 +23,8 @@ api! {
     EncodePointer DecodePointer EncodeSystemPointer DecodeSystemPointer ReadProcessMemory
     IsBadReadPtr IsBadWritePtr IsBadCodePtr IsBadStringPtrA IsBadStringPtrW VirtualLock VirtualUnlock GetLargePageMinimum
     InitializeSListHead InterlockedPushEntrySList InterlockedPopEntrySList InterlockedFlushSList QueryDepthSList RtlInterlockedFlushSList
+    InterlockedPushListSList InterlockedPushListSListEx GetProcessHeaps Heap32ListFirst Heap32ListNext Heap32First Heap32Next
+    SetConsoleCursorPosition
     
     IsProcessorFeaturePresent GetLogicalProcessorInformation GetLogicalProcessorInformationEx
     GetNumaHighestNodeNumber GetActiveProcessorCount GetActiveProcessorGroupCount GetMaximumProcessorCount
@@ -67,6 +69,27 @@ unsafe extern "win64" fn HeapCreate(flags: u32, _size: usize, _max: usize) -> Ha
     const ENABLE_EXECUTE: u32 = 0x4_0000;
     static CREATED: AtomicUsize = AtomicUsize::new(2);
     if flags & ENABLE_EXECUTE != 0 { heap::create() } else { CREATED.fetch_add(1, SeqCst) }
+}
+/// Only the heap of the process is listed. The others have no memory of their own either.
+unsafe extern "win64" fn GetProcessHeaps(room: u32, out: *mut Handle) -> u32 {
+    if room > 0 && !out.is_null() {
+        *out = super::GetProcessHeap();
+    }
+    1
+}
+// For tools that list all blocks of memory. macOS keeps its blocks in another way, so there is nothing to list.
+const ERROR_NO_MORE_FILES: u32 = 18;
+unsafe extern "win64" fn Heap32ListFirst(_snapshot: Handle, _out: usize) -> Bool {
+    fail(ERROR_NO_MORE_FILES, 0)
+}
+unsafe extern "win64" fn Heap32ListNext(_snapshot: Handle, _out: usize) -> Bool {
+    fail(ERROR_NO_MORE_FILES, 0)
+}
+unsafe extern "win64" fn Heap32First(_out: usize, _process: u32, _heap: usize) -> Bool {
+    fail(ERROR_NO_MORE_FILES, 0)
+}
+unsafe extern "win64" fn Heap32Next(_out: usize) -> Bool {
+    fail(ERROR_NO_MORE_FILES, 0)
 }
 /// Programs may destroy a heap instead of freeing its blocks. Those are lost.
 unsafe extern "win64" fn HeapDestroy(heap: Handle) -> Bool {
@@ -289,6 +312,22 @@ unsafe extern "win64" fn InterlockedPushEntrySList(list: *mut ListHead, entry: *
     (*entry).next = old;
     ((*list).first, (*list).len) = (entry, (*list).len + 1);
     old
+}
+/// Puts a chain of entries in front at once. Its entries are linked already, except for the last one.
+unsafe extern "win64" fn InterlockedPushListSListEx(
+    list: *mut ListHead, first: *mut ListEntry, last: *mut ListEntry, count: u32,
+) -> *mut ListEntry {
+    let _lock = LISTS.lock().unwrap();
+    let old = (*list).first;
+    (*last).next = old;
+    ((*list).first, (*list).len) = (first, (*list).len + count as usize);
+    old
+}
+/// The older name of the same function.
+unsafe extern "win64" fn InterlockedPushListSList(
+    list: *mut ListHead, first: *mut ListEntry, last: *mut ListEntry, count: u32,
+) -> *mut ListEntry {
+    InterlockedPushListSListEx(list, first, last, count)
 }
 unsafe extern "win64" fn InterlockedPopEntrySList(list: *mut ListHead) -> *mut ListEntry {
     let _lock = LISTS.lock().unwrap();
@@ -1278,6 +1317,9 @@ unsafe extern "win64" fn GetConsoleScreenBufferInfo(h: Handle, out: *mut [i16; 1
     1
 }
 unsafe extern "win64" fn SetConsoleTextAttribute(_h: Handle, _color: u16) -> Bool {
+    1
+}
+unsafe extern "win64" fn SetConsoleCursorPosition(_h: Handle, _position: u32) -> Bool {
     1
 }
 unsafe extern "win64" fn SetConsoleTitleA(_title: usize) -> Bool {

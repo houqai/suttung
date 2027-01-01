@@ -591,7 +591,24 @@ static void memory_streams(void) {
     CoUninitialize();
 }
 
+// Prey puts whole chains of entries into a list.
+static void lists(void) {
+    _Alignas(16) SLIST_HEADER list;
+    _Alignas(16) SLIST_ENTRY e[4];
+    PSLIST_ENTRY (WINAPI *push)(PSLIST_HEADER, PSLIST_ENTRY, PSLIST_ENTRY, ULONG) =
+        (void *)GetProcAddress(GetModuleHandleA("kernel32"), "InterlockedPushListSList");
+    InitializeSListHead(&list);
+    InterlockedPushEntrySList(&list, &e[3]);
+    e[0].Next = &e[1], e[1].Next = &e[2];
+    CHECK(push && push(&list, &e[0], &e[2], 3) == &e[3] && QueryDepthSList(&list) == 4);
+    for (int i = 0; i < 4; i++) CHECK(InterlockedPopEntrySList(&list) == &e[i]);
+    CHECK(!InterlockedPopEntrySList(&list) && !QueryDepthSList(&list));
+    HANDLE heap = NULL;
+    CHECK(GetProcessHeaps(1, &heap) >= 1 && heap == GetProcessHeap());
+}
+
 int main(void) {
+    lists();
     memory_streams();
     pool();
     images();

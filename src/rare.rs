@@ -337,7 +337,7 @@ unsafe extern "win64" fn SHCreateDirectoryExW(_hwnd: usize, path: *const u16, _s
 
 // --- user32 ---
 
-api! { lookup_user: wsprintfA wsprintfW LoadAcceleratorsW AddClipboardFormatListener
+api! { lookup_user: wsprintfA wsprintfW LoadAcceleratorsW LoadAcceleratorsA AddClipboardFormatListener
     RemoveClipboardFormatListener ActivateKeyboardLayout GetPhysicalCursorPos SetPhysicalCursorPos
     LogicalToPhysicalPoint PhysicalToLogicalPoint RealGetWindowClassA }
 // Windows are never stretched, so both kinds of places are the same.
@@ -360,6 +360,9 @@ unsafe extern "win64" fn RealGetWindowClassA(hwnd: usize, out: *mut u8, room: u3
 unsafe extern "win64" fn LoadAcceleratorsW(_module: Handle, _name: usize) -> Handle {
     const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
     fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0)
+}
+unsafe extern "win64" fn LoadAcceleratorsA(module: Handle, name: usize) -> Handle {
+    LoadAcceleratorsW(module, name)
 }
 unsafe extern "win64" fn AddClipboardFormatListener(_hwnd: usize) -> Bool {
     once("suttung: programs are not told about changes of the clipboard".into());

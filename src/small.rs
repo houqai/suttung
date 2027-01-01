@@ -15,7 +15,7 @@ api! {
     IsThemeActive IsAppThemed GetCurrentThemeName SetWindowTheme OpenThemeData CloseThemeData EnableThemeDialogTexture
     UiaClientsAreListening UiaHostProviderFromHwnd UiaRaiseAutomationEvent UiaRaiseAutomationPropertyChangedEvent
     UiaReturnRawElementProvider UiaDisconnectProvider
-    PathFileExistsW PathRemoveFileSpecW PathAppendW PathFindFileNameW PathIsRelativeW
+    PathFileExistsW PathRemoveFileSpecW PathAppendW PathFindFileNameW PathIsRelativeW PathIsRelativeA
     InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
     QISearch HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
@@ -144,7 +144,12 @@ unsafe extern "win64" fn PathFindFileNameW(path: *const u16) -> *const u16 {
     path.add(start.map_or(0, |i| i + 1))
 }
 unsafe extern "win64" fn PathIsRelativeW(path: *const u16) -> Bool {
-    let path = str_w(path);
+    is_relative(&str_w(path))
+}
+unsafe extern "win64" fn PathIsRelativeA(path: *const std::ffi::c_char) -> Bool {
+    is_relative(&std::ffi::CStr::from_ptr(path).to_string_lossy())
+}
+fn is_relative(path: &str) -> Bool {
     !(path.starts_with(['\\', '/']) || path.as_bytes().get(1) == Some(&b':')) as Bool
 }
 
