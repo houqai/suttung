@@ -12,7 +12,7 @@ static void show(const char* what, int line, unsigned got, unsigned wanted) {
 #define CHECK(x) do { if (!(x)) show(#x, __LINE__, 0, 1); } while (0)
 #define OK(x) do { HRESULT r_ = (x); if (r_) show(#x, __LINE__, r_, 0); } while (0)
 /// Colours may differ by one in each part.
-static int near_color(unsigned a, unsigned b) {
+__attribute__((unused)) static int near_color(unsigned a, unsigned b) {
     for (int i = 0; i < 24; i += 8) {
         int d = (int)(a >> i & 255) - (int)(b >> i & 255);
         if (d < -2 || d > 2) return 0;

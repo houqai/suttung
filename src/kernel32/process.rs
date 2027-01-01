@@ -1003,7 +1003,7 @@ unsafe extern "win64" fn FindResourceA(module: Handle, name: *const i8, kind: *c
     let [kind, name] = [kind, name].map(|p| resource_id(p as usize, || str_a(p)));
     find_resource(module, kind, name)
 }
-unsafe extern "win64" fn FindResourceW(module: Handle, name: *const u16, kind: *const u16) -> usize {
+pub unsafe extern "win64" fn FindResourceW(module: Handle, name: *const u16, kind: *const u16) -> usize {
     let [kind, name] = [kind, name].map(|p| resource_id(p as usize, || str_w(p)));
     find_resource(module, kind, name)
 }
@@ -1025,7 +1025,7 @@ unsafe extern "win64" fn EnumResourceTypesA(_module: Handle, _f: usize, _argumen
     fail(ERROR_RESOURCE_TYPE_NOT_FOUND, 0)
 }
 /// `found` points to the place of the data in the image, and its length.
-unsafe extern "win64" fn LoadResource(module: Handle, found: *const [u32; 4]) -> usize {
+pub unsafe extern "win64" fn LoadResource(module: Handle, found: *const [u32; 4]) -> usize {
     if found.is_null() {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }

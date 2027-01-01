@@ -75,10 +75,10 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| crate::x86::lookup(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 61] = [
+static BUILTINS: [Builtin; 62] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
-    dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
+    dll(&["ucrtbase", "msvcrt"], |name| crate::x86::runtime::lookup(name).or_else(|| ucrt::lookup(name)).or_else(|| exceptions::lookup(name))),
     dll(&["ntdll"], lookup_system),
     dll(&["user32"], |name| user32::lookup(name).or_else(|| rare::lookup_user(name)).or_else(|| old::lookup_user(name))),
     dll(&["gdi32", "gdi32full", "msimg32"], |name| gdi32::lookup(name).or_else(|| old::lookup_gdi(name))),
@@ -134,9 +134,10 @@ static BUILTINS: [Builtin; 61] = [
     dll(&["powrprof"], rare::lookup_power),
     dll(&["wevtapi"], rare::lookup_system),
     dll(&["wintrust"], crate::wintrust::lookup),
+    dll(&["msacm32"], old::lookup_codecs),
     dll(&["shcore"], user32::lookup_shcore),
     dll(&["dwrite"], crate::dwrite::lookup),
-    Builtin { names: &["dsound"], lookup: small::lookup, ordinals: small::DSOUND_ORDINALS },
+    Builtin { names: &["dsound"], lookup: crate::dsound::lookup, ordinals: crate::dsound::ORDINALS },
     Builtin {
         names: &["xinput1_4", "xinput1_3", "xinput1_2", "xinput1_1", "xinput9_1_0"],
         lookup: gamepad::lookup,

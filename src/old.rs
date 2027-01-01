@@ -360,7 +360,14 @@ api! { lookup_media:
     mciSendCommandA mciSendCommandW mciSendStringA mciSendStringW mciGetErrorStringA mciGetErrorStringW mciGetDeviceIDA
     mciGetDeviceIDW sndPlaySoundA sndPlaySoundW
     joyGetNumDevs joyGetPos joyGetPosEx joyGetDevCapsA joyGetDevCapsW joySetCapture joyReleaseCapture joySetThreshold
-    joyGetThreshold
+    joyGetThreshold PlaySoundA PlaySoundW
+    mixerGetNumDevs mixerOpen mixerClose mixerGetDevCapsA mixerGetDevCapsW mixerGetLineInfoA mixerGetLineInfoW
+    mixerGetLineControlsA mixerGetLineControlsW mixerGetControlDetailsA mixerGetControlDetailsW mixerSetControlDetails mixerGetID
+    auxGetNumDevs auxGetDevCapsA auxGetDevCapsW auxGetVolume auxSetVolume
+    midiOutGetNumDevs midiOutGetDevCapsA midiOutGetDevCapsW midiOutOpen midiOutClose midiOutReset midiOutShortMsg midiOutLongMsg
+    midiOutPrepareHeader midiOutUnprepareHeader midiOutSetVolume midiOutGetVolume midiStreamOpen midiStreamClose
+    midiInGetNumDevs midiInGetDevCapsA midiInGetDevCapsW midiInOpen midiInClose midiInStart midiInStop midiInReset
+    midiInPrepareHeader midiInUnprepareHeader midiInAddBuffer
 }
 /// There is no device for discs, films and MIDI music.
 const MCIERR_CANNOT_LOAD_DRIVER: u32 = 266;
@@ -411,12 +418,179 @@ unsafe extern "win64" fn mciGetDeviceIDA(_name: usize) -> u32 {
 unsafe extern "win64" fn mciGetDeviceIDW(_name: usize) -> u32 {
     0
 }
-unsafe extern "win64" fn sndPlaySoundA(_name: usize, _flags: u32) -> Bool {
-    once("suttung: sndPlaySound is not supported".into());
-    0
+
+/// Plays a short sound, which ends the one before. None stops it.
+unsafe fn play_sound(wave: Option<Vec<u8>>, is_silence: bool, flags: u32) -> Bool {
+    const ASYNC: u32 = 1;
+    const LOOP: u32 = 8;
+    const NO_STOP: u32 = 0x10;
+    static PLAYING: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
+    use crate::dsound::mixer;
+    let mut playing = PLAYING.lock().unwrap();
+    if flags & NO_STOP != 0 && mixer::with(*playing, |v| v.is_playing) == Some(true) {
+        return 0;
+    }
+    mixer::remove(std::mem::take(&mut *playing));
+    let Some(mut voice) = wave.and_then(|w| crate::dmusic::segment::read_wave(&w)) else { return is_silence as Bool };
+    if !mixer::has_device() {
+        return 0;
+    }
+    voice.play(flags & LOOP != 0 && flags & ASYNC != 0);
+    let id = mixer::add(voice);
+    *playing = id;
+    mixer::start();
+    drop(playing);
+    if flags & ASYNC == 0 {
+        let _blocking = crate::thread::Blocking::enter();
+        while mixer::with(id, |v| v.is_playing) == Some(true) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    1
 }
-unsafe extern "win64" fn sndPlaySoundW(_name: usize, _flags: u32) -> Bool {
-    once("suttung: sndPlaySound is not supported".into());
+const SND_MEMORY: u32 = 4;
+unsafe fn sound_in_memory(p: *const u8) -> Vec<u8> {
+    let len = (p.add(4) as *const u32).read_unaligned() as usize + 8;
+    std::slice::from_raw_parts(p, if std::slice::from_raw_parts(p, 4) == b"RIFF" { len } else { 0 }).to_vec()
+}
+unsafe extern "win64" fn PlaySoundW(name: *const u16, module: crate::modules::Handle, flags: u32) -> Bool {
+    const RESOURCE: u32 = 0x4_0004;
+    if name.is_null() {
+        return play_sound(None, true, flags);
+    }
+    if flags & RESOURCE == RESOURCE {
+        let kind: Vec<u16> = "WAVE\0".encode_utf16().collect();
+        let found = crate::kernel32::process::FindResourceW(module, name, kind.as_ptr());
+        let data = crate::kernel32::process::LoadResource(module, found as *const _) as *const u8;
+        return play_sound((!data.is_null()).then(|| sound_in_memory(data)), false, flags);
+    }
+    if flags & SND_MEMORY != 0 {
+        return play_sound(Some(sound_in_memory(name as *const u8)), false, flags);
+    }
+    // Names of events of the system are no files, and have no sound here.
+    let path = crate::kernel32::files::std_path(&crate::kernel32::str_w(name));
+    play_sound(path.and_then(|p| std::fs::read(p).ok()), false, flags)
+}
+unsafe extern "win64" fn PlaySoundA(name: *const i8, module: crate::modules::Handle, flags: u32) -> Bool {
+    // Small numbers and sounds in memory are no text.
+    if (name as usize) < 0x1_0000 || flags & SND_MEMORY != 0 {
+        return PlaySoundW(name as *const u16, module, flags);
+    }
+    let wide: Vec<u16> = crate::kernel32::str_a(name).encode_utf16().chain([0]).collect();
+    PlaySoundW(wide.as_ptr(), module, flags)
+}
+unsafe extern "win64" fn sndPlaySoundA(name: *const i8, flags: u32) -> Bool {
+    PlaySoundA(name, 0, flags)
+}
+unsafe extern "win64" fn sndPlaySoundW(name: *const u16, flags: u32) -> Bool {
+    PlaySoundW(name, 0, flags)
+}
+
+// There are no mixers, other volumes, and devices for MIDI.
+macro_rules! no_devices {
+    ($($name:ident($($p:ident: $t:ty),*) = $answer:expr;)*) => { $(
+        unsafe extern "win64" fn $name($($p: $t),*) -> u32 {
+            $answer
+        }
+    )* };
+}
+// parameters: 0 mixerGetNumDevs auxGetNumDevs midiOutGetNumDevs midiInGetNumDevs
+// parameters: 1 mixerClose midiOutClose midiOutReset midiInClose midiInStart midiInStop midiInReset midiStreamClose
+// parameters: 2 midiOutShortMsg
+// parameters: 3 mixerGetDevCapsA mixerGetDevCapsW mixerGetLineInfoA mixerGetLineInfoW mixerGetLineControlsA mixerGetLineControlsW
+// parameters: 3 mixerGetControlDetailsA mixerGetControlDetailsW mixerSetControlDetails mixerGetID
+// parameters: 3 midiOutGetDevCapsA midiOutGetDevCapsW midiInGetDevCapsA midiInGetDevCapsW midiOutPrepareHeader midiOutUnprepareHeader
+// parameters: 3 midiOutLongMsg midiInPrepareHeader midiInUnprepareHeader midiInAddBuffer auxGetDevCapsA auxGetDevCapsW
+// parameters: 2 midiOutSetVolume midiOutGetVolume auxSetVolume auxGetVolume
+// parameters: 5 mixerOpen midiOutOpen midiInOpen
+// parameters: 6 midiStreamOpen
+const MMSYSERR_INVALHANDLE: u32 = 5;
+no_devices! {
+    mixerGetNumDevs() = 0;
+    auxGetNumDevs() = 0;
+    midiOutGetNumDevs() = 0;
+    midiInGetNumDevs() = 0;
+    mixerOpen(_out: usize, _id: u32, _callback: usize, _instance: usize, _flags: u32) = MMSYSERR_BADDEVICEID;
+    mixerClose(_h: usize) = MMSYSERR_INVALHANDLE;
+    mixerGetDevCapsA(_id: usize, _out: usize, _size: u32) = MMSYSERR_BADDEVICEID;
+    mixerGetDevCapsW(_id: usize, _out: usize, _size: u32) = MMSYSERR_BADDEVICEID;
+    mixerGetLineInfoA(_h: usize, _line: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    mixerGetLineInfoW(_h: usize, _line: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    mixerGetLineControlsA(_h: usize, _controls: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    mixerGetLineControlsW(_h: usize, _controls: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    mixerGetControlDetailsA(_h: usize, _details: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    mixerGetControlDetailsW(_h: usize, _details: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    mixerSetControlDetails(_h: usize, _details: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    mixerGetID(_h: usize, _out: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    auxGetDevCapsA(_id: usize, _out: usize, _size: u32) = MMSYSERR_BADDEVICEID;
+    auxGetDevCapsW(_id: usize, _out: usize, _size: u32) = MMSYSERR_BADDEVICEID;
+    auxGetVolume(_id: u32, _out: usize) = MMSYSERR_BADDEVICEID;
+    auxSetVolume(_id: u32, _volume: u32) = MMSYSERR_BADDEVICEID;
+    midiOutGetDevCapsA(_id: usize, _out: usize, _size: u32) = MMSYSERR_BADDEVICEID;
+    midiOutGetDevCapsW(_id: usize, _out: usize, _size: u32) = MMSYSERR_BADDEVICEID;
+    midiOutOpen(_out: usize, _id: u32, _callback: usize, _instance: usize, _flags: u32) = MMSYSERR_BADDEVICEID;
+    midiOutClose(_h: usize) = MMSYSERR_INVALHANDLE;
+    midiOutReset(_h: usize) = MMSYSERR_INVALHANDLE;
+    midiOutShortMsg(_h: usize, _message: u32) = MMSYSERR_INVALHANDLE;
+    midiOutLongMsg(_h: usize, _header: usize, _size: u32) = MMSYSERR_INVALHANDLE;
+    midiOutPrepareHeader(_h: usize, _header: usize, _size: u32) = MMSYSERR_INVALHANDLE;
+    midiOutUnprepareHeader(_h: usize, _header: usize, _size: u32) = MMSYSERR_INVALHANDLE;
+    midiOutSetVolume(_h: usize, _volume: u32) = MMSYSERR_INVALHANDLE;
+    midiOutGetVolume(_h: usize, _out: usize) = MMSYSERR_INVALHANDLE;
+    midiInGetDevCapsA(_id: usize, _out: usize, _size: u32) = MMSYSERR_BADDEVICEID;
+    midiInGetDevCapsW(_id: usize, _out: usize, _size: u32) = MMSYSERR_BADDEVICEID;
+    midiInOpen(_out: usize, _id: u32, _callback: usize, _instance: usize, _flags: u32) = MMSYSERR_BADDEVICEID;
+    midiInClose(_h: usize) = MMSYSERR_INVALHANDLE;
+    midiInStart(_h: usize) = MMSYSERR_INVALHANDLE;
+    midiInStop(_h: usize) = MMSYSERR_INVALHANDLE;
+    midiInReset(_h: usize) = MMSYSERR_INVALHANDLE;
+    midiInPrepareHeader(_h: usize, _header: usize, _size: u32) = MMSYSERR_INVALHANDLE;
+    midiInUnprepareHeader(_h: usize, _header: usize, _size: u32) = MMSYSERR_INVALHANDLE;
+    midiInAddBuffer(_h: usize, _header: usize, _size: u32) = MMSYSERR_INVALHANDLE;
+    midiStreamOpen(_out: usize, _ids: usize, _count: u32, _callback: usize, _instance: usize, _flags: u32) = MMSYSERR_BADDEVICEID;
+    midiStreamClose(_h: usize) = MMSYSERR_INVALHANDLE;
+}
+
+// --- msacm32: there are no codecs ---
+
+api! { lookup_codecs:
+    acmGetVersion acmMetrics acmStreamOpen acmStreamClose acmStreamSize acmStreamPrepareHeader acmStreamUnprepareHeader
+    acmStreamConvert acmStreamReset acmFormatSuggest acmDriverEnum acmDriverOpen acmDriverClose acmFormatEnumA acmFormatEnumW
+    acmFormatTagDetailsA acmFormatTagDetailsW acmDriverDetailsA acmDriverDetailsW
+}
+// parameters: 0 acmGetVersion
+// parameters: 2 acmStreamClose acmDriverClose acmStreamReset
+// parameters: 3 acmMetrics acmStreamPrepareHeader acmStreamUnprepareHeader acmStreamConvert acmDriverEnum acmDriverOpen
+// parameters: 3 acmFormatTagDetailsA acmFormatTagDetailsW acmDriverDetailsA acmDriverDetailsW
+// parameters: 4 acmStreamSize
+// parameters: 5 acmFormatSuggest acmFormatEnumA acmFormatEnumW
+// parameters: 8 acmStreamOpen
+const ACMERR_NOTPOSSIBLE: u32 = 512;
+no_devices! {
+    acmGetVersion() = 0x0500_0000;
+    acmStreamOpen(_out: usize, _driver: usize, _from: usize, _to: usize, _filter: usize, _callback: usize, _instance: usize, _flags: u32)
+        = ACMERR_NOTPOSSIBLE;
+    acmStreamClose(_h: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmStreamSize(_h: usize, _bytes: u32, _out: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmStreamPrepareHeader(_h: usize, _header: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmStreamUnprepareHeader(_h: usize, _header: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmStreamConvert(_h: usize, _header: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmStreamReset(_h: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmFormatSuggest(_driver: usize, _from: usize, _to: usize, _size: u32, _flags: u32) = ACMERR_NOTPOSSIBLE;
+    acmDriverEnum(_callback: usize, _instance: usize, _flags: u32) = 0;
+    acmDriverOpen(_out: usize, _id: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmDriverClose(_h: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmFormatEnumA(_driver: usize, _details: usize, _callback: usize, _instance: usize, _flags: u32) = 0;
+    acmFormatEnumW(_driver: usize, _details: usize, _callback: usize, _instance: usize, _flags: u32) = 0;
+    acmFormatTagDetailsA(_driver: usize, _details: usize, _flags: u32) = ACMERR_NOTPOSSIBLE;
+    acmFormatTagDetailsW(_driver: usize, _details: usize, _flags: u32) = ACMERR_NOTPOSSIBLE;
+    acmDriverDetailsA(_id: usize, _details: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+    acmDriverDetailsW(_id: usize, _details: usize, _flags: u32) = MMSYSERR_INVALHANDLE;
+}
+/// Says how large a format can be, which programs ask before they make room for one.
+unsafe extern "win64" fn acmMetrics(_object: usize, what: u32, out: *mut u32) -> u32 {
+    const MAX_SIZE_FORMAT: u32 = 50;
+    *out = if what == MAX_SIZE_FORMAT { 18 } else { 0 };
     0
 }
 

@@ -491,8 +491,8 @@ fn direct3d_12() {
     assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
 }
 
-/// The older versions, which programs of 32 bits use most.
-fn draws_with(name: &str, library: &[&str]) {
+/// The older parts of DirectX, which programs of 32 bits use most.
+fn old_directx(name: &str, library: &[&str]) {
     let flags = ["-lgdi32", "-luser32", "-luuid", "-ldxguid"];
     let exe = build(name, &[library, &flags].concat());
     assert_eq!(run_ok(&exe, 42), "done\n");
@@ -500,11 +500,15 @@ fn draws_with(name: &str, library: &[&str]) {
 }
 #[test]
 fn direct3d_9() {
-    draws_with("d3d9", &["-ld3d9"]);
+    old_directx("d3d9", &["-ld3d9"]);
+}
+#[test]
+fn direct_sound() {
+    old_directx("dsound", &["-lole32"]);
 }
 #[test]
 fn direct3d_8() {
-    draws_with("d3d8", &[]);
+    old_directx("d3d8", &[]);
 }
 
 #[test]
@@ -539,6 +543,21 @@ fn rejects_other_files() {
 #[test]
 fn program_of_32_bits() {
     assert_eq!(run_ok(&build_x86("x86"), 42), "done\n");
+}
+/// Compiled as by Visual C++, and with the handlers of msvcrt.dll.
+#[test]
+fn exceptions_of_32_bits() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let run = |program: &str, args: &[&str]| {
+        assert!(Command::new(program).current_dir(dir).args(args).status().unwrap().success());
+    };
+    let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe/x86_catch.cpp");
+    run("clang", &["--target=i686-pc-windows-msvc", "-fms-extensions", "-fcxx-exceptions", "-fexceptions",
+        "-fno-threadsafe-statics", "-O1", "-Wall", "-Wno-missing-noreturn", "-c", source, "-o", "x86_catch.obj"]);
+    run("i686-w64-mingw32-objcopy", &["-R", ".sxdata", "x86_catch.obj"]);
+    run("i686-w64-mingw32-gcc", &["-nostdlib", "-Wl,-e,_start", "-o", "x86_catch.exe", "x86_catch.obj", "-lmsvcrt-os",
+        "-lkernel32"]);
+    assert_eq!(run_ok(&dir.join("x86_catch.exe"), 42), "done\n");
 }
 /// Rosetta translates everything again when code is changed or goes away, while other threads are running.
 #[test]

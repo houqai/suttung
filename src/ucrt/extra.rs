@@ -87,9 +87,9 @@ pub unsafe fn before_terminating() {
     }
 }
 
-unsafe extern "win64" fn freopen(path: Str, mode: Str, file: Ptr) -> Ptr {
+unsafe extern "win64" fn freopen(path: Str, mode: Str, file: super::File) -> super::File {
     extern "C" {
-        fn freopen(path: Str, mode: Str, file: Ptr) -> Ptr;
+        fn freopen(path: Str, mode: Str, file: super::File) -> super::File;
     }
     // Consoles have names of their own. Here the streams lead there already.
     if ["conout$", "conin$", "con"].contains(&&*str_a(path).to_lowercase()) {
@@ -97,7 +97,7 @@ unsafe extern "win64" fn freopen(path: Str, mode: Str, file: Ptr) -> Ptr {
     }
     let Some(path) = unix_path(&str_a(path)) else {
         set_errno(2); // ENOENT
-        return std::ptr::null_mut();
+        return super::File::null();
     };
     let new = freopen(path.as_ptr(), parse_mode(&str_a(mode)).0.as_ptr(), file);
     if new.is_null() {
@@ -144,7 +144,7 @@ unsafe extern "win64" fn _ftime64(out: *mut Moment) {
 /// The three streams of the old runtime, which are entries of 48 bytes in one array. Programs only pass
 /// their addresses on.
 unsafe extern "win64" fn __iob_func() -> usize {
-    super::OLD_STREAMS.as_ptr() as usize
+    super::stream::old_streams()
 }
 unsafe extern "win64" fn _mbstrlen(s: Str) -> usize {
     if s.is_null() { 0 } else { std::ffi::CStr::from_ptr(s).to_bytes().len() }

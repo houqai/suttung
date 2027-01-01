@@ -207,9 +207,9 @@ unsafe extern "win64" fn GetValue(_this: This<Properties>, key: *const PropertyK
 
 // --- Formats ---
 
-const MIX_RATE: u32 = 48000;
+pub const MIX_RATE: u32 = 48000;
 /// WAVEFORMATEXTENSIBLE with two channels of 32-bit floating-point numbers.
-const MIX_FORMAT: [u8; 40] = {
+pub const MIX_FORMAT: [u8; 40] = {
     let rate = MIX_RATE.to_le_bytes();
     let bytes = (MIX_RATE * 8).to_le_bytes();
     [
@@ -226,24 +226,26 @@ fn frames_in(time: i64, rate: f64) -> u32 {
 
 // --- The output unit ---
 
-type Unit = usize;
+pub type Unit = usize;
 #[repr(C)]
 struct Description {
     codes: [u32; 3],
     flags: [u32; 2],
 }
+/// A function that fills a buffer for macOS, on a thread of macOS.
+pub type Filler<T> = extern "C" fn(*const T, *mut u32, *const c_void, u32, u32, *mut BufferList) -> i32;
 #[repr(C)]
-struct RenderCallback {
-    function: extern "C" fn(*const Client, *mut u32, *const c_void, u32, u32, *mut BufferList) -> i32,
-    argument: *const Client,
+struct RenderCallback<T> {
+    function: Filler<T>,
+    argument: *const T,
 }
 #[repr(C)]
-struct BufferList {
+pub struct BufferList {
     count: u32,
     padding: u32,
     channels: u32, // of the only buffer
-    len: u32,
-    data: *mut u8,
+    pub len: u32,
+    pub data: *mut u8,
 }
 #[link(name = "AudioToolbox", kind = "framework")]
 extern "C" {
@@ -253,19 +255,19 @@ extern "C" {
     fn AudioUnitSetProperty(unit: Unit, id: u32, scope: u32, element: u32, data: *const c_void, len: u32) -> i32;
     fn AudioUnitSetParameter(unit: Unit, id: u32, scope: u32, element: u32, value: f32, offset: u32) -> i32;
     fn AudioUnitInitialize(unit: Unit) -> i32;
-    fn AudioOutputUnitStart(unit: Unit) -> i32;
+    pub fn AudioOutputUnitStart(unit: Unit) -> i32;
     fn AudioOutputUnitStop(unit: Unit) -> i32;
 }
 
-/// Makes a stopped unit that asks `client` for samples.
-fn new_unit(format: &StreamFormat, client: *const Client) -> Option<Unit> {
+/// Makes a stopped unit that asks `function` for samples.
+pub fn new_unit<T>(format: &StreamFormat, function: Filler<T>, argument: *const T) -> Option<Unit> {
     let _qos = crate::thread::fibers::host_qos();
     let code = |s: &[u8; 4]| u32::from_be_bytes(*s);
     let wanted = Description { codes: [code(b"auou"), code(b"def "), code(b"appl")], flags: [0; 2] };
     const STREAM_FORMAT: u32 = 8;
     const RENDER_CALLBACK: u32 = 23;
     const INPUT: u32 = 1;
-    let callback = RenderCallback { function: on_render, argument: client };
+    let callback = RenderCallback { function, argument };
     unsafe {
         let component = AudioComponentFindNext(0, &wanted);
         let mut unit = 0;
@@ -274,7 +276,7 @@ fn new_unit(format: &StreamFormat, client: *const Client) -> Option<Unit> {
         }
         let set = |id: u32, data: *const c_void, len: usize| AudioUnitSetProperty(unit, id, INPUT, 0, data, len as u32) == 0;
         let ok = set(STREAM_FORMAT, format as *const _ as *const c_void, size_of::<StreamFormat>())
-            && set(RENDER_CALLBACK, &callback as *const _ as *const c_void, size_of::<RenderCallback>())
+            && set(RENDER_CALLBACK, &callback as *const _ as *const c_void, size_of::<RenderCallback<T>>())
             && AudioUnitInitialize(unit) == 0;
         if !ok {
             AudioComponentInstanceDispose(unit);
@@ -458,7 +460,7 @@ unsafe extern "win64" fn Initialize(
         return AUDCLNT_E_ALREADY_INITIALIZED;
     }
     let object = this.object();
-    let Some(unit) = new_unit(&format, &*object) else { return E_FAIL };
+    let Some(unit) = new_unit(&format, on_render, &*object as *const Client) else { return E_FAIL };
     let frames = frames_in(duration.clamp(3 * PERIOD, 20_000_000), format.rate);
     let frame_bytes = format.frame_bytes as usize;
     state.stream = Some(Stream {

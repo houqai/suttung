@@ -100,7 +100,7 @@ pub fn data_selector() -> u16 {
     DATA_32.load(Relaxed)
 }
 
-fn code_page(contents: impl Fn(usize) -> Vec<u8>) -> usize {
+pub fn code_page(contents: impl Fn(usize) -> Vec<u8>) -> usize {
     extern "C" {
         fn mprotect(a: *mut c_void, len: usize, prot: i32) -> i32;
     }

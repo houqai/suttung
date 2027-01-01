@@ -63,7 +63,7 @@ pub struct StreamFormat {
     packet_bytes: u32,
     packet_frames: u32,
     pub frame_bytes: u32,
-    channels: u32,
+    pub channels: u32,
     pub bits: u32,
     reserved: u32,
 }
@@ -272,6 +272,11 @@ unsafe extern "win64" fn waveOutGetErrorTextW(code: u32, out: *mut u16, room: u3
     error_text(code).map_or(MMSYSERR_BADERRNUM, |text| copy_text(&text.encode_utf16().collect::<Vec<_>>(), out, room))
 }
 
+impl StreamFormat {
+    pub fn is_float(&self) -> bool {
+        self.flags & 1 != 0
+    }
+}
 /// Reads WAVEFORMATEX. Returns None for compressed and other unknown formats.
 pub unsafe fn stream_format(p: *const u8) -> Option<StreamFormat> {
     const PCM: u16 = 1;

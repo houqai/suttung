@@ -700,3 +700,48 @@ mod tests {
         on_low_stack(body);
     }
 }
+
+/// An address that the program never sees if it has 32 bits. `K` knows what it gets instead.
+#[repr(transparent)]
+pub struct Translated<K>(pub *mut c_void, std::marker::PhantomData<K>);
+pub trait Translation {
+    fn from_program(at: usize) -> usize;
+    fn for_program(at: usize) -> usize;
+}
+impl<K> Clone for Translated<K> {
+    fn clone(&self) -> Self { *self }
+}
+impl<K> Copy for Translated<K> {}
+impl<K> PartialEq for Translated<K> {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+impl<K> Translated<K> {
+    pub const fn new(p: *mut c_void) -> Self {
+        Translated(p, std::marker::PhantomData)
+    }
+    pub const fn null() -> Self {
+        Self::new(std::ptr::null_mut())
+    }
+    pub fn is_null(self) -> bool {
+        self.0.is_null()
+    }
+}
+impl<K: Translation> Arg for Translated<K> {
+    const WORDS: usize = 1;
+    type Held = usize;
+    unsafe fn take(at: *const u32) -> usize { *at as usize }
+    unsafe fn give(held: &mut usize) -> Self { Self::new(K::from_program(*held) as *mut c_void) }
+    type Lent = u64;
+    unsafe fn lend(value: u64) -> u64 { value }
+    unsafe fn push(lent: &mut u64, to: &mut Vec<u32>) { to.push(K::for_program(*lent as usize) as u32) }
+}
+impl<K: Translation> Outcome for Translated<K> {
+    fn bits(self) -> u64 { K::for_program(self.0 as usize) as u64 }
+    fn from_bits(bits: u64) -> Self { Self::new(K::from_program(bits as u32 as usize) as *mut c_void) }
+}
+impl<K: Translation> Shape for Translated<K> {
+    type Guest = u32;
+    const SAME: bool = false;
+    unsafe fn widen(from: &u32) -> Self { Self::new(K::from_program(*from as usize) as *mut c_void) }
+    unsafe fn narrow(&self) -> u32 { K::for_program(self.0 as usize) as u32 }
+}

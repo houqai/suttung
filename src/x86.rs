@@ -5,6 +5,7 @@
 #![allow(non_snake_case)]
 pub mod block;
 pub mod exceptions;
+pub mod runtime;
 
 use crate::modules::api;
 use crate::pe;
@@ -27,7 +28,7 @@ pub fn start(path: &str) {
 
 /// The address of one of our functions for the program. `file` is the source file with its list.
 pub fn publish(name: &str, slot: Option<Slot>, file: &str) -> Option<usize> {
-    let more = crate::ucrt::more::with_list(name).or_else(|| crate::rare::with_list(name));
+    let more = crate::ucrt::more::with_list(name).or_else(|| crate::ucrt::old::with_list(name)).or_else(|| crate::rare::with_list(name));
     if let Some((slot, fixed)) = more {
         return Some(with_any_parameters(slot, fixed));
     }

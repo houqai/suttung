@@ -1,6 +1,6 @@
 //! scanf parsing for narrow input.
 use crate::ucrt::{c, format::VaList, wide_units};
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
 const SECURE: u64 = 0x01;
 /// Our own: texts are stored in wide characters, unless the format says otherwise.
@@ -9,7 +9,7 @@ pub const WIDE: u64 = 1 << 63;
 pub enum Source {
     /// Ends at the length limit or at NUL.
     Memory(*const u8, usize),
-    File(*mut c_void),
+    File(super::File),
 }
 
 pub struct Input {

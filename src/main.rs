@@ -6,6 +6,8 @@ mod bundle;
 mod cocoa;
 mod crypt32;
 mod drive;
+mod dmusic;
+mod dsound;
 mod dwrite;
 mod exceptions;
 mod facade;

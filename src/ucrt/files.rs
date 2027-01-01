@@ -2,7 +2,7 @@
 //!
 //! The numbers are macOS file descriptors. Text mode belongs to the number, so a `FILE`
 //! and its number always agree.
-use super::{copy_errno, default_mode, io_status, set_errno, set_mode, std_path, Mode, Ptr, Str, EINVAL};
+use super::{copy_errno, default_mode, io_status, set_errno, set_mode, std_path, Mode, Str, EINVAL};
 use super::{mode_of_number, take_mode};
 use crate::kernel32::{str_a, str_w, to_fd, to_handle, unix_path};
 use crate::modules::{api, Handle};
@@ -23,7 +23,7 @@ extern "C" {
     fn dup(fd: c_int) -> c_int;
     fn dup2(fd: c_int, to: c_int) -> c_int;
     fn fsync(fd: c_int) -> c_int;
-    fn fdopen(fd: c_int, mode: *const c_char) -> Ptr;
+    fn fdopen(fd: c_int, mode: *const c_char) -> super::File;
 }
 
 const O_WRONLY: c_int = 0x0001;
@@ -79,30 +79,30 @@ fn open(path: &str, flags: c_int, permissions: c_int) -> c_int {
     fd
 }
 // These have variable arguments. The third one is only there with _O_CREAT.
-unsafe extern "win64" fn _open(path: Str, flags: c_int, permissions: c_int) -> c_int {
+pub unsafe extern "win64" fn _open(path: Str, flags: c_int, permissions: c_int) -> c_int {
     open(&str_a(path), flags, permissions)
 }
-unsafe extern "win64" fn _wopen(path: *const u16, flags: c_int, permissions: c_int) -> c_int {
+pub unsafe extern "win64" fn _wopen(path: *const u16, flags: c_int, permissions: c_int) -> c_int {
     open(&str_w(path), flags, permissions)
 }
 /// Other programs can always share the file.
-unsafe extern "win64" fn _sopen(path: Str, flags: c_int, _share: c_int, permissions: c_int) -> c_int {
+pub unsafe extern "win64" fn _sopen(path: Str, flags: c_int, _share: c_int, permissions: c_int) -> c_int {
     open(&str_a(path), flags, permissions)
 }
-unsafe extern "win64" fn _wsopen(path: *const u16, flags: c_int, _share: c_int, permissions: c_int) -> c_int {
+pub unsafe extern "win64" fn _wsopen(path: *const u16, flags: c_int, _share: c_int, permissions: c_int) -> c_int {
     open(&str_w(path), flags, permissions)
 }
 /// Changes the size of a file. Returns the number of an error.
-unsafe extern "win64" fn _chsize_s(fd: c_int, size: i64) -> c_int {
+pub unsafe extern "win64" fn _chsize_s(fd: c_int, size: i64) -> c_int {
     extern "C" {
         fn ftruncate(fd: c_int, len: i64) -> c_int;
     }
     if checked(ftruncate(fd, size)) == 0 { 0 } else { *super::_errno() }
 }
-unsafe extern "win64" fn _chsize(fd: c_int, size: i32) -> c_int {
+pub unsafe extern "win64" fn _chsize(fd: c_int, size: i32) -> c_int {
     if _chsize_s(fd, size.into()) == 0 { 0 } else { -1 }
 }
-unsafe extern "win64" fn _close(fd: c_int) -> c_int {
+pub unsafe extern "win64" fn _close(fd: c_int) -> c_int {
     // Before closing, because another thread may get the same number right after.
     take_mode(fd);
     checked(sys::close(fd))
@@ -112,7 +112,7 @@ unsafe fn read_raw(fd: c_int, buf: *mut u8, n: usize) -> isize {
     let _blocking = thread::Blocking::enter();
     checked(sys::read(fd, buf as *mut c_void, n))
 }
-unsafe extern "win64" fn _read(fd: c_int, buf: *mut u8, n: u32) -> c_int {
+pub unsafe extern "win64" fn _read(fd: c_int, buf: *mut u8, n: u32) -> c_int {
     const SEEK_CUR: c_int = 1;
     let got = read_raw(fd, buf, n as usize);
     if got <= 0 || mode_of_number(fd) != Mode::Text {
@@ -148,7 +148,7 @@ unsafe extern "win64" fn _read(fd: c_int, buf: *mut u8, n: u32) -> c_int {
     }
     len as c_int
 }
-unsafe extern "win64" fn _write(fd: c_int, buf: *const u8, n: u32) -> c_int {
+pub unsafe extern "win64" fn _write(fd: c_int, buf: *const u8, n: u32) -> c_int {
     if n == 0 {
         return 0;
     }
@@ -165,28 +165,28 @@ unsafe extern "win64" fn _write(fd: c_int, buf: *const u8, n: u32) -> c_int {
     n as c_int
 }
 
-unsafe extern "win64" fn _lseeki64(fd: c_int, offset: i64, whence: c_int) -> i64 {
+pub unsafe extern "win64" fn _lseeki64(fd: c_int, offset: i64, whence: c_int) -> i64 {
     checked(lseek(fd, offset, whence))
 }
-unsafe extern "win64" fn _lseek(fd: c_int, offset: i32, whence: c_int) -> i32 {
+pub unsafe extern "win64" fn _lseek(fd: c_int, offset: i32, whence: c_int) -> i32 {
     i32::try_from(_lseeki64(fd, offset.into(), whence)).unwrap_or_else(|_| {
         set_errno(EINVAL);
         -1
     })
 }
-unsafe extern "win64" fn _telli64(fd: c_int) -> i64 {
+pub unsafe extern "win64" fn _telli64(fd: c_int) -> i64 {
     const SEEK_CUR: c_int = 1;
     _lseeki64(fd, 0, SEEK_CUR)
 }
-unsafe extern "win64" fn _filelengthi64(fd: c_int) -> i64 {
+pub unsafe extern "win64" fn _filelengthi64(fd: c_int) -> i64 {
     let mut stat = Stat::default();
     if fstat(fd, &mut stat) == 0 { stat.size } else { -1 }
 }
-unsafe extern "win64" fn _commit(fd: c_int) -> c_int {
+pub unsafe extern "win64" fn _commit(fd: c_int) -> c_int {
     checked(fsync(fd))
 }
 /// Locks a part of a file against other programs. As with `LockFile`, there are none here that would touch it.
-unsafe extern "win64" fn _locking(fd: c_int, mode: c_int, len: i32) -> c_int {
+pub unsafe extern "win64" fn _locking(fd: c_int, mode: c_int, len: i32) -> c_int {
     const LAST_MODE: c_int = 4; // _LK_NBRLCK
     if !(0..=LAST_MODE).contains(&mode) || len < 0 {
         set_errno(EINVAL);
@@ -195,14 +195,14 @@ unsafe extern "win64" fn _locking(fd: c_int, mode: c_int, len: i32) -> c_int {
     // Fails for a number that is no file.
     if _filelengthi64(fd) < 0 { -1 } else { 0 }
 }
-unsafe extern "win64" fn _dup(fd: c_int) -> c_int {
+pub unsafe extern "win64" fn _dup(fd: c_int) -> c_int {
     let new = checked(dup(fd));
     if new >= 0 {
         set_mode(new, mode_of_number(fd));
     }
     new
 }
-unsafe extern "win64" fn _dup2(fd: c_int, to: c_int) -> c_int {
+pub unsafe extern "win64" fn _dup2(fd: c_int, to: c_int) -> c_int {
     if checked(dup2(fd, to)) < 0 {
         return -1;
     }
@@ -211,7 +211,7 @@ unsafe extern "win64" fn _dup2(fd: c_int, to: c_int) -> c_int {
 }
 
 /// Returns the previous mode.
-unsafe extern "win64" fn _setmode(fd: c_int, flags: c_int) -> c_int {
+pub unsafe extern "win64" fn _setmode(fd: c_int, flags: c_int) -> c_int {
     let mode = match flags {
         O_BINARY => Mode::Binary,
         // Keep macOS line ends for the standard streams.
@@ -225,7 +225,7 @@ unsafe extern "win64" fn _setmode(fd: c_int, flags: c_int) -> c_int {
     set_mode(fd, mode);
     if previous == Mode::Binary { O_BINARY } else { O_TEXT }
 }
-fn open_number(fd: c_int, mode: &str) -> Ptr {
+fn open_number(fd: c_int, mode: &str) -> super::File {
     let (native, translation) = super::parse_mode(mode);
     let f = unsafe { fdopen(fd, native.as_ptr()) };
     if f.is_null() {
@@ -235,20 +235,20 @@ fn open_number(fd: c_int, mode: &str) -> Ptr {
     }
     f
 }
-unsafe extern "win64" fn _fdopen(fd: c_int, mode: Str) -> Ptr {
+pub unsafe extern "win64" fn _fdopen(fd: c_int, mode: Str) -> super::File {
     open_number(fd, &str_a(mode))
 }
-unsafe extern "win64" fn _wfdopen(fd: c_int, mode: *const u16) -> Ptr {
+pub unsafe extern "win64" fn _wfdopen(fd: c_int, mode: *const u16) -> super::File {
     open_number(fd, &str_w(mode))
 }
-unsafe extern "win64" fn _get_osfhandle(fd: c_int) -> Handle {
+pub unsafe extern "win64" fn _get_osfhandle(fd: c_int) -> Handle {
     if fd < 0 {
         set_errno(9); // EBADF
         return usize::MAX;
     }
     to_handle(fd)
 }
-unsafe extern "win64" fn _open_osfhandle(handle: Handle, flags: c_int) -> c_int {
+pub unsafe extern "win64" fn _open_osfhandle(handle: Handle, flags: c_int) -> c_int {
     let Some(fd) = to_fd(handle) else {
         set_errno(9); // EBADF
         return -1;
@@ -278,7 +278,7 @@ pub struct Stat {
 narrow::same!(Stat);
 /// `struct _stat64i32`, with a small size
 #[repr(C)]
-struct Stat32 {
+pub struct Stat32 {
     device: u32,
     inode: u16,
     mode: u16,
@@ -343,7 +343,7 @@ fn fill(out: &mut Stat, found: std::io::Result<std::fs::Metadata>, executable: b
     };
     0
 }
-fn fstat(fd: c_int, out: &mut Stat) -> c_int {
+pub fn fstat(fd: c_int, out: &mut Stat) -> c_int {
     if fd < 0 {
         set_errno(9); // EBADF
         return -1;
@@ -369,21 +369,21 @@ unsafe fn small(out: *mut Stat32, f: impl FnOnce(&mut Stat) -> c_int) -> c_int {
     }
     result
 }
-unsafe extern "win64" fn _fstat64(fd: c_int, out: *mut Stat) -> c_int {
+pub unsafe extern "win64" fn _fstat64(fd: c_int, out: *mut Stat) -> c_int {
     fstat(fd, &mut *out)
 }
-unsafe extern "win64" fn _fstat64i32(fd: c_int, out: *mut Stat32) -> c_int {
+pub unsafe extern "win64" fn _fstat64i32(fd: c_int, out: *mut Stat32) -> c_int {
     small(out, |s| fstat(fd, s))
 }
-unsafe extern "win64" fn _stat64(path: Str, out: *mut Stat) -> c_int {
+pub unsafe extern "win64" fn _stat64(path: Str, out: *mut Stat) -> c_int {
     stat(&str_a(path), &mut *out)
 }
-unsafe extern "win64" fn _stat64i32(path: Str, out: *mut Stat32) -> c_int {
+pub unsafe extern "win64" fn _stat64i32(path: Str, out: *mut Stat32) -> c_int {
     small(out, |s| stat(&str_a(path), s))
 }
-unsafe extern "win64" fn _wstat64(path: *const u16, out: *mut Stat) -> c_int {
+pub unsafe extern "win64" fn _wstat64(path: *const u16, out: *mut Stat) -> c_int {
     stat(&str_w(path), &mut *out)
 }
-unsafe extern "win64" fn _wstat64i32(path: *const u16, out: *mut Stat32) -> c_int {
+pub unsafe extern "win64" fn _wstat64i32(path: *const u16, out: *mut Stat32) -> c_int {
     small(out, |s| stat(&str_w(path), s))
 }

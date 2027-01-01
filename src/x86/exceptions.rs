@@ -14,12 +14,12 @@ use std::sync::Mutex;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Record {
-    code: u32,
-    flags: u32,
+    pub code: u32,
+    pub flags: u32,
     nested: u32,
     address: u32,
     count: u32,
-    info: [u32; 15],
+    pub info: [u32; 15],
 }
 impl Record {
     pub fn new(code: u32, address: u32, info: &[u32]) -> Record {
@@ -29,8 +29,8 @@ impl Record {
     }
 }
 const NONCONTINUABLE: u32 = 0x01;
-const UNWINDING: u32 = 0x02;
-const EXIT_UNWIND: u32 = 0x04;
+pub const UNWINDING: u32 = 0x02;
+pub const EXIT_UNWIND: u32 = 0x04;
 const NESTED: u32 = 0x10;
 const STATUS_UNWIND: u32 = 0xc000_0027;
 const STATUS_NONCONTINUABLE: u32 = 0xc000_0025;
@@ -64,7 +64,7 @@ const _: () = assert!(size_of::<Context>() == 0x2cc);
 const ALL: u32 = 0x1_003f;
 const CONTROL: u32 = 0x1_0001;
 const INTEGER: u32 = 0x1_0002;
-const EXTENDED: u32 = 0x1_0020;
+pub const EXTENDED: u32 = 0x1_0020;
 
 #[repr(align(16))]
 struct Extended([u8; 512]);
@@ -152,6 +152,13 @@ unsafe extern "sysv64" fn capture(_: usize, parameters: *const u32) -> u64 {
     }
     (*parameters as *mut Context).write_unaligned(context);
     0
+}
+/// Raises an exception that the program cannot continue after, in the caller of one of our functions.
+pub unsafe fn raise_from(parameters: *const u32, size: u32, code: u32, info: &[u32]) -> ! {
+    let mut context = Context::of_caller(parameters, size);
+    let mut record = Record::new(code, context.eip, info);
+    record.flags = NONCONTINUABLE;
+    dispatch(&mut record, &mut context)
 }
 unsafe extern "sysv64" fn raise(_: usize, parameters: *const u32) -> u64 {
     let [code, flags, count, info] = *(parameters as *const [u32; 4]);
@@ -265,8 +272,16 @@ pub unsafe fn dispatch(record: &mut Record, context: &mut Context) -> ! {
 unsafe extern "sysv64" fn unwind(_: usize, parameters: *const u32) -> u64 {
     let [target, _, given, value] = *(parameters as *const [u32; 4]);
     let mut context = Context::of_caller(parameters, 16);
-    context.flags = CONTROL | INTEGER;
     context.eax = value;
+    unwind_with(target, given, context);
+    value.into()
+}
+/// Lets all handlers before this record clean up. `given` is the address of the exception, or 0.
+pub unsafe fn unwind_to(target: u32, given: u32) {
+    unwind_with(target, given, Context::new(&[0; 10], [0; 512]))
+}
+unsafe fn unwind_with(target: u32, given: u32, mut context: Context) {
+    context.flags = CONTROL | INTEGER;
     let mut own = Record::new(STATUS_UNWIND, context.eip, &[]);
     let record = if given == 0 { &mut own } else { &mut *(given as *mut Record) };
     record.flags |= if target == 0 { UNWINDING | EXIT_UNWIND } else { UNWINDING };
@@ -279,7 +294,6 @@ unsafe extern "sysv64" fn unwind(_: usize, parameters: *const u32) -> u64 {
         frame = (*(frame as *const Registration)).next;
         block::set_handlers(frame);
     }
-    value.into()
 }
 
 unsafe extern "sysv64" fn unhandled(_: usize, parameters: *const u32) -> u64 {

@@ -12,13 +12,16 @@ mod format;
 mod jump;
 mod locale;
 pub mod more;
+pub mod old;
 mod scan;
+pub mod stream;
 mod threads;
 
 use crate::kernel32::{command_line, str_a, str_w, unix_path};
 use crate::modules::api;
 use format::VaList;
 use scan::{Input, Source};
+use stream::File;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
@@ -46,6 +49,7 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| jump::lookup(name))
         .or_else(|| locale::lookup(name))
         .or_else(|| threads::lookup(name))
+        .or_else(|| old::lookup(name))
 }
 
 api! { lookup_here:
@@ -106,31 +110,31 @@ macro_rules! forward {
                 pub fn strtof(s: Str, end: *mut *mut c_char) -> f32;
                 pub fn strtoll(s: Str, end: *mut *mut c_char, base: c_int) -> i64;
                 pub fn strtoull(s: Str, end: *mut *mut c_char, base: c_int) -> u64;
-                pub fn fopen(path: Str, mode: Str) -> Ptr;
-                pub fn fclose(f: Ptr) -> c_int;
-                pub fn fread(p: Ptr, size: usize, n: usize, f: Ptr) -> usize;
-                pub fn fwrite(p: *const c_void, size: usize, n: usize, f: Ptr) -> usize;
-                pub fn fgetc(f: Ptr) -> c_int;
-                pub fn setvbuf(f: Ptr, buf: Ptr, mode: c_int, n: usize) -> c_int;
-                pub fn fseeko(f: Ptr, offset: i64, whence: c_int) -> c_int;
-                pub fn ftello(f: Ptr) -> i64;
+                pub fn fopen(path: Str, mode: Str) -> File;
+                pub fn fclose(f: File) -> c_int;
+                pub fn fread(p: Ptr, size: usize, n: usize, f: File) -> usize;
+                pub fn fwrite(p: *const c_void, size: usize, n: usize, f: File) -> usize;
+                pub fn fgetc(f: File) -> c_int;
+                pub fn setvbuf(f: File, buf: Ptr, mode: c_int, n: usize) -> c_int;
+                pub fn fseeko(f: File, offset: i64, whence: c_int) -> c_int;
+                pub fn ftello(f: File) -> i64;
                 pub fn strcasecmp(a: Str, b: Str) -> c_int;
                 pub fn strncasecmp(a: Str, b: Str, n: usize) -> c_int;
-                pub fn fileno(f: Ptr) -> c_int;
+                pub fn fileno(f: File) -> c_int;
                 pub fn isatty(fd: c_int) -> c_int;
                 pub fn strerror(code: c_int) -> *mut c_char;
                 pub fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
                 pub fn gmtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
                 pub fn strtok_r(s: *mut c_char, set: Str, next: *mut *mut c_char) -> *mut c_char;
-                pub fn flockfile(f: Ptr);
-                pub fn funlockfile(f: Ptr);
+                pub fn flockfile(f: File);
+                pub fn funlockfile(f: File);
                 pub fn mktime(t: *mut Tm) -> i64;
                 pub fn strftime(buf: *mut c_char, n: usize, fmt: Str, t: *const Tm) -> usize;
                 pub fn _exit(code: c_int) -> !;
                 pub fn __error() -> *mut c_int;
-                pub static __stdinp: Ptr;
-                pub static __stdoutp: Ptr;
-                pub static __stderrp: Ptr;
+                pub static __stdinp: File;
+                pub static __stdoutp: File;
+                pub static __stderrp: File;
             }
         }
         $(unsafe extern "win64" fn $name($($a: $t),*) -> $r {
@@ -150,12 +154,12 @@ macro_rules! forward {
 // parameters: 2 nextafter pow atan2 fmod hypot fmin fmax powf atan2f fmodf fminf fmaxf ldexp frexp modf
 // parameters: 3 strncmp strncpy strncat memcpy memmove memset memcmp memchr fma fmaf
 forward! {
-    fflush(f: Ptr) -> c_int | -1;
-    ungetc(ch: c_int, f: Ptr) -> c_int;
-    rewind(f: Ptr) -> ();
-    feof(f: Ptr) -> c_int;
-    ferror(f: Ptr) -> c_int;
-    clearerr(f: Ptr) -> ();
+    fflush(f: File) -> c_int | -1;
+    ungetc(ch: c_int, f: File) -> c_int;
+    rewind(f: File) -> ();
+    feof(f: File) -> c_int;
+    ferror(f: File) -> c_int;
+    clearerr(f: File) -> ();
 
     strlen(s: Str) -> usize;
     strcmp(a: Str, b: Str) -> c_int;
@@ -335,7 +339,10 @@ struct Globals {
 static GLOBALS: OnceLock<Globals> = OnceLock::new();
 
 pub fn init(args: &[String]) {
-    let pointers = |list: Vec<usize>| Box::leak(list.into_boxed_slice()).as_ptr() as usize;
+    // As the program reads them: two in each number if it has 32 bits.
+    let pack = |list: Vec<usize>| list.chunks(2).map(|pair| pair[0] | pair.get(1).copied().unwrap_or(0) << 32).collect();
+    let as_read = |list: Vec<usize>| if narrow::is_on() { pack(list) } else { list };
+    let pointers = |list: Vec<usize>| Box::leak(as_read(list).into_boxed_slice()).as_ptr() as usize;
     let narrow = |s: &str| CString::new(s).map_or(0, |s| s.into_raw() as usize);
     let wide = |s: &String| pointers_u16(s);
     let vars: Vec<(String, String)> = std::env::vars_os()
@@ -532,7 +539,7 @@ unsafe extern "win64" fn __dllonexit(func: usize, pbegin: *mut *mut usize, pend:
 }
 unsafe extern "win64" fn _cexit() {
     run_exit_functions(0);
-    c::fflush(std::ptr::null_mut());
+    c::fflush(File::null());
 }
 unsafe extern "win64" fn exit(code: c_int) {
     _cexit();
@@ -629,23 +636,12 @@ unsafe extern "win64" fn _aligned_free(p: Ptr) {
 
 // --- Files ---
 
-/// Where the old runtime has its three streams. Only the addresses matter.
-const OLD_STREAM_SIZE: usize = 48;
-static OLD_STREAMS: [u8; OLD_STREAM_SIZE * 3] = [1; OLD_STREAM_SIZE * 3];
 /// The stream of macOS for one of a program.
-fn stream(f: Ptr) -> Ptr {
-    match (f as usize).wrapping_sub(OLD_STREAMS.as_ptr() as usize) {
-        at if at < OLD_STREAMS.len() => unsafe { __acrt_iob_func((at / OLD_STREAM_SIZE) as u32) },
-        _ => f,
-    }
+fn stream(f: File) -> File {
+    stream::resolved(f)
 }
-
-unsafe extern "win64" fn __acrt_iob_func(index: u32) -> Ptr {
-    match index {
-        0 => c::__stdinp,
-        1 => c::__stdoutp,
-        _ => c::__stderrp,
-    }
+unsafe extern "win64" fn __acrt_iob_func(index: u32) -> File {
+    stream::standard(index)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -663,7 +659,7 @@ static MODES: Mutex<Option<HashMap<c_int, Mode>>> = Mutex::new(None);
 fn mode_of_number(fd: c_int) -> Mode {
     MODES.lock().unwrap().as_ref().and_then(|m| m.get(&fd).copied()).unwrap_or(Mode::Standard)
 }
-fn mode_of(f: Ptr) -> Mode {
+fn mode_of(f: File) -> Mode {
     mode_of_number(unsafe { c::fileno(f) })
 }
 fn set_mode(fd: c_int, mode: Mode) {
@@ -706,7 +702,7 @@ fn to_file_bytes(bytes: &[u8], mode: Mode) -> Cow<'_, [u8]> {
     out.into()
 }
 
-unsafe fn read_byte(f: Ptr, mode: Mode) -> Option<u8> {
+unsafe fn read_byte(f: File, mode: Mode) -> Option<u8> {
     let b = u8::try_from(c::fgetc(f)).ok()?;
     if b == b'\r' && mode == Mode::Text {
         match c::fgetc(f) {
@@ -717,7 +713,7 @@ unsafe fn read_byte(f: Ptr, mode: Mode) -> Option<u8> {
     Some(b)
 }
 /// Returns false on failure, with errno set.
-unsafe fn write_bytes(f: Ptr, bytes: &[u8]) -> bool {
+unsafe fn write_bytes(f: File, bytes: &[u8]) -> bool {
     let data = to_file_bytes(bytes, mode_of(f));
     let ok = c::fwrite(data.as_ptr() as *const c_void, 1, data.len(), f) == data.len();
     if !ok {
@@ -726,15 +722,16 @@ unsafe fn write_bytes(f: Ptr, bytes: &[u8]) -> bool {
     ok
 }
 
-unsafe extern "win64" fn fclose(f: Ptr) -> c_int {
+unsafe extern "win64" fn fclose(f: File) -> c_int {
     take_mode(c::fileno(f));
+    stream::forget(f);
     let result = c::fclose(f);
     if result != 0 {
         copy_errno();
     }
     result
 }
-unsafe extern "win64" fn fread(p: *mut u8, size: usize, n: usize, f: Ptr) -> usize {
+unsafe extern "win64" fn fread(p: *mut u8, size: usize, n: usize, f: File) -> usize {
     let mode = mode_of(f);
     if mode != Mode::Text || size == 0 {
         return c::fread(p as Ptr, size, n, f);
@@ -748,7 +745,7 @@ unsafe extern "win64" fn fread(p: *mut u8, size: usize, n: usize, f: Ptr) -> usi
     }
     got / size
 }
-unsafe extern "win64" fn fwrite(p: *const u8, size: usize, n: usize, f: Ptr) -> usize {
+unsafe extern "win64" fn fwrite(p: *const u8, size: usize, n: usize, f: File) -> usize {
     if size == 0 || n == 0 {
         return 0;
     }
@@ -758,7 +755,7 @@ unsafe extern "win64" fn fwrite(p: *const u8, size: usize, n: usize, f: Ptr) -> 
     }
     if write_bytes(f, std::slice::from_raw_parts(p, size * n)) { n } else { 0 }
 }
-unsafe extern "win64" fn fgets(p: *mut u8, n: c_int, f: Ptr) -> *mut u8 {
+unsafe extern "win64" fn fgets(p: *mut u8, n: c_int, f: File) -> *mut u8 {
     let mode = mode_of(f);
     let mut len = 0;
     while len + 1 < n.max(0) as usize {
@@ -777,7 +774,7 @@ unsafe extern "win64" fn fgets(p: *mut u8, n: c_int, f: Ptr) -> *mut u8 {
 }
 /// Reads one character as (bytes in the file, UTF-16 units).
 /// Binary files hold UTF-16, others hold UTF-8.
-unsafe fn read_wide(f: Ptr, mode: Mode) -> Option<(Vec<u8>, Vec<u16>)> {
+unsafe fn read_wide(f: File, mode: Mode) -> Option<(Vec<u8>, Vec<u16>)> {
     let first = read_byte(f, mode)?;
     let len = match first {
         _ if mode == Mode::Binary => 2,
@@ -798,7 +795,7 @@ unsafe fn read_wide(f: Ptr, mode: Mode) -> Option<(Vec<u8>, Vec<u16>)> {
     };
     Some((bytes, units))
 }
-unsafe extern "win64" fn fgetws(p: *mut u16, n: c_int, f: Ptr) -> *mut u16 {
+unsafe extern "win64" fn fgetws(p: *mut u16, n: c_int, f: File) -> *mut u16 {
     let mode = mode_of(f);
     let room = usize::try_from(n - 1).unwrap_or(0);
     let mut units: Vec<u16> = Vec::new();
@@ -821,16 +818,16 @@ unsafe extern "win64" fn fgetws(p: *mut u16, n: c_int, f: Ptr) -> *mut u16 {
 }
 const WEOF: u16 = 0xffff;
 /// A character that needs two units becomes U+FFFD, as there is no place for the second one.
-unsafe extern "win64" fn fgetwc(f: Ptr) -> u16 {
+unsafe extern "win64" fn fgetwc(f: File) -> u16 {
     match read_wide(f, mode_of(f)) {
         Some((_, units)) => if let [unit] = units[..] { unit } else { 0xfffd },
         None => WEOF,
     }
 }
-unsafe extern "win64" fn getwc(f: Ptr) -> u16 {
+unsafe extern "win64" fn getwc(f: File) -> u16 {
     fgetwc(f)
 }
-unsafe extern "win64" fn ungetwc(unit: u16, f: Ptr) -> u16 {
+unsafe extern "win64" fn ungetwc(unit: u16, f: File) -> u16 {
     if unit == WEOF {
         return WEOF;
     }
@@ -845,45 +842,45 @@ fn wide_to_bytes(units: &[u16], mode: Mode) -> Vec<u8> {
         _ => String::from_utf16_lossy(units).into_bytes(),
     }
 }
-unsafe extern "win64" fn fputwc(unit: u16, f: Ptr) -> u16 {
+unsafe extern "win64" fn fputwc(unit: u16, f: File) -> u16 {
     if write_bytes(f, &wide_to_bytes(&[unit], mode_of(f))) { unit } else { WEOF }
 }
-unsafe extern "win64" fn putwc(unit: u16, f: Ptr) -> u16 {
+unsafe extern "win64" fn putwc(unit: u16, f: File) -> u16 {
     fputwc(unit, f)
 }
-unsafe extern "win64" fn fputws(s: *const u16, f: Ptr) -> c_int {
+unsafe extern "win64" fn fputws(s: *const u16, f: File) -> c_int {
     let units: Vec<u16> = units_w(s).unwrap_or_default();
     if write_bytes(f, &wide_to_bytes(&units, mode_of(f))) { 0 } else { -1 }
 }
-unsafe extern "win64" fn fputs(s: Str, f: Ptr) -> c_int {
+unsafe extern "win64" fn fputs(s: Str, f: File) -> c_int {
     if write_bytes(stream(f), CStr::from_ptr(s).to_bytes()) { 0 } else { -1 }
 }
 unsafe extern "win64" fn puts(s: Str) -> c_int {
     if write_bytes(c::__stdoutp, &[CStr::from_ptr(s).to_bytes(), b"\n"].concat()) { 0 } else { -1 }
 }
-unsafe extern "win64" fn fgetc(f: Ptr) -> c_int {
+unsafe extern "win64" fn fgetc(f: File) -> c_int {
     read_byte(f, mode_of(f)).map_or(-1, c_int::from)
 }
-unsafe extern "win64" fn getc(f: Ptr) -> c_int {
+unsafe extern "win64" fn getc(f: File) -> c_int {
     fgetc(f)
 }
 unsafe extern "win64" fn getchar() -> c_int {
     fgetc(c::__stdinp)
 }
-unsafe extern "win64" fn fputc(ch: c_int, f: Ptr) -> c_int {
+unsafe extern "win64" fn fputc(ch: c_int, f: File) -> c_int {
     if write_bytes(stream(f), &[ch as u8]) { ch as u8 as c_int } else { -1 }
 }
-unsafe extern "win64" fn putc(ch: c_int, f: Ptr) -> c_int {
+unsafe extern "win64" fn putc(ch: c_int, f: File) -> c_int {
     fputc(ch, f)
 }
 unsafe extern "win64" fn putchar(ch: c_int) -> c_int {
     fputc(ch, c::__stdoutp)
 }
 
-fn open_file(path: &str, mode: &str) -> Ptr {
+fn open_file(path: &str, mode: &str) -> File {
     let Some(path) = unix_path(path) else {
         set_errno(2); // ENOENT
-        return std::ptr::null_mut();
+        return File::null();
     };
     let (native, translation) = parse_mode(mode);
     let f = unsafe { c::fopen(path.as_ptr(), native.as_ptr()) };
@@ -894,13 +891,13 @@ fn open_file(path: &str, mode: &str) -> Ptr {
     }
     f
 }
-unsafe extern "win64" fn fopen(path: Str, mode: Str) -> Ptr {
+unsafe extern "win64" fn fopen(path: Str, mode: Str) -> File {
     open_file(&str_a(path), &str_a(mode))
 }
-unsafe extern "win64" fn _wfopen(path: *const u16, mode: *const u16) -> Ptr {
+unsafe extern "win64" fn _wfopen(path: *const u16, mode: *const u16) -> File {
     open_file(&str_w(path), &str_w(mode))
 }
-unsafe extern "win64" fn fopen_s(out: *mut Ptr, path: Str, mode: Str) -> c_int {
+unsafe extern "win64" fn fopen_s(out: *mut File, path: Str, mode: Str) -> c_int {
     if out.is_null() || path.is_null() || mode.is_null() {
         set_errno(EINVAL);
         return EINVAL;
@@ -909,14 +906,14 @@ unsafe extern "win64" fn fopen_s(out: *mut Ptr, path: Str, mode: Str) -> c_int {
     if (*out).is_null() { ERRNO.get() } else { 0 }
 }
 
-unsafe extern "win64" fn _fseeki64(f: Ptr, offset: i64, whence: c_int) -> c_int {
+unsafe extern "win64" fn _fseeki64(f: File, offset: i64, whence: c_int) -> c_int {
     let result = c::fseeko(f, offset, whence);
     if result != 0 {
         copy_errno();
     }
     result
 }
-unsafe extern "win64" fn _ftelli64(f: Ptr) -> i64 {
+unsafe extern "win64" fn _ftelli64(f: File) -> i64 {
     let result = c::ftello(f);
     if result < 0 {
         copy_errno();
@@ -924,17 +921,17 @@ unsafe extern "win64" fn _ftelli64(f: Ptr) -> i64 {
     result
 }
 // `long` is 32 bits on Windows.
-unsafe extern "win64" fn fseek(f: Ptr, offset: i32, whence: c_int) -> c_int {
+unsafe extern "win64" fn fseek(f: File, offset: i32, whence: c_int) -> c_int {
     _fseeki64(f, offset.into(), whence)
 }
-unsafe extern "win64" fn ftell(f: Ptr) -> i32 {
+unsafe extern "win64" fn ftell(f: File) -> i32 {
     i32::try_from(_ftelli64(f)).unwrap_or_else(|_| {
         set_errno(EINVAL);
         -1
     })
 }
 
-unsafe extern "win64" fn setvbuf(f: Ptr, buf: Ptr, mode: c_int, n: usize) -> c_int {
+unsafe extern "win64" fn setvbuf(f: File, buf: Ptr, mode: c_int, n: usize) -> c_int {
     let mode = match mode {
         0x00 | 0x40 => 0, // Windows treats line buffering as full buffering
         0x04 => 2,        // _IONBF
@@ -945,16 +942,16 @@ unsafe extern "win64" fn setvbuf(f: Ptr, buf: Ptr, mode: c_int, n: usize) -> c_i
     };
     c::setvbuf(f, buf, mode, n)
 }
-unsafe extern "win64" fn setbuf(f: Ptr, buf: Ptr) {
+unsafe extern "win64" fn setbuf(f: File, buf: Ptr) {
     setvbuf(f, buf, if buf.is_null() { 0x04 } else { 0 }, 512);
 }
-unsafe extern "win64" fn _lock_file(f: Ptr) {
+unsafe extern "win64" fn _lock_file(f: File) {
     c::flockfile(f)
 }
-unsafe extern "win64" fn _unlock_file(f: Ptr) {
+unsafe extern "win64" fn _unlock_file(f: File) {
     c::funlockfile(f)
 }
-unsafe extern "win64" fn _fileno(f: Ptr) -> c_int {
+unsafe extern "win64" fn _fileno(f: File) -> c_int {
     c::fileno(f)
 }
 unsafe extern "win64" fn _isatty(fd: c_int) -> c_int {
@@ -1018,7 +1015,7 @@ unsafe fn formatted(options: u64, fmt: Option<Vec<u16>>, wide: bool, args: *cons
     }
     out
 }
-unsafe fn write_units(f: Ptr, units: &[u16], wide: bool) -> c_int {
+unsafe fn write_units(f: File, units: &[u16], wide: bool) -> c_int {
     if f.is_null() {
         invalid_parameter();
         return -1;
@@ -1030,13 +1027,13 @@ unsafe fn write_units(f: Ptr, units: &[u16], wide: bool) -> c_int {
     };
     if write_bytes(f, &bytes) { units.len() as c_int } else { -1 }
 }
-unsafe extern "win64" fn __stdio_common_vfprintf(options: u64, f: Ptr, fmt: *const u8, _locale: usize, args: *const u64) -> c_int {
+unsafe extern "win64" fn __stdio_common_vfprintf(options: u64, f: File, fmt: *const u8, _locale: usize, args: *const u64) -> c_int {
     match formatted(options, units_a(fmt), false, args) {
         Some(out) => write_units(stream(f), &out, false),
         None => -1,
     }
 }
-unsafe extern "win64" fn __stdio_common_vfwprintf(options: u64, f: Ptr, fmt: *const u16, _locale: usize, args: *const u64) -> c_int {
+unsafe extern "win64" fn __stdio_common_vfwprintf(options: u64, f: File, fmt: *const u16, _locale: usize, args: *const u64) -> c_int {
     match formatted(options, units_w(fmt), true, args) {
         Some(out) => write_units(stream(f), &out, true),
         None => -1,
@@ -1145,7 +1142,7 @@ unsafe extern "win64" fn __stdio_common_vswscanf(
     let source = Source::Memory(text.as_ptr(), text.len());
     scan::scan(options | scan::WIDE, &mut Input::new(source), str_w(fmt).as_bytes(), VaList(args))
 }
-unsafe extern "win64" fn __stdio_common_vfscanf(options: u64, f: Ptr, fmt: Str, _locale: usize, args: *const u64) -> c_int {
+unsafe extern "win64" fn __stdio_common_vfscanf(options: u64, f: File, fmt: Str, _locale: usize, args: *const u64) -> c_int {
     scan::scan(options, &mut Input::new(Source::File(f)), CStr::from_ptr(fmt).to_bytes(), VaList(args))
 }
 

@@ -135,7 +135,7 @@ neither do games that need protection against cheating.
   and `DisplayConfigGetDeviceInfo`. Programs can choose another resolution: the Mac keeps its own one, and the
   windows of the program are stretched.
 - Drawing with GDI: shapes, bitmaps, text, regions.
-- Sound output through `waveOut` and WASAPI, and texts on the clipboard, shared with macOS.
+- Sound output through `waveOut`, WASAPI, DirectSound with places in space, and sounds of DirectMusic, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.
 - Visual C++ runtime DLLs that a program brings along. If it does not, they come from the Microsoft
   Visual C++ 2010–2022 installers that Steam downloads with many games. They are unpacked once, into
@@ -232,7 +232,7 @@ neither do games that need protection against cheating.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program
   itself and the one that has started it. Memory dumps.
 - In the Windows Imaging Component: writing images, palettes and metadata. Transparent parts of windows.
-- DirectSound, sound recording, and the exclusive mode of WASAPI. COM has no other classes.
+- Sound recording, MIDI music, effects of DirectSound, and the exclusive mode of WASAPI.
 - Services and the keys that Windows itself has in the registry.
 - Windows data protection (DPAPI). Security descriptors can be made from strings (SDDL), but have no effect.
 - Menus, icons, cursors with a picture that are not in files of their own, global hooks, dropping files,
@@ -305,7 +305,8 @@ are drawn in every frame may be missing from a few frames.
 | `src/ucrt.rs` | The C runtime |
 | `src/user32.rs` | Windows, messages, input |
 | `src/gdi32.rs` | Drawing |
-| `src/winmm.rs`, `src/wasapi.rs` | Sound |
+| `src/winmm.rs`, `src/wasapi.rs`, `src/dsound/`, `src/dmusic/` | Sound |
+| `narrow/`, `src/x86/` | Programs of 32 bits |
 | `src/graphics.rs` | The connection to Gunnlod |
 | `src/dwrite.rs`, `src/dwrite/` | DirectWrite on Core Text |
 | `src/wic.rs`, `src/wic/` | The Windows Imaging Component on ImageIO |

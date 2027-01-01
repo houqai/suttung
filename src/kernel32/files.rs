@@ -298,7 +298,7 @@ unsafe fn find_next(h: Handle, out: *mut u8, write: unsafe fn(&Found, *mut u8)) 
 unsafe extern "win64" fn FindFirstFileA(path: *const i8, out: *mut u8) -> Handle {
     find_first(&str_a(path), out, write_found_a)
 }
-unsafe extern "win64" fn FindFirstFileW(path: *const u16, out: *mut u8) -> Handle {
+pub unsafe extern "win64" fn FindFirstFileW(path: *const u16, out: *mut u8) -> Handle {
     find_first(&str_w(path), out, write_found_w)
 }
 unsafe extern "win64" fn FindFirstFileExA(
@@ -314,10 +314,10 @@ unsafe extern "win64" fn FindFirstFileExW(
 unsafe extern "win64" fn FindNextFileA(h: Handle, out: *mut u8) -> Bool {
     find_next(h, out, write_found_a)
 }
-unsafe extern "win64" fn FindNextFileW(h: Handle, out: *mut u8) -> Bool {
+pub unsafe extern "win64" fn FindNextFileW(h: Handle, out: *mut u8) -> Bool {
     find_next(h, out, write_found_w)
 }
-unsafe extern "win64" fn FindClose(h: Handle) -> Bool {
+pub unsafe extern "win64" fn FindClose(h: Handle) -> Bool {
     if sync::other::<Mutex<Listing>>(h).is_none() || !sync::close(h) {
         return fail(ERROR_INVALID_HANDLE, 0);
     }

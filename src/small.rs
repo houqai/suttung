@@ -1,5 +1,5 @@
 //! System DLLs of which only a few functions exist here: dwmapi, uxtheme, uiautomationcore,
-//! shlwapi, dsound, hid, wininet, avrt, propsys, wtsapi32 and dbghelp.
+//! shlwapi, hid, wininet, avrt, propsys, wtsapi32 and dbghelp.
 #![allow(non_snake_case)]
 use crate::kernel32::{str_w, unix_path, Bool};
 use crate::loader;
@@ -8,7 +8,6 @@ use gunnlod::com::{guid, Guid, Unknown, IUNKNOWN};
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
-const DSERR_NODRIVER: u32 = 0x8878_0078;
 
 api! {
     DwmFlush DwmGetCompositionTimingInfo DwmIsCompositionEnabled DwmSetWindowAttribute DwmGetWindowAttribute
@@ -17,8 +16,6 @@ api! {
     UiaClientsAreListening UiaHostProviderFromHwnd UiaRaiseAutomationEvent UiaRaiseAutomationPropertyChangedEvent
     UiaReturnRawElementProvider UiaDisconnectProvider
     PathFileExistsW PathRemoveFileSpecW PathAppendW PathFindFileNameW PathIsRelativeW
-    DirectSoundCreate DirectSoundCreate8 DirectSoundEnumerateA DirectSoundEnumerateW DirectSoundCaptureCreate
-    DirectSoundCaptureCreate8 DirectSoundCaptureEnumerateA DirectSoundCaptureEnumerateW GetDeviceID
     InternetGetConnectedState
     AvSetMmThreadCharacteristicsA AvSetMmThreadCharacteristicsW AvRevertMmThreadCharacteristics AvSetMmThreadPriority
     QISearch HidD_GetHidGuid PropVariantToStringAlloc ImageDirectoryEntryToData ImageNtHeader MiniDumpWriteDump
@@ -29,17 +26,6 @@ api! {
     HidP_GetCaps HidP_GetValueCaps HidP_GetButtonCaps
 }
 pub const SHLWAPI_ORDINALS: &[(u16, &str)] = &[(219, "QISearch")];
-pub const DSOUND_ORDINALS: &[(u16, &str)] = &[
-    (1, "DirectSoundCreate"),
-    (2, "DirectSoundEnumerateA"),
-    (3, "DirectSoundEnumerateW"),
-    (6, "DirectSoundCaptureCreate"),
-    (7, "DirectSoundCaptureEnumerateA"),
-    (8, "DirectSoundCaptureEnumerateW"),
-    (9, "GetDeviceID"),
-    (11, "DirectSoundCreate8"),
-    (12, "DirectSoundCaptureCreate8"),
-];
 
 // --- dwmapi ---
 
@@ -324,36 +310,6 @@ unsafe extern "win64" fn WTSQuerySessionInformationW(
     crate::kernel32::fail(ERROR_NOT_SUPPORTED, 0)
 }
 unsafe extern "win64" fn WTSFreeMemory(_memory: usize) {}
-
-// --- dsound: no devices, so that programs use another way ---
-
-unsafe extern "win64" fn DirectSoundCreate(_device: usize, _out: usize, _outer: usize) -> u32 {
-    DSERR_NODRIVER
-}
-unsafe extern "win64" fn DirectSoundCreate8(_device: usize, _out: usize, _outer: usize) -> u32 {
-    DSERR_NODRIVER
-}
-unsafe extern "win64" fn DirectSoundCaptureCreate(_device: usize, _out: usize, _outer: usize) -> u32 {
-    DSERR_NODRIVER
-}
-unsafe extern "win64" fn DirectSoundCaptureCreate8(_device: usize, _out: usize, _outer: usize) -> u32 {
-    DSERR_NODRIVER
-}
-unsafe extern "win64" fn DirectSoundEnumerateA(_f: usize, _argument: usize) -> u32 {
-    S_OK
-}
-unsafe extern "win64" fn DirectSoundEnumerateW(_f: usize, _argument: usize) -> u32 {
-    S_OK
-}
-unsafe extern "win64" fn DirectSoundCaptureEnumerateA(_f: usize, _argument: usize) -> u32 {
-    S_OK
-}
-unsafe extern "win64" fn DirectSoundCaptureEnumerateW(_f: usize, _argument: usize) -> u32 {
-    S_OK
-}
-unsafe extern "win64" fn GetDeviceID(_wanted: usize, _out: usize) -> u32 {
-    DSERR_NODRIVER
-}
 
 unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, _reserved: u32) -> Bool {
     const LAN: u32 = 2;
