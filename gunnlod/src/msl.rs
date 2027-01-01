@@ -679,7 +679,7 @@ impl Writer {
                 let size = self.memory(resource)?.1;
                 format!("{}(as_type<{}>({place} < {size} ? {name}[{place}] : 0u), 0, 0, 1)", ty.name(4), ty.name(1))
             }
-            Buffer => format!("({place} < {name}.get_width() - {name}_lead ? {name}.read({place} + {name}_lead) : {}(0))", ty.name(4)),
+            Buffer => format!("read_texel({name}, {place}, {name}_lead)"),
             Multi | MultiArray => {
                 format!("{name}.read({place}, {})", self.source(extra.first().ok_or("too few operands")?, U, &[0])?)
             }
@@ -1155,7 +1155,7 @@ impl Writer {
                     _ if self.is_words(buffer) => self.memory(buffer)?.1,
                     Some(Resource::Typed { .. }) => {
                         let name = format!("{}{}", if buffer.file == File::Uav { "u" } else { "t" }, buffer.register());
-                        format!("({name}.get_width() - {name}_lead)")
+                        format!("texels_in({name}, {name}_lead)")
                     }
                     Some(Resource::Structured { stride }) => format!("{} * 4 / {stride}u", self.memory(buffer)?.1),
                     _ => format!("{} * 4", self.memory(buffer)?.1),
@@ -1200,6 +1200,17 @@ pub const HELPERS: &str = "\
 #include <metal_stdlib>
 #include <metal_atomic>
 using namespace metal;
+template <typename T> static uint texels_in(T t, uint lead) {
+    uint count = t.get_width() - (lead & 0x7fffffffu);
+    return lead >> 31 ? count / 3u : count;
+}
+template <typename E, access A> static vec<E, 4> read_texel(texture_buffer<E, A> t, uint at, uint lead) {
+    if (at >= texels_in(t, lead)) return vec<E, 4>(0);
+    uint first = lead & 0x7fffffffu;
+    if (!(lead >> 31)) return t.read(at + first);
+    first += at * 3u;
+    return vec<E, 4>(t.read(first).x, t.read(first + 1u).x, t.read(first + 2u).x, E(1));
+}
 static int to_int(float x) { return isnan(x) ? 0 : x >= 2147483648.0 ? 0x7fffffff : x <= -2147483648.0 ? int(0x80000000) : int(x); }
 static uint to_uint(float x) { return !(x > 0.0) ? 0u : x >= 4294967296.0 ? ~0u : uint(x); }
 static uint to_half(float x) { return as_type<uint>(half2(half(x), 0.0h)); }

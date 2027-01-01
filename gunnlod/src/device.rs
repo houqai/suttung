@@ -251,6 +251,9 @@ pub fn support(device: Id, dxgi: u32) -> (u32, u32) {
         all |= INDEX;
     }
     if f.pixel == 0 {
+        if f.in_buffer().is_some() {
+            all |= BUFFER | LOAD;
+        }
         return (all, 0);
     }
     all |= TEXTURES | MIPS | LOAD;

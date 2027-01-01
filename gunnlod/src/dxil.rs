@@ -2073,7 +2073,7 @@ impl Writer<'_> {
         };
         let value = if shape == Shape::Buffer {
             let lead = self.lead(h, &t);
-            format!("({place} < {t}.get_width() - {lead} ? {t}.read({place} + {lead}) : {}4(0))", base.name())
+            format!("read_texel({t}, {place}, {lead})")
         } else if base != Base::Long && self.asks.contains(&id) && crate::d3d12::supports_tiles() {
             let ty = if depth { base.name().to_string() } else { format!("{}4", base.name()) };
             let call = read("sparse_read");
@@ -2131,7 +2131,7 @@ impl Writer<'_> {
         let size = |what: &str| format!("{t}.get_{what}({level})");
         let array = if shape.is_array() { format!("{t}.get_array_size()") } else { "0".into() };
         let [x, y, z] = match shape {
-            Shape::Buffer => [format!("{} - {}", size("width"), self.lead(h, &t)), "0".into(), "0".into()],
+            Shape::Buffer => [format!("texels_in({t}, {})", self.lead(h, &t)), "0".into(), "0".into()],
             Shape::D1 | Shape::D1Array => [size("width"), array, "0".into()],
             Shape::D3 => [size("width"), size("height"), size("depth")],
             _ => [size("width"), size("height"), array],

@@ -21,6 +21,26 @@ pub struct Format {
     pub swizzle: Option<[u8; 4]>,
 }
 
+/// In the number that tells shaders where a view of a buffer starts: each texel is three numbers of the texture.
+pub const TRIPLE: u32 = 1 << 31;
+impl Format {
+    /// The format of the texture for a buffer, and TRIPLE or 0. Metal has none with three numbers of 32 bits, so
+    /// shaders read those one by one. None if there is no such texture.
+    pub fn in_buffer(self) -> Option<(Format, u32)> {
+        if self.pixel != 0 {
+            return Some((self, 0));
+        }
+        let single = match self.kind {
+            Kind::Float => R32_FLOAT,
+            Kind::Uint => R32_UINT,
+            Kind::Sint => R32_SINT,
+        };
+        if self.bytes == 12 { Some((format(single)?, TRIPLE)) } else { None }
+    }
+}
+
+pub const R32_FLOAT: u32 = 41;
+pub const R32_SINT: u32 = 43;
 pub const R16G16B16A16_FLOAT: u32 = 10;
 pub const R10G10B10A2_UNORM: u32 = 24;
 pub const R10G10B10A2_UINT: u32 = 25;

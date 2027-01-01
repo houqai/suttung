@@ -398,6 +398,25 @@ static void textures_in_shaders() {
     CHECK(f[28] == 1 && f[29] == 0 && f[30] == 0 && f[31] == 1);
     context->ClearState();
 
+    // Texels of three numbers, which Metal does not have. Prey keeps positions in them.
+    float places[12] = {9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    Buffer three = buffer(sizeof places, D3D11_BIND_SHADER_RESOURCE, places);
+    bd.Format = DXGI_FORMAT_R32G32B32_FLOAT, bd.Buffer.FirstElement = 1, bd.Buffer.NumElements = 2;
+    Ptr<ID3D11ShaderResourceView> triples;
+    UINT support = 0;
+    CHECK(device->CheckFormatSupport(bd.Format, &support) == S_OK && support & D3D11_FORMAT_SUPPORT_BUFFER);
+    CHECK(device->CreateShaderResourceView(three, &bd, &triples) == S_OK);
+    context->CSSetShaderResources(0, 1, &triples.p);
+    Shader x{COMPUTE};
+    x.texture(0, 1).raw_uav(0).temps(1).threads(1, 1, 1);
+    for (int i = 0; i < 3; i++) x.op(LD, {rw(0), imm(i, 0, 0, 0), from(TEXTURE, 0)}).op(STORE_RAW, {to(UAV, 0), imm(i * 16), r(0)});
+    x.op(BUFINFO, {rw(0), from(TEXTURE, 0)}).op(STORE_RAW, {to(UAV, 0), imm(48), r(0)}).op(RET);
+    out = run(x, 64);
+    f = (float *)out.data();
+    CHECK(f[0] == 1 && f[1] == 2 && f[2] == 3 && f[3] == 1 && f[4] == 4 && f[5] == 5 && f[6] == 6 && f[7] == 1);
+    CHECK(f[8] == 0 && f[11] == 0 && out[12] == 2);
+    context->ClearState();
+
     // Writing to a texture.
     Texture target = texture(4, 4, DXGI_FORMAT_R32_UINT, D3D11_BIND_UNORDERED_ACCESS);
     Ptr<ID3D11UnorderedAccessView> uav;

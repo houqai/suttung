@@ -319,6 +319,11 @@ fn buffer_view(body: &Arc<Body>, dxgi: u32, e: Elements, is_uav: bool) -> Option
     view.is_raw = format.is_none();
     view.format = dxgi;
     let Some(f) = format.filter(|_| len > 0) else { return Some(view) };
+    let Some((f, triple)) = f.in_buffer().filter(|(_, triple)| *triple == 0 || !is_uav) else {
+        crate::once(format!("buffers cannot have the format {dxgi}"));
+        return None;
+    };
+    let element = f.bytes as usize;
 
     let device = metal::device()?;
     let alignment = msg!(device, "minimumTextureBufferAlignmentForPixelFormat:", f.pixel as usize => usize; usize);
@@ -330,7 +335,7 @@ fn buffer_view(body: &Arc<Body>, dxgi: u32, e: Elements, is_uav: bool) -> Option
     if len < whole {
         crate::once(format!("a view of {whole} bytes of a buffer ends after {len}"));
     }
-    view.lead = crate::resource::texels_before(f, base + start);
+    view.lead = crate::resource::texels_before(f, base + start) | triple;
     const SHARED: usize = 0;
     let usage = if is_uav { 3 | metal::long_atomic_usage(f.pixel) | metal::texture_atomic_usage(f.pixel) } else { 1 };
     let key = [f.pixel as usize, usize::MAX, offset, len, usage, 0, 0, 0];

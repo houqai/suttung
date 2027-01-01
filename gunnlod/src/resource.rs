@@ -775,10 +775,12 @@ impl View {
             && (self.resource.desc.dimension == Dimension::D3
                 || meet(self.first_slice, self.slices, other.first_slice, other.slices))
     }
-    /// How many texels of the texture for a buffer come before the view.
+    /// How many texels of the texture for a buffer come before the view, with `format::TRIPLE`.
     pub fn lead(&self) -> u32 {
-        match (self.bytes, format(self.format), self.resource.memory()) {
-            (Some(bytes), Some(f), Some(memory)) if !bytes.is_raw => texels_before(f, memory.offset + bytes.start),
+        match (self.bytes, format(self.format).and_then(Format::in_buffer), self.resource.memory()) {
+            (Some(bytes), Some((f, triple)), Some(memory)) if !bytes.is_raw => {
+                texels_before(f, memory.offset + bytes.start) | triple
+            }
             _ => 0,
         }
     }
@@ -792,7 +794,14 @@ impl View {
             }
         }
         let _pool = Pool::new();
-        let f = format(self.format)?;
+        let Some((f, triple)) = format(self.format)?.in_buffer() else {
+            crate::once(format!("buffers cannot have the format {}", self.format));
+            return None;
+        };
+        if triple != 0 && self.kind == ViewKind::UnorderedAccess {
+            crate::once("shaders cannot write texels of three numbers".into());
+            return None;
+        }
         let device = self.owner.device().gpu.device;
         let alignment = msg!(device, "minimumTextureBufferAlignmentForPixelFormat:", f.pixel as usize => usize; usize);
         let start = memory.offset + bytes.start;
