@@ -1,8 +1,8 @@
 //! Hashes: the functions of bcrypt.dll, and the older ones of advapi32.dll. macOS does the work.
 //!
-//! AES is in `ciphers`. Programs get an error for all other algorithms, when they ask for one.
+//! AES is in `ciphers`, and RSA in `rsa`. Programs get an error for all other algorithms, when they ask for one.
 #![allow(non_snake_case)]
-use crate::ciphers;
+use crate::{ciphers, rsa};
 use crate::kernel32::{fail, str_w, Bool, ERROR_INVALID_HANDLE};
 use crate::modules::{api, Handle};
 use crate::sync::{self, Kind};
@@ -141,6 +141,12 @@ impl Hash {
         out
     }
 }
+/// The hash of all parts together. The name is the one that programs use, and None comes for one that is not known.
+pub fn hash_of(name: &str, parts: &[&[u8]]) -> Option<Vec<u8>> {
+    let mut hash = Hash::new(*ALGORITHMS.iter().find(|a| a.name == name)?, None, false);
+    parts.iter().for_each(|part| hash.add(part));
+    Some(hash.end())
+}
 struct Shared(Mutex<Hash>);
 fn add_object(hash: Hash) -> Handle {
     sync::create(None, Kind::Other(Arc::new(Shared(Mutex::new(hash)))))
@@ -169,6 +175,10 @@ unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
     let name = str_w(name);
     if name.eq_ignore_ascii_case("AES") && flags & HMAC == 0 {
         *out = ciphers::open();
+        return STATUS_SUCCESS;
+    }
+    if ["RSA", "RSA_SIGN"].iter().any(|n| name.eq_ignore_ascii_case(n)) && flags & HMAC == 0 {
+        *out = rsa::ALGORITHM;
         return STATUS_SUCCESS;
     }
     let first = if flags & HMAC != 0 { FIRST_KEYED } else { FIRST_PLAIN };

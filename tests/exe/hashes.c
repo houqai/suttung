@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <wincrypt.h>
+#include "rsa_key.h"
 
 static int failures;
 #define CHECK(x) ((x) ? (void)0 : (void)(failures++, printf("FAIL line %d: %s\n", __LINE__, #x)))
@@ -64,13 +65,117 @@ static void ciphers(void) {
     CHECK(BCryptDestroyKey(sealing) == 0);
     CHECK(BCryptDestroyKey(key) == 0 && BCryptDestroyKey(key) != 0 && BCryptDestroyKey(copy) == 0);
     CHECK(BCryptCloseAlgorithmProvider(algorithm, 0) == 0);
-    // Nobody checks signatures here, so they are never good.
-    CHECK(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_RSA_ALGORITHM, NULL, 0) != 0 && !algorithm);
+    // Without a key no signature is good, and other keys in pairs are not known.
     CHECK(BCryptVerifySignature(NULL, NULL, out, 32, out, 32, 0) != 0);
+    CHECK(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0) != 0 && !algorithm);
+}
+
+#define BAD_SIGNATURE ((NTSTATUS)0xc000a000)
+/// RSA with a key, signatures and a text from OpenSSL, and then with a new key.
+static void rsa(void) {
+    struct { BCRYPT_RSAKEY_BLOB head; BYTE exponent[3], modulus[128], primes[2][64]; } blob = {
+        {BCRYPT_RSAPRIVATE_MAGIC, 1024, 3, 128, 64, 64}, {1, 0, 1}};
+    memcpy(blob.modulus, rsa_modulus, 128);
+    memcpy(blob.primes[0], rsa_prime_1, 64), memcpy(blob.primes[1], rsa_prime_2, 64);
+    const DWORD public_size = sizeof blob.head + 3 + 128, private_size = public_size + 128;
+    BYTE hash[32], out[2048], other[2048], changed[128];
+    DWORD n = 0, size = 0;
+    BCRYPT_ALG_HANDLE algorithm;
+    BCRYPT_KEY_HANDLE key, public_key, copy;
+    BCRYPT_PKCS1_PADDING_INFO pkcs1 = {BCRYPT_SHA256_ALGORITHM};
+    BCRYPT_PSS_PADDING_INFO pss = {BCRYPT_SHA256_ALGORITHM, 20};
+    BCRYPT_OAEP_PADDING_INFO oaep = {BCRYPT_SHA256_ALGORITHM, (BYTE *)"label", 5};
+    CHECK(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, NULL, 0, (BYTE *)"abc", 3, hash, 32) == 0);
+    CHECK(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_RSA_ALGORITHM, NULL, 0) == 0);
+
+    CHECK(BCryptImportKeyPair(algorithm, NULL, BCRYPT_RSAPRIVATE_BLOB, &key, (BYTE *)&blob, private_size, 0) == 0);
+    CHECK(BCryptImportKeyPair(algorithm, NULL, BCRYPT_RSAPRIVATE_BLOB, &copy, (BYTE *)&blob, private_size - 1, 0) != 0);
+    CHECK(BCryptImportKeyPair(algorithm, NULL, BCRYPT_RSAPUBLIC_BLOB, &copy, (BYTE *)&blob, public_size, 0) != 0);
+    blob.primes[1][63] ^= 2;
+    CHECK(BCryptImportKeyPair(algorithm, NULL, BCRYPT_RSAPRIVATE_BLOB, &copy, (BYTE *)&blob, private_size, 0) != 0);
+    blob.head.Magic = BCRYPT_RSAPUBLIC_MAGIC, blob.head.cbPrime1 = blob.head.cbPrime2 = 0;
+    CHECK(BCryptImportKeyPair(algorithm, NULL, BCRYPT_RSAPUBLIC_BLOB, &public_key, (BYTE *)&blob, public_size, 0) == 0);
+    CHECK(BCryptGetProperty(key, BCRYPT_KEY_LENGTH, (BYTE *)&size, 4, &n, 0) == 0 && size == 1024);
+    CHECK(BCryptGetProperty(key, BCRYPT_SIGNATURE_LENGTH, (BYTE *)&size, 4, &n, 0) == 0 && size == 128);
+
+    // Signatures of OpenSSL are good, and only for this hash and in this form.
+    BYTE *signed_1 = (BYTE *)rsa_pkcs1_signature, *signed_2 = (BYTE *)rsa_pss_signature;
+    CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 32, signed_1, 128, BCRYPT_PAD_PKCS1) == 0);
+    CHECK(BCryptVerifySignature(public_key, &pss, hash, 32, signed_2, 128, BCRYPT_PAD_PSS) == 0);
+    CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 32, signed_2, 128, BCRYPT_PAD_PKCS1) == BAD_SIGNATURE);
+    CHECK(BCryptVerifySignature(public_key, &pss, hash, 32, signed_1, 128, BCRYPT_PAD_PSS) == BAD_SIGNATURE);
+    CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 32, signed_1, 127, BCRYPT_PAD_PKCS1) == BAD_SIGNATURE);
+    CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 32, signed_1, 128, 0) != 0);
+    CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 20, signed_1, 128, BCRYPT_PAD_PKCS1) != 0);
+    pss.cbSalt = 32;
+    CHECK(BCryptVerifySignature(public_key, &pss, hash, 32, signed_2, 128, BCRYPT_PAD_PSS) == BAD_SIGNATURE);
+    for (int i = 0; i < 128; i += 21) {
+        memcpy(changed, rsa_pkcs1_signature, 128), changed[i] ^= 4;
+        CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 32, changed, 128, BCRYPT_PAD_PKCS1) == BAD_SIGNATURE);
+    }
+    hash[5] ^= 1;
+    CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 32, signed_1, 128, BCRYPT_PAD_PKCS1) == BAD_SIGNATURE);
+    hash[5] ^= 1;
+    memset(changed, 0, 128);
+    CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 32, changed, 128, BCRYPT_PAD_PKCS1) == BAD_SIGNATURE);
+
+    // PKCS #1 always gives the same signature, PSS another one each time.
+    CHECK(BCryptSignHash(key, &pkcs1, hash, 32, NULL, 0, &n, BCRYPT_PAD_PKCS1) == 0 && n == 128);
+    CHECK(BCryptSignHash(key, &pkcs1, hash, 32, out, 127, &n, BCRYPT_PAD_PKCS1) == (NTSTATUS)0xc0000023);
+    CHECK(BCryptSignHash(key, &pkcs1, hash, 32, out, 128, &n, BCRYPT_PAD_PKCS1) == 0 && !memcmp(out, rsa_pkcs1_signature, 128));
+    CHECK(BCryptSignHash(public_key, &pkcs1, hash, 32, out, 128, &n, BCRYPT_PAD_PKCS1) != 0);
+    CHECK(BCryptSignHash(key, &pss, hash, 32, out, 128, &n, BCRYPT_PAD_PSS) == 0);
+    CHECK(BCryptSignHash(key, &pss, hash, 32, other, 128, &n, BCRYPT_PAD_PSS) == 0 && memcmp(out, other, 128));
+    CHECK(BCryptVerifySignature(public_key, &pss, hash, 32, out, 128, BCRYPT_PAD_PSS) == 0);
+
+    // Texts.
+    CHECK(BCryptDecrypt(key, (BYTE *)rsa_oaep_text, 128, &oaep, NULL, 0, out, 128, &n, BCRYPT_PAD_OAEP) == 0);
+    CHECK(n == 12 && !memcmp(out, "a short text", 12));
+    oaep.cbLabel = 4;
+    CHECK(BCryptDecrypt(key, (BYTE *)rsa_oaep_text, 128, &oaep, NULL, 0, out, 128, &n, BCRYPT_PAD_OAEP) != 0);
+    CHECK(BCryptEncrypt(public_key, hash, 32, &oaep, NULL, 0, out, 128, &n, BCRYPT_PAD_OAEP) == 0 && n == 128);
+    CHECK(BCryptDecrypt(key, out, 128, &oaep, NULL, 0, out, 128, &n, BCRYPT_PAD_OAEP) == 0 && n == 32 && !memcmp(out, hash, 32));
+    CHECK(BCryptEncrypt(public_key, hash, 32, NULL, NULL, 0, out, 128, &n, BCRYPT_PAD_PKCS1) == 0 && n == 128);
+    CHECK(BCryptDecrypt(public_key, out, 128, NULL, NULL, 0, other, 128, &n, BCRYPT_PAD_PKCS1) != 0);
+    CHECK(BCryptDecrypt(key, out, 128, NULL, NULL, 0, other, 31, &n, BCRYPT_PAD_PKCS1) != 0 && n == 32);
+    CHECK(BCryptDecrypt(key, out, 128, NULL, NULL, 0, other, 128, &n, BCRYPT_PAD_PKCS1) == 0 && n == 32 && !memcmp(other, hash, 32));
+    CHECK(BCryptEncrypt(public_key, out, 118, NULL, NULL, 0, out, 128, &n, BCRYPT_PAD_PKCS1) != 0);
+    memset(out, 0, 128), out[127] = 2;
+    CHECK(BCryptEncrypt(public_key, out, 128, NULL, NULL, 0, out, 128, &n, BCRYPT_PAD_NONE) == 0);
+    CHECK(BCryptDecrypt(key, out, 128, NULL, NULL, 0, out, 128, &n, BCRYPT_PAD_NONE) == 0 && n == 128 && out[127] == 2 && !out[0]);
+
+    // All forms of a key. Who has the public one cannot get the other.
+    LPCWSTR forms[] = {BCRYPT_RSAPRIVATE_BLOB, BCRYPT_RSAFULLPRIVATE_BLOB, LEGACY_RSAPRIVATE_BLOB};
+    for (int i = 0; i < 3; i++) {
+        CHECK(BCryptExportKey(key, NULL, forms[i], out, sizeof out, &size, 0) == 0);
+        CHECK(BCryptImportKeyPair(algorithm, NULL, forms[i], &copy, out, size, 0) == 0);
+        CHECK(BCryptSignHash(copy, &pkcs1, hash, 32, out, 128, &n, BCRYPT_PAD_PKCS1) == 0 && !memcmp(out, rsa_pkcs1_signature, 128));
+        CHECK(BCryptExportKey(public_key, NULL, forms[i], out, sizeof out, &size, 0) != 0);
+        CHECK(BCryptDestroyKey(copy) == 0);
+    }
+    CHECK(BCryptExportKey(key, NULL, BCRYPT_RSAPUBLIC_BLOB, out, sizeof out, &size, 0) == 0);
+    CHECK(size == public_size && !memcmp(out, &blob, size));
+    CHECK(BCryptExportKey(key, NULL, LEGACY_RSAPUBLIC_BLOB, out, sizeof out, &size, 0) == 0 && size == 20 + 128);
+    CHECK(out[0] == PUBLICKEYBLOB && out[20] == rsa_modulus[127] && *(DWORD *)(out + 16) == 65537);
+    CHECK(BCryptImportKeyPair(algorithm, NULL, LEGACY_RSAPUBLIC_BLOB, &copy, out, size, 0) == 0);
+    CHECK(BCryptVerifySignature(copy, &pkcs1, hash, 32, signed_1, 128, BCRYPT_PAD_PKCS1) == 0 && BCryptDestroyKey(copy) == 0);
+
+    // A new key, whose size can change until it is finished.
+    size = 2048;
+    CHECK(BCryptGenerateKeyPair(algorithm, &copy, 1000, 0) != 0 && BCryptGenerateKeyPair(algorithm, &copy, 1024, 0) == 0);
+    CHECK(BCryptSetProperty(copy, BCRYPT_KEY_LENGTH, (BYTE *)&size, 4, 0) == 0);
+    CHECK(BCryptSignHash(copy, &pkcs1, hash, 32, out, 256, &n, BCRYPT_PAD_PKCS1) != 0);
+    CHECK(BCryptFinalizeKeyPair(copy, 0) == 0 && BCryptFinalizeKeyPair(copy, 0) != 0);
+    CHECK(BCryptSignHash(copy, &pss, hash, 32, out, 256, &n, BCRYPT_PAD_PSS) == 0 && n == 256);
+    CHECK(BCryptVerifySignature(copy, &pss, hash, 32, out, 256, BCRYPT_PAD_PSS) == 0);
+    CHECK(BCryptDestroyKey(copy) == 0 && BCryptDestroyKey(key) == 0 && BCryptDestroyKey(public_key) == 0);
+    CHECK(BCryptVerifySignature(public_key, &pkcs1, hash, 32, signed_1, 128, BCRYPT_PAD_PKCS1) != 0);
+    CHECK(BCryptCloseAlgorithmProvider(algorithm, 0) == 0);
 }
 
 int main(void) {
     ciphers();
+    rsa();
     BYTE out[64];
     DWORD size = 0, n = 0;
     BCRYPT_ALG_HANDLE algorithm;

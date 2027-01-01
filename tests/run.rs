@@ -198,7 +198,13 @@ fn fibers() {
 
 #[test]
 fn hashes() {
-    let exe = build("hashes", &["-static", "-lbcrypt", "-ladvapi32"]);
+    let libraries = ["-static", "-lbcrypt", "-ladvapi32"];
+    assert_eq!(run_ok(&build("hashes", &libraries), 42), "");
+    // Some structures for RSA are read in another way for programs of 32 bits.
+    let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hashes_x86.exe");
+    let source = format!("{}/tests/exe/hashes.c", env!("CARGO_MANIFEST_DIR"));
+    let status = Command::new("i686-w64-mingw32-gcc").args(["-O1", "-w", &source, "-o"]).arg(&exe).args(libraries).status();
+    assert!(status.expect("needs mingw-w64: brew install mingw-w64").success());
     assert_eq!(run_ok(&exe, 42), "");
 }
 

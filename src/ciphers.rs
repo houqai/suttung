@@ -1,10 +1,10 @@
 //! Keys of bcrypt.dll: AES in the modes CBC, ECB and GCM. macOS encrypts the blocks.
 //!
-//! Signatures and keys in pairs are not known. Programs get an error when they ask for such an algorithm, and never
-//! hear that a signature is good.
+//! Keys in pairs are in `rsa`. Programs get an error when they ask for another such algorithm.
 #![allow(non_snake_case)]
 use crate::kernel32::str_w;
 use crate::modules::{api, Handle};
+use crate::rsa::{self, Pair};
 use crate::sync::{self, Kind};
 use std::ffi::{c_int, c_void};
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,10 @@ pub fn close(algorithm: Handle) {
 }
 /// A property of an algorithm or of a key. The inner result is None for one that is not known.
 pub fn property(object: Handle, name: &str) -> Option<Option<Vec<u8>>> {
+    let pair = sync::other::<Pair>(object);
+    if object == rsa::ALGORITHM || pair.is_some() {
+        return Some(rsa::property(pair.as_deref(), name));
+    }
     let key = sync::other::<Key>(object);
     let mode = match &key {
         Some(key) => *key.mode.lock().unwrap(),
@@ -76,7 +80,17 @@ pub fn property(object: Handle, name: &str) -> Option<Option<Vec<u8>>> {
         _ => None,
     })
 }
-unsafe extern "win64" fn BCryptSetProperty(object: Handle, name: *const u16, value: *const u16, _len: u32, _flags: u32) -> u32 {
+unsafe extern "win64" fn BCryptSetProperty(object: Handle, name: *const u16, value: *const u16, len: u32, _flags: u32) -> u32 {
+    if let Some(pair) = sync::other::<Pair>(object) {
+        if name.is_null() || value.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        return match &*str_w(name) {
+            "KeyLength" if len == 4 => rsa::set_size(&pair, value.cast::<u32>().read_unaligned()),
+            "KeyLength" => STATUS_INVALID_PARAMETER,
+            _ => STATUS_NOT_SUPPORTED,
+        };
+    }
     let (algorithm, key) = (sync::other::<Aes>(object), sync::other::<Key>(object));
     if algorithm.is_none() && key.is_none() {
         return STATUS_INVALID_HANDLE;
@@ -142,10 +156,16 @@ unsafe extern "win64" fn BCryptImportKey(
 unsafe extern "win64" fn BCryptExportKey(
     key: Handle, _wrap_with: Handle, kind: *const u16, out: *mut u8, room: u32, len: *mut u32, _flags: u32,
 ) -> u32 {
-    let Some(key) = sync::other::<Key>(key) else { return STATUS_INVALID_HANDLE };
     if kind.is_null() || len.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    if let Some(pair) = sync::other::<Pair>(key) {
+        return match rsa::export(&pair, &str_w(kind)) {
+            Ok(data) => give(&data, out, room, len),
+            Err(error) => error,
+        };
+    }
+    let Some(key) = sync::other::<Key>(key) else { return STATUS_INVALID_HANDLE };
     if str_w(kind) != "KeyDataBlob" {
         return STATUS_NOT_SUPPORTED;
     }
@@ -158,7 +178,7 @@ unsafe extern "win64" fn BCryptDuplicateKey(key: Handle, out: *mut Handle, _obje
     STATUS_SUCCESS
 }
 unsafe extern "win64" fn BCryptDestroyKey(key: Handle) -> u32 {
-    if sync::other::<Key>(key).is_none() {
+    if sync::other::<Key>(key).is_none() && sync::other::<Pair>(key).is_none() {
         return STATUS_INVALID_HANDLE;
     }
     sync::close(key);
@@ -271,14 +291,17 @@ fn seal(key: &Key, nonce: &[u8], open: &[u8], data: &[u8], is_encrypting: bool) 
 }
 /// BCryptEncrypt and BCryptDecrypt in this mode. The data is as long as before.
 unsafe fn run_sealed(
-    key: &Key, data: &[u8], more: *mut Sealed, out: *mut u8, room: u32, len: *mut u32, is_encrypting: bool,
+    key: &Key, data: &[u8], more: *const c_void, out: *mut u8, room: u32, len: *mut u32, is_encrypting: bool,
 ) -> u32 {
     const STATUS_AUTH_TAG_MISMATCH: u32 = 0xc000_a002;
     let bytes = |at: *const u8, len: u32| if at.is_null() { &[][..] } else { std::slice::from_raw_parts(at, len as usize) };
     if out.is_null() && !data.is_empty() {
         return give(data, out, room, len);
     }
-    let Some(more) = more.as_mut() else { return STATUS_INVALID_PARAMETER };
+    if more.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let more: Sealed = rsa::read(more);
     if more.flags != 0 {
         gunnlod::once("suttung: bcrypt cannot seal data in several parts".into());
         return STATUS_NOT_SUPPORTED;
@@ -315,10 +338,15 @@ unsafe fn go_on(mode: Mode, at: *mut u8, encrypted: &[u8]) {
         std::ptr::copy_nonoverlapping(encrypted[encrypted.len() - BLOCK..].as_ptr(), at, BLOCK);
     }
 }
+/// What `more` points to depends on the key and the padding.
 unsafe extern "win64" fn BCryptEncrypt(
-    key: Handle, data: *const u8, data_len: u32, more: *mut Sealed, start: *mut u8, start_len: u32, out: *mut u8, room: u32,
+    key: Handle, data: *const u8, data_len: u32, more: *const c_void, start: *mut u8, start_len: u32, out: *mut u8, room: u32,
     len: *mut u32, flags: u32,
 ) -> u32 {
+    if let Some(pair) = sync::other::<Pair>(key) {
+        let data = if data.is_null() { &[][..] } else { std::slice::from_raw_parts(data, data_len as usize) };
+        return rsa::encrypt(&pair, data, more, out, room, len, flags);
+    }
     let Some(key) = sync::other::<Key>(key) else { return STATUS_INVALID_HANDLE };
     let mode = *key.mode.lock().unwrap();
     let mut data = if data.is_null() { Vec::new() } else { std::slice::from_raw_parts(data, data_len as usize).to_vec() };
@@ -345,9 +373,13 @@ unsafe extern "win64" fn BCryptEncrypt(
     give(&result, out, room, len)
 }
 unsafe extern "win64" fn BCryptDecrypt(
-    key: Handle, data: *const u8, data_len: u32, more: *mut Sealed, start: *mut u8, start_len: u32, out: *mut u8, room: u32,
+    key: Handle, data: *const u8, data_len: u32, more: *const c_void, start: *mut u8, start_len: u32, out: *mut u8, room: u32,
     len: *mut u32, flags: u32,
 ) -> u32 {
+    if let Some(pair) = sync::other::<Pair>(key) {
+        let data = if data.is_null() { &[][..] } else { std::slice::from_raw_parts(data, data_len as usize) };
+        return rsa::decrypt(&pair, data, more, out, room, len, flags);
+    }
     let Some(key) = sync::other::<Key>(key) else { return STATUS_INVALID_HANDLE };
     let mode = *key.mode.lock().unwrap();
     let data = if data.is_null() { Vec::new() } else { std::slice::from_raw_parts(data, data_len as usize).to_vec() };
@@ -379,6 +411,53 @@ unsafe extern "win64" fn BCryptDecrypt(
     status
 }
 
+// --- Keys in pairs ---
+
+unsafe fn give_handle(made: Result<Handle, u32>, out: *mut Handle) -> u32 {
+    match made {
+        Ok(handle) => {
+            *out = handle;
+            STATUS_SUCCESS
+        }
+        Err(error) => error,
+    }
+}
+unsafe extern "win64" fn BCryptImportKeyPair(
+    algorithm: Handle, _wrapped_by: Handle, kind: *const u16, out: *mut Handle, data: *const u8, len: u32, _flags: u32,
+) -> u32 {
+    if algorithm != rsa::ALGORITHM {
+        return STATUS_INVALID_HANDLE;
+    }
+    if kind.is_null() || out.is_null() || data.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    give_handle(rsa::import(&str_w(kind), std::slice::from_raw_parts(data, len as usize)), out)
+}
+unsafe extern "win64" fn BCryptGenerateKeyPair(algorithm: Handle, out: *mut Handle, bits: u32, _flags: u32) -> u32 {
+    if algorithm != rsa::ALGORITHM {
+        return STATUS_INVALID_HANDLE;
+    }
+    if out.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    give_handle(rsa::generate(bits), out)
+}
+unsafe extern "win64" fn BCryptFinalizeKeyPair(key: Handle, _flags: u32) -> u32 {
+    sync::other::<Pair>(key).map_or(STATUS_INVALID_HANDLE, |pair| rsa::finalize(&pair))
+}
+unsafe extern "win64" fn BCryptSignHash(
+    key: Handle, about: *const c_void, hash: *const u8, hash_len: u32, out: *mut u8, room: u32, len: *mut u32, flags: u32,
+) -> u32 {
+    let Some(pair) = sync::other::<Pair>(key) else { return STATUS_INVALID_HANDLE };
+    rsa::sign(&pair, about, hash, hash_len, out, room, len, flags)
+}
+unsafe extern "win64" fn BCryptVerifySignature(
+    key: Handle, about: *const c_void, hash: *const u8, hash_len: u32, signature: *const u8, signature_len: u32, flags: u32,
+) -> u32 {
+    let Some(pair) = sync::other::<Pair>(key) else { return STATUS_INVALID_HANDLE };
+    rsa::verify(&pair, about, hash, hash_len, signature, signature_len, flags)
+}
+
 /// Nobody can have a handle for these, since the algorithms cannot be opened.
 macro_rules! no_pairs {
     ($($name:ident($($p:ident)*))*) => {
@@ -388,13 +467,7 @@ macro_rules! no_pairs {
         })*
     };
 }
-// parameters: 7 BCryptImportKeyPair BCryptVerifySignature BCryptDeriveKey
-// parameters: 4 BCryptGenerateKeyPair BCryptSecretAgreement
-// parameters: 2 BCryptFinalizeKeyPair
-// parameters: 8 BCryptSignHash
+// parameters: 7 BCryptDeriveKey
+// parameters: 4 BCryptSecretAgreement
 // parameters: 1 BCryptDestroySecret
-no_pairs! {
-    BCryptImportKeyPair(_a _b _c _d _e _f _g) BCryptVerifySignature(_a _b _c _d _e _f _g) BCryptDeriveKey(_a _b _c _d _e _f _g)
-    BCryptGenerateKeyPair(_a _b _c _d) BCryptSecretAgreement(_a _b _c _d) BCryptFinalizeKeyPair(_a _b)
-    BCryptSignHash(_a _b _c _d _e _f _g _h) BCryptDestroySecret(_a)
-}
+no_pairs! { BCryptDeriveKey(_a _b _c _d _e _f _g) BCryptSecretAgreement(_a _b _c _d) BCryptDestroySecret(_a) }
