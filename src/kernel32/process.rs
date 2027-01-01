@@ -702,7 +702,7 @@ const SEGMENTS: u32 = 4;
 const FLOATING_POINT: u32 = 8;
 const DEBUG: u32 = 0x10;
 /// Fills those parts that the flags in `out` ask for. Another thread must be suspended, and its floating-point
-/// registers are only known if it was in the program's code. The debug registers are not in use in any thread.
+/// registers are only known if it was in the program's code.
 pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context) -> Bool {
     let id = thread::GetThreadId(handle);
     if id == 0 {
@@ -742,12 +742,13 @@ pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context)
         ((*out).fx, (*out).mxcsr) = (now.fx, now.mxcsr);
     }
     if wanted & DEBUG != 0 {
-        (*out).debug = [0; 6];
+        let Some(debug) = thread::debug_registers(handle) else { return 0 };
+        (*out).debug = debug;
     }
     1
 }
-/// Another thread must be suspended. In one of our functions, the registers that it shows are ours. So it can be sent
-/// somewhere else when that function ends, but it cannot come back to where it was.
+/// Another thread must be suspended. In one of our functions, the registers that it shows are ours. It goes somewhere
+/// else when that function ends, and may come back to the place that it has shown, see `returns::way_back`.
 pub unsafe extern "win64" fn SetThreadContext(handle: Handle, from: *const Context) -> Bool {
     let id = thread::GetThreadId(handle);
     if id == 0 {
@@ -755,9 +756,8 @@ pub unsafe extern "win64" fn SetThreadContext(handle: Handle, from: *const Conte
     }
     let from = &*from;
     let has = |part: u32| from.flags & part != 0;
-    if has(DEBUG) && from.debug != [0; 6] {
-        gunnlod::once("SetThreadContext: there are no breakpoints of the processor".into());
-        return fail(ERROR_NOT_SUPPORTED, 0);
+    if has(DEBUG) && !thread::set_debug_registers(handle, from.debug) {
+        return 0;
     }
     if !has(CONTROL | INTEGER | FLOATING_POINT) {
         return 1;

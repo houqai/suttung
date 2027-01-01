@@ -11,6 +11,7 @@ use crate::metal::Pool;
 use crate::resource::{
     bind, create, create_view, misc, usage as eleven_usage, Desc, Dimension, Resource, View, ViewKind,
 };
+use crate::shared::Shared;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -142,6 +143,8 @@ pub struct Texture {
     pub desc: TextureDesc,
     pub f: OldFormat,
     data: Mutex<Data>,
+    /// Other devices can use it, and draw to it at any time.
+    is_shared: bool,
     surfaces: OnceLock<Vec<Ref<Surface>>>,
     pub lod: AtomicU32,
 }
@@ -221,7 +224,12 @@ impl Class for Texture {
     }
 }
 impl Texture {
-    pub fn new(device: &Ref<Device>, mut desc: TextureDesc) -> Result<Ref<Texture>, Hresult> {
+    pub fn new(device: &Ref<Device>, desc: TextureDesc) -> Result<Ref<Texture>, Hresult> {
+        Texture::maybe_shared(device, desc, None)
+    }
+    /// With a handle, other devices can use the texture. If it is 0, this is a new one, and the handle is returned.
+    /// Otherwise it has the contents of the one with that handle.
+    pub fn maybe_shared(device: &Ref<Device>, mut desc: TextureDesc, handle: Option<&mut usize>) -> Result<Ref<Texture>, Hresult> {
         let f = formats::of(desc.format).ok_or(INVALID_CALL)?;
         let most = 32 - desc.width.max(desc.height).max(desc.depth).leading_zeros();
         if desc.width == 0 || desc.height == 0 || desc.depth == 0 || desc.levels > most {
@@ -239,7 +247,11 @@ impl Texture {
         let texture = Ref::new(Texture {
             owner: Back::new(device), eleven: device.eleven.clone(), is_eight: device.is_eight, desc, f,
             data: Mutex::new(Data { levels, ..Data::default() }), surfaces: OnceLock::new(), lod: AtomicU32::new(0),
+            is_shared: handle.is_some(),
         });
+        if let Some(handle) = handle {
+            texture.share(handle)?;
+        }
         // Programs check right here whether there is enough memory.
         if desc.pool == DEFAULT && desc.format != formats::NULL {
             texture.data().resource(&texture).ok_or(OUT_OF_VIDEO_MEMORY)?;
@@ -250,6 +262,28 @@ impl Texture {
         });
         let _ = texture.surfaces.set((0..desc.levels * faces).map(surface).collect());
         Ok(texture)
+    }
+    fn share(&self, handle: &mut usize) -> Result<(), Hresult> {
+        if self.desc.pool != DEFAULT {
+            crate::once("Direct3D 9Ex: textures around memory of the program are not supported".into());
+            return Err(INVALID_CALL);
+        }
+        if *handle != 0 {
+            let shared = Shared::find(*handle, &self.eleven).ok_or(INVALID_CALL)?;
+            let (known, wanted) = (shared.desc(), self.resource_desc());
+            let pixel = |format| crate::format::format(format).map(|f| f.pixel);
+            let is_same = (known.width, known.height, known.depth, known.mips, known.array, known.samples)
+                == (wanted.width, wanted.height, wanted.depth, wanted.mips, wanted.array, wanted.samples)
+                && pixel(known.format) == pixel(wanted.format);
+            if !is_same {
+                return Err(INVALID_CALL);
+            }
+            self.data().resource = Some(shared.open(&self.eleven));
+            return Ok(());
+        }
+        let resource = self.data().resource(self).ok_or(OUT_OF_VIDEO_MEMORY)?;
+        *handle = resource.shared.as_ref().ok_or(INVALID_CALL)?.number();
+        Ok(())
     }
     /// A texture around one that exists already, such as a back buffer.
     pub fn around(device: &Ref<Device>, desc: TextureDesc, resource: Ref<Resource>) -> Result<Ref<Texture>, Hresult> {
@@ -296,7 +330,9 @@ impl Texture {
         if data.levels[sub as usize].copy.is_none() {
             data.levels[sub as usize].copy = Some(vec![0; slice * whole.back as usize]);
         }
-        if data.levels[sub as usize].is_outdated && flags & lock::DISCARD == 0 {
+        // Of a shared one, nobody knows whether others have drawn to it. What the program has written itself comes first.
+        let may_be_outdated = self.is_shared && data.levels[sub as usize].dirty.is_none();
+        if (data.levels[sub as usize].is_outdated || may_be_outdated) && flags & lock::DISCARD == 0 {
             self.download(&mut data, sub);
         }
         let level = &mut data.levels[sub as usize];
@@ -420,6 +456,27 @@ impl Texture {
 
     // --- The side of the graphics card ---
 
+    /// What it is for Direct3D 11.
+    fn resource_desc(&self) -> Desc {
+        let d = &self.desc;
+        let is_cube = d.kind == kind::CUBE_TEXTURE;
+        let makes_mips = d.usage & usage::MAKES_MIPS != 0 && d.levels > 1;
+        const SHADER_RESOURCE: u32 = 8;
+        let drawn = if self.f.is_depth() {
+            bind::DEPTH_STENCIL
+        } else if d.usage & usage::RENDER_TARGET != 0 || makes_mips || self.f.is_target() && d.pool == DEFAULT {
+            bind::RENDER_TARGET
+        } else {
+            0
+        };
+        Desc {
+            dimension: if d.kind == kind::VOLUME_TEXTURE { Dimension::D3 } else { Dimension::D2 },
+            width: d.width, height: d.height, depth: d.depth, mips: d.levels, array: if is_cube { 6 } else { 1 },
+            format: self.f.dxgi, samples: d.samples.max(1), quality: 0, usage: 0,
+            bind: SHADER_RESOURCE | if d.kind == kind::VOLUME_TEXTURE { 0 } else { drawn }, cpu: 0,
+            misc: if is_cube { misc::TEXTURE_CUBE } else { 0 } | if self.is_shared { misc::SHARED } else { 0 }, stride: 0,
+        }
+    }
     /// The texture with everything that the program has written.
     pub fn ready(&self, palette: Option<&[[u8; 4]; 256]>) -> Option<Ref<Resource>> {
         let mut data = self.data();
@@ -573,24 +630,7 @@ impl Texture {
 impl Data {
     fn resource(&mut self, t: &Texture) -> Option<Ref<Resource>> {
         if self.resource.is_none() {
-            let d = &t.desc;
-            let is_cube = d.kind == kind::CUBE_TEXTURE;
-            let makes_mips = d.usage & usage::MAKES_MIPS != 0 && d.levels > 1;
-            const SHADER_RESOURCE: u32 = 8;
-            let drawn = if t.f.is_depth() {
-                bind::DEPTH_STENCIL
-            } else if d.usage & usage::RENDER_TARGET != 0 || makes_mips || t.f.is_target() && d.pool == DEFAULT {
-                bind::RENDER_TARGET
-            } else {
-                0
-            };
-            let desc = Desc {
-                dimension: if d.kind == kind::VOLUME_TEXTURE { Dimension::D3 } else { Dimension::D2 },
-                width: d.width, height: d.height, depth: d.depth, mips: d.levels, array: if is_cube { 6 } else { 1 },
-                format: t.f.dxgi, samples: d.samples.max(1), quality: 0, usage: 0,
-                bind: SHADER_RESOURCE | if d.kind == kind::VOLUME_TEXTURE { 0 } else { drawn }, cpu: 0,
-                misc: if is_cube { misc::TEXTURE_CUBE } else { 0 }, stride: 0,
-            };
+            let desc = t.resource_desc();
             let _pool = Pool::new();
             let null = narrow::List(std::ptr::null_mut());
             self.resource = made(|out| unsafe { create(&t.eleven, desc, null, out) }).ok();

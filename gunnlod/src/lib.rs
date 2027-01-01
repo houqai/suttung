@@ -22,6 +22,7 @@ mod dxbc;
 mod dxgi;
 mod dxil;
 mod format;
+mod global;
 mod heat;
 mod effects;
 mod hud;
@@ -54,6 +55,7 @@ pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2, LUID};
 pub use reflect::{
     D3D10ReflectShader, D3DCreateBlob, D3DGetInputAndOutputSignatureBlob, D3DGetInputSignatureBlob, D3DGetOutputSignatureBlob, D3DReflect,
 };
+pub use shared::handle_elsewhere;
 pub use hud::{frame_time, toggle_hud};
 
 /// A premultiplied RGBA cursor. The rectangle is in fractions of the client area.

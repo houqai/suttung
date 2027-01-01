@@ -2,6 +2,7 @@
 use super::context::{Context, Registers, RCX, RSP};
 use super::{dispatch, Record};
 use crate::kernel32::is_program_code;
+use crate::thread::breakpoints::{self, Trap};
 use crate::{loader, sys, syscalls, thread, watch};
 use std::cell::RefCell;
 use std::ffi::{c_int, c_void};
@@ -45,6 +46,28 @@ const ORDER: [usize; 16] = [0, 2, 3, 1, 7, 6, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15
 impl MachineContext {
     pub fn sp(&self) -> u64 {
         self.regs[ORDER[RSP]]
+    }
+    /// The number of the fault. Breakpoints of the processor leave the one from before.
+    pub fn trap(&self) -> u16 {
+        self.trap
+    }
+    pub fn here(&self) -> thread::Here {
+        let regs = ORDER.map(|from| self.regs[from]);
+        thread::Here { ip: self.rip, flags: self.rflags, regs, is_narrow: self.is_narrow() }
+    }
+    /// Changes what `thread::pass` can change.
+    pub fn go(&mut self, to: &thread::Here) {
+        self.rip = to.ip;
+        for (value, place) in to.regs.iter().zip(ORDER) {
+            self.regs[place] = *value;
+        }
+    }
+    /// An instruction with a breakpoint may run in a copy. The program must see the original place.
+    fn leave_copy(&mut self) {
+        if let Some(original) = thread::original(self.rip) {
+            self.rip = original;
+            breakpoints::let_pass(original);
+        }
     }
     /// Whether the thread was in code of 32 bits.
     fn is_narrow(&self) -> bool {
@@ -163,6 +186,15 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     if if signal == SIGTRAP { watch::close(machine) } else { watch::allow(machine) } {
         return;
     }
+    machine.leave_copy();
+    let mut is_breakpoint = false;
+    if signal == SIGTRAP {
+        match breakpoints::on_trap(machine) {
+            Trap::Done => return,
+            Trap::Step => (is_breakpoint, machine.trap) = (true, 1),
+            Trap::Other => {}
+        }
+    }
     if machine.is_narrow() {
         return on_narrow_fault(signal, machine);
     }
@@ -178,7 +210,8 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     let bad_transfer = matches!(signal, SIGSEGV | SIGBUS) && machine.fault_address == machine.rip
         && low < high && (low..=high).contains(&at)
         && (at == high || (high - at >= 8 && is_program_code((at as *const usize).read_unaligned())));
-    if !is_program_code(machine.rip as usize) && !bad_transfer {
+    // Breakpoints may also be at the start of one of our functions.
+    if !is_program_code(machine.rip as usize) && !bad_transfer && !is_breakpoint {
         // A bug of ours, or a bad argument to one of our functions. Let macOS report it.
         eprintln!("suttung: signal {signal} in our own code at {:#x}, address {:#x}", machine.rip, machine.fault_address);
         if narrow::is_on() {
@@ -205,6 +238,9 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     let payload = ((sp - size_of::<Payload>() as u64) & !63) as *mut Payload;
     let mut context = machine.to_windows();
     let record = to_record(signal, machine, &mut context);
+    const WITH_DEBUG_REGISTERS: u32 = 0x10;
+    context.flags |= WITH_DEBUG_REGISTERS;
+    context.debug = breakpoints::here();
     payload.write(Payload { context, record });
     machine.regs[ORDER[1]] = payload as u64; // rcx, the first argument
     machine.regs[ORDER[RSP]] = payload as u64 - 0x28; // shadow space and a return address
@@ -267,7 +303,8 @@ pub unsafe fn floats(machine: usize) -> [u8; 512] {
 }
 /// Stops the thread here if it was in the program's code, else when it returns there.
 unsafe extern "C" fn on_suspend(_signal: c_int, _info: *const c_void, user: *mut UserContext) {
-    let machine = &*(*user).machine;
+    let machine = &mut *(*user).machine;
+    machine.leave_copy();
     let registers = Registers {
         regs: ORDER.map(|from| machine.regs[from]),
         rip: machine.rip,

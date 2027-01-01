@@ -78,7 +78,7 @@ impl Context {
         float[4..8].copy_from_slice(&0xffff_u32.to_le_bytes()); // all registers are empty
         let (data, code) = (gate::data_selector().into(), gate::code_selector().into());
         Context {
-            flags: ALL, debug: [0; 6], float, segments: [0, 0, data, data], edi, esi, ebx, edx, ecx, eax, ebp, eip, cs: code,
+            flags: ALL, debug: thread::breakpoints::here().map(|r| r as u32), float, segments: [0, 0, data, data], edi, esi, ebx, edx, ecx, eax, ebp, eip, cs: code,
             eflags, esp, ss: data, extended,
         }
     }
@@ -96,6 +96,7 @@ impl Context {
 }
 /// Leaves our code for good, and continues the program.
 pub unsafe fn resume(context: &Context) -> ! {
+    thread::breakpoints::continue_with(context.flags, context.debug.map(u64::from), context.eip.into(), context.eflags);
     if let Some(new) = thread::stop_if_suspended() {
         thread::continue_with(&new);
     }
@@ -175,9 +176,11 @@ unsafe extern "sysv64" fn set_of_thread(_: usize, parameters: *const u32) -> u64
     macro_rules! get {
         ($field:ident) => { std::ptr::addr_of!((*from).$field).read_unaligned() };
     }
-    if has(DEBUG) && get!(debug) != [0; 6] {
-        gunnlod::once("SetThreadContext: there are no breakpoints of the processor".into());
-        return crate::kernel32::fail(ERROR_NOT_SUPPORTED, 0);
+    if has(DEBUG) && !thread::set_debug_registers(handle, get!(debug).map(u64::from)) {
+        return 0;
+    }
+    if !has(CONTROL | INTEGER | FLOATING_POINT | EXTENDED) {
+        return 1;
     }
     let is_self = id == thread::current_id();
     let mut new = if is_self {
@@ -224,6 +227,13 @@ unsafe extern "sysv64" fn of_thread(_: usize, parameters: *const u32) -> u64 {
     let out = *parameters.add(1) as *mut Context;
     let wanted = std::ptr::addr_of!((*out).flags).read_unaligned() & PARTS;
     let has = |part: u32| wanted & part & PARTS != 0;
+    if has(DEBUG) {
+        let Some(debug) = thread::debug_registers(handle) else { return 0 };
+        std::ptr::addr_of_mut!((*out).debug).write_unaligned(debug.map(|r| r as u32));
+        if wanted == DEBUG {
+            return 1; // the thread does not have to stand still for that
+        }
+    }
     let now = if id == thread::current_id() {
         Context::of_caller(parameters, 8)
     } else {
@@ -252,9 +262,6 @@ unsafe extern "sysv64" fn of_thread(_: usize, parameters: *const u32) -> u64 {
     }
     if has(FLOATING_POINT) {
         give!(float);
-    }
-    if has(DEBUG) {
-        give!(debug);
     }
     if has(EXTENDED) {
         give!(extended);

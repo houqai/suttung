@@ -213,8 +213,83 @@ static void changing_registers(void) {
     RtlCaptureContext(&c);
     if (!times++) SetThreadContext(GetCurrentThread(), &c), CHECK(!"unreachable");
     CHECK(times == 2);
-    c.ContextFlags = CONTEXT_DEBUG_REGISTERS, c.Dr0 = 0x1000, c.Dr7 = 1;
-    CHECK(!SetThreadContext(GetCurrentThread(), &c));
+}
+
+// Breakpoints of the processor: at a function of the program, and at one of the system.
+static volatile LONG hits;
+static LONG WINAPI on_step(EXCEPTION_POINTERS *e) {
+    CONTEXT *c = e->ContextRecord;
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    if (!(c->ContextFlags & 0x10) || !(c->Dr6 & 3)) return EXCEPTION_CONTINUE_SEARCH;
+    int i = c->Dr6 & 1 ? 0 : 1;
+    if (c->Rip != (i ? c->Dr1 : c->Dr0)) return EXCEPTION_CONTINUE_SEARCH;
+    hits += i ? 100 : 1;
+    if (hits % 100 < 3) c->EFlags |= 0x10000; else c->Dr7 &= ~1ull; // pass it, or take it away
+    if (i) c->EFlags |= 0x10000;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+__attribute__((noinline)) static int plus(int a) { __asm__ volatile("nop"); return a + 1; }
+static DWORD WINAPI adds(void *p) {
+    int n = 0;
+    for (int i = 0; i < 5; i++) n = plus(n);
+    SetLastError(77);
+    return n + GetLastError();
+}
+static void breakpoints(void) {
+    void *handler = AddVectoredExceptionHandler(1, on_step);
+    for (int k = 0; k < 2; k++) {
+        CONTEXT c = {.ContextFlags = CONTEXT_DEBUG_REGISTERS}, now = c;
+        DWORD code = 0;
+        HANDLE h = k ? GetCurrentThread() : CreateThread(NULL, 0, adds, NULL, CREATE_SUSPENDED, NULL);
+        c.Dr0 = (ULONG64)plus, c.Dr1 = (ULONG64)GetProcAddress(GetModuleHandleA("kernel32"), "SetLastError"), c.Dr7 = 5;
+        hits = 0;
+        CHECK(SetThreadContext(h, &c) && GetThreadContext(h, &now) && now.Dr0 == (ULONG64)plus && now.Dr7 == 5);
+        if (k) code = adds(NULL); else ResumeThread(h), WaitForSingleObject(h, 5000), GetExitCodeThread(h, &code);
+        CHECK(code == 82 && hits == 103);
+        // Without them again
+        c.Dr0 = c.Dr1 = c.Dr6 = c.Dr7 = 0;
+        if (k) CHECK(SetThreadContext(h, &c) && adds(NULL) == 82 && hits == 103);
+    }
+    RemoveVectoredExceptionHandler(handler);
+}
+
+// A thread in one of our functions runs something else and comes back with all of its registers.
+volatile LONG visits;
+volatile ULONG64 back_to;
+__attribute__((naked)) static void visit(void) {
+    __asm__("pushfq\n push %rax\n push %rbx\n push %r12\n mov $0, %ebx\n mov $0, %r12d\n lock incl visits(%rip)\n"
+            "pop %r12\n pop %rbx\n pop %rax\n popfq\n jmp *back_to(%rip)");
+}
+static DWORD WINAPI waits(void *p) {
+    register ULONG64 a __asm__("rbx") = 0x1234, b __asm__("r12") = 0x5678;
+    __asm__ volatile("" : "+r"(a), "+r"(b));
+    DWORD r = p ? WaitForSingleObject(event, 60) == WAIT_TIMEOUT : WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0;
+    __asm__ volatile("" : "+r"(a), "+r"(b));
+    return r && a == 0x1234 && b == 0x5678 ? 5 : 6;
+}
+static void coming_back(void) {
+    for (int k = 0; k < 6; k++) {
+        CONTEXT c = {.ContextFlags = CONTEXT_FULL}, old;
+        DWORD code = 0;
+        visits = 0;
+        ResetEvent(event);
+        HANDLE h = CreateThread(NULL, 0, waits, (void *)(ULONG64)(k & 1), 0, NULL);
+        Sleep(10);
+        CHECK(SuspendThread(h) == 0 && GetThreadContext(h, &c));
+        old = c, back_to = c.Rip, c.Rip = (ULONG64)visit;
+        CHECK(SetThreadContext(h, &c));
+        // Changed back at once, it never leaves.
+        if (k / 2 == 1) CHECK(SetThreadContext(h, &old) && GetThreadContext(h, &c) && c.Rip == old.Rip);
+        CHECK(ResumeThread(h) == 1);
+        if (k / 2 == 2) {
+            // Both the function and the visit are interrupted again and again.
+            for (int n = 0; n < 20; n++) SuspendThread(h), GetThreadContext(h, &c), ResumeThread(h);
+        }
+        if (!(k & 1)) SetEvent(event);
+        CHECK(WaitForSingleObject(h, 5000) == 0 && GetExitCodeThread(h, &code) && code == 5);
+        CHECK(visits == (k / 2 != 1));
+        CloseHandle(h);
+    }
 }
 
 static void priorities(void) {
@@ -263,6 +338,8 @@ int main(void) {
     suspending();
     registers();
     changing_registers();
+    breakpoints();
+    coming_back();
     priorities();
     files();
     puts(failures ? "failed" : "done");

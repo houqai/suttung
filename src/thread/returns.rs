@@ -4,9 +4,10 @@
 //! points to the return address. To stop the thread there, the address is replaced by that
 //! of `trap`, which waits and then returns to the original place.
 use super::stop_if_suspended;
+use crate::exceptions::context::{restore, Context, RtlCaptureContext, RSP};
 use crate::kernel32::is_program_code;
 use std::arch::{asm, naked_asm};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// Where `api!` stores the stack pointer: a place in the TEB block behind the real TEB.
 pub const ENTRY_OFFSET: usize = 0x1f00;
@@ -56,32 +57,73 @@ pub fn original(address: usize, slot: usize) -> Option<usize> {
     (address == trap as *const () as usize).then(found).flatten()
 }
 
-/// Runs with the result of the function in rax or xmm0, which must be kept.
+/// Runs with the result of the function in rax or xmm0, and with the other registers of the program.
 #[unsafe(naked)]
 unsafe extern "win64" fn trap() {
     naked_asm!(
-        "sub rsp, 8",
-        "push rax",
-        "sub rsp, 0x30",
-        "movups [rsp + 0x20], xmm0",
-        "lea rcx, [rsp + 0x38]",
+        // The address where the return address was, and below it the context, which must be aligned.
+        "sub rsp, 0x510",
+        "mov [rsp + 0x20], rcx",
+        "lea rcx, [rsp + 0x30]",
+        "call {capture}",
+        "lea rcx, [rsp + 0x30]",
+        "lea rdx, [rsp + 0x508]",
         "call {returned}",
-        "mov [rsp + 0x38], rax",
-        "movups xmm0, [rsp + 0x20]",
-        "add rsp, 0x30",
-        "pop rax",
-        "ret",
+        capture = sym RtlCaptureContext,
         returned = sym returned,
     )
 }
-extern "win64" fn returned(slot: usize) -> usize {
-    let change = stop_if_suspended();
+unsafe extern "win64" fn returned(context: &mut Context, slot: usize) -> ! {
     let mut list = REPLACED.get();
-    let found = list.iter_mut().find(|(at, _)| *at == slot).expect("unknown return address");
-    let original = std::mem::take(found).1;
+    let found = list.iter().position(|(at, _)| *at == slot).expect("unknown return address");
+    (context.rip, context.regs[RSP]) = (list[found].1 as u64, slot as u64 + 8);
+    let change = stop_if_suspended();
+    list = REPLACED.get();
+    list[found] = (0, 0);
     REPLACED.set(list);
     if let Some(new) = change {
-        unsafe { super::continue_with(&new) };
+        remember(context);
+        super::continue_with(&new);
     }
-    original
+    restore(context)
+}
+
+// --- The way back ---
+
+// A program can stop a thread in one of our functions, send it to its own code, and expect that this code jumps back to
+// the place that `GetThreadContext` has reported. Our function has ended by then. So that place is always `way_back`,
+// and leads to where the function would have returned.
+thread_local! {
+    /// The stack pointers that were reported, and what the thread would have continued with.
+    static LEFT: RefCell<Vec<(u64, Box<Context>)>> = const { RefCell::new(Vec::new()) };
+}
+/// The thread goes somewhere else instead of continuing with this.
+pub fn remember(context: &Context) {
+    /// Most threads never come back, and more at once than this make no sense.
+    const MOST: usize = 16;
+    let Some(reported) = super::left_from() else { return };
+    LEFT.with_borrow_mut(|left| {
+        if left.len() == MOST {
+            left.remove(0);
+        }
+        left.push((reported, Box::new(*context)));
+    });
+}
+/// What `GetThreadContext` reports as the place of a thread that is in one of our functions.
+#[unsafe(naked)]
+pub unsafe extern "win64" fn way_back() {
+    naked_asm!("mov rcx, rsp", "and rsp, -16", "sub rsp, 0x20", "call {come_back}", come_back = sym come_back)
+}
+unsafe extern "win64" fn come_back(sp: u64) -> ! {
+    let found = LEFT.with_borrow_mut(|left| {
+        let at = left.iter().rposition(|(reported, _)| *reported == sp)?;
+        left.drain(at..).next()
+    });
+    let Some((_, context)) = found else {
+        eprintln!("suttung: a thread goes back into a function that it has not left, rsp {sp:#x}");
+        std::process::exit(crate::EXIT_LOADER_ERROR)
+    };
+    // This function never ends, so its own copy goes on the stack.
+    let context = *context;
+    crate::exceptions::resume(&context)
 }

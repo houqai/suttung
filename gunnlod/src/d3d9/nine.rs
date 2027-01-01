@@ -118,63 +118,80 @@ unsafe extern "win64" fn GetGammaRamp(this: D, chain: u32, out: *mut Ramp) {
 // --- New objects ---
 
 unsafe extern "win64" fn CreateTexture(
-    this: D, width: u32, height: u32, levels: u32, usage: u32, format: u32, pool: u32, out: *mut usize, _shared: usize,
+    this: D, width: u32, height: u32, levels: u32, usage: u32, format: u32, pool: u32, out: *mut usize, shared: *mut usize,
 ) -> Hresult {
-    this.object().give_texture(desc(kind::TEXTURE, [width, height, 1], levels, usage, format, pool, 1), out)
+    this.object().give_shared_texture(desc(kind::TEXTURE, [width, height, 1], levels, usage, format, pool, 1), out, shared)
 }
 unsafe extern "win64" fn CreateVolumeTexture(
-    this: D, width: u32, height: u32, depth: u32, levels: u32, usage: u32, format: u32, pool: u32, out: *mut usize, _shared: usize,
+    this: D, width: u32, height: u32, depth: u32, levels: u32, usage: u32, format: u32, pool: u32, out: *mut usize,
+    shared: *mut usize,
 ) -> Hresult {
-    this.object().give_texture(desc(kind::VOLUME_TEXTURE, [width, height, depth], levels, usage, format, pool, 1), out)
+    this.object().give_shared_texture(desc(kind::VOLUME_TEXTURE, [width, height, depth], levels, usage, format, pool, 1), out, shared)
 }
 unsafe extern "win64" fn CreateCubeTexture(
-    this: D, size: u32, levels: u32, usage: u32, format: u32, pool: u32, out: *mut usize, _shared: usize,
+    this: D, size: u32, levels: u32, usage: u32, format: u32, pool: u32, out: *mut usize, shared: *mut usize,
 ) -> Hresult {
-    this.object().give_texture(desc(kind::CUBE_TEXTURE, [size, size, 1], levels, usage, format, pool, 1), out)
+    this.object().give_shared_texture(desc(kind::CUBE_TEXTURE, [size, size, 1], levels, usage, format, pool, 1), out, shared)
+}
+/// The buffers of a device are in the memory of the program, and only go to the graphics card when it draws.
+fn no_shared_buffers(shared: usize) -> bool {
+    if shared != 0 {
+        crate::once("Direct3D 9Ex: shared buffers are not supported".into());
+    }
+    shared != 0
 }
 unsafe extern "win64" fn CreateVertexBuffer(
-    this: D, size: u32, usage: u32, fvf: u32, pool: u32, out: *mut usize, _shared: usize,
+    this: D, size: u32, usage: u32, fvf: u32, pool: u32, out: *mut usize, shared: usize,
 ) -> Hresult {
+    if no_shared_buffers(shared) {
+        return INVALID_CALL;
+    }
     this.object().give_buffer(false, size, usage, fvf, pool, out)
 }
 unsafe extern "win64" fn CreateIndexBuffer(
-    this: D, size: u32, usage: u32, format: u32, pool: u32, out: *mut usize, _shared: usize,
+    this: D, size: u32, usage: u32, format: u32, pool: u32, out: *mut usize, shared: usize,
 ) -> Hresult {
+    if no_shared_buffers(shared) {
+        return INVALID_CALL;
+    }
     this.object().give_buffer(true, size, usage, format, pool, out)
 }
-unsafe fn new_target(this: D, size: [u32; 2], format: u32, sampling: [u32; 2], usage: u32, out: *mut usize) -> Hresult {
+unsafe fn new_target(
+    this: D, size: [u32; 2], format: u32, sampling: [u32; 2], usage: u32, out: *mut usize, shared: *mut usize,
+) -> Hresult {
     let Some(samples) = samples(&this, sampling[0], sampling[1]) else { return INVALID_CALL };
-    this.object().give_texture(desc(kind::SURFACE, [size[0], size[1], 1], 1, usage, format, DEFAULT, samples), out)
+    let desc = desc(kind::SURFACE, [size[0], size[1], 1], 1, usage, format, DEFAULT, samples);
+    this.object().give_shared_texture(desc, out, shared)
 }
 unsafe extern "win64" fn CreateRenderTarget(
-    this: D, width: u32, height: u32, format: u32, samples: u32, quality: u32, _can_lock: i32, out: *mut usize, _shared: usize,
+    this: D, width: u32, height: u32, format: u32, samples: u32, quality: u32, _can_lock: i32, out: *mut usize, shared: *mut usize,
 ) -> Hresult {
-    new_target(this, [width, height], format, [samples, quality], usage::RENDER_TARGET, out)
+    new_target(this, [width, height], format, [samples, quality], usage::RENDER_TARGET, out, shared)
 }
 unsafe extern "win64" fn CreateRenderTargetEx(
-    this: D, width: u32, height: u32, format: u32, samples: u32, quality: u32, _can_lock: i32, out: *mut usize, _shared: usize,
+    this: D, width: u32, height: u32, format: u32, samples: u32, quality: u32, _can_lock: i32, out: *mut usize, shared: *mut usize,
     _usage: u32,
 ) -> Hresult {
-    new_target(this, [width, height], format, [samples, quality], usage::RENDER_TARGET, out)
+    new_target(this, [width, height], format, [samples, quality], usage::RENDER_TARGET, out, shared)
 }
 unsafe extern "win64" fn CreateDepthStencilSurface(
-    this: D, width: u32, height: u32, format: u32, samples: u32, quality: u32, _discard: i32, out: *mut usize, _shared: usize,
+    this: D, width: u32, height: u32, format: u32, samples: u32, quality: u32, _discard: i32, out: *mut usize, shared: *mut usize,
 ) -> Hresult {
-    new_target(this, [width, height], format, [samples, quality], usage::DEPTH_STENCIL, out)
+    new_target(this, [width, height], format, [samples, quality], usage::DEPTH_STENCIL, out, shared)
 }
 unsafe extern "win64" fn CreateDepthStencilSurfaceEx(
-    this: D, width: u32, height: u32, format: u32, samples: u32, quality: u32, _discard: i32, out: *mut usize, _shared: usize,
+    this: D, width: u32, height: u32, format: u32, samples: u32, quality: u32, _discard: i32, out: *mut usize, shared: *mut usize,
     _usage: u32,
 ) -> Hresult {
-    new_target(this, [width, height], format, [samples, quality], usage::DEPTH_STENCIL, out)
+    new_target(this, [width, height], format, [samples, quality], usage::DEPTH_STENCIL, out, shared)
 }
 unsafe extern "win64" fn CreateOffscreenPlainSurface(
-    this: D, width: u32, height: u32, format: u32, pool: u32, out: *mut usize, _shared: usize,
+    this: D, width: u32, height: u32, format: u32, pool: u32, out: *mut usize, shared: *mut usize,
 ) -> Hresult {
-    this.object().give_texture(desc(kind::SURFACE, [width, height, 1], 1, 0, format, pool, 1), out)
+    this.object().give_shared_texture(desc(kind::SURFACE, [width, height, 1], 1, 0, format, pool, 1), out, shared)
 }
 unsafe extern "win64" fn CreateOffscreenPlainSurfaceEx(
-    this: D, width: u32, height: u32, format: u32, pool: u32, out: *mut usize, shared: usize, _usage: u32,
+    this: D, width: u32, height: u32, format: u32, pool: u32, out: *mut usize, shared: *mut usize, _usage: u32,
 ) -> Hresult {
     CreateOffscreenPlainSurface(this, width, height, format, pool, out, shared)
 }

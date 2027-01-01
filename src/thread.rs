@@ -5,8 +5,11 @@
 //! (TLS array) free for Windows compatibility. We also take gs:0x60 (PEB).
 //! Fibers share gs:0x20 with macOS and restore it for calls into system frameworks.
 #![allow(non_snake_case)]
+pub mod breakpoints;
 pub mod fibers;
 pub mod fls;
+mod next;
+pub use next::{original, Here};
 pub mod returns;
 mod stack;
 
@@ -488,6 +491,7 @@ pub struct Control {
     armed: AtomicBool,
     state: Mutex<ControlState>,
     changed: Condvar,
+    breakpoints: breakpoints::Breakpoints,
 }
 struct ControlState {
     suspend_count: u32,
@@ -501,6 +505,8 @@ struct ControlState {
     registers: Option<Registers>,
     /// What the thread continues with when it comes back from our code, see `SetThreadContext`.
     change: Option<Registers>,
+    /// The stack pointer that was reported before the last change of a thread in our code.
+    left_from: Option<u64>,
 }
 #[derive(PartialEq)]
 enum Place {
@@ -515,8 +521,10 @@ impl Control {
         let suspend_count = suspended as u32;
         let state = ControlState {
             suspend_count, priority: 0, in_class: true, place: Place::Held, pthread: 0, registers: None, change: None,
+            left_from: None,
         };
-        Arc::new(Control { armed: AtomicBool::new(false), state: Mutex::new(state), changed: Condvar::new() })
+        let breakpoints = breakpoints::Breakpoints::default();
+        Arc::new(Control { armed: AtomicBool::new(false), state: Mutex::new(state), changed: Condvar::new(), breakpoints })
     }
     /// Called by the thread itself. Returns once nothing suspends it, and whether it has to continue elsewhere.
     fn leave_hold(&self) -> bool {
@@ -547,6 +555,9 @@ impl Control {
         drop(state);
         self.changed.notify_all();
         self.leave_hold();
+        if self.breakpoints.read() != [0; 6] {
+            self.breakpoints.apply(unsafe { sys::pthread_self() } as usize);
+        }
     }
     fn wait_ready(&self) {
         let mut state = self.state.lock().unwrap();
@@ -652,6 +663,30 @@ pub fn stop_if_suspended() -> Option<Registers> {
     control.hold(Registers::here());
     if control.leave_hold() { control.take_change() } else { None }
 }
+/// The stack pointer that was reported when the current thread was sent somewhere else.
+fn left_from() -> Option<u64> {
+    CONTROL.with_borrow(Clone::clone)?.state.lock().unwrap().left_from.take()
+}
+/// The debug registers of a thread.
+pub fn debug_registers(handle: Handle) -> Option<[u64; 6]> {
+    Some(control(handle)?.breakpoints.read())
+}
+pub fn set_debug_registers(handle: Handle, new: [u64; 6]) -> bool {
+    let Some(control) = control(handle) else { return false };
+    if control.breakpoints.read() == new {
+        return true;
+    }
+    if !control.breakpoints.write(new) {
+        const ERROR_NOT_SUPPORTED: u32 = 50;
+        return fail(ERROR_NOT_SUPPORTED, false);
+    }
+    let state = control.state.lock().unwrap();
+    // A thread that has not started gets them then.
+    if state.place != Place::Ended {
+        control.breakpoints.apply(state.pthread);
+    }
+    true
+}
 /// The thread is still in one of our functions, which has to end first.
 fn change_on_return(control: &Control) {
     if narrow::is_on() {
@@ -723,7 +758,11 @@ pub fn registers(handle: Handle) -> Option<Registers> {
     let mut state = control.state.lock().unwrap();
     for _ in 0..1000 {
         if state.place == Place::Held || control.armed.load(SeqCst) {
-            return state.registers;
+            let mut found = state.registers?;
+            if !found.is_program && !narrow::is_on() {
+                found.rip = returns::way_back as *const () as u64;
+            }
+            return Some(found);
         }
         if state.place == Place::Ended || state.suspend_count == 0 {
             break;
@@ -754,7 +793,16 @@ pub fn set_registers(handle: Handle, new: &Registers, floats: Option<&[u8; 512]>
         return fail(ERROR_ACCESS_DENIED, false);
     }
     let machine = if is_held && old.is_program { old.machine } else { 0 };
+    control.breakpoints.note_flags(new.rip, new.eflags);
     let new = Registers { eflags: new.eflags & FLAGS | ALWAYS, is_program: true, machine, ..*new };
+    if !old.is_program {
+        state.left_from = Some(old.regs[RSP]);
+    } else if state.change.is_some() && new.rip == returns::way_back as *const () as u64 {
+        // It has not left our function yet, and may stay there.
+        state.change = None;
+        state.registers = Some(Registers { is_program: false, ..new });
+        return true;
+    }
     if machine != 0 {
         unsafe { signals::change(machine, &new, floats) };
     } else {

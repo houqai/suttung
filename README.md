@@ -179,7 +179,7 @@ neither do games that need protection against cheating.
   and stencil buffers, multisampling, queries, swap chains with HDR10 and scRGB, deferred contexts
   and command lists, stream output of vertex shaders, tessellation of triangles, quads and isolines,
   geometry shaders after tessellation into points, lines and triangles, predicates that skip
-  commands, statistics of the pipeline, and resources that several devices of a program share, also with a
+  commands, statistics of the pipeline, and resources that several devices or processes share, also with a
   keyed mutex.
 - Direct3D 12 with feature level 12.0 and the interfaces up to `ID3D12Device10` and
   `ID3D12GraphicsCommandList7`: command lists and queues, fences, heaps, descriptor
@@ -232,14 +232,13 @@ neither do games that need protection against cheating.
   texture transitions within a command list, and copies of resources in the wrong state. It does
   not check most other misuse of the API.
 - OpenGL.
-- In DirectDraw: copies between depth buffers of different formats, and turning packed textures. Files of `mmio` have no
-  procedures of the program.
-- In Direct3D 10 and 11: a compiler of our own, and sharing resources with other processes. There are no counters of the
-  graphics card, and programs are told so. In the statistics of the pipeline, vertices from the cache count again,
+- Files of `mmio` have no procedures of the program.
+- In Direct3D 10 and 11: a compiler of our own. Other processes can only open flat textures with one level and without
+  depth, and buffers. There are no counters of the graphics card, and programs are told so. In the statistics of the pipeline, vertices from the cache count again,
   primitives outside of the screen count as drawn, and pixels only count if they pass the depth test.
-- In Direct3D 9Ex: shared handles.
-- In `SetThreadContext`: hardware breakpoints. A thread of 64 bits that waits inside of a system function can be sent
-  elsewhere, but cannot go back to the place that `GetThreadContext` has reported.
+- In Direct3D 9Ex: shared vertex and index buffers, and textures around memory of the program.
+- In `SetThreadContext`: breakpoints of the processor for reads and writes. Those for instructions only work where a jump
+  or a call leads to, such as the start of a function, because Rosetta ignores the others.
 - In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program
   itself and the one that has started it. Memory dumps.
@@ -332,7 +331,7 @@ are drawn in every frame may be missing from a few frames.
 | `gunnlod/src/bitcode.rs`, `gunnlod/src/dxil.rs` | The same for shaders of model 6 |
 | `gunnlod/src/device.rs`, `resource.rs`, `state.rs` | The device and the objects that it makes |
 | `gunnlod/src/calls.rs`, `context.rs` | Drawing |
-| `gunnlod/src/shared.rs`, `statistics.rs` | Resources that devices share, and counting what the pipeline does |
+| `gunnlod/src/shared.rs`, `global.rs`, `statistics.rs` | Resources that devices and processes share, and counting what the pipeline does |
 | `gunnlod/src/work.rs` | Compiling shaders and pipelines in the background |
 | `gunnlod/src/d3d12/` | Direct3D 12: `list.rs` records commands, and `player.rs` gives them to Metal |
 | `gunnlod/src/d3d9/` | Direct3D 9 and 8 on the objects of Direct3D 11 |

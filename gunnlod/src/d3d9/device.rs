@@ -398,12 +398,16 @@ impl Ref<Device> {
         S_OK
     }
     pub unsafe fn give_texture(&self, desc: TextureDesc, out: *mut usize) -> Hresult {
-        if out.is_null() {
+        self.give_shared_texture(desc, out, std::ptr::null_mut())
+    }
+    /// The handle is null for a texture that only this device uses. Others need a device of Direct3D 9Ex.
+    pub unsafe fn give_shared_texture(&self, desc: TextureDesc, out: *mut usize, handle: *mut usize) -> Hresult {
+        if out.is_null() || !handle.is_null() && !self.is_ex {
             return INVALID_CALL;
         }
         *out = 0;
         let _pool = Pool::new();
-        let result = Texture::new(self, desc);
+        let result = Texture::maybe_shared(self, desc, handle.as_mut());
         match result {
             Ok(texture) if desc.kind == kind::SURFACE => texture.surface(0).unwrap().give_to(out),
             Ok(texture) => texture.give_to(out),

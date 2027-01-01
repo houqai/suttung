@@ -47,6 +47,20 @@ static void test_changed_contexts(void){
   CHECK(WaitForSingleObject(h,5000)==0&&GetExitCodeThread(h,&code)&&code==5); CHECK(visits==(k&1?100:1)); CloseHandle(h);}
  HANDLE h=CreateThread(0,0,marked,0,CREATE_SUSPENDED,0); CHECK(GetThreadContext(h,&c)&&c.Eax==(DWORD)marked&&c.Ebx==0); c.Eax=(DWORD)waits; SetEvent(gate);
  CHECK(SetThreadContext(h,&c)&&ResumeThread(h)==1&&WaitForSingleObject(h,5000)==0&&GetExitCodeThread(h,&code)&&code==5); CloseHandle(h);}
+// Breakpoints of the processor, at a function of the program and at one of the system
+static volatile LONG hits;
+static LONG WINAPI on_step(EXCEPTION_POINTERS*e){CONTEXT*c=e->ContextRecord; if(e->ExceptionRecord->ExceptionCode!=EXCEPTION_SINGLE_STEP||!(c->Dr6&3))return 0;
+ int i=c->Dr6&1?0:1; if(c->Eip!=(i?c->Dr1:c->Dr0))return 0; hits+=i?100:1; if(hits%100<3||i)c->EFlags|=0x10000; else c->Dr7&=~1; return -1;}
+__attribute__((noinline)) static int plus(int a){__asm__ volatile("nop"); return a+1;}
+static DWORD WINAPI adds(void*p){int n=0; for(int i=0;i<5;i++)n=plus(n); SetLastError(77); return n+GetLastError();}
+static void test_breakpoints(void){
+ void*handler=AddVectoredExceptionHandler(1,on_step);
+ for(int k=0;k<2;k++){ static CONTEXT c; DWORD code=0; HANDLE h=k?GetCurrentThread():CreateThread(0,0,adds,0,CREATE_SUSPENDED,0); hits=0;
+  c.ContextFlags=CONTEXT_DEBUG_REGISTERS; c.Dr0=(DWORD)plus; c.Dr1=(DWORD)GetProcAddress(GetModuleHandleA("kernel32"),"SetLastError"); c.Dr7=5;
+  CHECK(SetThreadContext(h,&c)); c.Dr0=0; CHECK(GetThreadContext(h,&c)&&c.Dr0==(DWORD)plus&&c.Dr7==5);
+  if(k)code=adds(0); else ResumeThread(h),WaitForSingleObject(h,5000),GetExitCodeThread(h,&code); CHECK(code==82&&hits==103);
+  c.Dr0=c.Dr1=c.Dr6=c.Dr7=0; if(k)CHECK(SetThreadContext(h,&c)&&adds(0)==82&&hits==103);}
+ RemoveVectoredExceptionHandler(handler);}
 // What belongs to a thread, and what comes from macOS, must lie where the program can reach it.
 static void test_addresses(void){
  HMODULE c=LoadLibraryA("msvcrt.dll"); int*(__cdecl*err)(void)=(void*)GetProcAddress(c,"_errno"); char*(__cdecl*text)(int)=(void*)GetProcAddress(c,"strerror");
@@ -55,7 +69,7 @@ static void test_addresses(void){
  long noon=43200+86400*200; int*t=local(&noon); CHECK(t[5]==70&&t[4]==6); CHECK(as(t)[24]=='\n');
  char*(WINAPI*ip)(DWORD)=(void*)GetProcAddress(LoadLibraryA("ws2_32.dll"),"inet_ntoa"); CHECK(!lstrcmpA(ip(0x0100007f),"127.0.0.1"));}
 void start(void){
- test_addresses(); test_menus(); test_ole_arrays(); test_contexts(); test_changed_contexts();
+ test_addresses(); test_menus(); test_ole_arrays(); test_contexts(); test_changed_contexts(); test_breakpoints();
  tls=TlsAlloc(); HANDLE t[4]; for(int i=0;i<4;i++)t[i]=CreateThread(0,0,work,(void*)(i+1),0,0);
  CHECK(WaitForMultipleObjects(4,t,TRUE,5000)==0); CHECK(order==4); DWORD c; CHECK(GetExitCodeThread(t[2],&c)&&c==6);
  char*p=VirtualAlloc(0,100000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE); CHECK(p&&(DWORD)p<0x80000000); p[99999]=1;

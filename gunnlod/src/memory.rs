@@ -94,10 +94,15 @@ impl Spare {
 struct Chunk {
     buffer: Option<Buffer>,
     gpu: Arc<Gpu>,
+    /// Others use the memory too, so it must not serve for something else later.
+    is_global: bool,
 }
 impl Drop for Chunk {
     fn drop(&mut self) {
         let buffer = self.buffer.take().unwrap();
+        if self.is_global {
+            return;
+        }
         // Commands that are not finished yet may still read it.
         let evicted = self.gpu.spare.lock().unwrap().put(self.gpu.open.load(SeqCst), buffer);
         drop(evicted);
@@ -285,7 +290,12 @@ impl Gpu {
             return self.part(&self.small, size);
         }
         let size = bucket(size);
-        Some(Memory { chunk: Arc::new(Chunk { buffer: Some(self.buffer(size)?), gpu: self.clone() }), offset: 0 })
+        Some(Memory { chunk: Arc::new(Chunk { buffer: Some(self.buffer(size)?), gpu: self.clone(), is_global: false }), offset: 0 })
+    }
+    /// The memory of a buffer that other processes use too.
+    pub fn around(self: &Arc<Gpu>, buffer: Obj, contents: usize, size: usize) -> Memory {
+        let buffer = Buffer { buffer, contents, size, allocated: size };
+        Memory { chunk: Arc::new(Chunk { buffer: Some(buffer), gpu: self.clone(), is_global: true }), offset: 0 }
     }
     /// Memory for a temporary staging copy that is dropped as soon as the command is recorded.
     /// Keeping a slice across frames would pin the whole chunk in memory.
@@ -300,7 +310,7 @@ impl Gpu {
         let size = size.max(1).next_multiple_of(ALIGNMENT);
         let mut ring = ring.lock().unwrap();
         if ring.as_ref().is_none_or(|(_, used)| used + size > CHUNK) {
-            let chunk = Arc::new(Chunk { buffer: Some(self.buffer(CHUNK)?), gpu: self.clone() });
+            let chunk = Arc::new(Chunk { buffer: Some(self.buffer(CHUNK)?), gpu: self.clone(), is_global: false });
             *ring = Some((chunk, 0));
         }
         let (chunk, used) = ring.as_mut().unwrap();

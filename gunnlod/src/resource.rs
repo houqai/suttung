@@ -3,7 +3,8 @@ use crate::calls::ten;
 use crate::com::*;
 use crate::device::{Device, Owner};
 use crate::format::{self, format, Format};
-use crate::memory::Memory;
+use crate::global::Global;
+use crate::memory::{Gpu, Memory};
 use crate::metal::{Id, Obj, Origin, Pool, Range, Size};
 use crate::dxgi;
 use crate::shared::{self, Shared};
@@ -335,6 +336,16 @@ pub fn row_bytes(f: &Format, width: u32) -> usize {
 pub fn new_texture(device: Id, desc: &Desc) -> Option<Vec<Obj>> {
     new_texture_of(device, desc, false)
 }
+/// The texture or the buffer in memory that other processes use too.
+pub fn storage_in(global: &Global, gpu: &Arc<Gpu>, desc: &Desc) -> Option<Storage> {
+    let _pool = Pool::new();
+    if desc.dimension == Dimension::Buffer {
+        let buffer = global.buffer(gpu.device)?;
+        return Some(Storage::Buffer(Mutex::new(gpu.around(buffer, global.address(), desc.width as usize))));
+    }
+    let descriptor = descriptors(desc, false, true)?.pop()?;
+    Some(Storage::Texture(vec![global.texture(gpu.device, &descriptor)?]))
+}
 /// A sparse texture has no memory until tiles of a heap are mapped to it.
 pub fn new_texture_of(device: Id, desc: &Desc, is_sparse: bool) -> Option<Vec<Obj>> {
     new_texture_with(device, desc, is_sparse, None)
@@ -506,8 +517,19 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: narrow::List<Da
     if out.is_null() {
         return S_FALSE;
     }
+    let is_shared = desc.misc & (misc::SHARED | misc::KEYED_MUTEX) != 0 && desc.usage != usage::STAGING;
+    // If this is not possible, other devices of this process can still open it.
+    let global = is_shared.then(|| if is_buffer { Global::for_buffer(&desc) } else { Global::for_texture(&desc) }).flatten()
+        .and_then(|global| storage_in(&global, &device.gpu, &desc).map(|storage| (global, storage)));
+    let (global, known) = global.map_or((None, None), |(global, storage)| (Some(global), Some(storage)));
     let storage = if is_buffer {
-        let Some(memory) = device.gpu.allocate(desc.width as usize) else { return E_OUTOFMEMORY };
+        let memory = match known {
+            Some(Storage::Buffer(memory)) => memory.into_inner().unwrap(),
+            _ => match device.gpu.allocate(desc.width as usize) {
+                Some(memory) => memory,
+                None => return E_OUTOFMEMORY,
+            },
+        };
         if data.is_null() {
             memory.contents().write_bytes(0, desc.width as usize);
         } else {
@@ -532,13 +554,17 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: narrow::List<Da
         }
         Storage::Linear(memory)
     } else {
-        let Some(planes) = new_texture(device.gpu.device, &desc) else { return E_INVALIDARG };
+        let planes = match known {
+            Some(Storage::Texture(planes)) => Some(planes),
+            _ => new_texture(device.gpu.device, &desc),
+        };
+        let Some(planes) = planes else { return E_INVALIDARG };
         if !data.is_null() && desc.samples == 1 {
             fill(device, &desc, &planes, data);
         }
         Storage::Texture(planes)
     };
-    let shared = Shared::new(device, &desc, &storage);
+    let shared = if is_shared { Shared::new(&device.gpu, &desc, &storage, global, None) } else { None };
     if shared.is_some() && !is_buffer && !data.is_null() {
         // Other devices wait for the commands of the context. So the filling has to be followed by some.
         let _pool = Pool::new();

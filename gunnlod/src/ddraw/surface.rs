@@ -415,6 +415,16 @@ impl Ref<Surface> {
                         }
                         return;
                     }
+                    // The graphics card has floats for 32 bits of depth, and programs expect whole numbers.
+                    if self.format == pixels::D32 {
+                        for (y, line) in from.chunks(from_row).take(self.height as usize).enumerate() {
+                            let to = unsafe { std::slice::from_raw_parts_mut((at + y * row) as *mut u32, self.width as usize) };
+                            for (to, n) in to.iter_mut().zip(line.chunks_exact(4)) {
+                                *to = (f64::from(f32::from_le_bytes(n.try_into().unwrap())) * f64::from(u32::MAX)) as u32;
+                            }
+                        }
+                        return;
+                    }
                     let len = from_row.min(row);
                     for (y, line) in from.chunks(from_row).take(pixels::rows(self.format, self.height)).enumerate() {
                         unsafe { std::ptr::copy_nonoverlapping(line.as_ptr(), (at + y * row) as *mut u8, len.min(line.len())) };
@@ -524,6 +534,11 @@ impl Ref<Surface> {
                 unsafe {
                     match &colors {
                         Some(colors) => from.colors(0, y, colors, std::slice::from_raw_parts_mut(line as *mut u32, self.width as usize)),
+                        None if self.format == pixels::D32 => {
+                            let whole = std::slice::from_raw_parts((from.at + y * from.row) as *const u32, self.width as usize);
+                            let floats = std::slice::from_raw_parts_mut(line as *mut f32, self.width as usize);
+                            floats.iter_mut().zip(whole).for_each(|(to, n)| *to = (f64::from(*n) / f64::from(u32::MAX)) as f32);
+                        }
                         None => std::ptr::copy_nonoverlapping((from.at + y * from.row) as *const u8, line as *mut u8, len),
                     }
                 }
@@ -685,10 +700,10 @@ impl Ref<Surface> {
             return;
         }
         if self.is_depth() || from.is_depth() {
-            if self.format != from.format {
-                return once("copies between different formats of depth are not supported".into());
+            if self.is_depth() != from.is_depth() {
+                return once("copies between depth and colours do nothing".into());
             }
-            if is_plain && how.mirrored == [false; 2] && from != self && self.copy_depth_parts(from, &how, &parts).is_some() {
+            if self.format == from.format && is_plain && how.mirrored == [false; 2] && from != self && self.copy_depth_parts(from, &how, &parts).is_some() {
                 return;
             }
         }
@@ -700,18 +715,14 @@ impl Ref<Surface> {
         }
     }
     /// Turns the source by 90 degrees first. The rectangle of the source is that before.
-    fn copy_turned(&self, from: &Ref<Surface>, how: Copy, is_clockwise: bool) -> bool {
+    fn copy_turned(&self, from: &Ref<Surface>, how: Copy, is_clockwise: bool) {
         let source = from.in_memory(true);
-        let Some((_memory, source)) = (unsafe { pixels::turned(&source, how.source, is_clockwise, how.palettes[0]) }) else {
-            once("copies do not turn packed textures".into());
-            return false;
-        };
+        let (_memory, source) = unsafe { pixels::turned(&source, how.source, is_clockwise, how.palettes[0]) };
         let target = self.in_memory(true);
         for part in self.allowed(how.target) {
             unsafe { pixels::copy(&source, &target, &Copy { clip: part, source: source.whole(), ..how }) };
             self.written(part);
         }
-        true
     }
     /// None if the parts have another size than in the source.
     fn copy_depth_parts(&self, from: &Ref<Surface>, how: &Copy, parts: &[[i32; 4]]) -> Option<()> {
@@ -839,9 +850,8 @@ unsafe extern "win64" fn Blt(this: S, target: usize, from: S, source: usize, fla
         palettes: [&colors[0], &colors[1]],
     };
     if effects & (CLOCKWISE | COUNTERCLOCKWISE) != 0 {
-        const NO_ROTATION: Hresult = error(290);
-        let is_done = this.copy_turned(&from, how, effects & CLOCKWISE != 0);
-        return if is_done { S_OK } else { NO_ROTATION };
+        this.copy_turned(&from, how, effects & CLOCKWISE != 0);
+        return S_OK;
     }
     this.copy_from(&from, how);
     S_OK

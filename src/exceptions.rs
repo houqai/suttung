@@ -150,9 +150,11 @@ pub extern "win64" fn forget_passes_below(sp: u64) {
 }
 
 /// Leaves our code for good and continues the program.
-unsafe fn resume(context: &Context) -> ! {
+pub unsafe fn resume(context: &Context) -> ! {
     forget_passes_below(context.regs[RSP]);
+    thread::breakpoints::continue_with(context.flags, context.debug, context.rip, context.eflags);
     if let Some(new) = thread::stop_if_suspended() {
+        returns::remember(context);
         thread::continue_with(&new);
     }
     restore(context)

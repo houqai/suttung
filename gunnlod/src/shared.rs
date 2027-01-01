@@ -1,10 +1,14 @@
-//! Textures and buffers that several devices of one program use, and `IDXGIKeyedMutex`, with which they take turns.
+//! Textures and buffers that several devices use, and `IDXGIKeyedMutex`, with which they take turns.
 //!
 //! All devices here draw with the same Metal device, so they can use the same Metal texture. But each has a queue of its
 //! own, and Metal does not keep the order between queues. So devices that share something wait for each other on the
 //! graphics card: before new work, for all that the other ones have sent off. See `meet_partners` in the context.
+//!
+//! What other processes can open is in an IOSurface, see `global`. Devices of different processes do not wait for each
+//! other. As in Windows, programs have to do that themselves, or use `IDXGIKeyedMutex`.
 use crate::com::*;
 use crate::device::{Device, Owner};
+use crate::global::{Global, Name};
 use crate::memory::{Gpu, Memory};
 use crate::metal::Obj;
 use crate::resource::*;
@@ -31,8 +35,10 @@ pub struct Shared {
     contents: Contents,
     /// Of all devices that have opened it.
     gpus: Mutex<Vec<Arc<Gpu>>>,
-    /// Handles of the old kind are only numbers that nobody closes.
+    /// Handles of the old kind are only numbers that nobody closes. They are the same in all processes.
     number: usize,
+    /// The memory, if other processes can open it.
+    global: Option<Global>,
     turn: Mutex<Turn>,
     released: Condvar,
 }
@@ -48,12 +54,25 @@ struct Turn {
 }
 static NUMBERS: Mutex<Option<HashMap<usize, Weak<Shared>>>> = Mutex::new(None);
 
+// Handles of Windows for this look similar. They must not be the same as those of other objects.
+const FIRST: usize = 0x4000_0002;
+const FIRST_OF_PROCESS: usize = 0x4000_0022;
+const STEP: usize = 0x40;
+/// The number of an IOSurface is in the handle, as long as it fits into 32 bits.
+fn number_of(surface: u32) -> Option<usize> {
+    const MOST: u32 = 1 << 24;
+    (surface < MOST).then_some(FIRST + surface as usize * STEP)
+}
+fn surface_of(number: usize) -> Option<u32> {
+    let offset = number.checked_sub(FIRST)?;
+    (offset % STEP == 0).then(|| u32::try_from(offset / STEP).ok())?
+}
+
 impl Shared {
-    /// None if the program does not want to share it.
-    pub fn new(device: &Device, desc: &Desc, storage: &Storage) -> Option<Arc<Shared>> {
-        if desc.misc & (misc::SHARED | misc::KEYED_MUTEX) == 0 {
-            return None;
-        }
+    /// `number` is the handle if another process has made it.
+    pub fn new(
+        gpu: &Arc<Gpu>, desc: &Desc, storage: &Storage, global: Option<Global>, number: Option<usize>,
+    ) -> Option<Arc<Shared>> {
         let contents = match storage {
             Storage::Buffer(memory) => Contents::Buffer(memory.lock().unwrap().clone()),
             Storage::Texture(planes) => Contents::Texture(planes.clone()),
@@ -62,18 +81,33 @@ impl Shared {
         let mut numbers = NUMBERS.lock().unwrap();
         let numbers = numbers.get_or_insert_default();
         numbers.retain(|_, shared| shared.strong_count() > 0);
-        // Handles of Windows for this look similar. They must not be the same as those of other objects.
-        const FIRST: usize = 0x4000_0002;
-        const STEP: usize = 0x40;
-        let number = (0..).map(|i| FIRST + i * STEP).find(|n| !numbers.contains_key(n))?;
+        let number = number.or_else(|| number_of(global.as_ref()?.id()))
+            .or_else(|| (0..).map(|i| FIRST_OF_PROCESS + i * STEP).find(|n| !numbers.contains_key(n)))?;
         let shared = Arc::new(Shared {
-            desc: *desc, contents, gpus: Mutex::new(vec![device.gpu.clone()]), number, turn: Mutex::default(), released: Condvar::new(),
+            desc: *desc, contents, gpus: Mutex::new(vec![gpu.clone()]), number, global, turn: Mutex::default(),
+            released: Condvar::new(),
         });
         numbers.insert(number, Arc::downgrade(&shared));
         Some(shared)
     }
+    /// What belongs to a handle, which may be from another process.
+    pub fn find(number: usize, device: &Device) -> Option<Arc<Shared>> {
+        let known = NUMBERS.lock().unwrap().as_ref().and_then(|numbers| numbers.get(&number)?.upgrade());
+        if known.is_some() {
+            return known;
+        }
+        let (global, desc) = Global::open(surface_of(number)?)?;
+        let storage = storage_in(&global, &device.gpu, &desc)?;
+        Shared::new(&device.gpu, &desc, &storage, Some(global), Some(number))
+    }
+    pub fn number(&self) -> usize {
+        self.number
+    }
+    pub fn desc(&self) -> &Desc {
+        &self.desc
+    }
     /// Makes a resource of another device, or of the same one, with the same contents.
-    fn open(self: &Arc<Shared>, device: &Ref<Device>) -> Ref<Resource> {
+    pub fn open(self: &Arc<Shared>, device: &Ref<Device>) -> Ref<Resource> {
         {
             let mut gpus = self.gpus.lock().unwrap();
             if !gpus.iter().any(|gpu| Arc::ptr_eq(gpu, &device.gpu)) {
@@ -97,22 +131,34 @@ unsafe fn give(device: &Ref<Device>, shared: Option<Arc<Shared>>, id: *const Gui
     }
     *out = 0;
     let Some(shared) = shared else {
-        once("a shared resource was not found; those of other processes are not supported".into());
+        once("a shared resource was not found; other processes only share flat textures without depth, and buffers".into());
         return E_INVALIDARG;
     };
     let resource = shared.open(device);
     query(from_address::<Resource>(resource.address()), id, out)
 }
+/// What a handle of the newer kind stands for. It has the name until the program closes it.
+struct Handle {
+    shared: Arc<Shared>,
+    _name: Option<Name>,
+}
 fn of_any(thing: Option<Arc<dyn Any + Send + Sync>>) -> Option<Arc<Shared>> {
-    thing?.downcast().ok()
+    Some(thing?.downcast::<Handle>().ok()?.shared.clone())
+}
+/// The handle that another process can use for the same thing, if this is a resource.
+pub fn handle_elsewhere(thing: Arc<dyn Any + Send + Sync>) -> Option<usize> {
+    let shared = of_any(Some(thing))?;
+    shared.global.is_some().then_some(shared.number)
 }
 pub unsafe extern "win64" fn OpenSharedResource(this: This<Device>, handle: usize, id: *const Guid, out: *mut usize) -> Hresult {
-    let found = NUMBERS.lock().unwrap().as_ref().and_then(|numbers| numbers.get(&handle)?.upgrade());
+    let found = Shared::find(handle, &this).filter(|shared| shared.desc.misc & misc::SHARED_NT_HANDLE == 0);
     give(&this.object(), found, id, out)
 }
 pub unsafe extern "win64" fn OpenSharedResource1(this: This<Device>, handle: usize, id: *const Guid, out: *mut usize) -> Hresult {
     let found = HOST.get().and_then(|host| (host.shared)(handle));
-    give(&this.object(), of_any(found), id, out)
+    // Another process may have put the handle into this one.
+    let found = of_any(found).or_else(|| Shared::find(handle, &this).filter(|s| s.desc.misc & misc::SHARED_NT_HANDLE != 0));
+    give(&this.object(), found, id, out)
 }
 pub unsafe extern "win64" fn OpenSharedResourceByName(
     this: This<Device>, name: *const u16, _access: u32, id: *const Guid, out: *mut usize,
@@ -120,8 +166,10 @@ pub unsafe extern "win64" fn OpenSharedResourceByName(
     if name.is_null() {
         return E_INVALIDARG;
     }
-    let found = HOST.get().and_then(|host| (host.shared_by_name)(&text(name)));
-    give(&this.object(), of_any(found), id, out)
+    let name = text(name);
+    let found = HOST.get().and_then(|host| (host.shared_by_name)(&name));
+    let found = of_any(found).or_else(|| Shared::find(number_of(Name::find(&name)?)?, &this));
+    give(&this.object(), found, id, out)
 }
 unsafe fn text(name: *const u16) -> String {
     let len = (0..).take_while(|i| *name.add(*i) != 0).count();
@@ -173,7 +221,20 @@ pub unsafe extern "win64" fn CreateSharedHandle(
     *out = 0;
     let Some(shared) = this.shared.clone().filter(|_| this.desc.misc & misc::SHARED_NT_HANDLE != 0) else { return E_INVALIDARG };
     let name = (!name.is_null()).then(|| text(name));
-    let Some(handle) = HOST.get().and_then(|host| (host.share)(shared, name)) else { return DXGI_ERROR_NAME_ALREADY_EXISTS };
+    let Some(host) = HOST.get() else { return E_FAIL };
+    if name.as_ref().is_some_and(|name| (host.shared_by_name)(name).is_some()) {
+        return DXGI_ERROR_NAME_ALREADY_EXISTS;
+    }
+    let for_others = match (&name, &shared.global) {
+        (Some(name), Some(global)) => match Name::new(name, global) {
+            Some(name) => Some(name),
+            None => return DXGI_ERROR_NAME_ALREADY_EXISTS,
+        },
+        _ => None,
+    };
+    let Some(handle) = (host.share)(Arc::new(Handle { shared, _name: for_others }), name) else {
+        return DXGI_ERROR_NAME_ALREADY_EXISTS;
+    };
     *out = handle;
     S_OK
 }
@@ -193,11 +254,17 @@ pub unsafe extern "win64" fn AcquireSync(this: This<Resource>, key: u64, ms: u32
             result = DXGI_ERROR_INVALID_CALL;
             return;
         }
-        while turn.owner.is_some() || turn.key != key {
-            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+        // Other processes only change the memory, and nobody tells this one.
+        const PAUSE: Duration = Duration::from_micros(500);
+        let global = shared.global.as_ref();
+        while turn.owner.is_some() || !global.map_or(turn.key == key, |global| global.take(key)) {
+            let mut left = end.map(|end| end.saturating_duration_since(Instant::now()));
             if left.is_some_and(|left| left.is_zero()) {
                 result = WAIT_TIMEOUT;
                 return;
+            }
+            if global.is_some() {
+                left = Some(left.map_or(PAUSE, |left| left.min(PAUSE)));
             }
             turn = match left {
                 Some(left) => shared.released.wait_timeout(turn, left).unwrap().0,
@@ -220,7 +287,15 @@ pub unsafe extern "win64" fn ReleaseSync(this: This<Resource>, key: u64) -> Hres
     }
     // What this device has drawn must be on its way before another one goes on.
     let _pool = crate::metal::Pool::new();
-    this.owner.device().context().lock().flush();
+    let device = this.owner.device();
+    device.context().lock().flush();
+    if let Some(global) = shared.global.as_ref() {
+        if global.is_open_elsewhere() {
+            // Devices of other processes do not wait for the work of this one.
+            device.gpu.wait(device.gpu.open.load(std::sync::atomic::Ordering::SeqCst) - 1);
+        }
+        global.release(key);
+    }
     *shared.turn.lock().unwrap() = Turn { key, owner: None };
     shared.released.notify_all();
     S_OK

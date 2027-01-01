@@ -1,6 +1,7 @@
 //! Pixels in the memory of the program: their formats, and copying them with colour keys, in another size and mirrored.
 //!
 //! Formats have the numbers of Direct3D 8 and 9, D3DFORMAT. DirectDraw describes them with masks, DDPIXELFORMAT.
+use super::packed;
 use crate::d3d9::formats::{self, *};
 
 pub const A4R4G4B4: u32 = 26;
@@ -410,12 +411,15 @@ pub unsafe fn draw_over(from: &Picture, palette: &Palette, layer: &Layer, below:
         }
     }
 }
-/// A part of a picture, turned by 90 degrees. The memory belongs to the result. None for packed textures.
-pub unsafe fn turned(from: &Picture, part: [i32; 4], is_clockwise: bool, palette: &Palette) -> Option<(Vec<u32>, Picture)> {
-    if formats::of(from.format).is_some_and(|f| f.block > 1) {
-        return None;
-    }
+/// A part of a picture, turned by 90 degrees. The memory belongs to the result.
+pub unsafe fn turned(from: &Picture, part: [i32; 4], is_clockwise: bool, palette: &Palette) -> (Vec<u32>, Picture) {
     let part = cut(part, from.whole());
+    if let Some(done) = packed::turned(from, part, is_clockwise) {
+        return done;
+    }
+    if let Some((_memory, from)) = packed::unpacked(from) {
+        return turned(&from, part, is_clockwise, palette);
+    }
     let [width, height] = size_of_rect(part);
     // Pairs of pixels in films cannot be taken apart. So these become usual colours.
     let format = if is_video(from.format) { X8R8G8B8 } else { from.format };
@@ -434,7 +438,7 @@ pub unsafe fn turned(from: &Picture, part: [i32; 4], is_clockwise: bool, palette
             to.set_pixel(to_x as usize, to_y as usize, size, pixel);
         }
     }
-    Some((memory, to))
+    (memory, to)
 }
 /// The source must be inside of its picture.
 pub unsafe fn copy(from: &Picture, to: &Picture, c: &Copy) {
@@ -446,11 +450,24 @@ pub unsafe fn copy(from: &Picture, to: &Picture, c: &Copy) {
     let is_plain = is_same_size && c.source_key.is_none() && c.target_key.is_none() && c.mirrored == [false; 2];
     let block = formats::of(from.format).map_or(1, |f| f.block as i32);
     let size = bytes(from.format);
-    if from.format == to.format && (is_plain || block > 1) {
-        // Blocks are copied as they are.
-        if !is_same_size && block > 1 {
-            return crate::once("packed textures cannot be copied in another size".into());
-        }
+    // Blocks are copied as they are if possible. The last ones of a picture may reach over its edge.
+    let is_whole = |n: i32, end: u32| n % block == 0 || n == end as i32;
+    let has_whole_blocks = c.source[..2].iter().chain(&c.target[..2]).chain(&part[..2]).all(|n| n % block == 0)
+        && is_whole(part[2], to.width) && is_whole(part[3], to.height);
+    if (packed::is_packed(from.format) || packed::is_packed(to.format))
+        && !(from.format == to.format && is_plain && has_whole_blocks)
+    {
+        let source = packed::unpacked(from);
+        let from = source.as_ref().map_or(*from, |(_, p)| *p);
+        return match packed::unpacked(to) {
+            Some((memory, other)) => {
+                copy(&from, &other, c);
+                packed::pack(&memory, to, part);
+            }
+            None => copy(&from, to, c),
+        };
+    }
+    if from.format == to.format && is_plain {
         let (dx, dy) = (c.source[0] - c.target[0], c.source[1] - c.target[1]);
         let count = (part[3] - part[1] + block - 1) / block;
         let len = ((part[2] - part[0] + block - 1) / block) as usize * size;
@@ -489,11 +506,17 @@ unsafe fn copy_pixels(from: &Picture, to: &Picture, c: &Copy, part: [i32; 4]) {
     let (key, to_key) = (c.source_key.map(|k| k & mask), c.target_key.map(|k| k & to_mask));
     let is_same = from.format == to.format;
     let parts = (Parts::of(from.format), Parts::of(to.format));
-    if !is_same && (from.format != P8 && parts.0.is_none() || to.format != P8 && parts.1.is_none()) {
+    let is_depth = is_depth(from.format) && is_depth(to.format);
+    let most = [from.format, to.format].map(|f| u64::from(description(f)[5]));
+    if !is_same && !is_depth && (from.format != P8 && parts.0.is_none() || to.format != P8 && parts.1.is_none()) {
         return crate::once(format!("copies from the format {} to {} are not supported", from.format, to.format));
     }
     let mut last = None;
     let mut convert = |pixel: u32| {
+        if is_depth {
+            // Without a stencil in one of them, it becomes 0.
+            return (((u64::from(pixel) & most[0]) * most[1] + most[0] / 2) / most[0]) as u32;
+        }
         if let Some((known, result)) = last {
             if known == pixel {
                 return result;

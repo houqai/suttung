@@ -11,6 +11,7 @@
 #![allow(non_snake_case)]
 mod object;
 mod older;
+mod packed;
 mod pixels;
 mod scene;
 mod small;

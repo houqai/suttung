@@ -563,14 +563,25 @@ unsafe extern "win64" fn WaitForSingleObjectEx(handle: Handle, ms: u32, alertabl
     wait_for_one(handle, ms, alertable)
 }
 
-/// Works for the objects of this module and for files.
+/// Works for the objects of this module and for files. Another process can only get shared resources of Direct3D.
 unsafe extern "win64" fn DuplicateHandle(
-    _from: Handle, handle: Handle, _to: Handle, out: *mut Handle, _access: u32, _inherit: Bool, options: u32,
+    _from: Handle, handle: Handle, to: Handle, out: *mut Handle, _access: u32, _inherit: Bool, options: u32,
 ) -> Bool {
     extern "C" {
         fn dup(fd: i32) -> i32;
     }
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+    if !crate::kernel32::process::is_own(to) {
+        if let Some(there) = any(handle).and_then(gunnlod::handle_elsewhere) {
+            if options & DUPLICATE_CLOSE_SOURCE != 0 {
+                close(handle);
+            }
+            if !out.is_null() {
+                *out = there;
+            }
+            return 1;
+        }
+    }
     let mut objects = objects();
     let Some(object) = objects.get(handle) else {
         drop(objects);

@@ -516,6 +516,16 @@ fn direct3d_10() {
 }
 
 #[test]
+fn shared_resources() {
+    let libraries = ["-ld3d11", "-ld3d9", "-ldxgi", "-lgdi32", "-luser32", "-luuid"];
+    let exe = build("shared.cpp", &[&["-static", "-std=c++17"][..], &libraries].concat());
+    for exe in [exe, build_x86_cpp("shared", &libraries)] {
+        let out = suttung(&[exe.to_str().unwrap()]);
+        assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
+    }
+}
+
+#[test]
 fn direct3d_12() {
     let exe = build("d3d12.cpp", &["-static", "-std=c++17", "-ld3d12", "-ldxgi", "-lgdi32", "-luser32", "-luuid", "-ldxguid"]);
     let out = suttung(&[exe.to_str().unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe/dxil")]);

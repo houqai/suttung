@@ -67,6 +67,18 @@ static void copies(void) {
     RECT half = {2, 0, 4, 2}, two = {0, 0, 2, 2}; DDCOLORKEY one = {1, 1}; fill(t, 0, 9); OK(IDirectDrawSurface7_SetColorKey(c, DDCKEY_SRCBLT, &one));
     OK(IDirectDrawSurface7_Blt(t, &two, c, &half, DDBLT_DDFX | DDBLT_KEYSRC | DDBLT_WAIT, &fx)); CHECK(raw(t, 0, 0) == 6 && raw(t, 1, 0) == 9 && raw(t, 0, 1) == 9 && raw(t, 0, 3) == 9);
     IDirectDrawSurface7_Release(c); IDirectDrawSurface7_Release(t);
+    // Packed textures: turned, unpacked, and in another size
+    DDPIXELFORMAT five; memset(&five, 0, sizeof five); five.dwSize = sizeof five; five.dwFlags = DDPF_FOURCC; five.dwFourCC = MAKEFOURCC('D', 'X', 'T', '5');
+    IDirectDrawSurface7 *small = surface(8, 4, DDSCAPS_TEXTURE, five), *turned = surface(4, 8, DDSCAPS_TEXTURE, five), *flat = surface(4, 8, DDSCAPS_OFFSCREENPLAIN, RGB32), *large = surface(16, 8, DDSCAPS_TEXTURE, five), *wide = surface(16, 8, DDSCAPS_OFFSCREENPLAIN, RGB32);
+    // The left block is red with a green pixel in its upper left corner, and the right one is blue.
+    static const BYTE blocks[32] = {255, 255, 0, 0, 0, 0, 0, 0, 0x00, 0xf8, 0xe0, 0x07, 1, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0x1f, 0, 0x1f, 0, 0, 0, 0, 0};
+    OK(IDirectDrawSurface7_Lock(small, 0, &d, DDLOCK_WAIT, 0)); memcpy(d.lpSurface, blocks, 32); OK(IDirectDrawSurface7_Unlock(small, 0));
+    fx.dwDDFX = DDBLTFX_ROTATE90; OK(IDirectDrawSurface7_Blt(turned, 0, small, 0, DDBLT_DDFX | DDBLT_WAIT, &fx)); OK(IDirectDrawSurface7_Blt(flat, 0, turned, 0, DDBLT_WAIT, 0));
+    #define RAW(s, x, y) (raw(s, x, y) & 0xffffff)
+    CHECK(RAW(flat, 3, 0) == 0x00ff00 && RAW(flat, 0, 0) == 0xff0000 && RAW(flat, 3, 3) == 0xff0000 && RAW(flat, 2, 6) == 0x0000ff);
+    OK(IDirectDrawSurface7_Blt(large, 0, small, 0, DDBLT_WAIT, 0)); OK(IDirectDrawSurface7_Blt(wide, 0, large, 0, DDBLT_WAIT, 0));
+    CHECK(RAW(wide, 1, 1) == 0x00ff00 && RAW(wide, 2, 1) == 0xff0000 && RAW(wide, 9, 7) == 0x0000ff && RAW(wide, 5, 5) == 0xff0000);
+    IDirectDrawSurface7_Release(small); IDirectDrawSurface7_Release(turned); IDirectDrawSurface7_Release(flat); IDirectDrawSurface7_Release(large); IDirectDrawSurface7_Release(wide);
     // Inside of the same surface
     RECT from = {0, 0, 7, 8}, to = {1, 0, 8, 8};
     OK(IDirectDrawSurface7_Blt(a, &to, a, &from, DDBLT_WAIT, 0)); CHECK(raw(a, 0, 0) == 0x7e0 && raw(a, 1, 0) == 0x7e0 && raw(a, 2, 0) == 0xf800);
@@ -149,6 +161,14 @@ static void seventh(void) {
     RECT some = {8, 8, 16, 16}, there = {32, 32, 40, 40}, wide = {0, 0, 16, 16}, tiny = {0, 0, 4, 4}; OK(IDirectDrawSurface7_Blt(depth, &there, deep, &some, DDBLT_WAIT, 0));
     CHECK(raw(depth, 33, 33) == 0x8000 && raw(depth, 31, 33) == 0x2000 && raw(depth, 40, 39) == 0x2000); OK(IDirectDrawSurface7_Blt(depth, &some, depth, &there, DDBLT_WAIT, 0)); CHECK(raw(depth, 8, 15) == 0x8000 && raw(depth, 7, 8) == 0x2000);
     OK(IDirectDrawSurface7_Blt(deep, &wide, depth, &some, DDBLT_WAIT, 0)); OK(IDirectDrawSurface7_Blt(deep, &there, depth, &tiny, DDBLT_WAIT, 0)); CHECK(raw(deep, 15, 15) == 0x8000 && raw(deep, 39, 39) == 0x2000); IDirectDrawSurface7_Release(deep);
+    // To other formats of depth and back
+    DDPIXELFORMAT z24 = z, z32 = z; z24.dwZBufferBitDepth = z32.dwZBufferBitDepth = 32; z24.dwZBitMask = 0xffffff; z32.dwZBitMask = 0xffffffff;
+    IDirectDrawSurface7 *d24 = surface(64, 64, DDSCAPS_ZBUFFER | DDSCAPS_VIDEOMEMORY, z24), *d32 = surface(64, 64, DDSCAPS_ZBUFFER | DDSCAPS_VIDEOMEMORY, z32);
+    OK(IDirectDrawSurface7_Blt(d24, 0, depth, 0, DDBLT_WAIT, 0)); CHECK((raw(d24, 8, 15) & 0xffffff) == 0x800080 && (raw(d24, 1, 1) & 0xffffff) == 0x200020);
+    OK(IDirectDrawSurface7_Blt(d32, 0, d24, 0, DDBLT_WAIT, 0)); CHECK(raw(d32, 8, 15) >> 12 == 0x80008 && raw(d32, 1, 1) >> 12 == 0x20002);
+    far_away.dwFillDepth = 0xc0000000; OK(IDirectDrawSurface7_Blt(d32, 0, 0, 0, DDBLT_DEPTHFILL | DDBLT_WAIT, &far_away)); CHECK(raw(d32, 5, 5) - 0xbffffff0 < 0x20);
+    OK(IDirectDrawSurface7_Blt(depth, &tiny, d32, &tiny, DDBLT_WAIT, 0)); CHECK(raw(depth, 1, 1) >= 0xbffe && raw(depth, 1, 1) <= 0xc000 && raw(depth, 5, 5) == 0x2000);
+    IDirectDrawSurface7_Release(d24); IDirectDrawSurface7_Release(d32);
     OK(IDirect3DDevice7_BeginScene(d)); OK(IDirect3DDevice7_Clear(d, 0, 0, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x204060, 1, 0)); PIXEL(5, 5, 0x204060);
     // In front of each other
     corners(v, 10, 10, 30, 30, 0.5f, 0xffff0000); OK(IDirect3DDevice7_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, v, 4, 0));
