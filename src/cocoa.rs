@@ -1001,7 +1001,17 @@ unsafe fn register_classes() {
     add(view, "windowDidDeminiaturize:\0", on_restore as *const (), c"v@:@");
     add(view, "windowDidEnterFullScreen:\0", on_enter_fullscreen as *const (), c"v@:@");
     add(view, "windowDidExitFullScreen:\0", on_exit_fullscreen as *const (), c"v@:@");
+    add(view, "window:willUseFullScreenPresentationOptions:\0", full_screen_options as *const (), c"Q@:@Q");
     objc_registerClassPair(view);
+}
+
+/// By default the menu bar and the title bar slide in when the mouse touches the upper edge of the screen. Games have
+/// buttons there, and turn the camera at it, so both stay away. Control+Command+F still leaves full screen.
+extern "C" fn full_screen_options(_this: Id, _: Sel, _window: Id, _proposed: usize) -> usize {
+    const HIDE_DOCK: usize = 1 << 1; // macOS demands it together with the next one
+    const HIDE_MENU_BAR: usize = 1 << 3;
+    const FULL_SCREEN: usize = 1 << 10;
+    FULL_SCREEN | HIDE_DOCK | HIDE_MENU_BAR
 }
 
 extern "C" fn yes(_this: Id, _: Sel) -> bool {
@@ -1293,6 +1303,14 @@ mod tests {
         let topmost = Frame { topmost: true, ..popup };
         assert_eq!(level_for(small, topmost, screen), 3);
         assert_eq!(level_for(screen, topmost, screen), 0);
+    }
+    #[test]
+    fn full_screen_keeps_the_menu_bar_away() {
+        const AUTO_HIDE_MENU_BAR: usize = 1 << 2;
+        const HIDE_MENU_BAR: usize = 1 << 3;
+        let none = std::ptr::null_mut();
+        let options = full_screen_options(none, std::ptr::null(), none, 1 << 10 | AUTO_HIDE_MENU_BAR);
+        assert_eq!(options & (AUTO_HIDE_MENU_BAR | HIDE_MENU_BAR), HIDE_MENU_BAR);
     }
     #[test]
     fn option_command_1_shows_numbers() {

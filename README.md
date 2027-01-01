@@ -84,6 +84,7 @@ These are results of a few tests on one Mac, not promises.
 | Breathedge | Direct3D 11 | Loads a saved game into its world |
 | Hades | Direct3D 11 | Gets into its first room |
 | Kenshi | Direct3D 11 | Gets into its world |
+| Prey (2017) | Direct3D 11 | Gets to choosing the character of a new game |
 | Severed Steel | Direct3D 11 and 12 | Gets into its first level |
 | Satisfactory | Direct3D 12 | Main menu |
 | Counter-Strike 2 | Direct3D 11 | Main menu, no online games |
