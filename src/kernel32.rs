@@ -4,6 +4,7 @@
 #![allow(non_snake_case)]
 pub mod files;
 mod heap;
+mod languages;
 mod locale;
 pub mod native;
 mod native_files;
@@ -850,9 +851,14 @@ unsafe fn output<T: Copy>(text: &[T], out: *mut T, room: i32) -> i32 {
     }
     text.len() as i32
 }
-unsafe extern "win64" fn MultiByteToWideChar(_cp: u32, flags: u32, p: *const u8, len: i32, out: *mut u16, room: i32) -> i32 {
+unsafe extern "win64" fn MultiByteToWideChar(page: u32, flags: u32, p: *const u8, len: i32, out: *mut u16, room: i32) -> i32 {
     const MB_ERR_INVALID_CHARS: u32 = 8;
     let Some(text) = input(p, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    match languages::decode(page, text, flags & MB_ERR_INVALID_CHARS != 0) {
+        Some(Ok(units)) => return output(&units, out, room),
+        Some(Err(())) => return fail(ERROR_NO_UNICODE_TRANSLATION, 0),
+        None => {}
+    }
     if flags & MB_ERR_INVALID_CHARS != 0 && std::str::from_utf8(text).is_err() {
         return fail(ERROR_NO_UNICODE_TRANSLATION, 0);
     }
@@ -860,10 +866,16 @@ unsafe extern "win64" fn MultiByteToWideChar(_cp: u32, flags: u32, p: *const u8,
     output(&units, out, room)
 }
 unsafe extern "win64" fn WideCharToMultiByte(
-    _cp: u32, flags: u32, p: *const u16, len: i32, out: *mut u8, room: i32, _default: usize, used_default: *mut Bool,
+    page: u32, flags: u32, p: *const u16, len: i32, out: *mut u8, room: i32, default: *const u8, used_default: *mut Bool,
 ) -> i32 {
     const WC_ERR_INVALID_CHARS: u32 = 0x80;
     let Some(text) = input(p, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    if let Some((bytes, is_lossy)) = languages::encode(page, text, if default.is_null() { b'?' } else { *default }) {
+        if !used_default.is_null() {
+            *used_default = is_lossy as Bool;
+        }
+        return output(&bytes, out, room);
+    }
     if flags & WC_ERR_INVALID_CHARS != 0 && String::from_utf16(text).is_err() {
         return fail(ERROR_NO_UNICODE_TRANSLATION, 0);
     }

@@ -323,7 +323,13 @@ fn buffer_view(body: &Arc<Body>, dxgi: u32, e: Elements, is_uav: bool) -> Option
     let device = metal::device()?;
     let alignment = msg!(device, "minimumTextureBufferAlignmentForPixelFormat:", f.pixel as usize => usize; usize);
     let offset = (base + start) - (base + start) % alignment;
-    let len = base + start - offset + len;
+    /// Direct3D promises only half as many, but other graphics cards allow more.
+    const MOST_TEXELS: usize = 1 << 28;
+    let whole = base + start - offset + len;
+    let len = whole.min(MOST_TEXELS * element);
+    if len < whole {
+        crate::once(format!("a view of {whole} bytes of a buffer ends after {len}"));
+    }
     view.lead = crate::resource::texels_before(f, base + start);
     const SHARED: usize = 0;
     let usage = if is_uav { 3 | metal::long_atomic_usage(f.pixel) | metal::texture_atomic_usage(f.pixel) } else { 1 };

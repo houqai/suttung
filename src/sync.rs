@@ -31,7 +31,7 @@ pub const CURRENT_THREAD: Handle = -2isize as usize;
 const FIRST_HANDLE: Handle = 0x1000_0000;
 
 api! {
-    CreateEventA CreateEventW OpenEventA OpenEventW SetEvent ResetEvent
+    CreateEventA CreateEventW OpenEventA OpenEventW SetEvent ResetEvent PulseEvent
     CreateMutexA CreateMutexW OpenMutexA OpenMutexW ReleaseMutex
     CreateSemaphoreA CreateSemaphoreW OpenSemaphoreA OpenSemaphoreW ReleaseSemaphore
     WaitForSingleObject WaitForSingleObjectEx WaitForMultipleObjects WaitForMultipleObjectsEx
@@ -106,6 +106,9 @@ struct Waiter {
     /// The thread that waits, if calls from `call_in` may interrupt it.
     alertable: Option<u32>,
     wake: Arc<Condvar>,
+    /// Set to the place of an event that was ready for a moment only. See `pulse_event`.
+    pulsed: Option<usize>,
+    needs_all: bool,
 }
 /// A function of the program and its argument.
 type Call = (unsafe extern "win64" fn(usize), usize);
@@ -254,13 +257,16 @@ fn wait_for(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32, alertable: bo
         let wake = wake.get_or_insert_with(|| {
             let wake = Arc::new(Condvar::new());
             let alertable = alertable.then_some(thread);
-            objects.waiters.push(Waiter { objects: list.clone(), alertable, wake: wake.clone() });
+            objects.waiters.push(Waiter { objects: list.clone(), alertable, wake: wake.clone(), pulsed: None, needs_all: all });
             wake
         });
         objects = match left {
             Some(left) => wake.wait_timeout(objects, left).unwrap().0,
             None => wake.wait(objects).unwrap(),
         };
+        if let Some(i) = objects.waiters.iter().find(|w| Arc::ptr_eq(&w.wake, wake)).and_then(|w| w.pulsed) {
+            break i as u32;
+        }
     };
     if let Some(wake) = wake {
         objects.waiters.retain(|w| !Arc::ptr_eq(&w.wake, &wake));
@@ -399,6 +405,32 @@ pub fn set_event(handle: Handle, value: bool) -> Bool {
         }
         _ => None,
     })
+}
+/// Lets those go on that wait right now, or only one of them, and leaves the event not set. Threads that wait for
+/// all of several objects are left out.
+pub fn pulse_event(handle: Handle) -> Bool {
+    let mut objects = objects();
+    let Some(object) = objects.get(handle) else { return fail(ERROR_INVALID_HANDLE, 0) };
+    let mut left = match &mut *object.kind() {
+        Kind::Event { manual, set } => {
+            *set = false;
+            if *manual { usize::MAX } else { 1 }
+        }
+        _ => return fail(ERROR_INVALID_HANDLE, 0),
+    };
+    for waiter in &mut objects.waiters {
+        let place = waiter.objects.iter().position(|o| Arc::ptr_eq(o, &object));
+        if left == 0 || waiter.needs_all || waiter.pulsed.is_some() || place.is_none() {
+            continue;
+        }
+        waiter.pulsed = place;
+        waiter.wake.notify_one();
+        left -= 1;
+    }
+    1
+}
+unsafe extern "win64" fn PulseEvent(handle: Handle) -> Bool {
+    pulse_event(handle)
 }
 unsafe extern "win64" fn SetEvent(handle: Handle) -> Bool {
     set_event(handle, true)

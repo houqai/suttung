@@ -5,14 +5,15 @@ use crate::modules::{api, Handle};
 use crate::sync::{self, objects, Kind, Object, INFINITE, WAIT_TIMEOUT};
 use crate::thread;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 api! {
     CreateIoCompletionPort GetQueuedCompletionStatus GetQueuedCompletionStatusEx PostQueuedCompletionStatus
     SetFileCompletionNotificationModes
     CreateTimerQueue DeleteTimerQueue DeleteTimerQueueEx CreateTimerQueueTimer ChangeTimerQueueTimer DeleteTimerQueueTimer
-    RegisterWaitForSingleObject UnregisterWait UnregisterWaitEx QueueUserWorkItem QueueUserAPC
+    RegisterWaitForSingleObject UnregisterWait UnregisterWaitEx QueueUserWorkItem QueueUserAPC timeSetEvent timeKillEvent
 }
 
 pub const ERROR_IO_PENDING: u32 = 997;
@@ -230,6 +231,55 @@ unsafe extern "win64" fn DeleteTimerQueueTimer(_queue: Handle, timer: Handle, wa
     let Some(task) = sync::other::<Task>(timer) else { return fail(ERROR_INVALID_HANDLE, 0) };
     sync::close(timer);
     task.stop(wait)
+}
+
+/// The timers of winmm, by their numbers.
+static MEDIA_TIMERS: Mutex<Option<HashMap<u32, Arc<Task>>>> = Mutex::new(None);
+type MediaCallback = unsafe extern "win64" fn(u32, u32, usize, usize, usize);
+/// Calls a function or changes an event after some time, once or again and again. Returns 0 if it fails.
+unsafe extern "win64" fn timeSetEvent(delay: u32, _precision: u32, target: usize, argument: usize, flags: u32) -> u32 {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    const PERIODIC: u32 = 1;
+    const SET_EVENT: u32 = 0x10;
+    const PULSE_EVENT: u32 = 0x20;
+    if target == 0 || delay == 0 && flags & PERIODIC != 0 {
+        return 0;
+    }
+    let id = LAST.fetch_add(1, Relaxed) + 1;
+    let task = Task::new((delay, 0));
+    MEDIA_TIMERS.lock().unwrap().get_or_insert_default().insert(id, task.clone());
+    let started = in_thread(move || {
+        // From the start and not from the last time, so that delays do not add up.
+        let start = Instant::now();
+        for turn in 1.. {
+            let due = Duration::from_millis(u64::from(delay) * turn).saturating_sub(start.elapsed());
+            if sync::wait(vec![task.cancel.clone()], false, due.as_millis() as u32) == 0 {
+                break;
+            }
+            if flags & SET_EVENT != 0 {
+                sync::set_event(target, true);
+            } else if flags & PULSE_EVENT != 0 {
+                sync::pulse_event(target);
+            } else {
+                narrow::function_at::<MediaCallback>(target)(id, 0, argument, 0, 0);
+            }
+            if flags & PERIODIC == 0 {
+                break;
+            }
+        }
+        if let Some(timers) = &mut *MEDIA_TIMERS.lock().unwrap() {
+            timers.remove(&id);
+        }
+        signal(&task.ended, true);
+    });
+    if started { id } else { 0 }
+}
+unsafe extern "win64" fn timeKillEvent(id: u32) -> u32 {
+    const MMSYSERR_INVALPARAM: u32 = 11;
+    let task = MEDIA_TIMERS.lock().unwrap().as_mut().and_then(|timers| timers.remove(&id));
+    let Some(task) = task else { return MMSYSERR_INVALPARAM };
+    signal(&task.cancel, true);
+    0
 }
 
 unsafe extern "win64" fn RegisterWaitForSingleObject(

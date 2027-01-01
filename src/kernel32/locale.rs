@@ -1,4 +1,5 @@
 //! Calendar times, time zones, languages and kinds of characters. The user always has American English.
+use super::languages::{self, Language, LANGUAGES};
 use super::system::{copy_or_size, wide};
 use super::{fail, input, output, str_a, str_w,Bool, UNIX_EPOCH};
 use super::{ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER};
@@ -18,7 +19,7 @@ api! {
     GetACP GetOEMCP GetCPInfo GetCPInfoExW IsValidCodePage AreFileApisANSI
     GetThreadLocale SetThreadLocale GetUserDefaultLCID GetSystemDefaultLCID GetUserDefaultLangID GetSystemDefaultLangID
     GetUserDefaultUILanguage GetSystemDefaultUILanguage GetUserDefaultLocaleName GetSystemDefaultLocaleName
-    GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName
+    GetUserPreferredUILanguages GetUserGeoID GetGeoInfoA GetGeoInfoW IsValidLocale IsValidLocaleName
     EnumSystemLocalesA EnumSystemLocalesW EnumSystemLocalesEx
     LCIDToLocaleName LocaleNameToLCID ResolveLocaleName ConvertDefaultLocale GetLocaleInfoEx
     GetStringTypeA GetStringTypeW GetStringTypeExA GetStringTypeExW LCMapStringA LCMapStringW LCMapStringEx FoldStringW
@@ -421,20 +422,28 @@ unsafe extern "win64" fn GetOEMCP() -> u32 {
 unsafe extern "win64" fn GetCPInfo(page: u32, out: *mut u8) -> Bool {
     const SIZE: usize = 20;
     std::ptr::write_bytes(out, 0, SIZE);
-    *(out as *mut u32) = if matches!(page, 0 | 1 | 3 | UTF8) { 4 } else { 1 };
+    if !matches!(page, 0..=3) && !languages::is_known(page) {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let (longest, lead_bytes) = languages::shape(page);
+    (out as *mut u32).write_unaligned(longest);
     *out.add(4) = b'?';
+    std::ptr::copy_nonoverlapping(lead_bytes.as_ptr(), out.add(6), lead_bytes.len());
     1
 }
 unsafe extern "win64" fn GetCPInfoExW(page: u32, _flags: u32, out: *mut u8) -> Bool {
-    let name = "65001 (UTF-8)\0".encode_utf16();
-    GetCPInfo(page, out);
+    if GetCPInfo(page, out) == 0 {
+        return 0;
+    }
+    let page = if matches!(page, 0..=3) { UTF8 } else { page };
+    let name = if page == UTF8 { "65001 (UTF-8)\0".to_owned() } else { format!("{page}\0") };
     (out.add(18) as *mut u16).write_unaligned(b'?'.into());
-    (out.add(20) as *mut u32).write_unaligned(UTF8);
-    name.enumerate().for_each(|(i, c)| (out.add(24) as *mut u16).add(i).write_unaligned(c));
+    (out.add(20) as *mut u32).write_unaligned(page);
+    name.encode_utf16().enumerate().for_each(|(i, c)| (out.add(24) as *mut u16).add(i).write_unaligned(c));
     1
 }
 unsafe extern "win64" fn IsValidCodePage(page: u32) -> Bool {
-    (page == UTF8) as Bool
+    languages::is_known(page) as Bool
 }
 unsafe extern "win64" fn AreFileApisANSI() -> Bool {
     1
@@ -495,18 +504,27 @@ unsafe extern "win64" fn GetGeoInfoW(_place: i32, what: u32, out: *mut u16, room
         _ => fail(ERROR_INVALID_PARAMETER, 0),
     }
 }
+unsafe extern "win64" fn GetGeoInfoA(place: i32, what: u32, out: *mut u8, room: i32, language: u16) -> i32 {
+    let mut text = [0u16; 32];
+    let len = GetGeoInfoW(place, what, text.as_mut_ptr(), text.len() as i32, language);
+    if len == 0 {
+        return 0;
+    }
+    output(String::from_utf16_lossy(&text[..len as usize]).as_bytes(), out, room)
+}
 unsafe extern "win64" fn IsValidLocale(locale: u32, _flags: u32) -> Bool {
-    (locale == ENGLISH) as Bool
+    LANGUAGES.iter().any(|l| l.number == locale) as Bool
 }
 unsafe extern "win64" fn IsValidLocaleName(name: *const u16) -> Bool {
-    str_w(name).eq_ignore_ascii_case("en-US") as Bool
+    (!name.is_null() && is_language(&str_w(name))) as Bool
 }
+/// These functions go on until the program returns 0.
 unsafe extern "win64" fn EnumSystemLocalesA(f: unsafe extern "win64" fn(*const i8) -> Bool, _flags: u32) -> Bool {
-    f(c"00000409".as_ptr());
+    let _ = LANGUAGES.iter().all(|l| f(format!("{:08x}\0", l.number).as_ptr().cast()) != 0);
     1
 }
 unsafe extern "win64" fn EnumSystemLocalesW(f: unsafe extern "win64" fn(*const u16) -> Bool, _flags: u32) -> Bool {
-    f(wide("00000409\0").as_ptr());
+    let _ = LANGUAGES.iter().all(|l| f(wide(&format!("{:08x}\0", l.number)).as_ptr()) != 0);
     1
 }
 unsafe extern "win64" fn FoldStringW(_flags: u32, text: *const u16, len: i32, out: *mut u16, room: i32) -> i32 {
@@ -517,17 +535,47 @@ unsafe extern "win64" fn EnumSystemLocalesEx(
     f: unsafe extern "win64" fn(*const u16, u32, usize) -> Bool, _flags: u32, argument: usize, _reserved: usize,
 ) -> Bool {
     const WINDOWS_AND_SPECIFIC: u32 = 0x21;
-    f(wide("en-US\0").as_ptr(), WINDOWS_AND_SPECIFIC, argument);
+    let _ = LANGUAGES.iter().all(|l| f(wide(&format!("{}\0", l.name)).as_ptr(), WINDOWS_AND_SPECIFIC, argument) != 0);
     1
 }
-unsafe extern "win64" fn LCIDToLocaleName(_locale: u32, out: *mut u16, room: i32, _flags: u32) -> i32 {
-    write_text("en-US", out, room)
+/// The first language whose name starts with this one, for names without a country such as "ja".
+fn without_country(name: &str) -> Option<&'static Language> {
+    LANGUAGES.iter().find(|l| l.name.split('-').next().is_some_and(|short| short.eq_ignore_ascii_case(name)))
 }
-unsafe extern "win64" fn LocaleNameToLCID(_name: *const u16, _flags: u32) -> u32 {
-    ENGLISH
+fn is_language(name: &str) -> bool {
+    languages::by_name(name).is_some() || without_country(name).is_some()
 }
-unsafe extern "win64" fn ResolveLocaleName(_name: *const u16, out: *mut u16, room: i32) -> i32 {
-    write_text("en-US", out, room)
+/// The number without a country.
+const NEUTRAL: u32 = 0x3ff;
+const INVARIANT: u32 = 0x7f;
+
+unsafe extern "win64" fn LCIDToLocaleName(locale: u32, out: *mut u16, room: i32, _flags: u32) -> i32 {
+    if locale == INVARIANT {
+        return write_text("", out, room);
+    }
+    if let Some(language) = languages::by_number(locale) {
+        return write_text(language.name, out, room);
+    }
+    let Some(language) = LANGUAGES.iter().find(|l| l.number & NEUTRAL == locale) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    write_text(language.name.split('-').next().unwrap(), out, room)
+}
+unsafe extern "win64" fn LocaleNameToLCID(name: *const u16, _flags: u32) -> u32 {
+    if name.is_null() {
+        return ENGLISH;
+    }
+    let name = str_w(name);
+    if name.is_empty() {
+        return INVARIANT;
+    }
+    let found = languages::by_name(&name).map(|l| l.number).or_else(|| Some(without_country(&name)?.number & NEUTRAL));
+    found.unwrap_or_else(|| fail(ERROR_INVALID_PARAMETER, 0))
+}
+/// The nearest language that exists.
+unsafe extern "win64" fn ResolveLocaleName(name: *const u16, out: *mut u16, room: i32) -> i32 {
+    let name = if name.is_null() { "en-US".to_owned() } else { str_w(name) };
+    let short = name.split(['-', '_']).next().unwrap();
+    let found = languages::by_name(&name).or_else(|| without_country(short));
+    write_text(found.map_or("", |l| l.name), out, room)
 }
 unsafe extern "win64" fn ConvertDefaultLocale(locale: u32) -> u32 {
     match locale {
@@ -537,21 +585,25 @@ unsafe extern "win64" fn ConvertDefaultLocale(locale: u32) -> u32 {
 }
 unsafe extern "win64" fn GetLocaleInfoEx(locale: *const u16, what: u32, out: *mut u16, room: i32) -> i32 {
     let name = if locale.is_null() { "en-US".to_owned() } else { str_w(locale) };
-    let neutral = name.eq_ignore_ascii_case("en");
+    let exact = languages::by_name(&name);
+    let neutral = exact.is_none() && without_country(&name).is_some();
+    // Languages that are not in the list look like that of the user.
+    let language = exact.or_else(|| without_country(&name)).unwrap_or(languages::USER);
+    let short = language.name.split('-').next().unwrap();
     // Resource managers follow the parent chain from en-US to en and then to the invariant locale.
     match what & !0x8000_0000 {
-        0x5c if neutral => write_text("en", out, room),
+        0x5c if neutral => write_text(short, out, room),
         0x5c if name.is_empty() => write_text("", out, room),
-        0x6d => write_text(if neutral || name.is_empty() { "" } else { "en" }, out, room),
+        0x6d => write_text(if neutral || name.is_empty() { "" } else { short }, out, room),
         0x71 => write_text(if neutral { "1" } else { "0" }, out, room),
         0x2000_0071 | 0x2000_0001 => {
             if room == 0 { return 2 }
             if room < 2 || out.is_null() { return fail(ERROR_INSUFFICIENT_BUFFER, 0) }
-            let language = if neutral { 9 } else if name.is_empty() { 0x7f } else { ENGLISH };
-            out.cast::<u32>().write_unaligned(if what & 0xffff == 1 { language } else { neutral as u32 });
+            let number = if neutral { language.number & NEUTRAL } else if name.is_empty() { INVARIANT } else { language.number };
+            out.cast::<u32>().write_unaligned(if what & 0xffff == 1 { number } else { neutral as u32 });
             2
         }
-        _ => super::system::GetLocaleInfoW(ENGLISH, what, out, room),
+        _ => super::system::GetLocaleInfoW(language.number, what, out, room),
     }
 }
 

@@ -12,7 +12,7 @@ const E_NOTIMPL: u32 = 0x8000_4001;
 api! {
     DwmFlush DwmGetCompositionTimingInfo DwmIsCompositionEnabled DwmSetWindowAttribute DwmGetWindowAttribute
     DwmExtendFrameIntoClientArea DwmEnableMMCSS
-    IsThemeActive IsAppThemed GetCurrentThemeName SetWindowTheme OpenThemeData CloseThemeData
+    IsThemeActive IsAppThemed GetCurrentThemeName SetWindowTheme OpenThemeData CloseThemeData EnableThemeDialogTexture
     UiaClientsAreListening UiaHostProviderFromHwnd UiaRaiseAutomationEvent UiaRaiseAutomationPropertyChangedEvent
     UiaReturnRawElementProvider UiaDisconnectProvider
     PathFileExistsW PathRemoveFileSpecW PathAppendW PathFindFileNameW PathIsRelativeW
@@ -77,6 +77,9 @@ unsafe extern "win64" fn OpenThemeData(_hwnd: usize, _classes: usize) -> usize {
     0
 }
 unsafe extern "win64" fn CloseThemeData(_theme: usize) -> u32 {
+    S_OK
+}
+unsafe extern "win64" fn EnableThemeDialogTexture(_hwnd: usize, _flags: u32) -> u32 {
     S_OK
 }
 

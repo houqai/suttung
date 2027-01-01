@@ -7,7 +7,8 @@ use gunnlod::once;
 use std::ffi::{c_char, c_int};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-api! { _aligned_realloc _stat32i64 _get_errno _set_errno set_terminate freopen system _memccpy strtok_s _ftime64 __iob_func _mbstrlen _CxxThrowException __CxxFrameHandler }
+api! { _wfreopen _popen _pclose _sopen_s
+    _aligned_realloc _stat32i64 _get_errno _set_errno set_terminate freopen system _memccpy strtok_s _ftime64 __iob_func _mbstrlen _CxxThrowException __CxxFrameHandler }
 
 unsafe extern "win64" fn _aligned_realloc(p: Ptr, n: usize, align: usize) -> Ptr {
     if n == 0 {
@@ -104,6 +105,22 @@ unsafe extern "win64" fn freopen(path: Str, mode: Str, file: super::File) -> sup
         copy_errno();
     }
     new
+}
+unsafe extern "win64" fn _wfreopen(path: *const u16, mode: *const u16, file: super::File) -> super::File {
+    let narrow = |text: *const u16| std::ffi::CString::new(crate::kernel32::str_w(text)).unwrap_or_default();
+    freopen(narrow(path).as_ptr(), narrow(mode).as_ptr(), file)
+}
+unsafe extern "win64" fn _popen(command: Str, _mode: Str) -> super::File {
+    once(format!("suttung: does not run the command {}", str_a(command)));
+    set_errno(2);
+    super::File::null()
+}
+unsafe extern "win64" fn _pclose(_file: super::File) -> c_int {
+    -1
+}
+unsafe extern "win64" fn _sopen_s(out: *mut c_int, path: Str, flags: c_int, share: c_int, permissions: c_int) -> c_int {
+    *out = super::files::_sopen(path, flags, share, permissions);
+    if *out == -1 { *super::_errno() } else { 0 }
 }
 /// There is no interpreter for commands.
 unsafe extern "win64" fn system(command: Str) -> c_int {

@@ -137,12 +137,16 @@ unsafe fn system_parameters(what: u32, value: u32, out: *mut u8, char_size: usiz
         0x0a => give(31),                                  // the speed of keys
         0x62 | 0x64 => give(4),                            // how far the mouse moves while it hovers
         0x66 | 0x6a => give(400),                          // milliseconds until that counts, and for menus
-        0x10 | 0x1b | 0x26 | 0x38 | 0x44 | 0x4a | 0x5d | 0x5f | 0x2000 | 0x2004 => give(0),
+        // Help with the keyboard and the mouse, each with its flags first: all off.
+        0x32 => return give_sized(vec![0; 24], 24, value, out),
+        0x34 | 0x3a => return give_sized(vec![0; 8], 8, value, out),
+        0x36 => return give_sized(vec![0; 28], 28, value, out),
+        0x10 | 0x1b | 0x26 | 0x38 | 0x44 | 0x4a | 0x5e | 0x5f | 0x101c | 0x2000 | 0x2004 => give(0),
         // Effects like animations and shadows. We draw none of them.
         0x1000 | 0x1002 | 0x1004 | 0x1006 | 0x1008 | 0x100a | 0x100c | 0x100e | 0x1012 | 0x1014 | 0x1016 | 0x1018
         | 0x101a | 0x1022 | 0x1024 | 0x103e | 0x1042 => give(0),
         // Changes of settings are accepted and ignored.
-        0x02 | 0x04 | 0x11 | 0x0f | 0x33 | 0x35 | 0x37 | 0x3b | 0x71 | 0x2001 => {}
+        0x02 | 0x04 | 0x11 | 0x0f | 0x33 | 0x35 | 0x37 | 0x3b | 0x5d | 0x71 | 0x101d | 0x2001 => {}
         _ => return fail(ERROR_INVALID_PARAMETER, 0),
     }
     1

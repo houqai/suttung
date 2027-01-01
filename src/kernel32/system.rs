@@ -25,7 +25,7 @@ api! {
     CancelIo CancelIoEx GetOverlappedResult GetOverlappedResultEx ReadFileEx CreateFile2 DeviceIoControl
     GetEnvironmentVariableA GetEnvironmentVariableW SetEnvironmentVariableA SetEnvironmentVariableW
     GetSystemInfo GetNativeSystemInfo GlobalMemoryStatus GlobalMemoryStatusEx GetSystemPowerStatus SetThreadExecutionState
-    CreateMemoryResourceNotification QueryMemoryResourceNotification
+    CreateMemoryResourceNotification QueryMemoryResourceNotification GetPhysicallyInstalledSystemMemory
     GetVersion GetVersionExA GetVersionExW RtlGetVersion RtlVerifyVersionInfo VerSetConditionMask VerifyVersionInfoA VerifyVersionInfoW
     GlobalAlloc GlobalReAlloc GlobalLock GlobalUnlock GlobalSize GlobalFree GlobalFlags GlobalHandle
     LocalAlloc LocalReAlloc LocalLock LocalUnlock LocalSize LocalFree
@@ -375,6 +375,14 @@ fn system_value<T: Default>(name: &CStr) -> Option<T> {
 pub fn physical_memory() -> u64 {
     system_value(c"hw.memsize").unwrap_or(8 << 30)
 }
+/// In kilobytes.
+unsafe extern "win64" fn GetPhysicallyInstalledSystemMemory(out: *mut u64) -> Bool {
+    if out.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    out.write_unaligned(physical_memory() / 1024);
+    1
+}
 pub fn low_memory() -> bool {
     // macOS reports normal pressure as 1, warning as 2 and critical as 4.
     system_value::<c_int>(c"kern.memorystatus_vm_pressure_level").unwrap_or(1) > 1
@@ -719,19 +727,24 @@ pub fn locale_info(what: u32) -> Option<&'static str> {
         _ => return fail(ERROR_INVALID_PARAMETER, None),
     })
 }
-unsafe extern "win64" fn GetLocaleInfoA(_locale: u32, what: u32, out: *mut u8, room: i32) -> i32 {
-    locale_info(what).map_or(0, |s| output(&[s.as_bytes(), &[0]].concat(), out, room))
+/// The same for other languages, which only differ in their names, their code pages and how they write numbers.
+fn info_of(locale: u32, what: u32) -> Option<String> {
+    let other = super::languages::by_number(locale).and_then(|l| l.about(what));
+    other.or_else(|| locale_info(what).map(str::to_owned))
 }
-pub unsafe extern "win64" fn GetLocaleInfoW(_locale: u32, what: u32, out: *mut u16, room: i32) -> i32 {
+unsafe extern "win64" fn GetLocaleInfoA(locale: u32, what: u32, out: *mut u8, room: i32) -> i32 {
+    info_of(locale, what).map_or(0, |s| output(&[s.as_bytes(), &[0]].concat(), out, room))
+}
+pub unsafe extern "win64" fn GetLocaleInfoW(locale: u32, what: u32, out: *mut u16, room: i32) -> i32 {
     const RETURN_NUMBER: u32 = 0x2000_0000;
     if what & RETURN_NUMBER != 0 {
-        let Some(text) = locale_info(what & !RETURN_NUMBER) else { return 0 };
+        let Some(text) = info_of(locale, what & !RETURN_NUMBER) else { return 0 };
         // Only the number of a language is written with base 16.
         let base = if matches!(what & 0xffff, 0x01 | 0x09) { 16 } else { 10 };
-        let Ok(number) = u32::from_str_radix(text, base) else { return fail(ERROR_INVALID_FLAGS, 0) };
+        let Ok(number) = u32::from_str_radix(&text, base) else { return fail(ERROR_INVALID_FLAGS, 0) };
         return output(&[number as u16, (number >> 16) as u16], out, room);
     }
-    locale_info(what).map_or(0, |s| output(&[wide(s), vec![0]].concat(), out, room))
+    info_of(locale, what).map_or(0, |s| output(&[wide(&s), vec![0]].concat(), out, room))
 }
 /// 1 is less, 2 is equal, 3 is greater. Compares code points, as `lstrcmpW` does.
 fn compare(flags: u32, a: String, b: String) -> i32 {
@@ -756,11 +769,7 @@ unsafe extern "win64" fn IsDBCSLeadByte(_byte: u8) -> Bool {
     0
 }
 unsafe extern "win64" fn IsDBCSLeadByteEx(code_page: u32, byte: u8) -> Bool {
-    match code_page {
-        932 => matches!(byte, 0x81..=0x9f | 0xe0..=0xfc) as Bool,
-        936 | 949 | 950 => matches!(byte, 0x81..=0xfe) as Bool,
-        _ => 0,
-    }
+    super::languages::is_lead_byte(code_page, byte) as Bool
 }
 
 // --- INI files and path search ---

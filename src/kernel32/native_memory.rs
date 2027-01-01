@@ -8,6 +8,7 @@ use crate::sync::INFINITE;
 api! {
     NtAllocateVirtualMemory NtFreeVirtualMemory NtQueryVirtualMemory NtReadVirtualMemory NtWriteVirtualMemory
     NtCreateSection NtMapViewOfSection NtUnmapViewOfSection NtDelayExecution NtTerminateProcess
+    NtQueryTimerResolution NtSetTimerResolution
 }
 
 const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
@@ -126,6 +127,18 @@ unsafe extern "win64" fn NtDelayExecution(alertable: u8, time: *const i64) -> u3
         t => ((t as u64).saturating_sub(super::file_time(std::time::SystemTime::now())) / 10_000) as u32,
     };
     super::SleepEx(ms, alertable.into()) // STATUS_USER_APC is the same number as WAIT_IO_COMPLETION
+}
+/// The longest and shortest time between two ticks of the clock that wakes threads, in units of 100 ns. macOS is
+/// always as exact as Windows at its best.
+const COARSEST: u32 = 156_250;
+const FINEST: u32 = 5_000;
+unsafe extern "win64" fn NtQueryTimerResolution(coarsest: *mut u32, finest: *mut u32, current: *mut u32) -> u32 {
+    (*coarsest, *finest, *current) = (COARSEST, FINEST, FINEST);
+    0
+}
+unsafe extern "win64" fn NtSetTimerResolution(_wanted: u32, _set: u8, current: *mut u32) -> u32 {
+    *current = FINEST;
+    0
 }
 unsafe extern "win64" fn NtTerminateProcess(process: Handle, code: u32) -> u32 {
     if process != 0 && !is_own(process) {

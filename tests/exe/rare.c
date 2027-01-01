@@ -39,6 +39,11 @@ static void more_functions(void) {
     CHECK(SHGetSpecialFolderLocation(NULL, CSIDL_APPDATA, &list) == S_OK && list && SHGetPathFromIDListA(list, from_list));
     CHECK(SHGetSpecialFolderPathA(NULL, as_path, CSIDL_APPDATA, FALSE) && !strcmp(as_path, from_list));
     CoTaskMemFree(list);
+    LPOLESTR id_text = NULL;
+    static const CLSID no_class = {0x12345678, 0xabcd, 0, {0, 1, 2, 3, 4, 5, 6, 7}};
+    CHECK(StringFromCLSID(&no_class, &id_text) == S_OK && !wcscmp(id_text, L"{12345678-ABCD-0000-0001-020304050607}"));
+    CoTaskMemFree(id_text);
+    CHECK(PathIsUNCA("\\\\server\\share") && !PathIsUNCA("C:\\dir"));
     // Names of temporary files do not need a prefix.
     char here[MAX_PATH], temporary[MAX_PATH];
     WCHAR here_wide[MAX_PATH], temporary_wide[MAX_PATH];
@@ -304,8 +309,106 @@ static void more(void) {
     CHECK(AssignProcessToJobObject(job, GetCurrentProcess()) && CloseHandle(job));
     CHECK(!AssignProcessToJobObject(NULL, GetCurrentProcess()) && GetLastError() == ERROR_INVALID_HANDLE);
 }
+static BOOL CALLBACK find_japanese(LPWSTR name, DWORD flags, LPARAM found) {
+    WCHAR language[64];
+    (void)flags;
+    // The runtime of C++ looks for a language by its English name in this way.
+    if (GetLocaleInfoEx(name, LOCALE_SENGLISHLANGUAGENAME, language, 64) && !_wcsicmp(language, L"japanese")) {
+        wcscpy((WCHAR *)found, name);
+        return FALSE;
+    }
+    return TRUE;
+}
+static void languages(void) {
+    WCHAR name[LOCALE_NAME_MAX_LENGTH] = L"", wide[16];
+    CHECK(EnumSystemLocalesEx(find_japanese, LOCALE_ALL, (LPARAM)name, NULL) && !wcscmp(name, L"ja-JP"));
+    CHECK(LocaleNameToLCID(L"ja-JP", 0) == 0x411 && LocaleNameToLCID(L"de", 0) == 7 && !LocaleNameToLCID(L"xx-YY", 0));
+    CHECK(LCIDToLocaleName(0x419, name, LOCALE_NAME_MAX_LENGTH, 0) == 6 && !wcscmp(name, L"ru-RU"));
+    CHECK(IsValidLocaleName(L"fr-FR") && IsValidLocale(0x40c, LCID_SUPPORTED) && !IsValidLocaleName(L"xx-YY"));
+    DWORD page = 0;
+    CHECK(GetLocaleInfoEx(L"ja-JP", LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, (LPWSTR)&page, 2) == 2 && page == 932);
+    CHECK(GetLocaleInfoW(0x407, LOCALE_SDECIMAL, wide, 16) == 2 && !wcscmp(wide, L","));
+    CHECK(GetUserDefaultLCID() == 0x409 && GetACP() == CP_UTF8);
+
+    // Two characters with two bytes each, and one that Western Europe does not have
+    CPINFO about;
+    BOOL is_lossy = FALSE;
+    char bytes[16];
+    CHECK(IsValidCodePage(932) && IsValidCodePage(1252) && !IsValidCodePage(4711));
+    CHECK(GetCPInfo(932, &about) && about.MaxCharSize == 2 && about.LeadByte[0] == 0x81 && !GetCPInfo(4711, &about));
+    CHECK(MultiByteToWideChar(932, 0, "\x93\xfa\x96\x7b", -1, wide, 16) == 3 && !wcscmp(wide, L"\x65e5\x672c"));
+    CHECK(WideCharToMultiByte(932, 0, wide, -1, NULL, 0, NULL, NULL) == 5);
+    CHECK(WideCharToMultiByte(932, 0, wide, -1, bytes, 16, NULL, NULL) == 5 && !strcmp(bytes, "\x93\xfa\x96\x7b"));
+    CHECK(WideCharToMultiByte(1252, 0, L"\xe9\x65e5", -1, bytes, 16, "#", &is_lossy) == 3 && is_lossy);
+    CHECK(!strcmp(bytes, "\xe9#"));
+
+    BOOL (WINAPI *installed)(ULONGLONG *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetPhysicallyInstalledSystemMemory");
+    ULONGLONG kilobytes = 0;
+    MEMORYSTATUSEX memory = {sizeof memory};
+    CHECK(installed && installed(&kilobytes) && GlobalMemoryStatusEx(&memory) && kilobytes >= memory.ullTotalPhys / 1024);
+    char place[8], place_exact[4];
+    CHECK(GetGeoInfoA(244, GEO_ISO2, place, 8, 0) == 3 && !strcmp(place, "US") && !GetGeoInfoA(244, GEO_ISO2, place_exact, 1, 0));
+    HMODULE crt = LoadLibraryA("ucrtbase.dll");
+    int (*is_unsigned)(void) = (void *)GetProcAddress(crt, "__initialize_lconv_for_unsigned_char");
+    char *(*conventions)(void) = (void *)GetProcAddress(crt, "localeconv");
+    double (*scale)(double, int) = (void *)GetProcAddress(crt, "scalbn");
+    CHECK(is_unsigned && conventions && scale && scale(1.5, 3) == 12);
+    size_t first_number = 10 * sizeof(char *);
+    CHECK(conventions()[first_number] == 127 && !is_unsigned() && (BYTE)conventions()[first_number] == 255);
+}
+static volatile LONG rings;
+static void CALLBACK ring(UINT id, UINT message, DWORD_PTR user, DWORD_PTR a, DWORD_PTR b) {
+    (void)message, (void)a, (void)b;
+    if (id && user == 77) InterlockedIncrement(&rings);
+}
+static DWORD WINAPI wait_for_it(void *event) {
+    return WaitForSingleObject(event, 10000);
+}
+static void pulses(void) {
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL), threads[2];
+    for (int i = 0; i < 2; i++) threads[i] = CreateThread(NULL, 0, wait_for_it, event, 0, NULL);
+    // Only those that wait already go on, so it takes more than one try if a thread is late.
+    for (int i = 0; i < 100 && WaitForMultipleObjects(2, threads, TRUE, 20) == WAIT_TIMEOUT; i++) CHECK(PulseEvent(event));
+    DWORD code = 1;
+    for (int i = 0; i < 2; i++) CHECK(GetExitCodeThread(threads[i], &code) && code == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(event, 0) == WAIT_TIMEOUT && !PulseEvent(NULL));
+    HMODULE native = GetModuleHandleA("ntdll.dll");
+    LONG (WINAPI *set_resolution)(ULONG, BOOLEAN, ULONG *) = (void *)GetProcAddress(native, "NtSetTimerResolution");
+    LONG (WINAPI *resolution)(ULONG *, ULONG *, ULONG *) = (void *)GetProcAddress(native, "NtQueryTimerResolution");
+    ULONG coarsest = 0, finest = 0, current = 0;
+    CHECK(resolution && !resolution(&coarsest, &finest, &current) && coarsest > finest && finest);
+    CHECK(set_resolution && !set_resolution(finest, TRUE, &current) && current == finest);
+}
+static void media_timers(void) {
+    pulses();
+    HMODULE media = LoadLibraryA("winmm.dll");
+    UINT (WINAPI *start)(UINT, UINT, void *, DWORD_PTR, UINT) = (void *)GetProcAddress(media, "timeSetEvent");
+    UINT (WINAPI *stop)(UINT) = (void *)GetProcAddress(media, "timeKillEvent");
+    CHECK(start && stop);
+    UINT again = start(5, 0, ring, 77, 1 /* TIME_PERIODIC */);
+    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(again && start(10, 0, event, 0, 0x10 /* TIME_CALLBACK_EVENT_SET */));
+    CHECK(WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 500 && rings < 3; i++) Sleep(10);
+    CHECK(rings >= 3 && stop(again) == 0 && stop(again) != 0 && !start(5, 0, NULL, 0, 0));
+    Sleep(50);
+    LONG before = rings;
+    Sleep(50);
+    CHECK(rings == before);
+
+    int (WINAPI *make_folders)(HWND, LPCWSTR, const SECURITY_ATTRIBUTES *) = (void *)GetProcAddress(LoadLibraryA("shell32.dll"), "SHCreateDirectoryExW");
+    WCHAR folder[MAX_PATH], above[MAX_PATH];
+    GetTempPathW(MAX_PATH, above);
+    swprintf(above + wcslen(above), 40, L"suttung-folders-%lu", GetCurrentProcessId());
+    swprintf(folder, MAX_PATH, L"%ls\\a\\b", above);
+    CHECK(make_folders && make_folders(NULL, folder, NULL) == 0 && GetFileAttributesW(folder) == FILE_ATTRIBUTE_DIRECTORY);
+    CHECK(make_folders(NULL, folder, NULL) == ERROR_ALREADY_EXISTS && make_folders(NULL, L"a\\b", NULL) == ERROR_BAD_PATHNAME);
+    CHECK(RemoveDirectoryW(folder) && (folder[wcslen(folder) - 2] = 0, RemoveDirectoryW(folder)) && RemoveDirectoryW(above));
+}
 #include "menus.h"
 int main(void) {
+    languages();
+    media_timers();
     test_menus();
     test_ole_arrays();
     more_functions();

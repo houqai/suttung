@@ -4,12 +4,13 @@ use crate::kernel32::{str_a, str_w};
 use crate::modules::api;
 use crate::ucrt::{set_errno, wcscmp, wcslen, Str};
 use std::ffi::{c_char, c_int};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const EILSEQ: c_int = 42;
 
 api! {
     _wsetlocale _create_locale _wcreate_locale _free_locale setlocale localeconv ___mb_cur_max_func ___lc_codepage_func mbrtowc wcrtomb mbsrtowcs
-    strcoll strxfrm wcscoll wcsxfrm strnlen wcsnlen towupper towlower wctype iswctype
+    strcoll strxfrm wcscoll wcsxfrm strnlen wcsnlen towupper towlower wctype iswctype __initialize_lconv_for_unsigned_char
 }
 
 /// Returns NULL for any other locale, which means "not available".
@@ -37,13 +38,24 @@ struct Lconv {
     numbers: [c_char; 8],
     wide: [&'static [u16; 2]; 8],
 }
-static LCONV: Lconv = Lconv {
-    text: [b".\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0"],
-    numbers: [c_char::MAX; 8], // "not specified"
-    wide: [&[b'.' as u16, 0], &[0, 0], &[0, 0], &[0, 0], &[0, 0], &[0, 0], &[0, 0], &[0, 0]],
-};
+/// The numbers are all "not specified", which is the largest value of `char`.
+const fn conventions(unspecified: c_char) -> Lconv {
+    Lconv {
+        text: [b".\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0", b"\0\0"],
+        numbers: [unspecified; 8],
+        wide: [&[b'.' as u16, 0], &[0, 0], &[0, 0], &[0, 0], &[0, 0], &[0, 0], &[0, 0], &[0, 0]],
+    }
+}
+static LCONV: Lconv = conventions(c_char::MAX);
+static LCONV_UNSIGNED: Lconv = conventions(-1); // 255 for programs whose `char` has no sign
+static IS_CHAR_UNSIGNED: AtomicBool = AtomicBool::new(false);
 unsafe extern "win64" fn localeconv() -> *const Lconv {
-    &LCONV
+    if IS_CHAR_UNSIGNED.load(Relaxed) { &LCONV_UNSIGNED } else { &LCONV }
+}
+/// Programs that were compiled with /J call this at the start.
+unsafe extern "win64" fn __initialize_lconv_for_unsigned_char() -> c_int {
+    IS_CHAR_UNSIGNED.store(true, Relaxed);
+    0
 }
 unsafe extern "win64" fn ___mb_cur_max_func() -> c_int {
     1

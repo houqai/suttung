@@ -22,6 +22,7 @@ api! {
     _dpcomp nan nanf
     nearbyintf modff expm1 log1p expm1f log1pf copysign copysignf _copysign _hypot _hypotf div ldiv lldiv llround llroundf
     _control87 _controlfp _controlfp_s _clearfp _statusfp
+    _strtoi64_l _strtoui64_l scalbn scalbnf _ldsign __fpe_flt_rounds fegetround fesetround _wputenv_s
     __sys_nerr __sys_errlist __doserrno _c_exit _getpid _wassert terminate _invoke_watson _invalid_parameter_noinfo
     _invalid_parameter_noinfo_noreturn _register_thread_local_exe_atexit_callback _seh_filter_exe _seh_filter_dll
     _XcptFilter _amsg_exit _purecall _crt_at_quick_exit quick_exit _set_new_handler _callnewh _get_heap_handle _heapchk
@@ -34,6 +35,45 @@ api! {
     _splitpath_s _wsplitpath_s _wmakepath_s
     __timezone __tzname __daylight _tzset _gmtime64_s _localtime64_s asctime _ctime64 _wctime64
     _Getdays _Getmonths _W_Getdays _W_Getmonths _Gettnames _W_Gettnames _Strftime _Wcsftime
+}
+
+// --- Numbers ---
+
+pub unsafe extern "win64" fn _strtoi64_l(s: Str, end: *mut *mut c_char, base: c_int, _locale: usize) -> i64 {
+    _strtoi64(s, end, base)
+}
+pub unsafe extern "win64" fn _strtoui64_l(s: Str, end: *mut *mut c_char, base: c_int, _locale: usize) -> u64 {
+    _strtoui64(s, end, base)
+}
+pub unsafe extern "win64" fn scalbn(x: f64, power: c_int) -> f64 {
+    extern "C" {
+        fn scalbn(x: f64, power: c_int) -> f64;
+    }
+    scalbn(x, power)
+}
+pub unsafe extern "win64" fn scalbnf(x: f32, power: c_int) -> f32 {
+    extern "C" {
+        fn scalbnf(x: f32, power: c_int) -> f32;
+    }
+    scalbnf(x, power)
+}
+/// `long double` is the same as `double` on Windows.
+pub unsafe extern "win64" fn _ldsign(x: f64) -> c_int {
+    _dsign(x)
+}
+/// Numbers are always rounded to the nearest one, which is 1 for FLT_ROUNDS and 0 for FE_TONEAREST.
+pub unsafe extern "win64" fn __fpe_flt_rounds() -> c_int {
+    1
+}
+pub unsafe extern "win64" fn fegetround() -> c_int {
+    0
+}
+/// Returns 0 if the mode is set.
+pub unsafe extern "win64" fn fesetround(mode: c_int) -> c_int {
+    if mode != 0 {
+        gunnlod::once("suttung: fesetround only knows rounding to the nearest number".into());
+    }
+    (mode != 0) as c_int
 }
 
 // --- Checked copies ---
@@ -967,6 +1007,9 @@ pub unsafe extern "win64" fn _wputenv(text: *const u16) -> c_int {
 }
 pub unsafe extern "win64" fn _putenv_s(name: Str, value: Str) -> c_int {
     if put_variable(&format!("{}={}", str_a(name), str_a(value))) == 0 { 0 } else { EINVAL }
+}
+pub unsafe extern "win64" fn _wputenv_s(name: *const u16, value: *const u16) -> c_int {
+    if put_variable(&format!("{}={}", str_w(name), str_w(value))) == 0 { 0 } else { EINVAL }
 }
 fn variable(name: &str) -> Option<String> {
     crate::kernel32::system::variable(name).map(|(_, value)| value)

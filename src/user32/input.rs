@@ -46,7 +46,7 @@ api! {
     LoadCursorA LoadCursorW CreateCursor DestroyCursor
     RegisterRawInputDevices GetRawInputData GetRawInputBuffer GetRawInputDeviceList
     GetRawInputDeviceInfoA GetRawInputDeviceInfoW DefRawInputProc GetRegisteredRawInputDevices
-    BlockInput RegisterTouchWindow
+    BlockInput RegisterTouchWindow GetLastInputInfo
 }
 
 #[derive(Clone, std::marker::Copy, PartialEq, Debug)]
@@ -380,8 +380,10 @@ pub fn deliver(root: Hwnd, event: Event) {
     };
     push(&mut state, thread, root, what);
 }
+static LAST_INPUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 fn push(state: &mut State, thread: u32, root: Hwnd, what: What) {
     let input = Input { root, what, at: state.input.cursor, time: ticks() as u32 };
+    LAST_INPUT.store(input.time, std::sync::atomic::Ordering::Relaxed);
     let Some(queue) = state.queues.get_mut(&thread) else { return };
     // Only the last of several movements counts.
     match queue.input.back_mut() {
@@ -990,7 +992,7 @@ unsafe extern "win64" fn GetDoubleClickTime() -> u32 {
 unsafe extern "win64" fn SwapMouseButton(_swap: Bool) -> Bool {
     0
 }
-unsafe extern "win64" fn GetCursorPos(out: *mut Point) -> Bool {
+pub unsafe extern "win64" fn GetCursorPos(out: *mut Point) -> Bool {
     let (held, at) = {
         let state = state();
         (state.input.held, state.input.cursor)
@@ -998,7 +1000,12 @@ unsafe extern "win64" fn GetCursorPos(out: *mut Point) -> Bool {
     *out = if held || cocoa::hidden() { at } else { cocoa::cursor_position() };
     1
 }
-unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> Bool {
+/// LASTINPUTINFO: its size, and when this program last got some input, as GetTickCount tells it.
+unsafe extern "win64" fn GetLastInputInfo(out: *mut [u32; 2]) -> Bool {
+    (*out)[1] = LAST_INPUT.load(std::sync::atomic::Ordering::Relaxed);
+    1
+}
+pub unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> Bool {
     {
         let mut state = state();
         if !state.input.steered && state.input.clip.is_some() && !state.input.is_cursor_shown() {

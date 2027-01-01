@@ -120,6 +120,30 @@ int main(int argc, char **argv) {
     CHECK(SystemParametersInfoW(SPI_GETICONMETRICS, sizeof icons, &icons, 0) && icons.lfFont.lfWeight == FW_NORMAL);
     HIGHCONTRASTW contrast = { sizeof contrast };
     CHECK(SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) && !(contrast.dwFlags & HCF_HIGHCONTRASTON));
+    // The trail behind the mouse: setting it has no address to write to.
+    int trail = 9, sonar = 9;
+    STICKYKEYS sticky = { sizeof sticky, 9 };
+    CHECK(SystemParametersInfoW(SPI_GETMOUSETRAILS, 0, &trail, 0) && !trail);
+    CHECK(SystemParametersInfoW(SPI_SETMOUSETRAILS, 0, NULL, 0));
+    CHECK(SystemParametersInfoW(SPI_GETMOUSESONAR, 0, &sonar, 0) && !sonar && SystemParametersInfoW(SPI_SETMOUSESONAR, 0, NULL, 0));
+    CHECK(SystemParametersInfoW(SPI_GETSTICKYKEYS, sizeof sticky, &sticky, 0) && !sticky.dwFlags && sticky.cbSize == sizeof sticky);
+    // The graphics card is among the devices.
+    HMODULE setup = LoadLibraryW(L"setupapi.dll");
+    HANDLE (WINAPI *devices)(const GUID *, LPCWSTR, HWND, DWORD) = (void *)GetProcAddress(setup, "SetupDiGetClassDevsW");
+    BOOL (WINAPI *next_device)(HANDLE, DWORD, void *) = (void *)GetProcAddress(setup, "SetupDiEnumDeviceInfo");
+    BOOL (WINAPI *about_device)(HANDLE, void *, DWORD, DWORD *, void *, DWORD, DWORD *) =
+        (void *)GetProcAddress(setup, "SetupDiGetDeviceRegistryPropertyW");
+    static const GUID display = {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+    static const GUID keyboards = {0x4d36e96b, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+    struct { DWORD size; GUID class_id; DWORD number; ULONG_PTR reserved; } device = { sizeof device };
+    HANDLE cards = devices(&display, NULL, NULL, 2);
+    DWORD wanted = 0;
+    WCHAR hardware[200];
+    CHECK(next_device(cards, 0, &device) && IsEqualGUID(&device.class_id, &display));
+    CHECK(!about_device(cards, &device, 1, NULL, NULL, 0, &wanted) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    CHECK(about_device(cards, &device, 1, NULL, hardware, sizeof hardware, &wanted) && !wcsncmp(hardware, L"PCI\\VEN_", 8));
+    CHECK(!hardware[wanted / 2 - 1] && !hardware[wanted / 2 - 2] && !next_device(cards, 1, &device));
+    CHECK(!next_device(devices(&keyboards, NULL, NULL, 2), 0, &device) && GetLastError() == ERROR_NO_MORE_ITEMS);
     HMODULE shcore = LoadLibraryW(L"shcore.dll");
     HRESULT (WINAPI *awareness)(HANDLE, int *) = (void *)GetProcAddress(shcore, "GetProcessDpiAwareness");
     HRESULT (WINAPI *monitor_dpi)(HMONITOR, int, UINT *, UINT *) = (void *)GetProcAddress(shcore, "GetDpiForMonitor");

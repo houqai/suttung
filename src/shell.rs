@@ -20,9 +20,7 @@ api! {
     SHGetFolderPathW SHGetFolderPathA ShellExecuteW CommandLineToArgvW DragAcceptFiles DragQueryFileW DragFinish
     GetFileVersionInfoA GetFileVersionInfoW GetFileVersionInfoSizeA GetFileVersionInfoSizeW VerQueryValueA VerQueryValueW
     GetFileVersionInfoSizeExW GetFileVersionInfoExW
-    SetupDiGetClassDevsA SetupDiGetClassDevsW SetupDiEnumDeviceInfo SetupDiEnumDeviceInterfaces
-    SetupDiGetDeviceInterfaceDetailA SetupDiGetDeviceInterfaceDetailW SetupDiGetDeviceRegistryPropertyA
-    SetupDiDestroyDeviceInfoList CM_Locate_DevNodeA CM_Get_Parent CM_Get_Device_IDA
+    SetupDiEnumDeviceInterfaces SetupDiGetDeviceInterfaceDetailA SetupDiGetDeviceInterfaceDetailW CM_Locate_DevNodeA CM_Get_Parent CM_Get_Device_IDA
     ImmAssociateContextEx ImmGetConversionStatus ImmSetConversionStatus
     ImmGetContext ImmReleaseContext ImmAssociateContext ImmGetCompositionStringW ImmSetCompositionStringW
     ImmSetCompositionWindow ImmSetCandidateWindow ImmGetCandidateListW ImmNotifyIME ImmGetIMEFileNameA
@@ -43,10 +41,10 @@ api! {
     CryptGetUserKey SystemFunction036
     OpenSCManagerA OpenSCManagerW OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx
     StartServiceA StartServiceW ControlService EnumServicesStatusW
-    SetupDiGetClassDevsExW SetupDiGetDevicePropertyW SetupDiOpenDevRegKey SetupGetInfDriverStoreLocationW CM_Get_Device_IDW
+    SetupDiOpenDevRegKey SetupGetInfDriverStoreLocationW CM_Get_Device_IDW
     ImmCreateContext ImmDestroyContext ImmGetDescriptionW ImmGetIMEFileNameW ImmGetOpenStatus ImmSetOpenStatus ImmGetVirtualKey ImmIsUIMessageA ImmIsUIMessageW ImmGetProperty
     CM_Get_Device_ID_ListW CM_Get_Device_ID_List_SizeW CM_Get_DevNode_PropertyW CM_Locate_DevNodeW CM_MapCrToWin32Err
-    SetupDiGetDeviceInstanceIdW SetupDiGetDeviceRegistryPropertyW ImmGetDefaultIMEWnd PrivilegeCheck
+    ImmGetDefaultIMEWnd PrivilegeCheck
     GetCurrentProcessExplicitAppUserModelID SetCurrentProcessExplicitAppUserModelID
     ShellExecuteA EventSetInformation EventWrite EventEnabled EventProviderEnabled
 }
@@ -684,20 +682,10 @@ unsafe extern "win64" fn VerQueryValueW(block: *const u16, path: *const u16, out
 
 // --- setupapi ---
 
-const NO_DEVICES: Handle = 0x5e70_0000;
+// The lists of devices are in `devices`. No device has interfaces.
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const CR_NO_SUCH_DEVNODE: u32 = 13;
 
-/// A list without devices.
-unsafe extern "win64" fn SetupDiGetClassDevsA(_class: usize, _enumerator: usize, _parent: usize, _flags: u32) -> Handle {
-    NO_DEVICES
-}
-unsafe extern "win64" fn SetupDiGetClassDevsW(_class: usize, _enumerator: usize, _parent: usize, _flags: u32) -> Handle {
-    NO_DEVICES
-}
-unsafe extern "win64" fn SetupDiEnumDeviceInfo(_list: Handle, _index: u32, _out: usize) -> Bool {
-    fail(ERROR_NO_MORE_ITEMS, 0)
-}
 unsafe extern "win64" fn SetupDiEnumDeviceInterfaces(
     _list: Handle, _device: usize, _class: usize, _index: u32, _out: usize,
 ) -> Bool {
@@ -713,14 +701,6 @@ unsafe extern "win64" fn SetupDiGetDeviceInterfaceDetailW(
 ) -> Bool {
     fail(ERROR_INVALID_HANDLE, 0)
 }
-unsafe extern "win64" fn SetupDiGetDeviceRegistryPropertyA(
-    _list: Handle, _device: usize, _property: u32, _kind: usize, _out: usize, _len: u32, _needed: usize,
-) -> Bool {
-    fail(ERROR_INVALID_HANDLE, 0)
-}
-unsafe extern "win64" fn SetupDiDestroyDeviceInfoList(_list: Handle) -> Bool {
-    1
-}
 unsafe extern "win64" fn CM_Locate_DevNodeA(_out: usize, _id: usize, _flags: u32) -> u32 {
     CR_NO_SUCH_DEVNODE
 }
@@ -731,16 +711,6 @@ unsafe extern "win64" fn CM_Get_Device_IDA(_device: u32, _out: usize, _len: u32,
     CR_NO_SUCH_DEVNODE
 }
 
-unsafe extern "win64" fn SetupDiGetDeviceInstanceIdW(
-    _list: Handle, _device: usize, _out: usize, _len: u32, _needed: usize,
-) -> Bool {
-    fail(ERROR_INVALID_HANDLE, 0)
-}
-unsafe extern "win64" fn SetupDiGetDeviceRegistryPropertyW(
-    _list: Handle, _device: usize, _property: u32, _kind: usize, _out: usize, _len: u32, _needed: usize,
-) -> Bool {
-    fail(ERROR_INVALID_HANDLE, 0)
-}
 unsafe extern "win64" fn CM_Locate_DevNodeW(_out: usize, _id: usize, _flags: u32) -> u32 {
     CR_NO_SUCH_DEVNODE
 }
@@ -762,16 +732,6 @@ unsafe extern "win64" fn CM_Get_Device_ID_ListW(_filter: usize, out: *mut u16, r
 }
 unsafe extern "win64" fn CM_MapCrToWin32Err(result: u32, default: u32) -> u32 {
     if result == 0 { 0 } else { default }
-}
-unsafe extern "win64" fn SetupDiGetClassDevsExW(
-    _class: usize, _enumerator: usize, _parent: usize, _flags: u32, _list: Handle, _computer: usize, _reserved: usize,
-) -> Handle {
-    NO_DEVICES
-}
-unsafe extern "win64" fn SetupDiGetDevicePropertyW(
-    _list: Handle, _device: usize, _key: usize, _kind: usize, _out: usize, _len: u32, _needed: usize, _flags: u32,
-) -> Bool {
-    fail(ERROR_INVALID_HANDLE, 0)
 }
 unsafe extern "win64" fn SetupDiOpenDevRegKey(
     _list: Handle, _device: usize, _scope: u32, _profile: u32, _kind: u32, _access: u32,

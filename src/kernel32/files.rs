@@ -555,7 +555,7 @@ unsafe extern "win64" fn CopyFileA(from: *const i8, to: *const i8, keep: Bool) -
 unsafe extern "win64" fn CopyFileW(from: *const u16, to: *const u16, keep: Bool) -> Bool {
     copy_file(&str_w(from), &str_w(to), keep)
 }
-type CopyProgress = unsafe extern "win64" fn(i64, i64, i64, i64, u32, u32, Handle, Handle, usize) -> u32;
+pub type CopyProgress = unsafe extern "win64" fn(i64, i64, i64, i64, u32, u32, Handle, Handle, usize) -> u32;
 unsafe fn copy_file_ex(
     from: &str, to: &str, progress: Option<CopyProgress>, data: usize, cancel: *const Bool, flags: u32,
 ) -> Bool {
@@ -611,7 +611,7 @@ unsafe extern "win64" fn CopyFileExA(
 ) -> Bool {
     copy_file_ex(&str_a(from), &str_a(to), progress, data, cancel, flags)
 }
-unsafe extern "win64" fn CopyFileExW(
+pub unsafe extern "win64" fn CopyFileExW(
     from: *const u16, to: *const u16, progress: Option<CopyProgress>, data: usize, cancel: *const Bool, flags: u32,
 ) -> Bool {
     copy_file_ex(&str_w(from), &str_w(to), progress, data, cancel, flags)

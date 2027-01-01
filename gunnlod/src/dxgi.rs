@@ -9,7 +9,7 @@ use crate::screen::{self, Screen};
 use crate::resource::{bind, create, create_view, Desc, Dimension, Resource, View, ViewKind};
 use crate::HOST;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -193,10 +193,19 @@ struct AdapterDesc {
 }
 narrow::shape!(AdapterDesc { name: [u16; 128], vendor: u32, device: u32, subsystem: u32, revision: u32, video_memory: usize,
     system_memory: usize, shared_memory: usize, luid: [u32; 2], flags: u32, preemption: [u32; 2] });
+pub const DRIVER_VERSION: [u16; 4] = [31, 0, 15, 5000];
+pub fn adapter_name() -> String {
+    let _pool = Pool::new();
+    metal::device().map_or(String::new(), |d| metal::text(msg!(d, "name"; Id)))
+}
 pub fn video_memory() -> usize {
     /// Programs of 32 bits cannot address more, and may take the number as signed.
     const MOST: usize = 0x7fff_0000;
-    let all = metal::device().map_or(0, |d| msg!(d, "recommendedMaxWorkingSetSize"; u64)) as usize;
+    // For trying out how much a program takes when it is told less.
+    static CHOSEN: OnceLock<Option<usize>> = OnceLock::new();
+    let chosen = CHOSEN.get_or_init(|| Some(std::env::var("GUNNLOD_VIDEO_MB").ok()?.parse::<usize>().ok()? << 20));
+    let all = || metal::device().map_or(0, |d| msg!(d, "recommendedMaxWorkingSetSize"; u64)) as usize;
+    let all = chosen.unwrap_or_else(all);
     if narrow::is_on() { all.min(MOST) } else { all }
 }
 unsafe extern "win64" fn GetAdapterDesc<const LEN: usize>(_this: This<Adapter>, out: *mut u8) -> Hresult {
@@ -209,7 +218,7 @@ unsafe extern "win64" fn GetAdapterDesc<const LEN: usize>(_this: This<Adapter>, 
         name: [0; 128], vendor: APPLE, device: 1, subsystem: 0, revision: 0, video_memory: video_memory(), system_memory: 0,
         shared_memory: video_memory(), luid: [LUID as u32, (LUID >> 32) as u32], flags: 0, preemption: [0; 2],
     };
-    let name = metal::device().map_or(String::new(), |d| metal::text(msg!(d, "name"; Id)));
+    let name = adapter_name();
     for (to, from) in desc.name[..127].iter_mut().zip(name.encode_utf16()) {
         *to = from;
     }
@@ -239,7 +248,7 @@ unsafe extern "win64" fn EnumOutputs(_this: This<Adapter>, index: u32, out: *mut
 }
 unsafe extern "win64" fn CheckInterfaceSupport(_this: This<Adapter>, _id: *const Guid, version: *mut u64) -> Hresult {
     if !version.is_null() {
-        *version = 31 << 48 | 15 << 16 | 5000;
+        *version = DRIVER_VERSION.iter().fold(0, |all, n| all << 16 | u64::from(*n));
     }
     S_OK
 }

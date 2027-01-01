@@ -17,7 +17,84 @@ api! {
     CreateJobObjectA CreateJobObjectW AssignProcessToJobObject SetInformationJobObject
     GetNumaNodeProcessorMask GetNumaNodeProcessorMaskEx GetNumaProcessorNode GetNumaProcessorNodeEx
     GetThreadIdealProcessorEx QueryUnbiasedInterruptTime GetProcessIoCounters QueryProcessCycleTime
-    QueryIdleProcessorCycleTime GetCurrentThreadStackLimits
+    QueryIdleProcessorCycleTime GetCurrentThreadStackLimits GetThreadErrorMode FatalAppExitA GetSystemFirmwareTable
+    GetProcessMitigationPolicy ReadConsoleA ReadDirectoryChangesW WriteFileEx HeapWalk GetWriteWatch
+    WerRegisterCustomMetadata WerUnregisterCustomMetadata QueryIoRingCapabilities CreateIoRing CopyFile2 QueryThreadCycleTime
+    GetConsoleScreenBufferInfoEx SetConsoleScreenBufferInfoEx SetCurrentConsoleFontEx GetNamedPipeClientProcessId
+}
+/// COPYFILE2_EXTENDED_PARAMETERS begins with its size and the same flags that CopyFileEx has. Returns an HRESULT.
+unsafe extern "win64" fn CopyFile2(from: *const u16, to: *const u16, more: *const [u32; 2]) -> u32 {
+    let flags = if more.is_null() { 0 } else { (*more)[1] };
+    if crate::kernel32::files::CopyFileExW(from, to, None, 0, std::ptr::null(), flags) != 0 {
+        return 0;
+    }
+    0x8007_0000 | crate::kernel32::GetLastError()
+}
+/// In nanoseconds, and only for the thread that asks.
+unsafe extern "win64" fn QueryThreadCycleTime(_thread: Handle, out: *mut u64) -> Bool {
+    extern "C" {
+        fn clock_gettime_nsec_np(clock: u32) -> u64;
+    }
+    const CLOCK_THREAD_CPUTIME_ID: u32 = 16;
+    *out = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    1
+}
+/// Errors are never shown in windows, so there is no mode either.
+unsafe extern "win64" fn GetThreadErrorMode() -> u32 {
+    0
+}
+unsafe extern "win64" fn FatalAppExitA(_action: u32, text: *const i8) {
+    eprintln!("suttung: the program ends itself: {}", str_a(text));
+    crate::thread::exit_process(3)
+}
+macro_rules! no_kernel {
+    ($($name:ident($($p:ident)*))*) => {
+        $(unsafe extern "win64" fn $name($($p: usize),*) -> Bool {
+            once(format!("suttung: {} is not supported", stringify!($name)));
+            fail(ERROR_NOT_SUPPORTED, 0)
+        })*
+    };
+}
+// parameters: 4 GetSystemFirmwareTable
+// parameters: 5 ReadConsoleA WriteFileEx
+// parameters: 2 HeapWalk GetConsoleScreenBufferInfoEx SetConsoleScreenBufferInfoEx GetNamedPipeClientProcessId
+// parameters: 3 SetCurrentConsoleFontEx
+// parameters: 8 ReadDirectoryChangesW
+no_kernel! {
+    GetConsoleScreenBufferInfoEx(_a _b) SetConsoleScreenBufferInfoEx(_a _b) GetNamedPipeClientProcessId(_a _b)
+    SetCurrentConsoleFontEx(_a _b _c)
+    GetSystemFirmwareTable(_a _b _c _d) ReadConsoleA(_a _b _c _d _e) WriteFileEx(_a _b _c _d _e) HeapWalk(_a _b)
+    ReadDirectoryChangesW(_a _b _c _d _e _f _g _h)
+}
+/// This one tells of a failure with a number that is not 0.
+unsafe extern "win64" fn GetWriteWatch(
+    _flags: u32, _start: usize, _size: usize, _out: usize, _count: usize, _unit: usize,
+) -> u32 {
+    once("suttung: GetWriteWatch is not supported".into());
+    fail(ERROR_NOT_SUPPORTED, u32::MAX)
+}
+/// None of the restrictions that a program can put on itself are in force.
+unsafe extern "win64" fn GetProcessMitigationPolicy(_process: Handle, _what: i32, out: *mut u8, len: usize) -> Bool {
+    if out.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    std::ptr::write_bytes(out, 0, len);
+    1
+}
+/// Nobody sends reports about crashes, so the notes for them have no reader.
+unsafe extern "win64" fn WerRegisterCustomMetadata(_key: usize, _value: usize) -> u32 {
+    0
+}
+unsafe extern "win64" fn WerUnregisterCustomMetadata(_key: usize) -> u32 {
+    0
+}
+const E_NOTIMPL: u32 = 0x8000_4001;
+/// Programs read files in the usual way then. This is new in Windows 11.
+unsafe extern "win64" fn QueryIoRingCapabilities(_out: usize) -> u32 {
+    E_NOTIMPL
+}
+unsafe extern "win64" fn CreateIoRing(_version: u32, _flags: u64, _submissions: u32, _completions: u32, _out: usize) -> u32 {
+    E_NOTIMPL
 }
 /// Only the versions of DLLs depend on these contexts, and there is one of each here.
 const CONTEXT: Handle = 0x5ac7_0000;
@@ -145,10 +222,140 @@ unsafe extern "win64" fn QueryIdleProcessorCycleTime(len: *mut u32, out: *mut u6
     1
 }
 
+// --- Functions that always fail ---
+
+/// Each one has the error and the result that programs know from Windows.
+macro_rules! always {
+    ($($name:ident($($p:ident)*) = $error:expr, $result:expr;)*) => {
+        $(unsafe extern "win64" fn $name($($p: usize),*) -> u32 {
+            once(format!("suttung: {} is not supported", stringify!($name)));
+            fail($error, $result)
+        })*
+    };
+}
+const ERROR_NOT_FOUND: u32 = 1168;
+const ERROR_NO_SUCH_LOGON_SESSION: u32 = 1312;
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_NO_SUCH_DEVICE: u32 = 433;
+api! {
+    lookup_symbols: SymInitialize SymInitializeW SymCleanup SymSetOptions SymGetOptions SymGetLineFromAddr64 SymGetModuleBase64
+    SymGetModuleInfo64 SymGetModuleInfoW64 SymGetSymFromAddr64 SymFromAddr SymLoadModule64 SymLoadModuleExW SymUnloadModule64
+    SymSetSearchPath SymSetSearchPathW SymGetSearchPathW SymRefreshModuleList SymSrvStoreFileW
+}
+api! { lookup_counters: PdhOpenQueryW PdhAddCounterW PdhCollectQueryData PdhGetFormattedCounterValue PdhCloseQuery }
+api! { lookup_reports: ReportFault }
+api! { lookup_passwords: CredReadW CredWriteW CredDeleteW CredFree }
+api! { lookup_routes: GetIpForwardTable IcmpCreateFile IcmpCloseHandle IcmpSendEcho }
+api! {
+    lookup_devices: SetupDiGetDeviceInterfacePropertyW SetupDiOpenDeviceInterfaceW SetupDiClassGuidsFromNameA
+    CM_Get_DevNode_Status
+}
+api! { lookup_input_methods: ImmDisableIME }
+// parameters: 1 SymCleanup SymRefreshModuleList PdhCollectQueryData PdhCloseQuery IcmpCloseHandle
+// parameters: 2 SymGetModuleBase64 SymSetSearchPath SymSetSearchPathW SymUnloadModule64 ReportFault CredWriteW
+// parameters: 3 SymInitialize SymInitializeW SymGetModuleInfo64 SymGetModuleInfoW64 SymGetSearchPathW PdhOpenQueryW CredDeleteW
+// parameters: 3 GetIpForwardTable
+// parameters: 4 SymGetLineFromAddr64 SymGetSymFromAddr64 SymFromAddr PdhAddCounterW PdhGetFormattedCounterValue CredReadW
+// parameters: 4 SetupDiOpenDeviceInterfaceW SetupDiClassGuidsFromNameA CM_Get_DevNode_Status
+// parameters: 5 SymSrvStoreFileW
+// parameters: 6 SymLoadModule64
+// parameters: 8 SymLoadModuleExW IcmpSendEcho SetupDiGetDeviceInterfacePropertyW
+always! {
+    // The names of functions in a program, which are in files of its maker.
+    SymInitialize(_a _b _c) = ERROR_NOT_SUPPORTED, 0;
+    SymInitializeW(_a _b _c) = ERROR_NOT_SUPPORTED, 0;
+    SymCleanup(_a) = ERROR_INVALID_HANDLE, 0;
+    SymGetLineFromAddr64(_a _b _c _d) = ERROR_MOD_NOT_FOUND, 0;
+    SymGetModuleBase64(_a _b) = ERROR_MOD_NOT_FOUND, 0;
+    SymGetModuleInfo64(_a _b _c) = ERROR_MOD_NOT_FOUND, 0;
+    SymGetModuleInfoW64(_a _b _c) = ERROR_MOD_NOT_FOUND, 0;
+    SymGetSymFromAddr64(_a _b _c _d) = ERROR_MOD_NOT_FOUND, 0;
+    SymFromAddr(_a _b _c _d) = ERROR_MOD_NOT_FOUND, 0;
+    SymLoadModule64(_a _b _c _d _e _f) = ERROR_MOD_NOT_FOUND, 0;
+    SymLoadModuleExW(_a _b _c _d _e _f _g _h) = ERROR_MOD_NOT_FOUND, 0;
+    SymUnloadModule64(_a _b) = ERROR_MOD_NOT_FOUND, 0;
+    SymSetSearchPath(_a _b) = ERROR_INVALID_HANDLE, 0;
+    SymSetSearchPathW(_a _b) = ERROR_INVALID_HANDLE, 0;
+    SymGetSearchPathW(_a _b _c) = ERROR_INVALID_HANDLE, 0;
+    SymRefreshModuleList(_a) = ERROR_INVALID_HANDLE, 0;
+    SymSrvStoreFileW(_a _b _c _d _e) = ERROR_NOT_SUPPORTED, 0;
+    // Counters of the system. The result is the error, PDH_CSTATUS_NO_MACHINE or PDH_INVALID_HANDLE.
+    PdhOpenQueryW(_a _b _c) = 0, 0x8000_07d0;
+    PdhAddCounterW(_a _b _c _d) = 0, 0xc000_0bbc;
+    PdhCollectQueryData(_a) = 0, 0xc000_0bbc;
+    PdhGetFormattedCounterValue(_a _b _c _d) = 0, 0xc000_0bbc;
+    PdhCloseQuery(_a) = 0, 0xc000_0bbc;
+    ReportFault(_a _b) = 0, 3; // frrvErr
+    // There is no store for passwords.
+    CredReadW(_a _b _c _d) = ERROR_NOT_FOUND, 0;
+    CredWriteW(_a _b) = ERROR_NO_SUCH_LOGON_SESSION, 0;
+    CredDeleteW(_a _b _c) = ERROR_NOT_FOUND, 0;
+    GetIpForwardTable(_a _b _c) = ERROR_NOT_SUPPORTED, ERROR_NOT_SUPPORTED;
+    IcmpCloseHandle(_a) = ERROR_INVALID_HANDLE, 0;
+    IcmpSendEcho(_a _b _c _d _e _f _g _h) = ERROR_INVALID_HANDLE, 0;
+    SetupDiGetDeviceInterfacePropertyW(_a _b _c _d _e _f _g _h) = ERROR_NO_SUCH_DEVICE, 0;
+    SetupDiOpenDeviceInterfaceW(_a _b _c _d) = ERROR_NO_SUCH_DEVICE, 0;
+    SetupDiClassGuidsFromNameA(_a _b _c _d) = ERROR_NOT_SUPPORTED, 0;
+    CM_Get_DevNode_Status(_a _b _c _d) = 0, 13; // CR_NO_SUCH_DEVNODE
+}
+unsafe extern "win64" fn SymSetOptions(options: u32) -> u32 {
+    options
+}
+unsafe extern "win64" fn SymGetOptions() -> u32 {
+    0
+}
+unsafe extern "win64" fn CredFree(_memory: usize) {}
+unsafe extern "win64" fn IcmpCreateFile() -> Handle {
+    once("suttung: IcmpCreateFile is not supported".into());
+    fail(ERROR_NOT_SUPPORTED, usize::MAX)
+}
+/// Input methods of Windows are never there.
+unsafe extern "win64" fn ImmDisableIME(_thread: u32) -> Bool {
+    1
+}
+
+// --- shell32 ---
+
+api! { lookup_shell: SHCreateDirectoryExW }
+/// Also makes the folders above it. Returns an error.
+unsafe extern "win64" fn SHCreateDirectoryExW(_hwnd: usize, path: *const u16, _security: usize) -> u32 {
+    const ERROR_PATH_NOT_FOUND: u32 = 3;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_BAD_PATHNAME: u32 = 161;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let path = str_w(path);
+    if !path.starts_with("\\\\") && path.as_bytes().get(1) != Some(&b':') {
+        return ERROR_BAD_PATHNAME;
+    }
+    let Some(path) = crate::kernel32::unix_path(&path) else { return ERROR_PATH_NOT_FOUND };
+    let path = std::path::PathBuf::from(path.to_string_lossy().as_ref());
+    if path.exists() {
+        return ERROR_ALREADY_EXISTS;
+    }
+    if std::fs::create_dir_all(path).is_ok() { 0 } else { ERROR_ACCESS_DENIED }
+}
+
 // --- user32 ---
 
 api! { lookup_user: wsprintfA wsprintfW LoadAcceleratorsW AddClipboardFormatListener
-    RemoveClipboardFormatListener ActivateKeyboardLayout }
+    RemoveClipboardFormatListener ActivateKeyboardLayout GetPhysicalCursorPos SetPhysicalCursorPos
+    LogicalToPhysicalPoint PhysicalToLogicalPoint RealGetWindowClassA }
+// Windows are never stretched, so both kinds of places are the same.
+unsafe extern "win64" fn GetPhysicalCursorPos(out: *mut crate::user32::Point) -> Bool {
+    crate::user32::input::GetCursorPos(out)
+}
+unsafe extern "win64" fn SetPhysicalCursorPos(x: i32, y: i32) -> Bool {
+    crate::user32::input::SetCursorPos(x, y)
+}
+unsafe extern "win64" fn LogicalToPhysicalPoint(_hwnd: usize, _point: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn PhysicalToLogicalPoint(_hwnd: usize, _point: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn RealGetWindowClassA(hwnd: usize, out: *mut u8, room: u32) -> u32 {
+    crate::user32::GetClassNameA(hwnd, out, room as i32) as u32
+}
 /// Tables of keys in the resources of a program.
 unsafe extern "win64" fn LoadAcceleratorsW(_module: Handle, _name: usize) -> Handle {
     const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
@@ -210,7 +417,10 @@ unsafe extern "win64" fn wsprintfW(_out: *mut u16, _format: *const u16) -> c_int
 
 api! {
     lookup_paths: PathCombineA PathCombineW PathCanonicalizeA PathCanonicalizeW PathRenameExtensionW PathStripPathA PathRemoveFileSpecA PathFindExtensionW PathRemoveExtensionW
-    PathStripToRootW PathIsUNCW SHStrDupW AssocQueryStringW
+    PathStripToRootW PathIsUNCA PathIsUNCW SHStrDupW AssocQueryStringW
+}
+unsafe extern "win64" fn PathIsUNCA(path: *const i8) -> Bool {
+    (!path.is_null() && str_a(path).starts_with("\\\\")) as Bool
 }
 const MAX_PATH: usize = 260;
 /// Takes parts like ".." out without looking at the disk.
@@ -671,18 +881,29 @@ unsafe extern "win64" fn CallNtPowerInformation(_what: i32, _in: usize, _in_len:
 
 // --- advapi32 ---
 
-api! { lookup_keys: CryptImportKey CryptDestroyKey CryptEncrypt }
+api! {
+    lookup_keys: CryptImportKey CryptDestroyKey CryptEncrypt CryptDecrypt CryptExportKey CryptSetHashParam CryptGetProvParam
+    CryptSignHashW
+}
 macro_rules! no_keys {
-    ($($name:ident)*) => {
-        $(unsafe extern "win64" fn $name() -> Bool {
+    ($($name:ident($($p:ident)*))*) => {
+        $(unsafe extern "win64" fn $name($($p: usize),*) -> Bool {
             const NTE_BAD_KEY: u32 = 0x8009_0003;
             once(format!("suttung: {} is not supported", stringify!($name)));
             fail(NTE_BAD_KEY, 0)
         })*
     };
 }
-// parameters: 0 CryptImportKey CryptDestroyKey CryptEncrypt
-no_keys! { CryptImportKey CryptDestroyKey CryptEncrypt }
+// parameters: 1 CryptDestroyKey
+// parameters: 4 CryptSetHashParam
+// parameters: 5 CryptGetProvParam
+// parameters: 6 CryptImportKey CryptDecrypt CryptExportKey CryptSignHashW
+// parameters: 7 CryptEncrypt
+no_keys! {
+    CryptImportKey(_a _b _c _d _e _f) CryptDestroyKey(_a) CryptEncrypt(_a _b _c _d _e _f _g) CryptDecrypt(_a _b _c _d _e _f)
+    CryptExportKey(_a _b _c _d _e _f) CryptSetHashParam(_a _b _c _d) CryptGetProvParam(_a _b _c _d _e)
+    CryptSignHashW(_a _b _c _d _e _f)
+}
 
 #[cfg(test)]
 mod tests {

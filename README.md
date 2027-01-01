@@ -232,6 +232,8 @@ neither do games that need protection against cheating.
   or missing root arguments, missing or invalid vertex and index buffers, inconsistent buffer and
   texture transitions within a command list, and copies of resources in the wrong state. It does
   not check most other misuse of the API.
+- In bcrypt: everything but hashes, random numbers and AES in the modes CBC, ECB and GCM. Signatures and keys in pairs
+  are missing, and programs are told so.
 - OpenGL.
 - Files of `mmio` have no procedures of the program.
 - In the compiler for HLSL: numbers of 64 bits, interfaces and namespaces, effects of Direct3D 9 and 11, showing the

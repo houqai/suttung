@@ -1,7 +1,8 @@
 //! Hashes: the functions of bcrypt.dll, and the older ones of advapi32.dll. macOS does the work.
 //!
-//! Other algorithms are not known. Programs get an error for them, when they ask for the algorithm.
+//! AES is in `ciphers`. Programs get an error for all other algorithms, when they ask for one.
 #![allow(non_snake_case)]
+use crate::ciphers;
 use crate::kernel32::{fail, str_w, Bool, ERROR_INVALID_HANDLE};
 use crate::modules::{api, Handle};
 use crate::sync::{self, Kind};
@@ -166,6 +167,10 @@ unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
     }
     *out = 0;
     let name = str_w(name);
+    if name.eq_ignore_ascii_case("AES") && flags & HMAC == 0 {
+        *out = ciphers::open();
+        return STATUS_SUCCESS;
+    }
     let first = if flags & HMAC != 0 { FIRST_KEYED } else { FIRST_PLAIN };
     let found = ALGORITHMS.iter().position(|a| a.name.eq_ignore_ascii_case(&name)).map(|i| first + i * 0x10);
     let Some(handle) = found.or(name.eq_ignore_ascii_case("RNG").then_some(RANDOM)) else {
@@ -175,21 +180,29 @@ unsafe extern "win64" fn BCryptOpenAlgorithmProvider(
     *out = handle;
     STATUS_SUCCESS
 }
-unsafe extern "win64" fn BCryptCloseAlgorithmProvider(_algorithm: usize, _flags: u32) -> u32 {
+unsafe extern "win64" fn BCryptCloseAlgorithmProvider(algorithm: usize, _flags: u32) -> u32 {
+    ciphers::close(algorithm);
     STATUS_SUCCESS
 }
-/// For algorithms and for hashes.
+/// For algorithms, hashes and keys.
 unsafe extern "win64" fn BCryptGetProperty(
     object: usize, name: *const u16, out: *mut u8, room: u32, len: *mut u32, _flags: u32,
 ) -> u32 {
     let hash = || sync::other::<Shared>(object).map(|h| h.0.lock().unwrap().algorithm);
-    let Some(algorithm) = by_handle(object).map(|(a, _)| a).or_else(hash) else { return STATUS_INVALID_HANDLE };
-    let value = match &*str_w(name) {
-        "ObjectLength" => (size_of::<State>() as u32).to_le_bytes().to_vec(),
-        "HashDigestLength" => (algorithm.size as u32).to_le_bytes().to_vec(),
-        "HashBlockLength" => (algorithm.block as u32).to_le_bytes().to_vec(),
-        "AlgorithmName" => algorithm.name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
-        _ => return STATUS_NOT_SUPPORTED,
+    let name = str_w(name);
+    let value = match by_handle(object).map(|(a, _)| a).or_else(hash) {
+        Some(algorithm) => match &*name {
+            "ObjectLength" => (size_of::<State>() as u32).to_le_bytes().to_vec(),
+            "HashDigestLength" => (algorithm.size as u32).to_le_bytes().to_vec(),
+            "HashBlockLength" => (algorithm.block as u32).to_le_bytes().to_vec(),
+            "AlgorithmName" => algorithm.name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
+            _ => return STATUS_NOT_SUPPORTED,
+        },
+        None => match ciphers::property(object, &name) {
+            Some(Some(value)) => value,
+            Some(None) => return STATUS_NOT_SUPPORTED,
+            None => return STATUS_INVALID_HANDLE,
+        },
     };
     if !len.is_null() {
         *len = value.len() as u32;

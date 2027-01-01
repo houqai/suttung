@@ -52,7 +52,7 @@ pub use calls::blocks::{
 };
 pub use effects::{D3D10CreateEffectFromMemory, D3D10CreateEffectPoolFromMemory};
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
-pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2, LUID};
+pub use dxgi::{adapter_name, CreateDXGIFactory, CreateDXGIFactory2, DRIVER_VERSION, LUID};
 pub use reflect::{
     D3D10ReflectShader, D3DCreateBlob, D3DGetInputAndOutputSignatureBlob, D3DGetInputSignatureBlob, D3DGetOutputSignatureBlob, D3DReflect,
 };

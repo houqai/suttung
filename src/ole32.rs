@@ -18,7 +18,7 @@ const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
 api! {
     CoInitialize CoInitializeEx CoUninitialize OleInitialize OleUninitialize CoCreateInstance CoGetContextToken CoGetApartmentType
     CoTaskMemAlloc CoTaskMemRealloc CoTaskMemFree CoGetMalloc PropVariantClear
-    CLSIDFromString IIDFromString StringFromGUID2 CoCreateGuid IsEqualGUID
+    CLSIDFromString IIDFromString StringFromCLSID StringFromGUID2 CoCreateGuid IsEqualGUID
     SysAllocString SysAllocStringLen SysReAllocStringLen SysFreeString SysStringLen SysStringByteLen
     GetErrorInfo SetErrorInfo
     PropVariantCopy VariantInit VariantClear VariantCopy
@@ -386,6 +386,17 @@ unsafe extern "win64" fn CLSIDFromString(text: *const u16, out: *mut Guid) -> u3
 }
 unsafe extern "win64" fn IIDFromString(text: *const u16, out: *mut Guid) -> u32 {
     CLSIDFromString(text, out)
+}
+/// The program frees the text with CoTaskMemFree.
+unsafe extern "win64" fn StringFromCLSID(guid: *const Guid, out: *mut *mut u16) -> u32 {
+    const E_OUTOFMEMORY: u32 = 0x8007_000e;
+    const LEN: usize = 39;
+    *out = CoTaskMemAlloc(LEN * 2).cast();
+    if (*out).is_null() {
+        return E_OUTOFMEMORY;
+    }
+    StringFromGUID2(guid, *out, LEN as i32);
+    S_OK
 }
 /// Returns the length with the NUL, or 0 if there is no room.
 unsafe extern "win64" fn StringFromGUID2(guid: *const Guid, out: *mut u16, room: i32) -> i32 {

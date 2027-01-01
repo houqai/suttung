@@ -482,7 +482,7 @@ fn class_name(hwnd: Hwnd) -> String {
     let state = state();
     state.get(hwnd).map_or(String::new(), |w| state.class_of(w).name.clone())
 }
-unsafe extern "win64" fn GetClassNameA(hwnd: Hwnd, out: *mut u8, room: i32) -> i32 {
+pub unsafe extern "win64" fn GetClassNameA(hwnd: Hwnd, out: *mut u8, room: i32) -> i32 {
     give_text(class_name(hwnd).as_bytes(), out, room)
 }
 unsafe extern "win64" fn GetClassNameW(hwnd: Hwnd, out: *mut u16, room: i32) -> i32 {
