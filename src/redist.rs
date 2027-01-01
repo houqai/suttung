@@ -108,7 +108,12 @@ fn find_installer(series: &Series, program: &Path) -> Option<PathBuf> {
 /// The file of a DLL. `name` must be in lower case. The first time, this unpacks all of its series.
 pub fn find(name: &str, program: &Path) -> Option<PathBuf> {
     static UNPACKED: [OnceLock<()>; SERIES.len()] = [const { OnceLock::new() }; SERIES.len()];
-    let index = series_for(name)?;
+    let Some(index) = series_for(name) else {
+        // The installer of DirectX is in a folder beside those of Visual C++.
+        let local = program.ancestors().find(|p| p.ends_with("steamapps/common")).map(|p| p.join(COMMON_REDIST));
+        let roots = local.into_iter().chain(ROOTS.get().into_iter().flatten().cloned());
+        return crate::directx::find(name, folder()?, roots.map(|r| r.with_file_name("DirectX").join("Jun2010")));
+    };
     let series = &SERIES[index];
     let root = folder()?;
     let target = if series.subdir.is_empty() { root.to_path_buf() } else { root.join(series.subdir) };

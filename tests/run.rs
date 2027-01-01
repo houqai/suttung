@@ -214,25 +214,53 @@ fn rare_functions() {
     assert_eq!(run_ok(&exe, 42), "");
 }
 
+/// A single uncompressed file in a CAB.
+fn cabinet(name: &str, data: &[u8]) -> Vec<u8> {
+    let offset = 61 + name.len();
+    let size = offset + 8 + data.len();
+    let mut cab = b"MSCF\0\0\0\0".to_vec();
+    for word in [size, 0, 44, 0, 0x10301, 1, 0, offset, 1, data.len(), 0, 0, 0] {
+        cab.extend((word as u32).to_le_bytes());
+    }
+    cab.extend(name.as_bytes());
+    cab.extend([0; 5]);
+    for _ in 0..2 {
+        cab.extend(u16::try_from(data.len()).unwrap().to_le_bytes());
+    }
+    cab.extend(data);
+    assert_eq!(cab.len(), size);
+    cab
+}
+
+#[test]
+fn xaudio_from_directx() {
+    let exe = build("xaudio", &["-static", "-lole32", "-luuid"]);
+    let dir = exe.with_extension("home");
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    let installer = dir.join("steamapps/common/Steamworks Shared/_CommonRedist/DirectX/Jun2010");
+    std::fs::create_dir_all(&installer).unwrap();
+    let run = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_suttung")).arg(&exe).current_dir(&dir)
+            .env("HOME", &dir).env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &dir).env("SUTTUNG_HIDDEN", "1")
+            .output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    // Without the installer, the program gets an error and can go on.
+    let (code, text) = run();
+    assert!(code == Some(2) && text.contains("xaudio2_7.dll is missing"), "{code:?} {text}");
+    compile(&dir, "xaudio.c", &["-DLIBRARY", "-ffreestanding"], "library.o");
+    link(&dir, &["-shared", "-nostdlib", "-Wl,--entry=0,--export-all-symbols", "library.o", "-lkernel32", "-luuid", "-s", "-o", "XAudio2_7.dll"]);
+    let dll = std::fs::read(dir.join("XAudio2_7.dll")).unwrap();
+    std::fs::remove_file(dir.join("XAudio2_7.dll")).unwrap();
+    std::fs::write(installer.join("Jun2010_XAudio_x64.cab"), cabinet("XAudio2_7.dll", &dll)).unwrap();
+    assert_eq!(run(), (Some(42), String::new()));
+}
+
 #[test]
 fn first_runtime_load() {
-    // A single uncompressed file in a CAB, nested as in the redistributable.
-    fn cabinet(name: &str, data: &[u8]) -> Vec<u8> {
-        let offset = 61 + name.len();
-        let size = offset + 8 + data.len();
-        let mut cab = b"MSCF\0\0\0\0".to_vec();
-        for word in [size, 0, 44, 0, 0x10301, 1, 0, offset, 1, data.len(), 0, 0, 0] {
-            cab.extend((word as u32).to_le_bytes());
-        }
-        cab.extend(name.as_bytes());
-        cab.extend([0; 5]);
-        for _ in 0..2 {
-            cab.extend(u16::try_from(data.len()).unwrap().to_le_bytes());
-        }
-        cab.extend(data);
-        assert_eq!(cab.len(), size);
-        cab
-    }
+    // The file is nested as in the redistributable.
     let exe = build("redist", FREESTANDING);
     let dir = exe.with_extension("home");
     if dir.exists() {

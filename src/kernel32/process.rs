@@ -68,7 +68,8 @@ extern "C" {
 unsafe extern "win64" fn HeapCreate(flags: u32, _size: usize, _max: usize) -> Handle {
     const ENABLE_EXECUTE: u32 = 0x4_0000;
     static CREATED: AtomicUsize = AtomicUsize::new(2);
-    if flags & ENABLE_EXECUTE != 0 { heap::create() } else { CREATED.fetch_add(1, SeqCst) }
+    let is_executable = flags & ENABLE_EXECUTE != 0;
+    if is_executable || heap::wants_low() { heap::create(is_executable) } else { CREATED.fetch_add(1, SeqCst) }
 }
 /// Only the heap of the process is listed. The others have no memory of their own either.
 unsafe extern "win64" fn GetProcessHeaps(room: u32, out: *mut Handle) -> u32 {
@@ -93,7 +94,7 @@ unsafe extern "win64" fn Heap32Next(_out: usize) -> Bool {
 }
 /// Programs may destroy a heap instead of freeing its blocks. Those are lost.
 unsafe extern "win64" fn HeapDestroy(heap: Handle) -> Bool {
-    if heap::is_executable(heap) && !heap::destroy(heap) {
+    if heap::has_own_pages(heap) && !heap::destroy(heap) {
         return fail(ERROR_INVALID_HANDLE, 0);
     }
     1
@@ -104,7 +105,7 @@ unsafe extern "win64" fn HeapReAlloc(heap: Handle, flags: u32, p: *mut c_void, n
     if p.is_null() {
         return std::ptr::null_mut();
     }
-    if heap::is_executable(heap) {
+    if heap::has_own_pages(heap) {
         let Some(old) = heap::size(heap, p as usize) else { return fail(ERROR_INVALID_PARAMETER, std::ptr::null_mut()) };
         if flags & IN_PLACE_ONLY != 0 {
             return if n <= old { p } else { std::ptr::null_mut() };
@@ -130,7 +131,7 @@ unsafe extern "win64" fn HeapReAlloc(heap: Handle, flags: u32, p: *mut c_void, n
     new
 }
 unsafe extern "win64" fn HeapSize(heap: Handle, _flags: u32, p: *mut c_void) -> usize {
-    if heap::is_executable(heap) {
+    if heap::has_own_pages(heap) {
         return heap::size(heap, p as usize).unwrap_or(usize::MAX);
     }
     if p.is_null() { usize::MAX } else { sys::malloc_size(p) }

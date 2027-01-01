@@ -25,6 +25,7 @@ const IAUDIO_CLIENT3: Guid = guid(0x7ed4ee07, 0x8e67, 0x4cd4, 0x8c1a_2b7a5987ad4
 const IAUDIO_RENDER_CLIENT: Guid = guid(0xf294acfc, 0x3146, 0x4483, 0xa7bf_addca7c260e2);
 const IAUDIO_CLOCK: Guid = guid(0xcd63314f, 0x3fba, 0x4a1b, 0x812c_ef96358728e7);
 const ISIMPLE_AUDIO_VOLUME: Guid = guid(0x87ce5498, 0x68d6, 0x44e5, 0x9215_6da47ef883d8);
+const IAUDIO_SESSION_CONTROL: Guid = guid(0xf4b1a599, 0x7266, 0x4319, 0xa8ca_e70acb11e8cd);
 
 const AUDCLNT_E_NOT_INITIALIZED: Hresult = 0x8889_0001;
 const AUDCLNT_E_ALREADY_INITIALIZED: Hresult = 0x8889_0002;
@@ -319,8 +320,9 @@ struct Stream {
     lent: Vec<u8>,
     lent_frames: u32,
     played: u64,
-    /// For looking into problems: gaps are reported if SUTTUNG_SOUND is set.
+    /// For looking into problems: gaps are reported if SUTTUNG_SOUND is set, and how much was not silent.
     reports: bool,
+    audible: u64,
 }
 impl Stream {
     fn capacity(&self) -> u32 {
@@ -377,7 +379,17 @@ impl Stream {
         }
         out[n..].fill(self.silence);
         self.advance();
+        let before = self.played;
         self.played += (n / self.frame_bytes) as u64;
+        if self.reports {
+            const SECONDS: f64 = 5.0;
+            let part = |frames: u64| (frames as f64 / self.rate / SECONDS) as u64;
+            self.audible += out[..n].chunks(self.frame_bytes).filter(|f| f.iter().any(|b| *b != self.silence)).count() as u64;
+            if part(before) != part(self.played) {
+                eprintln!("suttung: {:.1} of the last {SECONDS} seconds of sound were not silent", self.audible as f64 / self.rate);
+                self.audible = 0;
+            }
+        }
     }
 }
 impl Drop for Client {
@@ -478,6 +490,7 @@ unsafe extern "win64" fn Initialize(
         lent_frames: 0,
         played: 0,
         reports: std::env::var_os("SUTTUNG_SOUND").is_some(),
+        audible: 0,
     });
     S_OK
 }
@@ -627,6 +640,7 @@ unsafe extern "win64" fn GetService(this: This<Client>, id: *const Guid, out: *m
         IAUDIO_RENDER_CLIENT => Ref::new(Render(this.object())).give(),
         IAUDIO_CLOCK => Ref::new(Clock(this.object())).give(),
         ISIMPLE_AUDIO_VOLUME => Ref::new(Volume(this.object())).give(),
+        IAUDIO_SESSION_CONTROL => Ref::new(Session(this.object())).give(),
         _ => return E_NOINTERFACE,
     };
     S_OK
@@ -747,6 +761,75 @@ unsafe extern "win64" fn GetMute(this: This<Volume>, out: *mut i32) -> Hresult {
     S_OK
 }
 
+/// What the mixer of Windows shows about a program. macOS has none, so nobody changes the volume there, and there is
+/// nothing to tell those who want to be notified. XAudio2 does not work without this object.
+struct Session(Ref<Client>);
+impl Class for Session {
+    fn interfaces(&self) -> &'static [Interface] {
+        interfaces!(Session, "IAudioSessionControl"; [IAUDIO_SESSION_CONTROL] {
+            (session_state) GetDisplayName SetDisplayName GetIconPath SetIconPath GetGroupingParam SetGroupingParam
+            RegisterAudioSessionNotification UnregisterAudioSessionNotification })
+    }
+}
+unsafe extern "win64" fn session_state(this: This<Session>, out: *mut u32) -> Hresult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // 0 is inactive, and 1 is active.
+    *out = this.0 .0.lock().unwrap().running as u32;
+    S_OK
+}
+/// All streams of a program are in one session.
+static SESSION_NAME: Mutex<String> = Mutex::new(String::new());
+static SESSION_ICON: Mutex<String> = Mutex::new(String::new());
+static SESSION_GROUP: Mutex<Guid> = Mutex::new(guid(0, 0, 0, 0));
+unsafe fn give_session_text(from: &Mutex<String>, out: *mut usize) -> Hresult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = task_memory(&wide(&from.lock().unwrap()));
+    S_OK
+}
+unsafe fn take_session_text(to: &Mutex<String>, text: *const u16) -> Hresult {
+    if text.is_null() {
+        return E_POINTER;
+    }
+    *to.lock().unwrap() = str_w(text);
+    S_OK
+}
+unsafe extern "win64" fn GetDisplayName(_this: This<Session>, out: *mut usize) -> Hresult {
+    give_session_text(&SESSION_NAME, out)
+}
+unsafe extern "win64" fn SetDisplayName(_this: This<Session>, text: *const u16, _context: *const Guid) -> Hresult {
+    take_session_text(&SESSION_NAME, text)
+}
+unsafe extern "win64" fn GetIconPath(_this: This<Session>, out: *mut usize) -> Hresult {
+    give_session_text(&SESSION_ICON, out)
+}
+unsafe extern "win64" fn SetIconPath(_this: This<Session>, text: *const u16, _context: *const Guid) -> Hresult {
+    take_session_text(&SESSION_ICON, text)
+}
+unsafe extern "win64" fn GetGroupingParam(_this: This<Session>, out: *mut Guid) -> Hresult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = *SESSION_GROUP.lock().unwrap();
+    S_OK
+}
+unsafe extern "win64" fn SetGroupingParam(_this: This<Session>, group: *const Guid, _context: *const Guid) -> Hresult {
+    if group.is_null() {
+        return E_POINTER;
+    }
+    *SESSION_GROUP.lock().unwrap() = *group;
+    S_OK
+}
+unsafe extern "win64" fn RegisterAudioSessionNotification(_this: This<Session>, events: usize) -> Hresult {
+    if events == 0 { E_POINTER } else { S_OK }
+}
+unsafe extern "win64" fn UnregisterAudioSessionNotification(_this: This<Session>, events: usize) -> Hresult {
+    if events == 0 { E_POINTER } else { S_OK }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +855,7 @@ mod tests {
             lent_frames: 0,
             played: 0,
             reports: false,
+            audible: 0,
         };
         for asked in [557, 512, 1024, 256] {
             for round in 0..200 {

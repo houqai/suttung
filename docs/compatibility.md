@@ -52,6 +52,9 @@ What Suttung can do, and what it cannot do yet. It changes quickly.
   `~/Library/Application Support/Suttung/visual-c++`, and never run. Missing DLLs are unpacked again
   when needed, even if the game changes its environment before loading a plugin. Launchers that ask the
   registry for the runtime find the version of the unpacked DLLs.
+- XAudio2 up to version 2.7, X3DAudio and XAPOFX. They come from the installer of DirectX from June 2010, which Steam
+  downloads with the games that need it, and are unpacked beside the DLLs of Visual C++. Without that installer,
+  such games have no sound.
 - The network: TCP and UDP sockets for IPv4 and IPv6 that wait, do not wait, report events, or work in the
   background with events, completion ports and `AcceptEx`/`ConnectEx`; names, network adapters, and WinHTTP.
   macOS checks the certificates for HTTPS, and programs that check them on their own find the authorities of
@@ -160,6 +163,7 @@ What Suttung can do, and what it cannot do yet. It changes quickly.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program
   itself and the one that has started it. Memory dumps.
 - In the Windows Imaging Component: writing images, palettes and metadata. Transparent parts of windows.
+- XAudio2 2.8 and 2.9 of Windows itself. Many games bring their own copy, which works.
 - Sound recording, MIDI music, effects of DirectSound, and the exclusive mode of WASAPI.
 - Services and the keys that Windows itself has in the registry.
 - Windows data protection (DPAPI). Security descriptors can be made from strings (SDDL), but have no effect.

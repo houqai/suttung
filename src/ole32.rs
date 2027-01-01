@@ -173,6 +173,9 @@ unsafe extern "win64" fn CoCreateInstance(
     if let (Some(result), 0) = (crate::dmusic::create_instance(&*class, interface, out), outer) {
         return result;
     }
+    if let Some(result) = crate::directx::create_instance(&*class, outer, interface, out) {
+        return result;
+    }
     if *class != wasapi::CLSID_MM_DEVICE_ENUMERATOR {
         return REGDB_E_CLASSNOTREG;
     }

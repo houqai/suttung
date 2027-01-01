@@ -3,7 +3,7 @@
 //! To add a function, write it as `unsafe extern "win64" fn` and list it in `api!`.
 #![allow(non_snake_case)]
 pub mod files;
-mod heap;
+pub mod heap;
 mod languages;
 mod locale;
 pub mod native;
@@ -436,7 +436,7 @@ unsafe extern "win64" fn GetProcessHeap() -> Handle {
 }
 unsafe extern "win64" fn HeapAlloc(heap: Handle, flags: u32, n: usize) -> *mut c_void {
     const HEAP_ZERO_MEMORY: u32 = 8;
-    if heap::is_executable(heap) {
+    if heap::has_own_pages(heap) {
         let new = heap::allocate(heap, n) as *mut c_void;
         if flags & HEAP_ZERO_MEMORY != 0 && !new.is_null() {
             new.write_bytes(0, n);
@@ -450,7 +450,7 @@ unsafe extern "win64" fn HeapAlloc(heap: Handle, flags: u32, n: usize) -> *mut c
     }
 }
 unsafe extern "win64" fn HeapFree(heap: Handle, _flags: u32, p: *mut c_void) -> Bool {
-    if heap::is_executable(heap) && !p.is_null() {
+    if heap::has_own_pages(heap) && !p.is_null() {
         return if heap::free(heap, p as usize) { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) };
     }
     sys::free(p);

@@ -35,6 +35,7 @@ mod pe;
 mod peb;
 mod rare;
 mod profile;
+mod directx;
 mod redist;
 mod registry;
 mod schannel;

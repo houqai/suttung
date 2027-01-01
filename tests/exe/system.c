@@ -6,6 +6,7 @@
 #include <windows.h> // the others need it first
 #include <initguid.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <math.h>
 #include <mmdeviceapi.h>
 #include <mmsystem.h>
@@ -132,6 +133,14 @@ static void newer_sound(void) {
         CHECK(IAudioRenderClient_GetBuffer(render, size, &data) == S_OK && IAudioRenderClient_ReleaseBuffer(render, size, AUDCLNT_BUFFERFLAGS_SILENT) == S_OK);
         CHECK(IAudioClient_GetCurrentPadding(client, &padding) == S_OK && padding == size && IAudioClient_Start(client) == S_OK);
         UINT64 position = 0, frequency;
+        IAudioSessionControl *session;
+        AudioSessionState active = AudioSessionStateInactive;
+        WCHAR *name = NULL;
+        CHECK(IAudioClient_GetService(client, &IID_IAudioSessionControl, (void **)&session) == S_OK);
+        CHECK(IAudioSessionControl_GetState(session, &active) == S_OK && active == AudioSessionStateActive);
+        CHECK(IAudioSessionControl_SetDisplayName(session, L"Test", NULL) == S_OK && IAudioSessionControl_GetDisplayName(session, &name) == S_OK);
+        CHECK(!wcscmp(name, L"Test"));
+        CoTaskMemFree(name), IAudioSessionControl_Release(session);
         CHECK(IAudioClock_GetFrequency(clock, &frequency) == S_OK);
         // The system takes sound out of the buffer a little before it is heard.
         while (position * 48000 < size * frequency && WaitForSingleObject(wanted, 5000) == WAIT_OBJECT_0) {

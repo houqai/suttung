@@ -1,9 +1,28 @@
-//! Heaps whose blocks may contain code, from `HeapCreate` with HEAP_CREATE_ENABLE_EXECUTE.
-//! Mono puts methods there that a program makes while it runs. All other heaps are the one of
-//! macOS, whose memory never contains code.
+//! Heaps with pages of their own. All others are the one of macOS.
+//!
+//! Some have blocks that may contain code, from `HeapCreate` with HEAP_CREATE_ENABLE_EXECUTE. Mono puts methods there
+//! that a program makes while it runs. The memory of macOS never contains code.
+//!
+//! Others are for XAudio2. It keeps addresses in 43 bits, as all of them were below 8 TB in Windows before 8.1. Blocks of
+//! macOS are far above that, while `VirtualAlloc` starts at low addresses.
 use super::{Handle, VirtualAlloc, VirtualFree};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
+
+thread_local! {
+    static WANTS_LOW: Cell<bool> = const { Cell::new(false) };
+}
+/// The heaps that this thread creates in `f` only have low addresses.
+pub fn with_low_heaps<T>(f: impl FnOnce() -> T) -> T {
+    let before = WANTS_LOW.replace(true);
+    let result = f();
+    WANTS_LOW.set(before);
+    result
+}
+pub fn wants_low() -> bool {
+    WANTS_LOW.get()
+}
 
 /// Handles of these heaps start here, so that others are told apart without a lock.
 const FIRST: Handle = 0x4ea9_0000_0000;
@@ -11,13 +30,13 @@ const CHUNK: usize = 1 << 20;
 
 static HEAPS: Mutex<BTreeMap<Handle, Heap>> = Mutex::new(BTreeMap::new());
 
-pub fn is_executable(heap: Handle) -> bool {
+pub fn has_own_pages(heap: Handle) -> bool {
     heap >= FIRST
 }
-pub fn create() -> Handle {
+pub fn create(is_executable: bool) -> Handle {
     let mut heaps = heaps();
     let handle = heaps.last_key_value().map_or(FIRST, |(last, _)| last + 8);
-    heaps.insert(handle, Heap::default());
+    heaps.insert(handle, Heap { is_executable, ..Heap::default() });
     handle
 }
 pub fn destroy(heap: Handle) -> bool {
@@ -36,9 +55,11 @@ pub fn allocate(heap: Handle, size: usize) -> usize {
         return at;
     }
     const MEM_RESERVE_AND_COMMIT: u32 = 0x3000;
+    const PAGE_READWRITE: u32 = 4;
     const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+    let protection = if heap.is_executable { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE };
     let Some(len) = size.checked_add(CHUNK).map(|n| n & !(CHUNK - 1)) else { return 0 };
-    let chunk = unsafe { VirtualAlloc(0, len, MEM_RESERVE_AND_COMMIT, PAGE_EXECUTE_READWRITE) };
+    let chunk = unsafe { VirtualAlloc(0, len, MEM_RESERVE_AND_COMMIT, protection) };
     if chunk == 0 {
         return 0;
     }
@@ -59,6 +80,7 @@ fn heaps() -> MutexGuard<'static, BTreeMap<Handle, Heap>> {
 /// Addresses and sizes.
 #[derive(Default)]
 struct Heap {
+    is_executable: bool,
     chunks: Vec<usize>,
     free: BTreeMap<usize, usize>,
     /// With the sizes that were asked for.
