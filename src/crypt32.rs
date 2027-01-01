@@ -40,6 +40,7 @@ struct Blob {
     len: u32,
     at: *const u8,
 }
+narrow::shape!(Blob { len: u32, at: *const u8 });
 impl Blob {
     unsafe fn get(&self) -> &[u8] {
         if self.at.is_null() { &[] } else { std::slice::from_raw_parts(self.at, self.len as usize) }
@@ -148,6 +149,7 @@ pub(crate) struct Certificate {
     bytes: Vec<u8>,
     _info: Vec<u64>,
 }
+narrow::unknown!(Certificate);
 /// Where these are in CERT_INFO, in words.
 const INFO_SERIAL: usize = 1;
 const INFO_ISSUER: usize = 6;
@@ -472,6 +474,7 @@ struct ChainContext {
     _chain: Box<SimpleChain>,
     _chain_place: Box<*const SimpleChain>,
 }
+narrow::unknown!(ChainContext);
 /// The start of CERT_CHAIN_PARA: which usages the certificate must allow.
 #[repr(C)]
 struct ChainWishes {
@@ -482,6 +485,7 @@ struct ChainWishes {
     count: u32,
     usages: *const *const i8,
 }
+narrow::unknown!(ChainWishes);
 unsafe extern "win64" fn CertGetCertificateChain(
     engine: Handle, certificate: *const Certificate, time: *const u64, more: Handle, wishes: *const ChainWishes,
     flags: u32, _reserved: usize, out: *mut *mut ChainContext,
@@ -567,6 +571,7 @@ struct PolicyWishes {
     flags: u32,
     more: *const ServerWishes,
 }
+narrow::unknown!(PolicyWishes);
 /// SSL_EXTRA_CERT_CHAIN_POLICY_PARA
 #[repr(C)]
 struct ServerWishes {
@@ -584,6 +589,7 @@ struct PolicyStatus {
     element: i32,
     more: usize,
 }
+narrow::unknown!(PolicyStatus);
 /// Says whether a chain is good enough for a purpose. Programs may name problems to overlook.
 unsafe extern "win64" fn CertVerifyCertificateChainPolicy(
     policy: usize, chain: *const ChainContext, wishes: *const PolicyWishes, status: *mut PolicyStatus,
@@ -907,10 +913,7 @@ unsafe extern "win64" fn CryptMemAlloc(len: u32) -> *mut std::ffi::c_void {
     crate::sys::malloc((len as usize).max(1))
 }
 unsafe extern "win64" fn CryptMemRealloc(p: *mut std::ffi::c_void, len: u32) -> *mut std::ffi::c_void {
-    extern "C" {
-        fn realloc(p: *mut std::ffi::c_void, n: usize) -> *mut std::ffi::c_void;
-    }
-    realloc(p, (len as usize).max(1))
+    crate::sys::realloc(p, (len as usize).max(1))
 }
 unsafe extern "win64" fn CryptMemFree(p: *mut std::ffi::c_void) {
     crate::sys::free(p);

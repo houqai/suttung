@@ -552,6 +552,7 @@ pub struct GraphicsDesc {
     cached: Bytes,
     flags: u32,
 }
+narrow::unknown!(GraphicsDesc);
 /// D3D12_COMPUTE_PIPELINE_STATE_DESC
 #[repr(C)]
 pub struct ComputeDesc {
@@ -561,6 +562,7 @@ pub struct ComputeDesc {
     cached: Bytes,
     flags: u32,
 }
+narrow::unknown!(ComputeDesc);
 
 impl Bytes {
     const NONE: Bytes = Bytes { data: std::ptr::null(), len: 0 };
@@ -598,7 +600,7 @@ unsafe fn graphics(device: &Ref<Device>, d: &GraphicsDesc, [amplification, mesh]
     has_bounds: bool, entry: Option<&Entry>) -> Result<Ref<Pipeline>, Hresult> {
     let [vertex, pixel, domain, hull, geometry] = d.shaders;
     let root = root_of(device, d.root, &[vertex, pixel, domain, hull, geometry, mesh, amplification])?;
-    let attributes = attributes(d.elements.first, d.elements.count).ok_or(E_INVALIDARG)?;
+    let attributes = attributes(d.elements.first.into(), d.elements.count).ok_or(E_INVALIDARG)?;
     // Hash the contents, never application pointers, padding or the optional driver cache.
     let mut hash = DefaultHasher::new();
     (0u8, root.layout.write(2), d.nodes, d.flags, d.topology, d.strip_cut).hash(&mut hash);
@@ -823,6 +825,7 @@ pub struct Stream {
     len: usize,
     data: *const u8,
 }
+narrow::unknown!(Stream);
 impl GraphicsDesc {
     /// What the parts mean that a program leaves out.
     fn new() -> GraphicsDesc {
@@ -874,7 +877,7 @@ unsafe fn from_stream(device: &Ref<Device>, stream: &Stream, entry: Option<&Entr
         let p = start.add(offset);
         let number = *(p as *const u32);
         match kind {
-            0 => d.root = (p as *const This<RootSignature>).read(),
+            0 => d.root = *(p as *const This<RootSignature>),
             1..=5 => d.shaders[kind as usize - 1] = *(p as *const Bytes),
             6 => compute_shader = *(p as *const Bytes),
             7 => d.streams = *(p as *const StreamDesc),

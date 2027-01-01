@@ -537,6 +537,7 @@ struct Valent<T> {
     ptr: usize,
     kind: u32,
 }
+narrow::unknown!(Valent<i8>, Valent<u16>);
 unsafe fn query_multiple<T>(
     key: Handle, list: *mut Valent<T>, count: u32, out: *mut u8, total: *mut u32, is_wide: bool,
     read_name: impl Fn(*const T) -> String,

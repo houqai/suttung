@@ -200,6 +200,8 @@ struct ExecuteInfo {
     icon: Handle,
     process: Handle,
 }
+narrow::sized_shape!(ExecuteInfo { size: u32, mask: u32, owner: Handle, verb: *const u16, file: *const u16, parameters: *const u16, directory: *const u16, show: i32,
+    instance: Handle, list: usize, class: usize, key: Handle, hot_key: u32, icon: Handle, process: Handle });
 
 const ERROR_NO_ASSOCIATION: u32 = 1155;
 pub const ERROR_DIRECTORY: u32 = 267;
@@ -522,6 +524,8 @@ macro_rules! no_services {
         })*
     };
 }
+// parameters: 0 OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx StartServiceA
+// parameters: 0 StartServiceW ControlService EnumServicesStatusW
 no_services! {
     OpenServiceA OpenServiceW CloseServiceHandle QueryServiceStatus QueryServiceStatusEx StartServiceA StartServiceW
     ControlService EnumServicesStatusW

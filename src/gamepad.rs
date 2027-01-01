@@ -121,6 +121,7 @@ struct Vibration {
     left: u16,
     right: u16,
 }
+narrow::same!(Vibration);
 /// XINPUT_CAPABILITIES
 #[repr(C)]
 struct Capabilities {

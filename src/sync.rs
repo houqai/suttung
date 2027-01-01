@@ -510,17 +510,17 @@ unsafe extern "win64" fn SignalObjectAndWait(signal: Handle, wait: Handle, ms: u
     if done == 0 { WAIT_FAILED } else { WaitForSingleObjectEx(wait, ms, alertable) }
 }
 
-unsafe extern "win64" fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32) -> u32 {
+unsafe extern "win64" fn WaitForMultipleObjects(n: u32, handles: narrow::List<Handle>, all: Bool, ms: u32) -> u32 {
     WaitForMultipleObjectsEx(n, handles, all, ms, 0)
 }
 pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
-    n: u32, handles: *const Handle, all: Bool, ms: u32, alertable: Bool,
+    n: u32, handles: narrow::List<Handle>, all: Bool, ms: u32, alertable: Bool,
 ) -> u32 {
     const MAXIMUM_WAIT_OBJECTS: u32 = 64;
     if n == 0 || n > MAXIMUM_WAIT_OBJECTS || handles.is_null() {
         return fail(ERROR_INVALID_PARAMETER, WAIT_FAILED);
     }
-    let handles = std::slice::from_raw_parts(handles, n as usize);
+    let handles = handles.to_vec(n as usize);
     let list: Option<Vec<_>> = {
         let objects = objects();
         handles.iter().map(|h| objects.get(*h)).collect()
@@ -531,11 +531,15 @@ pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
         None => fail(ERROR_INVALID_HANDLE, WAIT_FAILED),
     }
 }
+unsafe fn wait_for_one(handle: Handle, ms: u32, alertable: Bool) -> u32 {
+    let Some(object) = objects().get(handle) else { return fail(ERROR_INVALID_HANDLE, WAIT_FAILED) };
+    if alertable != 0 { wait_alertable(vec![object], false, ms) } else { wait(vec![object], false, ms) }
+}
 unsafe extern "win64" fn WaitForSingleObject(handle: Handle, ms: u32) -> u32 {
-    WaitForMultipleObjectsEx(1, &handle, 0, ms, 0)
+    wait_for_one(handle, ms, 0)
 }
 unsafe extern "win64" fn WaitForSingleObjectEx(handle: Handle, ms: u32, alertable: Bool) -> u32 {
-    WaitForMultipleObjectsEx(1, &handle, 0, ms, alertable)
+    wait_for_one(handle, ms, alertable)
 }
 
 /// Works for the objects of this module and for files.

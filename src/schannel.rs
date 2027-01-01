@@ -53,6 +53,7 @@ struct Policy {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Handle(usize, usize);
+narrow::unknown!(Handle);
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Buffer {
@@ -60,12 +61,14 @@ struct Buffer {
     kind: u32,
     data: *mut u8,
 }
+narrow::unknown!(Buffer);
 #[repr(C)]
 struct Desc {
     version: u32,
     count: u32,
     buffers: *mut Buffer,
 }
+narrow::unknown!(Desc);
 unsafe fn buffers<'a>(desc: *mut Desc) -> &'a mut [Buffer] {
     let Some(d) = desc.as_ref() else { return &mut [] };
     if d.version != 0 || d.buffers.is_null() || d.count > 64 { return &mut [] }
@@ -701,6 +704,8 @@ macro_rules! interface {
         }
     };
 }
+// parameters: none InitSecurityInterfaceA InitSecurityInterfaceW AcquireCredentialsHandleA AcquireCredentialsHandleW
+// parameters: none InitializeSecurityContextA InitializeSecurityContextW
 interface!(InitSecurityInterfaceA, AcquireCredentialsHandleA, InitializeSecurityContextA,
     QueryContextAttributesA, i8, str_a);
 interface!(InitSecurityInterfaceW, AcquireCredentialsHandleW, InitializeSecurityContextW,

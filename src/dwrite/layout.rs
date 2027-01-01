@@ -107,6 +107,8 @@ macro_rules! property {
         }
     }
 }
+// parameters: 1 Alignment Paragraph Wrap Reading Flow Tab Width Height
+// parameters: 2 SetAlignment SetParagraph SetWrap SetReading SetFlow SetTab SetWidth SetHeight
 property!(Alignment, SetAlignment, alignment, u32, 0..=3);
 property!(Paragraph, SetParagraph, paragraph, u32, 0..=2);
 property!(Wrap, SetWrap, wrap, u32, 0..=4);
@@ -148,11 +150,13 @@ unsafe extern "win64" fn Locale(this: This<Text>, out: *mut u16, room: u32) -> u
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct Line { length: u32, spaces: u32, newline: u32, height: f32, baseline: f32, trimmed: i32 }
+narrow::same!(Line);
 #[repr(C)]
 #[derive(Default)]
 struct Bounds {
     left: f32, top: f32, width: f32, full: f32, height: f32, max_width: f32, max_height: f32, depth: u32, lines: u32,
 }
+narrow::same!(Bounds);
 
 unsafe fn measure(this: This<Text>) -> Option<(Bounds, Vec<Line>)> {
     let s = this.style.lock().unwrap().clone();

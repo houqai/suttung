@@ -42,6 +42,7 @@ struct PointerInfo {
     performance_counter: u64,
     change: u32,
 }
+narrow::shape!(PointerInfo { kind: u32, id: u32, frame: u32, flags: u32, device: Handle, hwnd: Hwnd, at: Point, at_himetric: Point, raw_at: Point, raw_at_himetric: Point, time: u32, history: u32, data: i32, keys: u32, performance_counter: u64, change: u32 });
 
 /// What a queue remembers of the last message of the pointer that was taken.
 #[derive(Default)]

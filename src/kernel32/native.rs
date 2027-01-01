@@ -422,6 +422,7 @@ pub struct NativeText<T> {
     pub room: u16,
     pub text: *const T,
 }
+narrow::shape!(NativeText<T> { len: u16, room: u16, text: *const T });
 unsafe fn describe<T: Copy + Default + PartialEq>(out: *mut NativeText<T>, text: *const T) {
     let count = if text.is_null() { 0 } else { (0..).take_while(|&i| *text.add(i) != T::default()).count() };
     let unit = size_of::<T>();
@@ -434,6 +435,7 @@ struct BitMap {
     size: u32,
     bits: *mut u32,
 }
+narrow::shape!(BitMap { size: u32, bits: *mut u32 });
 impl BitMap {
     unsafe fn get(&self, i: u32) -> bool {
         *self.bits.add(i as usize / 32) >> (i % 32) & 1 != 0

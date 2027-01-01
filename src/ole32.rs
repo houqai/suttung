@@ -158,10 +158,7 @@ unsafe extern "win64" fn CoTaskMemAlloc(n: usize) -> *mut c_void {
     sys::malloc(n.max(1))
 }
 unsafe extern "win64" fn CoTaskMemRealloc(p: *mut c_void, n: usize) -> *mut c_void {
-    extern "C" {
-        fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
-    }
-    realloc(p, n.max(1))
+    sys::realloc(p, n.max(1))
 }
 unsafe extern "win64" fn CoTaskMemFree(p: *mut c_void) {
     sys::free(p)
@@ -184,10 +181,7 @@ unsafe extern "win64" fn Free(_this: usize, p: *mut c_void) {
     CoTaskMemFree(p)
 }
 unsafe extern "win64" fn GetSize(_this: usize, p: *mut c_void) -> usize {
-    extern "C" {
-        fn malloc_size(p: *mut c_void) -> usize;
-    }
-    if p.is_null() { usize::MAX } else { malloc_size(p) }
+    if p.is_null() { usize::MAX } else { sys::malloc_size(p) }
 }
 /// -1 means that it is not known.
 unsafe extern "win64" fn DidAlloc(_this: usize, _p: *const c_void) -> i32 {
@@ -201,36 +195,76 @@ unsafe extern "win64" fn CoGetMalloc(_context: u32, out: *mut usize) -> u32 {
     com::Ref::new(Malloc).give_to(out);
     S_OK
 }
+/// VARIANT and PROPVARIANT: the kind, and then a number of 64 bits, an address, or a length with an address.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct Value(pub [usize; 3]);
+impl narrow::Shape for Value {
+    type Guest = [u32; 4];
+    const SAME: bool = false;
+    unsafe fn widen(from: &[u32; 4]) -> Self {
+        let kind = from[0] as u16;
+        let (low, high) = (from[2] as usize, from[3] as usize);
+        // A list is a length with an address.
+        let is_pair = kind == VT_BLOB || kind & 0xf000 == VT_BYTES & 0xf000;
+        let (a, b) = if is_pair { (low, high) } else { (low | high << 32, 0) };
+        // The other half next to an address may be anything.
+        let is_address = matches!(kind, VT_BSTR | VT_UNKNOWN | VT_LPSTR | VT_LPWSTR | VT_CLSID);
+        Value([from[0] as usize | (from[1] as usize) << 32, if is_address { low } else { a }, b])
+    }
+    unsafe fn narrow(&self) -> [u32; 4] {
+        let [kind, a, b] = self.0;
+        let is_pair = kind as u16 == VT_BLOB || kind as u16 & 0xf000 == VT_BYTES & 0xf000;
+        [kind as u32, (kind >> 32) as u32, a as u32, if is_pair { b as u32 } else { (a >> 32) as u32 }]
+    }
+}
+/// For the types that other modules have for it.
+macro_rules! same_as_value {
+    ($t:ty) => {
+        impl narrow::Shape for $t {
+            type Guest = [u32; 4];
+            const SAME: bool = false;
+            unsafe fn widen(from: &[u32; 4]) -> Self {
+                std::mem::transmute(<$crate::ole32::Value as narrow::Shape>::widen(from))
+            }
+            unsafe fn narrow(&self) -> [u32; 4] {
+                narrow::Shape::narrow(&*(self as *const Self).cast::<$crate::ole32::Value>())
+            }
+        }
+    };
+}
+pub(crate) use same_as_value;
+
 /// Frees what a value owns.
-unsafe extern "win64" fn PropVariantClear(value: *mut [usize; 3]) -> u32 {
+unsafe extern "win64" fn PropVariantClear(value: *mut Value) -> u32 {
     if value.is_null() {
         return S_OK;
     }
-    match (*value)[0] as u16 {
-        VT_BSTR => SysFreeString((*value)[1] as *mut u16),
-        VT_LPSTR | VT_LPWSTR => CoTaskMemFree((*value)[1] as *mut c_void),
-        VT_CLSID => CoTaskMemFree((*value)[1] as *mut c_void),
-        VT_BLOB | VT_BYTES => CoTaskMemFree((*value)[2] as *mut c_void), // the size is in front of it
-        VT_UNKNOWN if (*value)[1] != 0 => drop(com::Unknown((*value)[1])),
+    match (*value).0[0] as u16 {
+        VT_BSTR => SysFreeString((*value).0[1] as *mut u16),
+        VT_LPSTR | VT_LPWSTR => CoTaskMemFree((*value).0[1] as *mut c_void),
+        VT_CLSID => CoTaskMemFree((*value).0[1] as *mut c_void),
+        VT_BLOB | VT_BYTES => CoTaskMemFree((*value).0[2] as *mut c_void), // the size is in front of it
+        VT_UNKNOWN if (*value).0[1] != 0 => drop(com::Unknown((*value).0[1])),
         _ => {}
     }
-    *value = [0; 3];
+    *value = Value([0; 3]);
     S_OK
 }
-pub unsafe fn clear(value: *mut [usize; 3]) {
+pub unsafe fn clear(value: *mut Value) {
     PropVariantClear(value);
 }
-pub unsafe fn copy(out: *mut [usize; 3], value: *const [usize; 3]) -> u32 {
+pub unsafe fn copy(out: *mut Value, value: *const Value) -> u32 {
     PropVariantCopy(out, value)
 }
 
-unsafe extern "win64" fn PropVariantCopy(out: *mut [usize; 3], value: *const [usize; 3]) -> u32 {
+unsafe extern "win64" fn PropVariantCopy(out: *mut Value, value: *const Value) -> u32 {
     let copy = |p: usize, len: usize| {
         let new = CoTaskMemAlloc(len);
         std::ptr::copy_nonoverlapping(p as *const u8, new as *mut u8, len);
         new as usize
     };
-    let mut new = *value;
+    let mut new = (*value).0;
     match new[0] as u16 {
         VT_BSTR => new[1] = SysAllocStringLen(new[1] as *const u16, SysStringLen(new[1] as *const u16)) as usize,
         VT_LPSTR => new[1] = copy(new[1], CStr::from_ptr(new[1] as *const i8).to_bytes_with_nul().len()),
@@ -240,17 +274,17 @@ unsafe extern "win64" fn PropVariantCopy(out: *mut [usize; 3], value: *const [us
         VT_UNKNOWN => std::mem::forget(com::Unknown::new(new[1])),
         _ => {}
     }
-    *out = new;
+    *out = Value(new);
     S_OK
 }
 // A VARIANT looks the same, but only texts can own something here.
-unsafe extern "win64" fn VariantInit(value: *mut [usize; 3]) {
-    *value = [0; 3];
+unsafe extern "win64" fn VariantInit(value: *mut Value) {
+    *value = Value([0; 3]);
 }
-unsafe extern "win64" fn VariantClear(value: *mut [usize; 3]) -> u32 {
+unsafe extern "win64" fn VariantClear(value: *mut Value) -> u32 {
     PropVariantClear(value)
 }
-unsafe extern "win64" fn VariantCopy(out: *mut [usize; 3], value: *const [usize; 3]) -> u32 {
+unsafe extern "win64" fn VariantCopy(out: *mut Value, value: *const Value) -> u32 {
     PropVariantClear(out);
     PropVariantCopy(out, value)
 }
@@ -396,6 +430,7 @@ struct RuntimeText {
     len: u32,
     text: *const u16,
 }
+narrow::unknown!(RuntimeText);
 
 unsafe extern "win64" fn RoInitialize(kind: u32) -> u32 {
     const MULTITHREADED: u32 = 1;
@@ -499,11 +534,8 @@ impl GlobalBuffer {
         if needed <= self.capacity && !self.handle.is_null() {
             return true;
         }
-        extern "C" {
-            fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
-        }
         let next = needed.max(1);
-        let p = unsafe { realloc(self.handle, next) };
+        let p = unsafe { sys::realloc(self.handle, next) };
         if p.is_null() {
             return false;
         }
@@ -613,7 +645,7 @@ unsafe extern "win64" fn StreamCopyTo(
     let mut chunk = vec![0; left.min(64 * 1024)];
     let (mut read_total, mut written_total) = (0u64, 0u64);
     let write: unsafe extern "win64" fn(usize, *const u8, u32, *mut u32) -> u32 =
-        std::mem::transmute((*(target as *const *const usize)).add(4).read());
+        narrow::method(target, 4);
     let mut hr = S_OK;
     while left > 0 {
         let mut read = 0;
@@ -664,6 +696,8 @@ struct StatStg {
     state_bits: u32,
     reserved: u32,
 }
+narrow::shape!(StatStg { name: *mut u16, kind: u32, size: u64, mtime: u64, ctime: u64, atime: u64, mode: u32, locks: u32,
+    clsid: Guid, state_bits: u32, reserved: u32 });
 unsafe extern "win64" fn StreamStat(this: com::This<GlobalStream>, out: *mut StatStg, _flags: u32) -> u32 {
     if out.is_null() {
         return STG_E_INVALIDPOINTER;
@@ -709,13 +743,13 @@ unsafe extern "win64" fn GetHGlobalFromStream(stream: usize, out: *mut *mut c_vo
     }
     let mut found = 0usize;
     let qi: unsafe extern "win64" fn(usize, *const com::Guid, *mut usize) -> u32 =
-        std::mem::transmute((*(stream as *const *const usize)).read());
+        narrow::method(stream, 0);
     if qi(stream, &OWN_HGLOBAL_STREAM, &mut found) != S_OK {
         return E_INVALIDARG;
     }
     let object = com::from_address::<GlobalStream>(found).get();
     let release: unsafe extern "win64" fn(usize) -> u32 =
-        std::mem::transmute((*(found as *const *const usize)).add(2).read());
+        narrow::method(found, 2);
     release(found);
     let Some(object) = object else { return E_INVALIDARG };
     *out = object.buffer.lock().unwrap().handle;
@@ -743,7 +777,7 @@ unsafe extern "win64" fn SetErrorInfo(reserved: u32, info: usize) -> u32 {
     }
     let next = if info != 0 {
         let add_ref: unsafe extern "win64" fn(usize) -> u32 =
-            std::mem::transmute((*(info as *const *const usize)).add(1).read());
+            narrow::method(info, 1);
         add_ref(info);
         Some(com::Unknown(info))
     } else {

@@ -46,6 +46,10 @@ impl MachineContext {
     pub fn sp(&self) -> u64 {
         self.regs[ORDER[RSP]]
     }
+    /// Whether the thread was in code of 32 bits.
+    fn is_narrow(&self) -> bool {
+        narrow::gate::is_code_of_program(self.segments[0])
+    }
     fn to_windows(&self) -> Context {
         let mut context = Context::new();
         for (register, from) in ORDER.into_iter().enumerate() {
@@ -159,6 +163,9 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     if if signal == SIGTRAP { watch::close(machine) } else { watch::allow(machine) } {
         return;
     }
+    if machine.is_narrow() {
+        return on_narrow_fault(signal, machine);
+    }
     if signal == SIGILL && is_program_code(machine.rip as usize) && read_base(machine) {
         return;
     }
@@ -174,7 +181,11 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     if !is_program_code(machine.rip as usize) && !bad_transfer {
         // A bug of ours, or a bad argument to one of our functions. Let macOS report it.
         eprintln!("suttung: signal {signal} in our own code at {:#x}, address {:#x}", machine.rip, machine.fault_address);
-        print_callers(sp as usize, low, high);
+        if narrow::is_on() {
+            crate::x86::exceptions::print_callers(sp as usize);
+        } else {
+            print_callers(sp as usize, low, high);
+        }
         sys::set_signal_handler(signal, 0);
         return;
     }
@@ -199,6 +210,38 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     machine.regs[ORDER[RSP]] = payload as u64 - 0x28; // shadow space and a return address
     machine.rip = on_thread as *const () as u64;
 }
+/// The same for programs of 32 bits.
+unsafe fn on_narrow_fault(signal: c_int, machine: &mut MachineContext) {
+    use crate::x86::exceptions::{Context, Record};
+    #[repr(C, align(16))]
+    struct Payload {
+        context: Context,
+        record: Record,
+    }
+    unsafe extern "win64" fn on_thread(payload: *mut Payload) -> ! {
+        crate::x86::exceptions::dispatch(&mut (*payload).record, &mut (*payload).context)
+    }
+    let mut wide = machine.to_windows();
+    let record = to_record(signal, machine, &mut wide);
+    let info: Vec<u32> = record.info[..record.count as usize].iter().map(|v| *v as u32).collect();
+    let record = Record::new(record.code, record.address as u32, &info);
+    let r = |i: usize| machine.regs[i] as u32; // here they are in the order that is needed
+    let registers = [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7), wide.rip as u32, machine.rflags as u32];
+    let (sp, (low, high)) = (machine.sp() as usize, thread::stack_bounds());
+    const ROOM: usize = 0x1_0000;
+    if !(low + ROOM..=high).contains(&sp) {
+        let at = loader::describe(machine.rip as usize);
+        eprintln!("suttung: no room on the stack of thread {} at {at}, esp {sp:#x}, stack {low:#x}-{high:#x}", thread::current_id());
+        sys::_exit(0xfd);
+    }
+    let payload = ((sp - size_of::<Payload>()) & !63) as *mut Payload;
+    payload.write(Payload { context: Context::new(&registers, machine.fx), record });
+    machine.regs[ORDER[RCX]] = payload as u64;
+    machine.regs[ORDER[RSP]] = payload as u64 - 0x28;
+    machine.rip = on_thread as *const () as u64;
+    const CODE_64: u64 = 0x2b;
+    machine.segments[0] = CODE_64;
+}
 /// Where the program may have come from: everything on the stack that looks like a return address.
 unsafe fn print_callers(sp: usize, low: usize, high: usize) {
     if (low..high).contains(&sp) {
@@ -217,7 +260,7 @@ unsafe extern "C" fn on_suspend(_signal: c_int, _info: *const c_void, user: *mut
         rip: machine.rip,
         eflags: machine.rflags as u32,
     };
-    if is_program_code(machine.rip as usize) {
+    if machine.is_narrow() || !narrow::is_on() && is_program_code(machine.rip as usize) {
         thread::stop_here(registers);
     } else {
         thread::stop_on_return(registers);

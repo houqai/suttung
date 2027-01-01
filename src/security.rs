@@ -145,6 +145,7 @@ pub struct Acl {
     count: u16,
     zero_too: u16,
 }
+narrow::same!(Acl);
 const ACL_REVISIONS: std::ops::RangeInclusive<u32> = 2..=4;
 
 unsafe extern "win64" fn InitializeAcl(acl: *mut Acl, size: u32, revision: u32) -> Bool {
@@ -217,6 +218,7 @@ pub struct Descriptor {
     /// Who may do what. Without a list, everyone may do everything.
     dacl: *const Acl,
 }
+narrow::shape!(Descriptor { revision: u8, zero: u8, control: u16, owner: *const u8, group: *const u8, sacl: *const Acl, dacl: *const Acl });
 const REVISION: u8 = 1;
 const OWNER_DEFAULTED: u16 = 1;
 const GROUP_DEFAULTED: u16 = 2;

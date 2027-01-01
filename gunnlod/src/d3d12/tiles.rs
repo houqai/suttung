@@ -132,6 +132,7 @@ pub struct Coordinate {
     _z: u32,
     sub: u32,
 }
+narrow::same!(Coordinate);
 /// D3D12_TILE_REGION_SIZE
 #[repr(C)]
 pub struct RegionSize {
@@ -141,6 +142,7 @@ pub struct RegionSize {
     height: u16,
     _depth: u16,
 }
+narrow::same!(RegionSize);
 /// D3D12_PACKED_MIP_INFO
 #[repr(C)]
 pub struct PackedLevels {
@@ -149,6 +151,7 @@ pub struct PackedLevels {
     tiles: u32,
     start: u32,
 }
+narrow::same!(PackedLevels);
 /// D3D12_SUBRESOURCE_TILING
 #[repr(C)]
 pub struct Tiling {
@@ -157,6 +160,7 @@ pub struct Tiling {
     depth: u16,
     start: u32,
 }
+narrow::same!(Tiling);
 
 pub unsafe extern "win64" fn CreateReservedResource(
     this: This<Device>, desc: *const ResourceDesc, _state: u32, _clear: usize, id: *const Guid, out: *mut usize,

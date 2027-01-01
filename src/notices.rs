@@ -22,6 +22,7 @@ struct Notice {
     base: usize,
     size: u32,
 }
+narrow::unknown!(Notice);
 
 /// The cookie that programs give back, the function, and its argument.
 static LISTENERS: Mutex<Vec<(usize, Callback, usize)>> = Mutex::new(Vec::new());

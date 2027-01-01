@@ -112,7 +112,7 @@ pub unsafe extern "win64" fn GetMultithreadProtected<T: Class>(_this: This<T>) -
 
 // --- Resources ---
 
-unsafe extern "win64" fn CreateBuffer(this: This<Device>, desc: *const [u32; 6], data: *const Data, out: *mut usize) -> Hresult {
+unsafe extern "win64" fn CreateBuffer(this: This<Device>, desc: *const [u32; 6], data: narrow::List<Data>, out: *mut usize) -> Hresult {
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -123,7 +123,7 @@ unsafe extern "win64" fn CreateBuffer(this: This<Device>, desc: *const [u32; 6],
     };
     create(&this.object(), desc, data, out)
 }
-unsafe extern "win64" fn CreateTexture1D(this: This<Device>, desc: *const [u32; 8], data: *const Data, out: *mut usize) -> Hresult {
+unsafe extern "win64" fn CreateTexture1D(this: This<Device>, desc: *const [u32; 8], data: narrow::List<Data>, out: *mut usize) -> Hresult {
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -134,7 +134,7 @@ unsafe extern "win64" fn CreateTexture1D(this: This<Device>, desc: *const [u32; 
     };
     create(&this.object(), desc, data, out)
 }
-unsafe extern "win64" fn CreateTexture2D(this: This<Device>, desc: *const [u32; 11], data: *const Data, out: *mut usize) -> Hresult {
+unsafe extern "win64" fn CreateTexture2D(this: This<Device>, desc: *const [u32; 11], data: narrow::List<Data>, out: *mut usize) -> Hresult {
     if desc.is_null() {
         return E_INVALIDARG;
     }
@@ -145,7 +145,7 @@ unsafe extern "win64" fn CreateTexture2D(this: This<Device>, desc: *const [u32; 
     };
     create(&this.object(), desc, data, out)
 }
-unsafe extern "win64" fn CreateTexture3D(this: This<Device>, desc: *const [u32; 9], data: *const Data, out: *mut usize) -> Hresult {
+unsafe extern "win64" fn CreateTexture3D(this: This<Device>, desc: *const [u32; 9], data: narrow::List<Data>, out: *mut usize) -> Hresult {
     if desc.is_null() {
         return E_INVALIDARG;
     }

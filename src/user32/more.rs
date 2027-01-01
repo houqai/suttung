@@ -33,6 +33,7 @@ struct WindowInfo {
     class: u16,
     version: u16,
 }
+narrow::same!(WindowInfo);
 unsafe extern "win64" fn GetWindowInfo(hwnd: Hwnd, out: *mut WindowInfo) -> Bool {
     const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;

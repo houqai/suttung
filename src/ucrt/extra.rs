@@ -42,6 +42,7 @@ struct StatShort {
     modified: i32,
     changed: i32,
 }
+narrow::same!(StatShort);
 unsafe extern "win64" fn _stat32i64(path: Str, out: *mut StatShort) -> c_int {
     let mut s = Stat::default();
     let result = stat(&str_a(path), &mut s);
@@ -82,7 +83,7 @@ unsafe extern "win64" fn set_terminate(f: usize) -> usize {
 pub unsafe fn before_terminating() {
     let f = TERMINATE.load(SeqCst);
     if f != 0 {
-        std::mem::transmute::<usize, unsafe extern "win64" fn()>(f)();
+        narrow::function_at::<unsafe extern "win64" fn()>(f)();
     }
 }
 
@@ -135,6 +136,7 @@ struct Moment {
     zone: i16,
     is_summer: i16,
 }
+narrow::same!(Moment);
 unsafe extern "win64" fn _ftime64(out: *mut Moment) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     *out = Moment { seconds: now.as_secs() as i64, ms: now.subsec_millis() as u16, zone: 0, is_summer: 0 };

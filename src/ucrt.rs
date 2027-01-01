@@ -89,6 +89,16 @@ macro_rules! forward {
     ($($name:ident($($a:ident: $t:ty),*) -> $r:ty $(| $bad:expr)?;)*) => {
         pub mod c {
             use super::*;
+            pub use crate::sys::{calloc, free, malloc, malloc_size, posix_memalign, realloc};
+            /// The program frees it.
+            pub unsafe fn strdup(s: Str) -> *mut c_char {
+                let size = strlen(s) + 1;
+                let new = malloc(size).cast::<c_char>();
+                if !new.is_null() {
+                    new.copy_from_nonoverlapping(s.cast(), size);
+                }
+                new
+            }
             extern "C" { $(pub fn $name($($a: $t),*) -> $r;)* }
             extern "C" {
                 pub fn snprintf(buf: *mut c_char, n: usize, fmt: Str, ...) -> c_int;
@@ -104,12 +114,8 @@ macro_rules! forward {
                 pub fn setvbuf(f: Ptr, buf: Ptr, mode: c_int, n: usize) -> c_int;
                 pub fn fseeko(f: Ptr, offset: i64, whence: c_int) -> c_int;
                 pub fn ftello(f: Ptr) -> i64;
-                pub fn realloc(p: Ptr, n: usize) -> Ptr;
-                pub fn malloc_size(p: Ptr) -> usize;
-                pub fn posix_memalign(out: *mut Ptr, align: usize, n: usize) -> c_int;
                 pub fn strcasecmp(a: Str, b: Str) -> c_int;
                 pub fn strncasecmp(a: Str, b: Str, n: usize) -> c_int;
-                pub fn strdup(s: Str) -> *mut c_char;
                 pub fn fileno(f: Ptr) -> c_int;
                 pub fn isatty(fd: c_int) -> c_int;
                 pub fn strerror(code: c_int) -> *mut c_char;
@@ -135,11 +141,15 @@ macro_rules! forward {
     };
 }
 
+// parameters: 1 fflush rewind feof ferror clearerr strlen toupper tolower isalpha isdigit isalnum
+// parameters: 1 isspace isupper islower ispunct isprint isxdigit iscntrl isgraph isblank atof sin cos tan asin
+// parameters: 1 acos atan sinh cosh tanh exp exp2 log log2 log10 sqrt cbrt floor ceil round trunc fabs sinf cosf
+// parameters: 1 tanf asinf acosf atanf sinhf coshf tanhf expf exp2f logf log2f log10f sqrtf cbrtf asinh acosh
+// parameters: 1 atanh asinhf acoshf atanhf ilogb ilogbf logb logbf floorf ceilf roundf truncf
+// parameters: 2 ungetc strcmp strcpy strcat strchr strrchr strstr strspn strcspn strpbrk nextafterf
+// parameters: 2 nextafter pow atan2 fmod hypot fmin fmax powf atan2f fmodf fminf fmaxf ldexp frexp modf
+// parameters: 3 strncmp strncpy strncat memcpy memmove memset memcmp memchr fma fmaf
 forward! {
-    malloc(n: usize) -> Ptr | std::ptr::null_mut();
-    calloc(n: usize, size: usize) -> Ptr | std::ptr::null_mut();
-    free(p: Ptr) -> ();
-
     fflush(f: Ptr) -> c_int | -1;
     ungetc(ch: c_int, f: Ptr) -> c_int;
     rewind(f: Ptr) -> ();
@@ -499,16 +509,13 @@ unsafe extern "win64" fn _onexit(f: Option<Callback>) -> Option<Callback> {
 }
 /// Appends `func` to a DLL's malloc-backed exit list (`*pbegin..*pend`), growing it when full.
 unsafe extern "win64" fn __dllonexit(func: usize, pbegin: *mut *mut usize, pend: *mut *mut usize) -> usize {
-    extern "C" {
-        fn malloc_size(p: Ptr) -> usize;
-    }
     if pbegin.is_null() || pend.is_null() {
         return 0;
     }
     let mut begin = *pbegin;
     let mut end = *pend;
     let count = if begin.is_null() { 0 } else { (end as usize).saturating_sub(begin as usize) / size_of::<usize>() };
-    let cap = if begin.is_null() { 0 } else { malloc_size(begin.cast()) / size_of::<usize>() };
+    let cap = if begin.is_null() { 0 } else { c::malloc_size(begin.cast()) / size_of::<usize>() };
     if count >= cap {
         let next = (count + 32).max(32);
         let grown = c::realloc(begin.cast(), next * size_of::<usize>()).cast::<usize>();
@@ -577,6 +584,21 @@ unsafe extern "win64" fn raise(number: c_int) -> c_int {
 
 // --- Heap ---
 
+unsafe fn checked(p: Ptr) -> Ptr {
+    if p.is_null() {
+        copy_errno();
+    }
+    p
+}
+unsafe extern "win64" fn malloc(n: usize) -> Ptr {
+    checked(c::malloc(n))
+}
+unsafe extern "win64" fn calloc(n: usize, size: usize) -> Ptr {
+    checked(c::calloc(n, size))
+}
+unsafe extern "win64" fn free(p: Ptr) {
+    c::free(p)
+}
 unsafe extern "win64" fn realloc(p: Ptr, n: usize) -> Ptr {
     if n == 0 && !p.is_null() {
         c::free(p);

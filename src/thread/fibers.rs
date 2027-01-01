@@ -94,6 +94,7 @@ struct Fiber {
     memory: Option<(usize, usize)>,
     locals: Vec<(u32, usize)>,
 }
+narrow::unknown!(Fiber);
 
 unsafe fn slot(offset: usize) -> *mut usize {
     (teb() + offset) as *mut usize

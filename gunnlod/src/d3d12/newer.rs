@@ -17,6 +17,7 @@ pub struct ResourceDesc1 {
     pub desc: ResourceDesc,
     feedback: [u32; 2],
 }
+narrow::same!(ResourceDesc1);
 const _: () = assert!(size_of::<ResourceDesc1>() == 64);
 impl ResourceDesc1 {
     pub unsafe fn write(out: *mut ResourceDesc1, desc: &ResourceDesc) {
@@ -39,7 +40,7 @@ pub unsafe extern "win64" fn GetProtectedResourceSession<T: Class>(
 
 /// Sets the event when all fences have their values, or when the first one has.
 pub unsafe extern "win64" fn SetEventOnMultipleFenceCompletion(
-    _this: This<Device>, fences: *const This<Fence>, values: *const u64, count: u32, flags: u32, event: usize,
+    _this: This<Device>, fences: narrow::List<This<Fence>>, values: *const u64, count: u32, flags: u32, event: usize,
 ) -> Hresult {
     const ANY: u32 = 1;
     if fences.is_null() || values.is_null() || count == 0 {

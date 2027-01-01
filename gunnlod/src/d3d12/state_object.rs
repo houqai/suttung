@@ -120,6 +120,7 @@ pub struct StateObjectDesc {
     count: u32,
     parts: *const Part,
 }
+narrow::unknown!(StateObjectDesc);
 /// D3D12_EXPORT_DESC
 #[repr(C)]
 struct ExportDesc {

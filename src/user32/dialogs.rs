@@ -124,13 +124,17 @@ fn call_hooks(kind: i32, code: usize, w: usize, l: isize) -> isize {
 
 #[repr(C)]
 struct CbtCreateWnd {
-    cs: *mut CreateStruct,
+    /// The address of a CREATESTRUCT.
+    cs: usize,
     insert_after: Hwnd,
 }
+narrow::shape!(CbtCreateWnd { cs: usize, insert_after: Hwnd });
 /// Calls WH_CBT hooks with HCBT_CREATEWND. Returns false if a hook cancels creation.
 pub(super) unsafe fn cbt_create(hwnd: Hwnd, cs: &mut CreateStruct) -> bool {
-    let mut info = CbtCreateWnd { cs: cs as *mut CreateStruct, insert_after: HWND_TOP };
-    call_hooks(WH_CBT, HCBT_CREATEWND, hwnd, &mut info as *mut _ as isize) == 0
+    narrow::types::lend(cs, |cs| {
+        let mut info = CbtCreateWnd { cs, insert_after: HWND_TOP };
+        narrow::types::lend(&mut info, |l| call_hooks(WH_CBT, HCBT_CREATEWND, hwnd, l as isize)) == 0
+    })
 }
 pub(super) fn cbt_destroy(hwnd: Hwnd) {
     let _ = call_hooks(WH_CBT, HCBT_DESTROYWND, hwnd, 0);
@@ -865,6 +869,7 @@ struct ScrollInfo {
     pos: i32,
     track_pos: i32,
 }
+narrow::same!(ScrollInfo);
 unsafe extern "win64" fn SetScrollInfo(hwnd: Hwnd, bar: i32, info: *const ScrollInfo, _redraw: Bool) -> i32 {
     if info.is_null() {
         return 0;

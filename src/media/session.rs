@@ -522,6 +522,7 @@ struct Properties {
     tolerance: u32,
     jitter: u32,
 }
+narrow::same!(Properties);
 unsafe extern "win64" fn GetProperties(_this: This<Clock>, out: *mut Properties) -> Hresult {
     out.write(Properties { correlation: 0, id: [0; 16], flags: 0, frequency: 10_000_000, tolerance: 0, jitter: 10_000 });
     S_OK

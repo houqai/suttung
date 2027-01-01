@@ -168,6 +168,7 @@ macro_rules! simple {
         }
     };
 }
+// parameters: 3 GetUINT32 SetUINT32 GetUINT64 SetUINT64 GetDouble SetDouble
 simple!(GetUINT32 SetUINT32 Number u32);
 simple!(GetUINT64 SetUINT64 Long u64);
 simple!(GetDouble SetDouble Double f64);

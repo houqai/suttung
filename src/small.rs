@@ -221,6 +221,8 @@ macro_rules! no_devices {
     };
 }
 const HIDP_STATUS_INVALID_PREPARSED_DATA: u32 = 0xc011_0001;
+// parameters: 0 HidD_FreePreparsedData HidD_GetAttributes HidD_GetFeature HidD_SetFeature HidD_GetInputReport
+// parameters: 0 HidD_SetOutputReport HidD_GetManufacturerString HidD_GetProductString HidD_GetSerialNumberString HidD_GetPreparsedData HidP_GetCaps HidP_GetValueCaps HidP_GetButtonCaps
 no_devices! {
     HidD_FreePreparsedData = 0;
     HidD_GetAttributes = 0;
@@ -240,9 +242,9 @@ no_devices! {
 // --- propsys ---
 
 /// The text is allocated like all memory of COM.
-unsafe extern "win64" fn PropVariantToStringAlloc(value: *const [usize; 3], out: *mut *mut u16) -> u32 {
+unsafe extern "win64" fn PropVariantToStringAlloc(value: *const crate::ole32::Value, out: *mut *mut u16) -> u32 {
     const E_INVALIDARG: u32 = 0x8007_0057;
-    let text = match ((*value)[0] as u16, (*value)[1]) {
+    let text = match ((*value).0[0] as u16, (*value).0[1]) {
         (0, _) => String::new(),
         (31, text) if text != 0 => str_w(text as *const u16), // VT_LPWSTR
         (3, number) => (number as i32).to_string(),           // VT_I4

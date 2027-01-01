@@ -34,6 +34,7 @@ struct Info {
     address: *mut u8,
     next: *mut Info,
 }
+narrow::unknown!(Info);
 mod mac {
     use super::*;
     extern "C" {

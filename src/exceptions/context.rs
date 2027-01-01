@@ -19,6 +19,7 @@ pub struct Context {
     vector: [u128; 26],
     control: [u64; 6],
 }
+narrow::unknown!(Context);
 const _: () = assert!(size_of::<Context>() == 0x4d0);
 const _: () = assert!(std::mem::offset_of!(Context, rip) == 0xf8);
 

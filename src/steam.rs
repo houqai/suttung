@@ -555,6 +555,7 @@ struct Message {
     data: *mut u8,
     size: i32,
 }
+narrow::shape!(Message { user: i32, number: i32, data: *mut u8, size: i32 });
 /// The data of the last message, which belongs to the program until it asks for the next one.
 static LAST: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
@@ -614,6 +615,9 @@ macro_rules! same {
         })*
     };
 }
+// parameters: none Steam_ReleaseThreadLocalMemory Steam_CreateSteamPipe Steam_BReleaseSteamPipe Steam_ConnectToGlobalUser
+// parameters: none Steam_CreateGlobalUser Steam_CreateLocalUser Steam_ReleaseUser Steam_LogOff
+// parameters: none Steam_BLoggedOn Steam_BConnected
 same! {
     Steam_ReleaseThreadLocalMemory c"Steam_ReleaseThreadLocalMemory"
     Steam_CreateSteamPipe c"Steam_CreateSteamPipe"
@@ -634,6 +638,8 @@ macro_rules! no_reports {
         })*
     };
 }
+// parameters: none Breakpad_SteamMiniDumpInit Breakpad_SteamSetAppID Breakpad_SteamSetSteamID
+// parameters: none Breakpad_SteamWriteMiniDumpSetComment Breakpad_SteamWriteMiniDumpUsingExceptionInfoWithBuildId
 no_reports! {
     Breakpad_SteamMiniDumpInit Breakpad_SteamSetAppID Breakpad_SteamSetSteamID Breakpad_SteamWriteMiniDumpSetComment
     Breakpad_SteamWriteMiniDumpUsingExceptionInfoWithBuildId

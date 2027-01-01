@@ -73,6 +73,7 @@ struct Variant {
     reserved: [u16; 3],
     data: [usize; 2],
 }
+crate::ole32::same_as_value!(Variant);
 
 // --- Objects of the program ---
 
@@ -80,8 +81,7 @@ struct Variant {
 macro_rules! call {
     ($object:expr, $method:expr $(, $a:expr => $t:ty)*) => {{
         let object: usize = $object;
-        let methods = *(object as *const *const usize);
-        let f: unsafe extern "win64" fn(usize $(, $t)*) -> Hresult = std::mem::transmute(*methods.add($method));
+        let f: unsafe extern "win64" fn(usize $(, $t)*) -> Hresult = narrow::method(object, $method);
         f(object $(, $a)*)
     }};
 }
@@ -221,6 +221,8 @@ macro_rules! not_yet {
         })*
     };
 }
+// parameters: 2 MFCreateDXGIDeviceManager
+// parameters: 4 MFCreateSinkWriterFromURL
 not_yet! {
     MFCreateDXGIDeviceManager(_token);
     MFCreateSinkWriterFromURL(_url, _stream, _attributes);

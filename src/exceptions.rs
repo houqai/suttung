@@ -49,6 +49,7 @@ pub struct Record {
     pub count: u32,
     pub info: [u64; 15],
 }
+narrow::unknown!(Record);
 impl Record {
     pub fn new(code: u32, address: u64, info: &[u64]) -> Record {
         let mut record =
@@ -71,6 +72,7 @@ pub struct ExceptionPointers {
     record: *mut Record,
     context: *mut Context,
 }
+narrow::unknown!(ExceptionPointers);
 
 #[repr(C)]
 struct Dispatcher {
@@ -85,6 +87,7 @@ struct Dispatcher {
     history: usize,
     scope_index: u32,
 }
+narrow::unknown!(Dispatcher);
 
 const CONTINUE_EXECUTION: i32 = 0;
 const CONTINUE_SEARCH: i32 = 1;
@@ -155,6 +158,7 @@ unsafe fn resume(context: &Context) -> ! {
 
 // --- First pass ---
 
+// parameters: none RaiseException RtlUnwindEx RtlUnwind
 with_caller_context!(RaiseException => raise);
 
 unsafe extern "win64" fn raise(context: &mut Context, code: u32, flags: u32, count: u32, info: *const u64) -> ! {

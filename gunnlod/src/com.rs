@@ -5,6 +5,7 @@
 //!
 //! An object has two counters, as Direct3D needs: the program's references, and all of them
 //! including our own. A texture that is still bound lives on after the program has let it go.
+use narrow::{List, Slot};
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ops::Deref;
@@ -94,9 +95,19 @@ impl Copies {
     }
 }
 /// The same for a method with a name, whose calls can be printed.
-pub fn method(name: &str, function: usize) -> usize {
+pub fn method(name: &'static str, function: usize, slot: Option<Slot>) -> usize {
+    if narrow::is_on() {
+        return slot.map(Slot::publish).unwrap_or_else(|| missing(name, "of 32 bits"));
+    }
     let function = entry(function);
     crate::HOST.get().map_or(function, |host| (host.trace)(name, function))
+}
+/// The same for methods that are called too often to print them.
+pub fn method_without_name(function: usize, slot: Option<Slot>) -> usize {
+    match slot {
+        Some(slot) if narrow::is_on() => slot.publish(),
+        _ => entry(function),
+    }
 }
 /// Notes the stack pointer and jumps to a function.
 pub fn entry(function: usize) -> usize {
@@ -112,6 +123,7 @@ pub fn entry(function: usize) -> usize {
     COPIES.get(&[(&bytes, 0)], [function, 0])
 }
 /// A method that only reports that it is missing.
+/// Programs of 32 bits expect that it removes its parameters, so there the name can end with their size: `Name@8`.
 pub fn missing(class: &'static str, method: &'static str) -> usize {
     unsafe extern "win64" fn report(name: *const (&'static str, &'static str, AtomicU32)) -> Hresult {
         let (class, method, calls) = &*name;
@@ -121,6 +133,18 @@ pub fn missing(class: &'static str, method: &'static str) -> usize {
         E_NOTIMPL
     }
     let name = Box::leak(Box::new((class, method, AtomicU32::new(0)))) as *const _ as usize;
+    if narrow::is_on() {
+        unsafe extern "sysv64" fn adapt(name: usize, _: *const u32) -> u64 {
+            report(name as *const _).into()
+        }
+        unsafe extern "sysv64" fn give_up(name: usize, _: *const u32) -> u64 {
+            report(name as *const _);
+            std::process::exit(127)
+        }
+        let size = method.rsplit_once('@').and_then(|(_, size)| size.parse().ok());
+        let adapter = if size.is_some() { adapt } else { give_up };
+        return Slot { adapter, target: name, pop: size.unwrap_or(0), is_float: 0 }.publish();
+    }
     static COPIES: Copies = Copies::new();
     // mov rcx, [name]; jmp [report]
     COPIES.get(&[(&[0x48, 0x8b, 0x0d], 0), (&[0xff, 0x25], 1)], [name, report as *const () as usize])
@@ -131,6 +155,13 @@ pub fn missing(class: &'static str, method: &'static str) -> usize {
 pub struct Interface {
     pub ids: Vec<Guid>,
     pub methods: Vec<usize>,
+}
+/// The addresses of methods as the program reads them.
+pub fn table(methods: Vec<usize>) -> Vec<usize> {
+    if !narrow::is_on() {
+        return methods;
+    }
+    methods.chunks(2).map(|pair| pair[0] | pair.get(1).copied().unwrap_or(0) << 32).collect()
 }
 pub trait Class: Sized + 'static {
     /// The first interface is the main one. At most `FACES`.
@@ -272,6 +303,13 @@ pub struct This<T: Class> {
     face: *const Face,
     class: PhantomData<T>,
 }
+narrow::plain_pointer!((T: Class) This<T>);
+impl<T: Class> narrow::Shape for This<T> {
+    type Guest = u32;
+    const SAME: bool = false;
+    unsafe fn widen(from: &u32) -> Self { from_address(*from as usize) }
+    unsafe fn narrow(&self) -> u32 { self.face as usize as u32 }
+}
 impl<T: Class> Clone for This<T> {
     fn clone(&self) -> Self {
         *self
@@ -305,8 +343,8 @@ pub unsafe fn from_address<T: Class>(address: usize) -> This<T> {
     This { face: address as *const Face, class: PhantomData }
 }
 /// Reads an array of interface pointers. A null array counts as all null.
-pub unsafe fn list<T: Class>(p: *const This<T>, count: u32) -> Vec<Option<Ref<T>>> {
-    (0..count as usize).map(|i| if p.is_null() { None } else { (*p.add(i)).get() }).collect()
+pub unsafe fn list<T: Class>(p: List<This<T>>, count: u32) -> Vec<Option<Ref<T>>> {
+    (0..count as usize).map(|i| if p.is_null() { None } else { p.get(i).get() }).collect()
 }
 
 // --- IUnknown ---
@@ -394,6 +432,11 @@ impl Unknown {
     }
     /// Calls AddRef or Release, which have the numbers 1 and 2.
     unsafe fn call(address: usize, method: usize) {
+        if narrow::is_on() {
+            let methods = *(address as *const u32) as usize as *const u32;
+            narrow::call(*methods.add(method) as usize, &[address as u32]);
+            return;
+        }
         let methods = *(address as *const *const usize);
         let f: unsafe extern "win64" fn(usize) -> u32 = std::mem::transmute(*methods.add(method));
         f(address);
@@ -418,12 +461,15 @@ macro_rules! interfaces {
         static LIST: std::sync::OnceLock<Vec<$crate::com::Interface>> = std::sync::OnceLock::new();
         &LIST.get_or_init(|| vec![$($crate::com::Interface {
             ids: vec![$($id),*],
-            methods: vec![
-                $crate::com::method(concat!($name, "::QueryInterface"), $crate::com::query::<$t> as *const () as usize),
-                $crate::com::entry($crate::com::add_ref::<$t> as *const () as usize),
-                $crate::com::entry($crate::com::release::<$t> as *const () as usize),
+            methods: $crate::com::table(vec![
+                $crate::com::method(concat!($name, "::QueryInterface"), $crate::com::query::<$t> as *const () as usize,
+                    narrow::Signature::slot($crate::com::query::<$t> as unsafe extern "win64" fn(_, _, _) -> _)),
+                $crate::com::method_without_name($crate::com::add_ref::<$t> as *const () as usize,
+                    narrow::Signature::slot($crate::com::add_ref::<$t> as unsafe extern "win64" fn(_) -> _)),
+                $crate::com::method_without_name($crate::com::release::<$t> as *const () as usize,
+                    narrow::Signature::slot($crate::com::release::<$t> as unsafe extern "win64" fn(_) -> _)),
                 $($crate::method!($name, $method)),*
-            ],
+            ]),
         }),*])[..]
     }};
 }
@@ -432,10 +478,12 @@ macro_rules! method {
     ($name:literal, $missing:literal) => { $crate::com::missing($name, $missing) };
     // A generic function is written as (function::<T>).
     ($name:literal, ($function:expr)) => {
-        $crate::com::method(concat!($name, "::", stringify!($function)), $function as *const () as usize)
+        $crate::com::method(concat!($name, "::", stringify!($function)), $function as *const () as usize,
+            narrow::slot!($function))
     };
     ($name:literal, $function:ident) => {
-        $crate::com::method(concat!($name, "::", stringify!($function)), $function as *const () as usize)
+        $crate::com::method(concat!($name, "::", stringify!($function)), $function as *const () as usize,
+            narrow::slot!($function))
     };
 }
 

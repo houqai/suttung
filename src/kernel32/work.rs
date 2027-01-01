@@ -19,7 +19,9 @@ api! {
 }
 
 /// What a callback asks for while it runs: events to set afterwards.
-type Instance = Vec<Handle>;
+struct Instance(Vec<Handle>);
+// Programs only see its address.
+narrow::same!(Instance);
 
 /// Gets the instance, the argument, the address of the object, and the result of a wait.
 type Callback = unsafe extern "win64" fn(*mut Instance, usize, usize, u32);
@@ -60,9 +62,9 @@ unsafe extern "win64" fn create(callback: Callback, argument: usize) -> usize {
 
 impl Task {
     fn run(self: &Arc<Task>, result: u32) {
-        let mut instance = Instance::new();
+        let mut instance = Instance(Vec::new());
         unsafe { (self.callback)(&mut instance, self.argument, Arc::as_ptr(self) as usize, result) };
-        for event in instance {
+        for event in instance.0 {
             sync::set_event(event, true);
         }
         self.state.lock().unwrap().running -= 1;
@@ -270,7 +272,7 @@ unsafe extern "win64" fn CloseThreadpoolWait(task: usize) {
 /// DLLs stay loaded anyway.
 unsafe extern "win64" fn FreeLibraryWhenCallbackReturns(_instance: *mut Instance, _module: Handle) {}
 unsafe extern "win64" fn SetEventWhenCallbackReturns(instance: *mut Instance, event: Handle) {
-    (*instance).push(event);
+    (*instance).0.push(event);
 }
 unsafe extern "win64" fn CallbackMayRunLong(_instance: *mut Instance) -> Bool {
     1

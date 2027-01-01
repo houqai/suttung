@@ -48,6 +48,7 @@ struct WaveHeader {
     next: usize,
     reserved: usize,
 }
+narrow::unknown!(WaveHeader);
 const DONE: u32 = 1;
 const PREPARED: u32 = 2;
 const IN_QUEUE: u32 = 0x10;

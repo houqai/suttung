@@ -8,6 +8,7 @@ pub struct Rect {
     pub right: i32,
     pub bottom: i32,
 }
+narrow::same!(Rect);
 impl Rect {
     pub const fn new(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect { left, top, right, bottom }

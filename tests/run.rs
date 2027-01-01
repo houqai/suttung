@@ -28,6 +28,20 @@ fn build(name: &str, flags: &[&str]) -> PathBuf {
 
 /// Compiles with clang, which knows `__try` and real thread-local variables, unlike gcc.
 /// It uses the headers of mingw-w64.
+/// A program of 32 bits without the C runtime.
+fn build_x86(name: &str) -> PathBuf {
+    let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.exe"));
+    let status = Command::new("i686-w64-mingw32-gcc")
+        .args(["-O1", "-w", "-fno-stack-protector", "-fno-asynchronous-unwind-tables", "-nostdlib", "-Wl,-e,_start"])
+        .arg(format!("{}/tests/exe/{name}.c", env!("CARGO_MANIFEST_DIR")))
+        .arg("-o")
+        .arg(&exe)
+        .args(["-lkernel32", "-luser32", "-lgdi32", "-lgcc"])
+        .status()
+        .expect("needs mingw-w64: brew install mingw-w64");
+    assert!(status.success());
+    exe
+}
 fn compile(dir: &Path, source: &str, flags: &[&str], object: &str) {
     let root = Command::new("x86_64-w64-mingw32-gcc").arg("-print-sysroot").output().unwrap().stdout;
     let headers = Path::new(String::from_utf8(root).unwrap().trim()).join("x86_64-w64-mingw32/include");
@@ -489,4 +503,14 @@ fn rejects_other_files() {
     let out = suttung(&[concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")]);
     assert_eq!(out.status.code(), Some(127));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no MZ header"));
+}
+
+#[test]
+fn program_of_32_bits() {
+    assert_eq!(run_ok(&build_x86("x86"), 42), "done\n");
+}
+/// Rosetta translates everything again when code is changed or goes away, while other threads are running.
+#[test]
+fn changing_code_of_32_bits() {
+    assert_eq!(run_ok(&build_x86("x86_code"), 42), "busy\nmade\ndone\n");
 }

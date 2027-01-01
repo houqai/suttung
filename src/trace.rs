@@ -26,6 +26,9 @@ pub fn missing(dll: &str, symbol: Symbol) -> usize {
         Symbol::Ordinal(n) => format!("{dll}!#{n}"),
     };
     eprintln!("suttung: missing {name} (looked up)");
+    if value == "stubs" && narrow::is_on() {
+        return image::missing_slot(&name);
+    }
     if value == "stubs" { executable(&image::missing_stub(&name)).unwrap_or(0) } else { 0 }
 }
 fn executable(code: &[u8]) -> Option<usize> {
@@ -45,8 +48,32 @@ pub fn event(text: impl FnOnce() -> String) {
     }
 }
 
+/// The same for programs of 32 bits, whose functions have a list of their parameters already.
+fn wrap_slot(name: &str, function: usize) -> usize {
+    let Some(left_out) = left_out() else { return function };
+    let fits = |n: &str| n.strip_suffix('*').map_or(n == name, |start| name.starts_with(start));
+    let mut only = left_out.iter().filter_map(|n| n.strip_prefix('+')).peekable();
+    if only.peek().is_some() && !only.any(fits) || left_out.iter().any(|n| fits(n)) {
+        return function;
+    }
+    let Some(inner) = narrow::gate::slot_of(function) else { return function };
+    unsafe extern "sysv64" fn traced(target: usize, parameters: *const u32) -> u64 {
+        let (name, inner) = &*(target as *const (String, narrow::Slot));
+        let list = std::slice::from_raw_parts(parameters, (inner.pop / 4).clamp(1, 12) as usize);
+        let from = crate::loader::describe(*parameters.sub(1) as usize);
+        eprintln!("{} {name} {list:x?} from {from}", thread::current_id());
+        let result = (inner.adapter)(inner.target, parameters);
+        eprintln!("{} {name} = {result:#x}", thread::current_id());
+        result
+    }
+    let target = Box::leak(Box::new((name.to_owned(), *inner))) as *const _ as usize;
+    narrow::Slot { adapter: traced, target, ..*inner }.publish()
+}
 /// Returns the function itself, or code that prints the call first.
 pub fn wrap(name: &str, function: usize) -> usize {
+    if narrow::is_on() {
+        return wrap_slot(name, function);
+    }
     let Some(left_out) = left_out() else { return function };
     // Names after `+` are the only ones to print.
     let mut only = left_out.iter().filter_map(|n| n.strip_prefix('+')).peekable();

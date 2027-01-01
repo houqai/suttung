@@ -188,9 +188,9 @@ fn accept(server: &Server, state: &mut State) -> Result<bool, u32> {
 }
 
 unsafe fn complete(o: *mut Overlapped, status: usize, count: usize) {
-    (*o).count = count;
-    let event = (*o).event;
-    (*o).status = status;
+    Overlapped::set_count(o, count);
+    let event = Overlapped::event(o);
+    Overlapped::set_status(o, status);
     if event != 0 {
         sync::set_event(event, true);
     }
@@ -223,10 +223,10 @@ unsafe extern "win64" fn ConnectNamedPipe(h: Handle, o: *mut Overlapped) -> Bool
             }
         }
     }
-    if (*o).event != 0 {
-        sync::set_event((*o).event, false);
+    if Overlapped::event(o) != 0 {
+        sync::set_event(Overlapped::event(o), false);
     }
-    (*o).status = PENDING;
+    Overlapped::set_status(o, PENDING);
     state.pending = o as usize;
     let pending = state.pending;
     let weak = Arc::downgrade(&pipe);
@@ -266,8 +266,8 @@ pub unsafe fn result(pipe: Arc<Pipe>, o: *const Overlapped, done: *mut u32, ms: 
     loop {
         let state = pipe.state.lock().unwrap();
         if state.pending != o as usize {
-            *done = (*o).count as u32;
-            return match (*o).status {
+            *done = Overlapped::count(o) as u32;
+            return match Overlapped::status(o) {
                 CANCELLED => fail(995, 0),
                 STATUS_BUFFER_OVERFLOW => fail(ERROR_MORE_DATA, 0),
                 _ => 1,

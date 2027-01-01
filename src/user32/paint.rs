@@ -336,6 +336,7 @@ struct PaintStruct {
     area: Rect,
     reserved: [u32; 10],
 }
+narrow::shape!(PaintStruct { dc: Handle, erase: Bool, area: Rect, reserved: [u32; 10] });
 unsafe extern "win64" fn BeginPaint(hwnd: Hwnd, out: *mut PaintStruct) -> Handle {
     let (area, erase) = {
         let mut state = state();

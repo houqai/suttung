@@ -120,7 +120,7 @@ unsafe extern "win64" fn GetQueuedCompletionStatus(
     if error == 0 { 1 } else { fail(error, 0) }
 }
 unsafe extern "win64" fn GetQueuedCompletionStatusEx(
-    port: Handle, out: *mut [usize; 4], room: u32, taken: *mut u32, ms: u32, _alertable: Bool,
+    port: Handle, out: narrow::List<[usize; 4]>, room: u32, taken: *mut u32, ms: u32, _alertable: Bool,
 ) -> Bool {
     *taken = 0;
     let Some(port) = sync::other::<Port>(port) else { return fail(ERROR_INVALID_HANDLE, 0) };
@@ -129,7 +129,7 @@ unsafe extern "win64" fn GetQueuedCompletionStatusEx(
         return fail(WAIT_TIMEOUT, 0);
     }
     for (i, (count, key, overlapped, (_, status))) in packets.iter().enumerate() {
-        *out.add(i) = [*key, *overlapped, *status, *count as usize];
+        out.set(i, [*key, *overlapped, *status, *count as usize]);
     }
     *taken = packets.len() as u32;
     1

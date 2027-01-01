@@ -128,6 +128,9 @@ struct ShaderDesc {
     patch_constants: u32,
     more: [u32; 8],
 }
+narrow::shape!(ShaderDesc { version: u32, creator: *const c_char, flags: u32, buffers: u32, bindings: u32,
+    inputs: u32, outputs: u32, instructions: u32, temporaries: u32, others: [u32; 20], patch_constants: u32,
+    more: [u32; 8] });
 const _: () = assert!(size_of::<ShaderDesc>() == 160);
 /// D3D11_SHADER_INPUT_BIND_DESC
 #[repr(C)]
@@ -142,6 +145,8 @@ struct Binding {
     dimension: u32,
     samples: u32,
 }
+narrow::shape!(Binding { name: *const c_char, kind: u32, register: u32, count: u32, flags: u32, returns: u32,
+    dimension: u32, samples: u32 });
 /// D3D11_SIGNATURE_PARAMETER_DESC
 #[repr(C)]
 #[derive(Clone)]
@@ -156,6 +161,8 @@ struct Parameter {
     stream: u32,
     precision: u32,
 }
+narrow::shape!(Parameter { name: *const c_char, index: u32, register: u32, system: u32, component: u32, mask: u8,
+    used: u8, stream: u32, precision: u32 });
 /// D3D11_SHADER_BUFFER_DESC
 #[repr(C)]
 #[derive(Clone)]
@@ -166,6 +173,7 @@ struct BufferDesc {
     size: u32,
     flags: u32,
 }
+narrow::shape!(BufferDesc { name: *const c_char, kind: u32, variables: u32, size: u32, flags: u32 });
 /// D3D11_SHADER_VARIABLE_DESC
 #[repr(C)]
 #[derive(Clone)]
@@ -177,6 +185,8 @@ struct VariableDesc {
     value: *const u8,
     textures: [u32; 4],
 }
+narrow::shape!(VariableDesc { name: *const c_char, start: u32, size: u32, flags: u32, value: *const u8,
+    textures: [u32; 4] });
 /// D3D11_SHADER_TYPE_DESC
 #[repr(C)]
 #[derive(Clone)]
@@ -190,6 +200,8 @@ struct TypeDesc {
     offset: u32,
     name: *const c_char,
 }
+narrow::shape!(TypeDesc { class: u32, kind: u32, rows: u32, columns: u32, elements: u32, members: u32,
+    offset: u32, name: *const c_char });
 
 // The first field of the next three is what programs expect at the address of an object.
 #[repr(C)]
@@ -198,6 +210,7 @@ struct Buffer {
     desc: Option<BufferDesc>,
     variables: Vec<Box<Variable>>,
 }
+narrow::same!(Buffer);
 #[repr(C)]
 struct Variable {
     methods: *const usize,
@@ -205,12 +218,14 @@ struct Variable {
     kind: *const Type,
     buffer: *const Buffer,
 }
+narrow::same!(Variable);
 #[repr(C)]
 struct Type {
     methods: *const usize,
     desc: Option<TypeDesc>,
     members: Vec<(*const c_char, *const Type)>,
 }
+narrow::same!(Type);
 
 struct Reflection {
     desc: ShaderDesc,
@@ -469,7 +484,7 @@ unsafe extern "win64" fn GetThreadGroupSize(this: This<Reflection>, x: *mut u32,
 macro_rules! methods {
     ($name:literal; $($method:tt)*) => {{
         static LIST: OnceLock<Vec<usize>> = OnceLock::new();
-        LIST.get_or_init(|| vec![$(crate::method!($name, $method)),*]).as_ptr()
+        LIST.get_or_init(|| crate::com::table(vec![$(crate::method!($name, $method)),*])).as_ptr()
     }};
 }
 fn buffer_methods() -> *const usize {

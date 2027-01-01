@@ -17,6 +17,7 @@ pub struct Bounds {
     bottom: u32,
     back: u32,
 }
+narrow::same!(Bounds);
 
 pub unsafe extern "win64" fn WriteToSubresource(
     this: This<Resource>, sub: u32, bounds: *const Bounds, data: *mut u8, row: u32, slice: u32,

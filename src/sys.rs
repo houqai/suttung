@@ -1,5 +1,9 @@
 //! The few libSystem functions we need, declared by hand to avoid dependencies.
+use narrow::low;
 use std::ffi::{c_char, c_int, c_void};
+
+/// Blocks that programs may see, so those of 32 bits need them at low addresses.
+pub use low::c::{calloc, free, malloc, malloc_size, posix_memalign, realloc};
 
 pub const PROT_NONE: c_int = 0;
 pub const PROT_READ: c_int = 1;
@@ -19,11 +23,7 @@ pub const O_CLOEXEC: c_int = 0x0100_0000;
 
 extern "C" {
     pub fn mmap(a: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
-    pub fn munmap(a: *mut c_void, len: usize) -> c_int;
     pub fn mprotect(a: *mut c_void, len: usize, prot: c_int) -> c_int;
-    pub fn malloc(n: usize) -> *mut c_void;
-    pub fn calloc(n: usize, size: usize) -> *mut c_void;
-    pub fn free(p: *mut c_void);
     pub fn open(path: *const c_char, flags: c_int, ...) -> c_int;
     pub fn close(fd: c_int) -> c_int;
     pub fn read(fd: c_int, buf: *mut c_void, n: usize) -> isize;
@@ -32,6 +32,8 @@ extern "C" {
     pub fn pthread_attr_init(attributes: *mut c_void) -> c_int;
     pub fn pthread_attr_destroy(attributes: *mut c_void) -> c_int;
     pub fn pthread_attr_setdetachstate(attributes: *mut c_void, state: c_int) -> c_int;
+    pub fn pthread_attr_setstack(attributes: *mut c_void, start: *mut c_void, size: usize) -> c_int;
+    pub fn pthread_join(thread: *mut c_void, result: *mut *mut c_void) -> c_int;
     pub fn pthread_attr_setstacksize(attributes: *mut c_void, size: usize) -> c_int;
     pub fn pthread_create(
         thread: *mut *mut c_void, attributes: *const c_void, start: extern "C" fn(*mut c_void) -> *mut c_void,
@@ -77,8 +79,33 @@ pub fn set_signal_handler(signal: c_int, handler: usize) {
     unsafe { sigaction(signal, &action, std::ptr::null_mut()) };
 }
 
-/// Anonymous private mapping. `hint` is a wish, not a demand.
+/// Gives back pages from `map_anon`, or other mappings.
+pub unsafe fn munmap(at: *mut c_void, len: usize) -> c_int {
+    extern "C" {
+        #[link_name = "munmap"]
+        fn unmap(a: *mut c_void, len: usize) -> c_int;
+    }
+    let at = at as usize;
+    if low::in_use(at).is_none() {
+        return unmap(at as *mut c_void, len);
+    }
+    // Nobody else uses the rest of the last unit. The first one may still have other pages in front.
+    let end = (at + len).next_multiple_of(low::UNIT);
+    let whole = at.next_multiple_of(low::UNIT);
+    let is_done = (at == whole || replace_with_empty(at, whole.min(end) - at)) && (whole >= end || low::give_back(whole, end - whole));
+    if is_done { 0 } else { -1 }
+}
+/// Anonymous private mapping. `hint` is a wish, not a demand. For programs of 32 bits it starts at a multiple
+/// of 64 KB.
 pub fn map_anon(hint: usize, len: usize, prot: c_int) -> Option<usize> {
+    let wanted = (hint != 0 && hint < low::END).then(|| low::take(low::Place::At(hint), len, prot)).flatten();
+    if wanted.is_some() {
+        return wanted;
+    }
+    // The page that Windows shares with programs comes right behind.
+    if narrow::is_on() && hint < low::END {
+        return low::take(low::Place::First, len, prot);
+    }
     // macOS would take the lowest free place. Windows keeps the first gigabytes free, and
     // programs are usually at 0x1_4000_0000.
     const LOWEST: usize = 0x2_0000_0000;
@@ -110,9 +137,17 @@ pub unsafe fn view(source: usize, size: usize, mut base: usize, copy: bool, prot
         ) -> c_int;
     }
     const VM_INHERIT_NONE: c_int = 2;
-    let anywhere = (base == 0) as c_int;
+    const ANYWHERE: c_int = 1;
+    const OVERWRITE: c_int = 0x4000;
+    let is_low = narrow::is_on() || base != 0 && base < low::END;
+    let mut flags = if base == 0 { ANYWHERE } else { 0 };
+    if is_low {
+        let place = if base == 0 { low::Place::First } else { low::Place::At(base) };
+        base = low::take(place, size, PROT_NONE)?;
+        flags = OVERWRITE;
+    }
     let (mut current, mut maximum) = (0, 0);
-    let result = mach_vm_remap(mach_task_self_, &mut base, size, 0xffff, anywhere, mach_task_self_,
+    let result = mach_vm_remap(mach_task_self_, &mut base, size, if is_low { 0 } else { 0xffff }, flags, mach_task_self_,
         source, copy as c_int, &mut current, &mut maximum, VM_INHERIT_NONE);
     if result != 0 {
         return None;
@@ -137,6 +172,22 @@ pub fn read_memory(at: usize, out: &mut [u8]) -> bool {
 
 /// The mapped region that contains `addr`, or the next one after it.
 pub fn region(addr: usize) -> Option<Region> {
+    let Some(region) = mapped_region(addr) else { return None };
+    if region.start >= low::END {
+        return (!narrow::is_on()).then_some(region);
+    }
+    // Free units are mapped too, so that nobody else gets them.
+    let mut at = region.start.max(addr);
+    while low::in_use(at) == Some(false) {
+        at = low::end_of_kind(at);
+    }
+    if at > region.start.max(addr) {
+        return if at >= low::END && narrow::is_on() { None } else { self::region(at) };
+    }
+    let end = (region.start + region.size).min(if low::in_use(at).is_some() { low::end_of_kind(at) } else { usize::MAX });
+    Some(Region { size: end - region.start, ..region })
+}
+fn mapped_region(addr: usize) -> Option<Region> {
     extern "C" {
         static mach_task_self_: u32;
         fn mach_vm_region(

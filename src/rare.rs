@@ -70,6 +70,7 @@ struct Group {
     group: u16,
     reserved: [u16; 3],
 }
+narrow::same!(Group);
 fn all_processors() -> u64 {
     let count = std::thread::available_parallelism().map_or(1, |n| n.get());
     if count >= 64 { u64::MAX } else { (1 << count) - 1 }
@@ -517,6 +518,7 @@ struct Extension {
     len: u32,
     value: *const u8,
 }
+narrow::unknown!(Extension);
 unsafe extern "win64" fn CertFindExtension(name: *const i8, count: u32, list: *const Extension) -> *const Extension {
     let wanted = str_a(name);
     (0..count as usize).map(|i| list.add(i)).find(|e| str_a((**e).name) == wanted).unwrap_or(std::ptr::null())
@@ -617,6 +619,7 @@ macro_rules! no_certificates {
     };
 }
 // Whether a certificate is good is never answered without a real check, so there is an error.
+// parameters: 0 CertCreateCertificateChainEngine PFXImportCertStore
 no_certificates! {
     CertCreateCertificateChainEngine PFXImportCertStore
 }
@@ -673,6 +676,7 @@ macro_rules! no_keys {
         })*
     };
 }
+// parameters: 0 CryptImportKey CryptDestroyKey CryptEncrypt
 no_keys! { CryptImportKey CryptDestroyKey CryptEncrypt }
 
 #[cfg(test)]

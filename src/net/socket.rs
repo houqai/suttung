@@ -143,13 +143,12 @@ impl Operation {
     unsafe fn finish(self, socket: Handle, result: Result<(usize, u32), i32>, reports_to_port: bool) {
         let (count, flags, code) = result.map_or_else(|code| (0, 0, code), |(count, flags)| (count, flags, 0));
         let overlapped = self.overlapped;
-        let event = (*overlapped).event;
+        let event = Overlapped::event(overlapped);
         {
             let _guard = RESULTS.lock().unwrap();
-            (*overlapped).count = count;
+            Overlapped::set_count(overlapped, count);
             // After this the program may reuse the memory at any time.
-            std::sync::atomic::AtomicUsize::from_ptr(&raw mut (*overlapped).status)
-                .store(status_of(code), std::sync::atomic::Ordering::SeqCst);
+            Overlapped::set_status(overlapped, status_of(code));
         }
         DONE.notify_all();
         if let Some((routine, thread)) = self.routine {
@@ -178,15 +177,15 @@ pub unsafe fn result(overlapped: *const Overlapped, ms: u32) -> Result<usize, i3
     let deadline = sync::deadline(ms);
     let _blocking = Blocking::enter();
     let mut guard = RESULTS.lock().unwrap();
-    while (&raw const (*overlapped).status).read_volatile() == PENDING {
+    while Overlapped::status(overlapped) == PENDING {
         let left = deadline.map_or(LOOK, |d| d.saturating_duration_since(Instant::now()));
         if left.is_zero() {
             return Err(if ms == 0 { WSA_IO_INCOMPLETE } else { sync::WAIT_TIMEOUT as i32 });
         }
         guard = DONE.wait_timeout(guard, left).unwrap().0;
     }
-    match error_of((*overlapped).status) {
-        0 => Ok((*overlapped).count),
+    match error_of(Overlapped::status(overlapped)) {
+        0 => Ok(Overlapped::count(overlapped)),
         code => Err(code),
     }
 }
@@ -425,8 +424,9 @@ impl Socket {
     /// Starts it. Ok has the result if it did not have to wait.
     pub unsafe fn start(self: &Arc<Socket>, mut operation: Operation) -> Result<(usize, u32), i32> {
         let overlapped = operation.overlapped;
-        ((*overlapped).status, (*overlapped).count) = (PENDING, 0);
-        let event = (*overlapped).event & !1;
+        Overlapped::set_count(overlapped, 0);
+        Overlapped::set_status(overlapped, PENDING);
+        let event = Overlapped::event(overlapped) & !1;
         if event != 0 && operation.routine.is_none() {
             sync::set_event(event, false);
         }
@@ -451,7 +451,7 @@ impl Socket {
                 Err(WSA_IO_PENDING)
             }
             Err(code) => {
-                (*overlapped).status = status_of(code);
+                Overlapped::set_status(overlapped, status_of(code));
                 Err(code)
             }
             Ok(done) => {

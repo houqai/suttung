@@ -8,6 +8,7 @@
 pub mod fibers;
 pub mod fls;
 pub mod returns;
+mod stack;
 
 use crate::exceptions::context::{Registers, RSP};
 use crate::exceptions::signals::{self, SIGUSR1};
@@ -15,7 +16,7 @@ use crate::kernel32::{command_line, fail, str_w, system::current_directory, Bool
 use crate::loader::{self, Tls};
 use crate::modules::{api, Handle, Module};
 use crate::sync::{self, objects, Kind, Object};
-use crate::{peb, sys, watch};
+use crate::{peb, sys, watch, x86};
 use std::arch::asm;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -72,6 +73,7 @@ struct TlsState {
 struct ThreadTls {
     id: u32,
     /// Pointers to `data`, by the index of the module. The program reads them without a lock.
+    /// They are as wide as an address of the program.
     slots: Box<[AtomicUsize; TLS_MODULES]>,
     data: Vec<Vec<u128>>, // for the alignment
 }
@@ -84,7 +86,12 @@ impl ThreadTls {
         let mut data = vec![0u128; (tls.len + tls.zero_fill).div_ceil(16).max(1)];
         let start = data.as_mut_ptr() as *mut u8;
         unsafe { std::ptr::copy_nonoverlapping(tls.start as *const u8, start, tls.len) };
-        self.slots[self.data.len()].store(start as usize, SeqCst);
+        if narrow::is_on() {
+            let slots = self.slots.as_ptr().cast::<AtomicU32>();
+            unsafe { (*slots.add(self.data.len())).store(start as u32, SeqCst) };
+        } else {
+            self.slots[self.data.len()].store(start as usize, SeqCst);
+        }
         self.data.push(data);
     }
 }
@@ -207,6 +214,10 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>, start: usize) {
         // macOS uses this place only for the result of `localtime`, see `WithoutPeb`.
         asm!("mov gs:[0x60], {}", in(reg) program().peb, options(nostack, preserves_flags));
     }
+    if narrow::is_on() {
+        let at = x86::block::attach(id, STACK.get(), tls, program().peb);
+        BLOCKS.lock().unwrap().insert(id, (at, false, start));
+    }
     control.start();
 }
 
@@ -253,6 +264,9 @@ unsafe extern "win64" fn run_program(entry: usize) -> u32 {
     }
     // Calls that DLLs left for this thread while they were loaded run before the program does.
     sync::make_calls();
+    if narrow::is_on() {
+        return narrow::call(entry, &[program().peb as u32]) as u32;
+    }
     let entry: extern "win64" fn(usize) -> u32 = std::mem::transmute(entry);
     entry(program().peb)
 }
@@ -307,9 +321,16 @@ pub fn spawn(stack_size: usize, start: Start, argument: usize, flags: u32) -> Op
         let mut thread = std::ptr::null_mut();
         const PTHREAD_CREATE_DETACHED: i32 = 2;
         sys::pthread_attr_init(attributes);
-        sys::pthread_attr_setdetachstate(attributes, PTHREAD_CREATE_DETACHED);
-        let ok = sys::pthread_attr_setstacksize(attributes, size) == 0
-            && sys::pthread_create(&mut thread, attributes, run, new as *mut c_void) == 0;
+        if !narrow::is_on() {
+            sys::pthread_attr_setdetachstate(attributes, PTHREAD_CREATE_DETACHED);
+        }
+        let ok = stack::choose(attributes, size).is_some_and(|stack| {
+            let ok = sys::pthread_create(&mut thread, attributes, run, new as *mut c_void) == 0;
+            if !ok {
+                stack::give_back(stack);
+            }
+            ok
+        });
         sys::pthread_attr_destroy(attributes);
         ok
     };
@@ -363,8 +384,12 @@ pub fn exit(code: u32) -> ! {
     }
     TLS.lock().unwrap().threads.retain(|t| t.id != current_id());
     BLOCKS.lock().unwrap().remove(&current_id());
+    if narrow::is_on() {
+        x86::block::detach();
+    }
     drop(TEB.take());
     signals::remove_stack();
+    stack::finished();
     unsafe {
         asm!("mov qword ptr gs:[0x60], 0", options(nostack, preserves_flags));
         sys::pthread_exit(std::ptr::null_mut())
@@ -571,14 +596,20 @@ impl Drop for Blocking {
 }
 /// Call it right before the program continues.
 pub fn stop_if_suspended() {
-    CONTROL.with_borrow(|c| c.iter().for_each(|c| c.armed.store(false, SeqCst)));
+    CONTROL.with_borrow(|c| {
+        if c.as_ref().is_some_and(|c| c.armed.swap(false, SeqCst)) && narrow::is_on() {
+            narrow::gate::WANTS_RETURN.fetch_sub(1, SeqCst);
+        }
+    });
     drop(Blocking::enter());
 }
 /// For the signal handler, after it has interrupted the program.
 pub fn stop_here(registers: Registers) {
     CONTROL.with_borrow(|c| {
         if let Some(control) = c {
-            control.armed.store(false, SeqCst);
+            if control.armed.swap(false, SeqCst) && narrow::is_on() {
+                narrow::gate::WANTS_RETURN.fetch_sub(1, SeqCst);
+            }
             control.hold(registers);
             control.leave_hold();
         }
@@ -590,7 +621,15 @@ pub fn stop_on_return(registers: Registers) {
     CONTROL.with(|c| {
         // Fails if the thread is just starting or ending.
         let Ok(Some(control)) = c.try_borrow().as_deref().map(|c| c.clone()) else { return };
-        if returns::arm(registers.regs[RSP] as usize) {
+        if narrow::is_on() {
+            // All of our functions look at this at their end.
+            if let Ok(mut state) = control.state.try_lock() {
+                state.registers = Some(registers);
+                if !control.armed.swap(true, SeqCst) {
+                    narrow::gate::WANTS_RETURN.fetch_add(1, SeqCst);
+                }
+            }
+        } else if returns::arm(registers.regs[RSP] as usize) {
             // The interrupted code may hold the lock. Then the next signal has better luck.
             if let Ok(mut state) = control.state.try_lock() {
                 state.registers = Some(registers);
@@ -691,7 +730,11 @@ pub unsafe extern "win64" fn TlsFree(index: u32) -> Bool {
     }
     // The next owner of the slot must not see old values.
     for (teb, ..) in BLOCKS.lock().unwrap().values() {
-        (*tls_value(*teb, index)).store(0, SeqCst);
+        if narrow::is_on() {
+            (*x86::block::slot(*teb, index)).store(0, SeqCst);
+        } else {
+            (*tls_value(*teb, index)).store(0, SeqCst);
+        }
     }
     USED[index].store(false, SeqCst);
     1
@@ -700,6 +743,11 @@ pub unsafe extern "win64" fn TlsGetValue(index: u32) -> usize {
     let index = index as usize;
     if index >= SLOTS {
         return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    if narrow::is_on() {
+        let block = x86::block::current();
+        let value = if block == 0 { 0 } else { (*x86::block::slot(block, index)).load(Relaxed) };
+        return fail(0, narrow::types::widen(value));
     }
     let teb = teb();
     let value = if teb == 0 { 0 } else { (*tls_value(teb, index)).load(Relaxed) };
@@ -711,6 +759,10 @@ pub unsafe extern "win64" fn TlsSetValue(index: u32, value: usize) -> Bool {
     let teb = teb();
     if index >= SLOTS || teb == 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    if narrow::is_on() {
+        (*x86::block::slot(x86::block::current(), index)).store(value as u32, Relaxed);
+        return 1;
     }
     (*tls_value(teb, index)).store(value, Relaxed);
     1

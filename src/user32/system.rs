@@ -186,6 +186,7 @@ struct MonitorInfo {
     work: Rect,
     flags: u32,
 }
+narrow::same!(MonitorInfo);
 unsafe fn monitor_info(out: *mut MonitorInfo) -> bool {
     const PRIMARY: u32 = 1;
     let size = (*out).size;
@@ -626,6 +627,7 @@ struct IconInfo {
     mask: Handle,
     color: Handle,
 }
+narrow::shape!(IconInfo { is_icon: Bool, hot_x: u32, hot_y: u32, mask: Handle, color: Handle });
 unsafe extern "win64" fn GetIconInfo(icon: Handle, out: *mut IconInfo) -> Bool {
     if icon == 0 || out.is_null() {
         return fail(ERROR_INVALID_PARAMETER, 0);

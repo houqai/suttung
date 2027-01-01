@@ -32,6 +32,7 @@ pub struct ResourceDesc {
     pub layout: u32,
     pub flags: u32,
 }
+narrow::same!(ResourceDesc);
 const BUFFER: u32 = 1;
 pub const ALLOW_RENDER_TARGET: u32 = 1;
 pub const ALLOW_DEPTH_STENCIL: u32 = 2;
@@ -345,6 +346,7 @@ pub struct HeapDesc {
     alignment: u64,
     flags: u32,
 }
+narrow::same!(HeapDesc);
 /// The memory of a heap: an MTLHeap of placed resources, and a buffer over all of it, so that
 /// buffers and textures share it, as in Direct3D.
 struct HeapMemory {
@@ -702,6 +704,7 @@ pub struct Footprint {
     pub depth: u32,
     pub row: u32,
 }
+narrow::same!(Footprint);
 pub unsafe extern "win64" fn GetCopyableFootprints(
     _this: This<Device>, desc: *const ResourceDesc, first: u32, count: u32, base: u64, layouts: *mut Footprint, rows: *mut u32,
     row_sizes: *mut u64, total: *mut u64,

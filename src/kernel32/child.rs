@@ -137,6 +137,13 @@ pub struct StartupInfo {
     reserved: usize,
     streams: [Handle; 3],
 }
+impl StartupInfo {
+    pub fn empty() -> StartupInfo {
+        let size = size_of::<StartupInfo>() as u32;
+        StartupInfo { size, names: [0; 3], numbers: [0; 7], flags: 0, show: [0; 2], reserved: 0, streams: [0; 3] }
+    }
+}
+narrow::sized_shape!(StartupInfo { size: u32, names: [usize; 3], numbers: [u32; 7], flags: u32, show: [u16; 2], reserved: usize, streams: [Handle; 3] });
 /// STARTUPINFOEX
 #[repr(C)]
 struct LongStartupInfo {
@@ -150,6 +157,7 @@ pub struct AttributeList {
     count: usize,
     first: [Attribute; 0],
 }
+narrow::unknown!(AttributeList);
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Attribute {
@@ -197,6 +205,7 @@ pub struct ProcessInfo {
     process_id: u32,
     thread_id: u32,
 }
+narrow::shape!(ProcessInfo { process: Handle, thread: Handle, process_id: u32, thread_id: u32 });
 struct Wanted {
     name: Option<String>,
     line: Option<String>,

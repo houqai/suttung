@@ -12,6 +12,7 @@ pub struct RuntimeFunction {
     pub end: u32,
     pub unwind: u32,
 }
+narrow::unknown!(RuntimeFunction);
 
 /// Finds the table entry of a function. Functions without one do not touch the stack.
 pub fn find_function(pc: usize) -> Option<&'static RuntimeFunction> {

@@ -143,6 +143,7 @@ pub struct InputsDesc {
     /// The address of the instances, or a pointer to the geometries.
     descs: u64,
 }
+narrow::unknown!(InputsDesc);
 /// D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC
 #[repr(C)]
 pub struct BuildDesc {
@@ -151,6 +152,7 @@ pub struct BuildDesc {
     from: u64,
     _scratch: u64,
 }
+narrow::unknown!(BuildDesc);
 /// D3D12_RAYTRACING_GEOMETRY_DESC, with its union as numbers.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -626,6 +628,7 @@ pub struct RaysDesc {
     pub tables: [u64; 11],
     pub size: [u32; 3],
 }
+narrow::same!(RaysDesc);
 pub unsafe extern "win64" fn DispatchRays(this: This<List>, desc: *const RaysDesc) {
     if !desc.is_null() {
         this.note(Command::DispatchRays(Box::new(*desc)));
@@ -673,6 +676,7 @@ pub struct InfoDesc {
     to: u64,
     kind: u32,
 }
+narrow::same!(InfoDesc);
 /// What programs want to know about finished structures.
 unsafe fn note_info(list: &List, d: &InfoDesc, structures: &[u64]) {
     const SERIALIZATION: u32 = 2;

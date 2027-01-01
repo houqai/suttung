@@ -177,6 +177,7 @@ struct PropertyKey {
     group: Guid,
     number: u32,
 }
+narrow::same!(PropertyKey);
 /// PROPVARIANT
 #[repr(C)]
 struct Value {
@@ -184,6 +185,7 @@ struct Value {
     reserved: [u16; 3],
     data: [usize; 2],
 }
+crate::ole32::same_as_value!(Value);
 unsafe extern "win64" fn GetValue(_this: This<Properties>, key: *const PropertyKey, out: *mut Value) -> Hresult {
     const DEVICE: Guid = guid(0xa45c254e, 0xdf1c, 0x4efd, 0x8020_67d146a850e0);
     const INTERFACE: Guid = guid(0x026e516e, 0xb814, 0x414b, 0x83cd_856d6fef4822);

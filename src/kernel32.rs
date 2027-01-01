@@ -590,12 +590,14 @@ pub struct MemoryBasicInformation {
     base: usize,
     allocation_base: usize,
     allocation_protect: u32,
-    partition: u16,
+    partition: narrow::types::OnlyWide<u16>,
     size: usize,
     state: u32,
     protect: u32,
     kind: u32,
 }
+narrow::shape!(MemoryBasicInformation { base: usize, allocation_base: usize, allocation_protect: u32, partition: narrow::types::OnlyWide<u16>,
+    size: usize, state: u32, protect: u32, kind: u32 });
 /// The start and the size of the memory from `VirtualAlloc` or a file mapping around an address.
 pub fn allocation(address: usize) -> Option<(usize, usize)> {
     if let Some(start) = files::view_containing(address) {
@@ -605,6 +607,15 @@ pub fn allocation(address: usize) -> Option<(usize, usize)> {
     (address < start + size).then_some((start, size))
 }
 unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformation, len: usize) -> usize {
+    let n = narrow::types::size::<MemoryBasicInformation>();
+    if len < n {
+        return fail(ERROR_BAD_LENGTH, 0);
+    }
+    let Some(info) = query_memory(addr) else { return 0 };
+    out.write(info);
+    n
+}
+unsafe fn query_memory(addr: usize) -> Option<MemoryBasicInformation> {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_FREE: u32 = 0x1_0000;
     const MEM_RESERVE: u32 = 0x2000;
@@ -612,17 +623,13 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
     const MEM_MAPPED: u32 = 0x4_0000;
     const MEM_IMAGE: u32 = 0x100_0000;
     const PAGE_NOACCESS: u32 = 0x01;
-    let n = size_of::<MemoryBasicInformation>();
-    if len < n {
-        return fail(ERROR_BAD_LENGTH, 0);
-    }
     let base = addr & !0xfff;
-    let Some(region) = sys::region(base) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let Some(region) = sys::region(base) else { return fail(ERROR_INVALID_PARAMETER, None) };
     let mut info = MemoryBasicInformation {
         base,
         allocation_base: 0,
         allocation_protect: 0,
-        partition: 0,
+        partition: Default::default(),
         size: region.start.wrapping_sub(base),
         state: MEM_FREE,
         protect: PAGE_NOACCESS,
@@ -650,8 +657,7 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
             (info.state, info.protect) = (MEM_RESERVE, 0);
         }
     }
-    out.write(info);
-    n
+    Some(info)
 }
 
 // --- Modules ---
@@ -737,11 +743,10 @@ pub unsafe extern "win64" fn GetModuleFileNameW(module: Handle, out: *mut u16, r
 }
 
 /// Everything has its default value.
-unsafe extern "win64" fn GetStartupInfoA(out: *mut [u32; 26]) {
-    *out = [0; 26];
-    (*out)[0] = size_of::<[u32; 26]>() as u32;
+unsafe extern "win64" fn GetStartupInfoA(out: *mut child::StartupInfo) {
+    *out = child::StartupInfo::empty();
 }
-unsafe extern "win64" fn GetStartupInfoW(out: *mut [u32; 26]) {
+unsafe extern "win64" fn GetStartupInfoW(out: *mut child::StartupInfo) {
     GetStartupInfoA(out)
 }
 /// Multiplies and divides without overflow, rounded to the nearest number.

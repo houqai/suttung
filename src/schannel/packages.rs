@@ -15,6 +15,7 @@ pub(super) struct Info {
     name: *mut u8,
     comment: *mut u8,
 }
+narrow::unknown!(Info);
 
 pub(super) fn supported(name: &str) -> bool {
     name.eq_ignore_ascii_case(NAME) || name.eq_ignore_ascii_case(UNISP)

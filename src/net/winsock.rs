@@ -239,8 +239,9 @@ struct Buffer {
     len: u32,
     at: *mut u8,
 }
-unsafe fn parts(list: *const Buffer, count: u32) -> Vec<Part> {
-    (0..count as usize).map(|i| &*list.add(i)).map(|b| Part { at: b.at, len: b.len as usize }).collect()
+narrow::shape!(Buffer { len: u32, at: *mut u8 });
+unsafe fn parts(list: narrow::List<Buffer>, count: u32) -> Vec<Part> {
+    list.to_vec(count as usize).iter().map(|b| Part { at: b.at, len: b.len as usize }).collect()
 }
 /// Starts an operation, and reports how it went. The count is only known if it is done.
 unsafe fn start(
@@ -254,7 +255,7 @@ unsafe fn start(
     Ok(())
 }
 unsafe extern "win64" fn WSARecvFrom(
-    h: Handle, list: *const Buffer, n: u32, count: *mut u32, flags: *mut u32, from: *mut u8, from_len: *mut i32,
+    h: Handle, list: narrow::List<Buffer>, n: u32, count: *mut u32, flags: *mut u32, from: *mut u8, from_len: *mut i32,
     overlapped: *mut Overlapped, routine: Option<Routine>,
 ) -> i32 {
     answer(get(h).and_then(|socket| {
@@ -277,13 +278,13 @@ unsafe extern "win64" fn WSARecvFrom(
     }))
 }
 unsafe extern "win64" fn WSARecv(
-    h: Handle, list: *const Buffer, n: u32, count: *mut u32, flags: *mut u32, overlapped: *mut Overlapped,
+    h: Handle, list: narrow::List<Buffer>, n: u32, count: *mut u32, flags: *mut u32, overlapped: *mut Overlapped,
     routine: Option<Routine>,
 ) -> i32 {
     WSARecvFrom(h, list, n, count, flags, std::ptr::null_mut(), std::ptr::null_mut(), overlapped, routine)
 }
 unsafe extern "win64" fn WSASendTo(
-    h: Handle, list: *const Buffer, n: u32, count: *mut u32, flags: u32, to: *const u8, to_len: i32,
+    h: Handle, list: narrow::List<Buffer>, n: u32, count: *mut u32, flags: u32, to: *const u8, to_len: i32,
     overlapped: *mut Overlapped, routine: Option<Routine>,
 ) -> i32 {
     answer(get(h).and_then(|socket| {
@@ -300,7 +301,7 @@ unsafe extern "win64" fn WSASendTo(
     }))
 }
 unsafe extern "win64" fn WSASend(
-    h: Handle, list: *const Buffer, n: u32, count: *mut u32, flags: u32, overlapped: *mut Overlapped,
+    h: Handle, list: narrow::List<Buffer>, n: u32, count: *mut u32, flags: u32, overlapped: *mut Overlapped,
     routine: Option<Routine>,
 ) -> i32 {
     WSASendTo(h, list, n, count, flags, std::ptr::null(), 0, overlapped, routine)
@@ -315,29 +316,30 @@ struct MessageInfo {
     control: Buffer,
     flags: u32,
 }
+narrow::unknown!(MessageInfo);
 unsafe extern "win64" fn WSARecvMsg(
     h: Handle, message: *mut MessageInfo, count: *mut u32, overlapped: *mut Overlapped, routine: Option<Routine>,
 ) -> i32 {
     let message = &mut *message;
     message.control.len = 0;
     let (address, len) = (message.address, &raw mut message.address_len);
-    WSARecvFrom(h, message.list, message.count, count, &mut message.flags, address, len, overlapped, routine)
+    WSARecvFrom(h, message.list.into(), message.count, count, &mut message.flags, address, len, overlapped, routine)
 }
 unsafe extern "win64" fn WSASendMsg(
     h: Handle, message: *const MessageInfo, flags: u32, count: *mut u32, overlapped: *mut Overlapped,
     routine: Option<Routine>,
 ) -> i32 {
     let m = &*message;
-    WSASendTo(h, m.list, m.count, count, flags, m.address, m.address_len, overlapped, routine)
+    WSASendTo(h, m.list.into(), m.count, count, flags, m.address, m.address_len, overlapped, routine)
 }
 /// ReadFile and WriteFile with a socket.
 pub unsafe fn transfer(h: Handle, at: *mut u8, len: u32, count: *mut u32, overlapped: *mut Overlapped, write: bool) -> Bool {
     let buffer = Buffer { len, at };
     let mut flags = 0;
     let result = if write {
-        WSASend(h, &buffer, 1, count, 0, overlapped, None)
+        WSASend(h, (&raw const buffer).into(), 1, count, 0, overlapped, None)
     } else {
-        WSARecv(h, &buffer, 1, count, &mut flags, overlapped, None)
+        WSARecv(h, (&raw const buffer).into(), 1, count, &mut flags, overlapped, None)
     };
     if result == 0 { 1 } else { fail(socket::system_error(WSAGetLastError()), 0) }
 }
@@ -428,6 +430,7 @@ struct Set {
     count: u32,
     sockets: [Handle; 64],
 }
+narrow::shape!(Set { count: u32, sockets: [Handle; 64] });
 unsafe fn members(set: *const Set) -> Vec<Handle> {
     // Programs can make it larger than the usual 64.
     if set.is_null() { Vec::new() } else { (0..(*set).count as usize).map(|i| *(&raw const (*set).sockets as *const Handle).add(i)).collect() }
@@ -526,7 +529,8 @@ struct PollEntry {
     events: i16,
     ready: i16,
 }
-unsafe extern "win64" fn WSAPoll(list: *mut PollEntry, n: u32, ms: i32) -> i32 {
+narrow::shape!(PollEntry { socket: Handle, events: i16, ready: i16 });
+unsafe extern "win64" fn WSAPoll(list: narrow::List<PollEntry>, n: u32, ms: i32) -> i32 {
     const ERROR: i16 = 1;
     const HANG_UP: i16 = 2;
     const INVALID: i16 = 4;
@@ -536,7 +540,7 @@ unsafe extern "win64" fn WSAPoll(list: *mut PollEntry, n: u32, ms: i32) -> i32 {
     if list.is_null() || n == 0 {
         return answer(Err(WSAEINVAL));
     }
-    let list = std::slice::from_raw_parts_mut(list, n as usize);
+    let (places_of_program, mut list) = (list, list.to_vec(n as usize));
     let mut sockets = Vec::new();
     let mut places = Vec::new();
     let mut invalid = 0;
@@ -572,6 +576,9 @@ unsafe extern "win64" fn WSAPoll(list: *mut PollEntry, n: u32, ms: i32) -> i32 {
         }
         n
     });
+    for (i, entry) in list.into_iter().enumerate() {
+        places_of_program.set(i, entry);
+    }
     n as i32 + invalid
 }
 
@@ -589,7 +596,7 @@ unsafe extern "win64" fn WSASetEvent(event: Handle) -> Bool {
 unsafe extern "win64" fn WSAResetEvent(event: Handle) -> Bool {
     sync::set_event(event, false)
 }
-unsafe extern "win64" fn WSAWaitForMultipleEvents(n: u32, events: *const Handle, all: Bool, ms: u32, alertable: Bool) -> u32 {
+unsafe extern "win64" fn WSAWaitForMultipleEvents(n: u32, events: narrow::List<Handle>, all: Bool, ms: u32, alertable: Bool) -> u32 {
     sync::WaitForMultipleObjectsEx(n, events, all, ms, alertable)
 }
 unsafe extern "win64" fn WSAEventSelect(h: Handle, event: Handle, events: i32) -> i32 {

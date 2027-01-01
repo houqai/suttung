@@ -3,12 +3,28 @@
 version = 4
 
 [[package]]
+name = "arity"
+version = "0.1.0"
+
+[[package]]
 name = "gunnlod"
 version = "0.1.0"
+dependencies = [
+ "narrow",
+]
+
+[[package]]
+name = "narrow"
+version = "0.1.0"
+dependencies = [
+ "arity",
+]
 
 [[package]]
 name = "suttung"
 version = "0.1.1"
 dependencies = [
+ "arity",
  "gunnlod",
+ "narrow",
 ]

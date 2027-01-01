@@ -1,5 +1,5 @@
 [workspace]
-members = ["gunnlod"]
+members = ["arity", "gunnlod", "narrow"]
 
 [package]
 name = "suttung"
@@ -10,3 +10,5 @@ description = "Runs Windows x64 programs on macOS"
 
 [dependencies]
 gunnlod = { path = "gunnlod" }
+narrow = { path = "narrow" }
+arity = { path = "arity" }

@@ -17,11 +17,13 @@ struct Attributes {
     folder: Handle,
     name: *const NativeText<u16>,
 }
+narrow::shape!(Attributes { len: u32, folder: Handle, name: *const NativeText<u16> });
 #[repr(C)]
 struct IoStatus {
     status: usize,
     information: usize,
 }
+narrow::shape!(IoStatus { status: usize, information: usize });
 
 pub fn last_status() -> u32 {
     match unsafe { GetLastError() } {

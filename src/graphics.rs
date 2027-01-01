@@ -19,6 +19,12 @@ api! {
     lookup_compiler: D3DCreateBlob D3DGetInputAndOutputSignatureBlob D3DGetInputSignatureBlob D3DGetOutputSignatureBlob D3DReflect
 }
 
+// parameters: 2 CreateDXGIFactory CreateDXGIFactory1 D3D12GetDebugInterface D3DCreateBlob
+// parameters: 3 CreateDXGIFactory2 D3DGetInputAndOutputSignatureBlob D3DGetInputSignatureBlob D3DGetOutputSignatureBlob
+// parameters: 3 D3D12SerializeVersionedRootSignature
+// parameters: 4 D3D12CreateDevice D3D12SerializeRootSignature D3DReflect
+// parameters: 10 D3D11CreateDevice
+// parameters: 12 D3D11CreateDeviceAndSwapChain
 pub fn init() {
     gunnlod::com::init(thread::returns::ENTRY_OFFSET);
     gunnlod::init(Host {

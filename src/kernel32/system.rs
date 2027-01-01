@@ -42,8 +42,6 @@ extern "C" {
     fn ftruncate(fd: c_int, len: i64) -> c_int;
     fn fsync(fd: c_int) -> c_int;
     fn mkdir(path: *const c_char, mode: u16) -> c_int;
-    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
-    fn malloc_size(p: *mut c_void) -> usize;
     fn sysctlbyname(name: *const c_char, old: *mut c_void, len: *mut usize, new: *const c_void, new_len: usize) -> c_int;
 }
 
@@ -346,6 +344,7 @@ struct SystemInfo {
     level: u16,
     revision: u16,
 }
+narrow::shape!(SystemInfo { architecture: u16, reserved: u16, page: u32, lowest: usize, highest: usize, processors: usize, count: u32, kind: u32, granularity: u32, level: u16, revision: u16 });
 unsafe extern "win64" fn GetSystemInfo(out: *mut SystemInfo) {
     const AMD64: u16 = 9;
     let count = std::thread::available_parallelism().map_or(1, |n| n.get()).min(64);
@@ -401,6 +400,7 @@ struct MemoryStatus {
     address_space: [u64; 2],
     extended: u64,
 }
+narrow::same!(MemoryStatus);
 /// How many bytes macOS can still swap out. It makes files for that as it needs them, as long as the disk has room.
 /// A part of the disk stays free, because macOS itself needs some.
 pub fn swap_room() -> u64 {
@@ -533,8 +533,8 @@ pub unsafe extern "win64" fn GlobalAlloc(flags: u32, n: usize) -> *mut c_void {
 }
 unsafe extern "win64" fn GlobalReAlloc(p: *mut c_void, n: usize, flags: u32) -> *mut c_void {
     const ZERO: u32 = 0x40;
-    let old = if p.is_null() { 0 } else { malloc_size(p) };
-    let new = realloc(p, n.max(1));
+    let old = if p.is_null() { 0 } else { sys::malloc_size(p) };
+    let new = sys::realloc(p, n.max(1));
     if flags & ZERO != 0 && !new.is_null() && n > old {
         (new as *mut u8).add(old).write_bytes(0, n - old);
     }
@@ -548,7 +548,7 @@ unsafe extern "win64" fn GlobalUnlock(_p: *mut c_void) -> Bool {
     fail(0, 0)
 }
 pub unsafe extern "win64" fn GlobalSize(p: *mut c_void) -> usize {
-    if p.is_null() { fail(ERROR_INVALID_HANDLE, 0) } else { malloc_size(p) }
+    if p.is_null() { fail(ERROR_INVALID_HANDLE, 0) } else { sys::malloc_size(p) }
 }
 pub unsafe extern "win64" fn GlobalFree(p: *mut c_void) -> usize {
     sys::free(p);

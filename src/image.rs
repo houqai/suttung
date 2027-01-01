@@ -52,6 +52,13 @@ impl Image {
     pub fn write<T>(&self, rva: usize, v: T) -> Result<(), String> {
         self.ptr::<T>(rva).map(|p| unsafe { p.write_unaligned(v) })
     }
+    /// A number as wide as an address of the program.
+    fn read_word(&self, rva: usize) -> Result<usize, String> {
+        if narrow::is_on() { self.read::<u32>(rva).map(|v| v as usize) } else { self.read(rva) }
+    }
+    fn write_word(&self, rva: usize, v: usize) -> Result<(), String> {
+        if narrow::is_on() { self.write(rva, v as u32) } else { self.write(rva, v) }
+    }
     pub fn string(&self, rva: usize) -> Result<String, String> {
         let start = self.ptr::<u8>(rva)?;
         let rest = unsafe { std::slice::from_raw_parts(start, self.size - rva) };
@@ -113,6 +120,7 @@ impl Image {
                 let target = page + (e & 0xfff);
                 match e >> 12 {
                     0 => {} // padding
+                    3 if narrow::is_on() => self.write(target, self.read::<u32>(target)?.wrapping_add(delta as u32))?,
                     10 => self.write(target, self.read::<usize>(target)?.wrapping_add(delta))?,
                     kind => return Err(format!("unsupported relocation type {kind}")),
                 }
@@ -128,6 +136,7 @@ impl Image {
             return Ok(());
         }
         let mut missing: Vec<(usize, String)> = Vec::new();
+        let word = narrow::types::size::<usize>();
         loop {
             let lookup = self.read::<u32>(desc)? as usize;
             let name = self.read::<u32>(desc + 12)? as usize;
@@ -138,12 +147,12 @@ impl Image {
             let dll = self.string(name)?;
             let lookup = if lookup == 0 { iat } else { lookup };
             for i in 0.. {
-                let entry = self.read::<u64>(lookup + i * 8)?;
+                let entry = self.read_word(lookup + i * word)?;
                 if entry == 0 {
                     break;
                 }
-                let slot = iat + i * 8;
-                let by_ordinal = entry >> 63 == 1;
+                let slot = iat + i * word;
+                let by_ordinal = entry >> (word * 8 - 1) == 1;
                 let text = if by_ordinal {
                     format!("#{}", entry as u16)
                 } else {
@@ -152,7 +161,7 @@ impl Image {
                 };
                 let symbol = if by_ordinal { Symbol::Ordinal(entry as u16) } else { Symbol::Name(&text) };
                 match resolve(&dll, symbol) {
-                    Some(f) => self.write(slot, f)?,
+                    Some(f) => self.write_word(slot, f)?,
                     None => missing.push((slot, format!("{dll}!{text}"))),
                 }
             }
@@ -170,6 +179,9 @@ impl Image {
         }
         if std::env::var_os("SUTTUNG_MISSING").is_some() {
             missing.iter().for_each(|(_, name)| eprintln!("suttung: missing {name}"));
+        }
+        if narrow::is_on() {
+            return missing.iter().try_for_each(|(slot, name)| self.write_word(*slot, missing_slot(name)));
         }
         let size = page_up(missing.len() * STUB);
         let code = sys::map_anon(0, size, sys::PROT_READ | sys::PROT_WRITE).ok_or("cannot allocate stubs")?;
@@ -214,11 +226,12 @@ impl Image {
         }
         // The directory holds absolute addresses, already relocated.
         let rva = |va: usize| va.wrapping_sub(self.base);
-        let start = self.read::<usize>(dir)?;
-        let end = self.read::<usize>(dir + 8)?;
-        let index = self.read::<usize>(dir + 16)?;
-        let callbacks = self.read::<usize>(dir + 24)?;
-        let zero_fill = self.read::<u32>(dir + 32)? as usize;
+        let word = narrow::types::size::<usize>();
+        let start = self.read_word(dir)?;
+        let end = self.read_word(dir + word)?;
+        let index = self.read_word(dir + 2 * word)?;
+        let callbacks = self.read_word(dir + 3 * word)?;
+        let zero_fill = self.read::<u32>(dir + 4 * word)? as usize;
 
         let len = end.checked_sub(start).ok_or("bad TLS directory")?;
         if len > 0 && rva(start).checked_add(len).is_none_or(|end| end > self.size) {
@@ -227,7 +240,7 @@ impl Image {
         self.ptr::<u32>(rva(index))?;
         let mut list = Vec::new();
         while callbacks != 0 {
-            match self.read::<usize>(rva(callbacks) + list.len() * 8)? {
+            match self.read_word(rva(callbacks) + list.len() * word)? {
                 0 => break,
                 f => list.push(f),
             }
@@ -243,6 +256,14 @@ fn set_protection(at: usize, len: usize, prot: i32) -> Result<(), String> {
     }
 }
 
+/// The same for programs of 32 bits.
+pub fn missing_slot(name: &str) -> usize {
+    unsafe extern "sysv64" fn report(name: usize, _: *const u32) -> u64 {
+        missing_import(name as *const c_char)
+    }
+    let name = CString::new(name).unwrap().into_raw(); // lives as long as the process
+    narrow::Slot { adapter: report, target: name as usize, pop: 0, is_float: 0 }.publish()
+}
 /// Code that reports a function when it is called.
 pub fn missing_stub(name: &str) -> Vec<u8> {
     let name = CString::new(name).unwrap().into_raw(); // lives as long as the process

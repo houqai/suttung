@@ -312,6 +312,7 @@ struct OutputDesc {
     rotation: u32,
     monitor: usize,
 }
+narrow::shape!(OutputDesc { name: [u16; 32], place: [i32; 4], attached: i32, rotation: u32, monitor: usize });
 unsafe extern "win64" fn GetOutputDesc(_this: This<Output>, out: *mut OutputDesc) -> Hresult {
     const NOT_ROTATED: u32 = 1;
     let (width, height, _) = screen();
@@ -334,6 +335,7 @@ struct OutputDesc1 {
     /// The least and the greatest luminance, and the greatest one of the whole screen, in nits.
     luminance: [f32; 3],
 }
+narrow::shape!(OutputDesc1 { basic: OutputDesc, bits: u32, color_space: u32, primaries: [[f32; 2]; 4], luminance: [f32; 3] });
 /// Describes the screen, with HDR when the screen can show more than SDR brightness.
 unsafe extern "win64" fn GetOutputDesc1(this: This<Output>, out: *mut OutputDesc1) -> Hresult {
     if out.is_null() {
@@ -436,6 +438,8 @@ pub struct SwapDesc {
     effect: u32,
     flags: u32,
 }
+narrow::shape!(SwapDesc { mode: Mode<7>, samples: [u32; 2], usage: u32, count: u32, window: usize, windowed: i32,
+    effect: u32, flags: u32 });
 /// DXGI_SWAP_CHAIN_DESC1
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -452,6 +456,7 @@ pub struct SwapDesc1 {
     alpha: u32,
     flags: u32,
 }
+narrow::same!(SwapDesc1);
 /// What the frames are drawn with.
 enum Source {
     Eleven(Ref<Device>),
@@ -542,7 +547,7 @@ unsafe fn new_buffers(source: &Source, window: usize, desc: &mut SwapDesc1) -> R
         samples: desc.samples[0].max(1), quality: desc.samples[1], usage: 0, bind: flags, cpu: 0, misc: 0, stride: 0,
     };
     let mut out = 0;
-    match create(device, texture, std::ptr::null(), &mut out) {
+    match create(device, texture, narrow::List(std::ptr::null_mut()), &mut out) {
         S_OK => {
             let buffer = from_address::<Resource>(out);
             let own = buffer.object();

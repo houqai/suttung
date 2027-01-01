@@ -812,6 +812,7 @@ struct SimulatedInput {
     kind: u32,
     data: InputData,
 }
+narrow::unknown!(SimulatedInput);
 
 /// Only reaches the windows of this process.
 fn simulate_key(k: KeyInput) {
@@ -963,6 +964,7 @@ struct TrackMouse {
     hwnd: Hwnd,
     hover_time: u32,
 }
+narrow::sized_shape!(TrackMouse { size: u32, flags: u32, hwnd: Hwnd, hover_time: u32 });
 /// Hovering is not reported.
 unsafe extern "win64" fn TrackMouseEvent(t: *mut TrackMouse) -> Bool {
     const TME_LEAVE: u32 = 2;
@@ -1270,6 +1272,7 @@ struct CursorInfo {
     cursor: usize,
     at: Point,
 }
+narrow::sized_shape!(CursorInfo { size: u32, flags: u32, cursor: usize, at: Point });
 unsafe extern "win64" fn GetCursorInfo(out: *mut CursorInfo) -> Bool {
     let mut at = (0, 0);
     GetCursorPos(&mut at);
@@ -1325,9 +1328,13 @@ struct RawInput {
     w: usize,
     data: [u8; 24],
 }
+narrow::shape!(RawInput { kind: u32, size: u32, device: Handle, w: usize, data: [u8; 24] });
 pub(super) const RAW_MOUSE: Handle = 0x1_0001;
 const RAW_KEYBOARD: Handle = 0x1_0003;
-const RAW_HEADER: usize = 24;
+/// How many bytes are in front of the data.
+fn raw_header() -> u32 {
+    if narrow::is_on() { 16 } else { 24 }
+}
 impl RawInput {
     fn mouse(dx: i32, dy: i32, buttons: u16, button_data: u16) -> RawInput {
         let mut data = [0; 24];
@@ -1335,7 +1342,7 @@ impl RawInput {
         data[6..8].copy_from_slice(&button_data.to_le_bytes());
         data[12..16].copy_from_slice(&dx.to_le_bytes());
         data[16..20].copy_from_slice(&dy.to_le_bytes());
-        RawInput { kind: 0, size: 48, device: RAW_MOUSE, w: 0, data }
+        RawInput { kind: 0, size: raw_header() + 24, device: RAW_MOUSE, w: 0, data }
     }
     fn keyboard(key: Key, down: bool) -> RawInput {
         let mut data = [0; 24];
@@ -1343,7 +1350,7 @@ impl RawInput {
         data[2] = !down as u8 | (key.extended as u8) << 1;
         data[6] = without_side(key.code);
         data[8..12].copy_from_slice(&if down { WM_KEYDOWN } else { WM_KEYUP }.to_le_bytes());
-        RawInput { kind: 1, size: 40, device: RAW_KEYBOARD, w: 0, data }
+        RawInput { kind: 1, size: raw_header() + 16, device: RAW_KEYBOARD, w: 0, data }
     }
 }
 fn raw_event(state: &mut State, thread: u32, root: Hwnd, target: RawTarget, data: RawInput) {
@@ -1367,14 +1374,15 @@ struct RawDevice {
     flags: u32,
     hwnd: Hwnd,
 }
-unsafe extern "win64" fn RegisterRawInputDevices(list: *const RawDevice, n: u32, _size: u32) -> Bool {
+narrow::shape!(RawDevice { page: u16, usage: u16, flags: u32, hwnd: Hwnd });
+unsafe extern "win64" fn RegisterRawInputDevices(list: narrow::List<RawDevice>, n: u32, _size: u32) -> Bool {
     const RIDEV_REMOVE: u32 = 1;
     const RIDEV_NOLEGACY: u32 = 0x30;
     const GENERIC: u16 = 1;
     const MOUSE: u16 = 2;
     const KEYBOARD: u16 = 6;
     let mut state = state();
-    for device in std::slice::from_raw_parts(list, n as usize) {
+    for device in list.to_vec(n as usize) {
         let target = (device.flags & RIDEV_REMOVE == 0)
             .then_some(RawTarget { hwnd: device.hwnd, replaces: device.flags & RIDEV_NOLEGACY == RIDEV_NOLEGACY });
         match (device.page, device.usage) {
@@ -1392,7 +1400,7 @@ unsafe extern "win64" fn GetRawInputData(handle: usize, what: u32, out: *mut u8,
     let Some((_, data)) = state.input.raw_data.iter().find(|(h, _)| *h == handle) else {
         return fail(ERROR_INVALID_PARAMETER, u32::MAX);
     };
-    let len = if what == RID_HEADER { RAW_HEADER as u32 } else { data.size };
+    let len = if what == RID_HEADER { raw_header() } else { data.size };
     if out.is_null() {
         *size = len;
         return 0;
@@ -1402,7 +1410,7 @@ unsafe extern "win64" fn GetRawInputData(handle: usize, what: u32, out: *mut u8,
         *size = len;
         return fail(ERROR_INSUFFICIENT_BUFFER, u32::MAX);
     }
-    std::ptr::copy_nonoverlapping(data as *const RawInput as *const u8, out, len as usize);
+    narrow::types::lend(&mut { *data }, |data| std::ptr::copy_nonoverlapping(data as *const u8, out, len as usize));
     len
 }
 /// Takes the input of all WM_INPUT messages that wait in the queue, as far as there is room.
@@ -1432,7 +1440,7 @@ unsafe extern "win64" fn GetRawInputBuffer(out: *mut u8, size: *mut u32, _header
         if used + len > *size as usize {
             break;
         }
-        std::ptr::copy_nonoverlapping(data as *const RawInput as *const u8, out.add(used), len);
+        narrow::types::lend(&mut { *data }, |data| std::ptr::copy_nonoverlapping(data as *const u8, out.add(used), len));
         used += len;
         taken.push(*handle);
     }
@@ -1443,7 +1451,7 @@ unsafe extern "win64" fn GetRawInputBuffer(out: *mut u8, size: *mut u32, _header
     own_queue(state).input.retain(|i| !matches!(i.what, What::Raw { data } if taken.contains(&data)));
     taken.len() as u32
 }
-unsafe extern "win64" fn GetRawInputDeviceList(out: *mut (Handle, u32), n: *mut u32, _size: u32) -> u32 {
+unsafe extern "win64" fn GetRawInputDeviceList(out: narrow::List<(Handle, u32)>, n: *mut u32, _size: u32) -> u32 {
     const DEVICES: [(Handle, u32); 2] = [(RAW_MOUSE, 0), (RAW_KEYBOARD, 1)];
     if out.is_null() {
         *n = 2;
@@ -1453,7 +1461,7 @@ unsafe extern "win64" fn GetRawInputDeviceList(out: *mut (Handle, u32), n: *mut 
         *n = 2;
         return u32::MAX;
     }
-    std::ptr::copy_nonoverlapping(DEVICES.as_ptr(), out, 2);
+    DEVICES.into_iter().enumerate().for_each(|(i, device)| out.set(i, device));
     2
 }
 /// The mouse has five buttons and two wheels, the keyboard is an ordinary one. Sizes of names count

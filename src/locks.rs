@@ -87,33 +87,43 @@ fn unpark_all(address: usize) {
 
 // --- Critical sections ---
 
-/// The Windows layout. `state` is LockCount: static initializers set it to -1.
-#[repr(C)]
-struct CriticalSection {
-    debug: [u8; 8],
-    state: Word32,
-    recursion: Word32,
-    owner: Word,
-    semaphore: [u8; 8],
-    spin: [u8; 8],
-}
+/// The Windows layout: an address, LockCount (which static initializers set to -1), RecursionCount, the owner, a
+/// semaphore, and SpinCount. All but the counts are as wide as an address, so the places depend on the program.
+#[repr(transparent)]
+struct CriticalSection([u8; 0]);
+narrow::same!(CriticalSection);
 const FREE: i32 = -1;
 const LOCKED: i32 = 0;
 const CONTENDED: i32 = 1;
 
 impl CriticalSection {
+    fn word(&self) -> usize {
+        if narrow::is_on() { 4 } else { 8 }
+    }
+    fn len(&self) -> usize {
+        4 * self.word() + 8
+    }
     fn address(&self) -> usize {
-        &self.state as *const _ as usize
+        self as *const _ as usize + self.word()
+    }
+    fn state(&self) -> &Word32 {
+        unsafe { &*(self.address() as *const Word32) }
+    }
+    fn recursion(&self) -> &Word32 {
+        unsafe { &*((self.address() + 4) as *const Word32) }
+    }
+    fn owner(&self) -> &Word {
+        unsafe { &*((self.address() + 8) as *const Word) }
     }
     fn try_enter(&self) -> bool {
         let me = thread::current_id() as usize;
-        if self.owner.load() != me {
-            if !self.state.replace(FREE, LOCKED) {
+        if self.owner().load() != me {
+            if !self.state().replace(FREE, LOCKED) {
                 return false;
             }
-            self.owner.store(me);
+            self.owner().store(me);
         }
-        self.recursion.fetch_add(1);
+        self.recursion().fetch_add(1);
         true
     }
     fn enter(&self) {
@@ -124,32 +134,28 @@ impl CriticalSection {
             std::hint::spin_loop();
         }
         // From here on, tell the owner that it has to wake somebody.
-        while self.state.swap(CONTENDED) != FREE {
-            park(self.address(), None, || self.state.fetch_add(0) == CONTENDED);
+        while self.state().swap(CONTENDED) != FREE {
+            park(self.address(), None, || self.state().fetch_add(0) == CONTENDED);
         }
-        self.owner.store(thread::current_id() as usize);
-        self.recursion.swap(1);
+        self.owner().store(thread::current_id() as usize);
+        self.recursion().swap(1);
     }
     fn leave(&self) {
-        if self.recursion.fetch_add(-1) != 1 {
+        if self.recursion().fetch_add(-1) != 1 {
             return;
         }
-        self.owner.store(0);
-        if self.state.swap(FREE) == CONTENDED {
+        self.owner().store(0);
+        if self.state().swap(FREE) == CONTENDED {
             unpark_one(self.address());
         }
     }
 }
 
 unsafe extern "win64" fn InitializeCriticalSection(cs: *mut CriticalSection) {
-    cs.write(CriticalSection {
-        debug: [0xff; 8], // "no debug information"
-        state: Word32(UnsafeCell::new(FREE.to_le_bytes())),
-        recursion: Word32(UnsafeCell::new([0; 4])),
-        owner: Word(UnsafeCell::new([0; 8])),
-        semaphore: [0; 8],
-        spin: [0; 8],
-    });
+    let (start, word) = (cs.cast::<u8>(), (*cs).word());
+    start.write_bytes(0, (*cs).len());
+    start.write_bytes(0xff, word); // "no debug information"
+    (*cs).state().swap(FREE);
 }
 unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(cs: *mut CriticalSection, _spin: u32) -> Bool {
     InitializeCriticalSection(cs);
@@ -174,7 +180,7 @@ unsafe extern "win64" fn LeaveCriticalSection(cs: *const CriticalSection) {
 unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
     // Some C runtimes still enter it while the program ends, so it stays free.
     InitializeCriticalSection(cs);
-    (*cs).debug = [0; 8];
+    cs.cast::<u8>().write_bytes(0, (*cs).word());
 }
 
 // --- Words that may be unaligned ---
@@ -199,26 +205,46 @@ impl Word32 {
     }
 }
 
-/// An atomic 64-bit word at any address. Windows programs may put SRW locks and condition
-/// variables in packed structures, while Rust atomics must be aligned.
+/// An atomic word at any address, as wide as an address of the program. Windows programs may put SRW locks and
+/// condition variables in packed structures, while Rust atomics must be aligned.
 #[repr(transparent)]
-struct Word(UnsafeCell<[u8; 8]>);
+struct Word(UnsafeCell<[u8; 4]>);
+narrow::same!(Word);
 
 impl Word {
     fn store(&self, v: usize) {
-        unsafe { asm!("xchg [{}], {}", in(reg) self, inout(reg) v => _, options(nostack)) };
+        unsafe {
+            if narrow::is_on() {
+                asm!("xchg [{}], {:e}", in(reg) self, inout(reg) v => _, options(nostack))
+            } else {
+                asm!("xchg [{}], {}", in(reg) self, inout(reg) v => _, options(nostack))
+            }
+        }
     }
     fn load(&self) -> usize {
         self.fetch_add(0)
     }
     /// Returns the previous value.
     fn fetch_add(&self, mut v: usize) -> usize {
-        unsafe { asm!("lock xadd [{}], {}", in(reg) self, inout(reg) v, options(nostack)) };
+        unsafe {
+            if narrow::is_on() {
+                asm!("lock xadd [{}], {:e}", in(reg) self, inout(reg) v, options(nostack));
+                return v & 0xffff_ffff;
+            }
+            asm!("lock xadd [{}], {}", in(reg) self, inout(reg) v, options(nostack));
+        }
         v
     }
     fn compare_exchange(&self, expected: usize, new: usize) -> Result<usize, usize> {
         let mut seen = expected;
-        unsafe { asm!("lock cmpxchg [{}], {}", in(reg) self, in(reg) new, inout("rax") seen, options(nostack)) };
+        unsafe {
+            if narrow::is_on() {
+                asm!("lock cmpxchg [{}], {:e}", in(reg) self, in(reg) new, inout("rax") seen, options(nostack));
+                seen &= 0xffff_ffff;
+            } else {
+                asm!("lock cmpxchg [{}], {}", in(reg) self, in(reg) new, inout("rax") seen, options(nostack));
+            }
+        }
         if seen == expected { Ok(seen) } else { Err(seen) }
     }
 }
@@ -230,6 +256,7 @@ impl Word {
 /// Threads get the lock in order of arrival, and readers that are next to each other share it.
 #[repr(transparent)]
 struct SrwLock(Word);
+narrow::same!(SrwLock);
 const WRITER: usize = 1;
 const WAITING: usize = 2;
 const READER: usize = 4;
@@ -360,7 +387,7 @@ unsafe extern "win64" fn WakeConditionVariable(variable: *const Word) {
 
 // --- One-time initialization ---
 
-type InitOnceCallback = unsafe extern "win64" fn(*const AtomicUsize, usize, *mut usize) -> Bool;
+type InitOnceCallback = unsafe extern "win64" fn(*const Word, usize, *mut usize) -> Bool;
 
 // The word is 0 before, 1 or 3 during, and `context | 2` after initialization.
 const RUNNING: usize = 1;
@@ -372,12 +399,12 @@ const INIT_ONCE_ASYNC: u32 = 2;
 const INIT_ONCE_INIT_FAILED: u32 = 4;
 const ERROR_GEN_FAILURE: u32 = 31;
 
-unsafe extern "win64" fn InitOnceInitialize(once: *mut usize) {
-    *once = 0;
+unsafe extern "win64" fn InitOnceInitialize(once: *const Word) {
+    (*once).store(0);
 }
 /// `pending` tells the caller to initialize, and then to call InitOnceComplete.
 unsafe extern "win64" fn InitOnceBeginInitialize(
-    once: *const AtomicUsize, flags: u32, pending: *mut Bool, context: *mut usize,
+    once: *const Word, flags: u32, pending: *mut Bool, context: *mut usize,
 ) -> Bool {
     let once = &*once;
     let asynchronous = flags & INIT_ONCE_ASYNC != 0;
@@ -385,7 +412,7 @@ unsafe extern "win64" fn InitOnceBeginInitialize(
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
     loop {
-        let state = once.load(SeqCst);
+        let state = once.load();
         if state & 3 == DONE {
             *pending = 0;
             if !context.is_null() {
@@ -398,7 +425,7 @@ unsafe extern "win64" fn InitOnceBeginInitialize(
         }
         let running = if asynchronous { RUNNING_ASYNC } else { RUNNING };
         if (state == RUNNING_ASYNC && asynchronous)
-            || (state == 0 && once.compare_exchange(0, running, SeqCst, SeqCst).is_ok())
+            || (state == 0 && once.compare_exchange(0, running).is_ok())
         {
             *pending = 1;
             return 1;
@@ -406,13 +433,13 @@ unsafe extern "win64" fn InitOnceBeginInitialize(
         match state {
             0 => {} // another thread was faster
             RUNNING if !asynchronous => {
-                park(once as *const _ as usize, None, || once.load(SeqCst) == RUNNING);
+                park(once as *const _ as usize, None, || once.load() == RUNNING);
             }
             _ => return fail(ERROR_INVALID_PARAMETER, 0), // the two modes cannot be mixed
         }
     }
 }
-unsafe extern "win64" fn InitOnceComplete(once: *const AtomicUsize, flags: u32, context: usize) -> Bool {
+unsafe extern "win64" fn InitOnceComplete(once: *const Word, flags: u32, context: usize) -> Bool {
     let failed = flags & INIT_ONCE_INIT_FAILED != 0;
     let asynchronous = flags & INIT_ONCE_ASYNC != 0;
     if (failed && (asynchronous || context != 0)) || context & 3 != 0 {
@@ -420,7 +447,7 @@ unsafe extern "win64" fn InitOnceComplete(once: *const AtomicUsize, flags: u32, 
     }
     let expected = if asynchronous { RUNNING_ASYNC } else { RUNNING };
     let result = if failed { 0 } else { context | DONE };
-    match (*once).compare_exchange(expected, result, SeqCst, SeqCst) {
+    match (*once).compare_exchange(expected, result) {
         Ok(_) => {
             unpark_all(once as usize);
             1
@@ -430,7 +457,7 @@ unsafe extern "win64" fn InitOnceComplete(once: *const AtomicUsize, flags: u32, 
     }
 }
 unsafe extern "win64" fn InitOnceExecuteOnce(
-    once: *const AtomicUsize, f: InitOnceCallback, parameter: usize, context: *mut usize,
+    once: *const Word, f: InitOnceCallback, parameter: usize, context: *mut usize,
 ) -> Bool {
     let mut unused = 0;
     let context = if context.is_null() { &mut unused } else { context };
@@ -450,7 +477,7 @@ unsafe extern "win64" fn InitOnceExecuteOnce(
 
 /// The same in ntdll.dll, with an NTSTATUS as its result.
 unsafe extern "win64" fn RtlRunOnceExecuteOnce(
-    once: *const AtomicUsize, f: InitOnceCallback, parameter: usize, context: *mut usize,
+    once: *const Word, f: InitOnceCallback, parameter: usize, context: *mut usize,
 ) -> u32 {
     const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
     if InitOnceExecuteOnce(once, f, parameter, context) == 0 { STATUS_UNSUCCESSFUL } else { 0 }

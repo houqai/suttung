@@ -1,4 +1,5 @@
 //! Built-in Win32 control classes: Button, Static, Edit, ListBox, ComboBox, ScrollBar, SysTabControl32, RichEdit.
+use narrow::types::{lend, read, write};
 use super::dialogs::DIALOG_CLASS;
 use super::procedure::{self, call_program, send};
 use super::*;
@@ -87,23 +88,23 @@ pub(super) fn register_builtins(state: &mut State) {
     let face = (COLOR_3DFACE + 1) as usize;
     let win = (COLOR_WINDOW + 1) as usize;
     add(DIALOG_CLASS, "#32770", procedure::def_dlg_proc_w_addr(), true, 48, face);
-    add(0x8010, "Button", button_proc as *const () as usize, true, 8, face);
-    add(0x8011, "Edit", edit_proc as *const () as usize, true, 8, win);
-    add(0x8012, "Static", static_proc as *const () as usize, true, 8, face);
-    add(0x8013, "ListBox", listbox_proc as *const () as usize, true, 8, win);
-    add(0x8014, "ScrollBar", scrollbar_proc as *const () as usize, true, 8, face);
-    add(0x8015, "ComboBox", combobox_proc as *const () as usize, true, 8, win);
-    add(0x8016, "ComboLBox", combo_popup_proc as *const () as usize, true, 8, win);
-    add(0x8017, "SysTabControl32", tab_proc as *const () as usize, true, 8, face);
-    add(0x8018, "RichEdit20A", richedit_a_proc as *const () as usize, false, 8, win);
-    add(0x8019, "RichEdit20W", edit_proc as *const () as usize, true, 8, win);
-    add(0x801a, "RICHEDIT50W", edit_proc as *const () as usize, true, 8, win);
+    add(0x8010, "Button", narrow::address!(button_proc), true, 8, face);
+    add(0x8011, "Edit", narrow::address!(edit_proc), true, 8, win);
+    add(0x8012, "Static", narrow::address!(static_proc), true, 8, face);
+    add(0x8013, "ListBox", narrow::address!(listbox_proc), true, 8, win);
+    add(0x8014, "ScrollBar", narrow::address!(scrollbar_proc), true, 8, face);
+    add(0x8015, "ComboBox", narrow::address!(combobox_proc), true, 8, win);
+    add(0x8016, "ComboLBox", narrow::address!(combo_popup_proc), true, 8, win);
+    add(0x8017, "SysTabControl32", narrow::address!(tab_proc), true, 8, face);
+    add(0x8018, "RichEdit20A", narrow::address!(richedit_a_proc), false, 8, win);
+    add(0x8019, "RichEdit20W", narrow::address!(edit_proc), true, 8, win);
+    add(0x801a, "RICHEDIT50W", narrow::address!(edit_proc), true, 8, win);
     for (i, name) in [
         "SysListView32", "SysTreeView32", "SysHeader32", "SysLink", "msctls_progress32", "msctls_trackbar32",
         "msctls_updown32", "msctls_statusbar32", "ToolbarWindow32", "ReBarWindow32", "tooltips_class32",
         "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysAnimate32",
     ].into_iter().enumerate() {
-        add(0x8020 + i as u16, name, static_proc as *const () as usize, true, 8, face);
+        add(0x8020 + i as u16, name, narrow::address!(static_proc), true, 8, face);
     }
 }
 
@@ -129,6 +130,7 @@ struct NmHdr {
     id: usize,
     code: u32,
 }
+narrow::shape!(NmHdr { from: Hwnd, id: usize, code: u32 });
 fn notify_wm(hwnd: Hwnd, code: u32) -> isize {
     let (parent, id) = {
         let state = state();
@@ -138,8 +140,8 @@ fn notify_wm(hwnd: Hwnd, code: u32) -> isize {
     if parent == 0 {
         return 0;
     }
-    let hdr = NmHdr { from: hwnd, id, code };
-    send(parent, WM_NOTIFY, id, &hdr as *const _ as isize, true)
+    let mut hdr = NmHdr { from: hwnd, id, code };
+    lend(&mut hdr, |l| send(parent, WM_NOTIFY, id, l as isize, true))
 }
 
 #[repr(C)]
@@ -154,6 +156,8 @@ struct DrawItemStruct {
     rect: Rect,
     item_data: usize,
 }
+narrow::shape!(DrawItemStruct { ctl_type: u32, ctl_id: u32, item_id: u32, item_action: u32, item_state: u32, hwnd_item: Hwnd, dc: Handle,
+    rect: Rect, item_data: usize });
 #[repr(C)]
 struct MeasureItemStruct {
     ctl_type: u32,
@@ -163,6 +167,7 @@ struct MeasureItemStruct {
     item_height: u32,
     item_data: usize,
 }
+narrow::shape!(MeasureItemStruct { ctl_type: u32, ctl_id: u32, item_id: u32, item_width: u32, item_height: u32, item_data: usize });
 
 fn window_info(hwnd: Hwnd) -> Option<(u32, Vec<u16>, Rect, Hwnd, usize)> {
     let state = state();
@@ -366,11 +371,11 @@ unsafe fn paint_button(hwnd: Hwnd) {
             let mut item_state = 0u32;
             if pressed { item_state |= 1; }
             if disabled { item_state |= 4; }
-            let dis = DrawItemStruct {
+            let mut dis = DrawItemStruct {
                 ctl_type: 4, ctl_id: id as u32, item_id: 0, item_action: 1, item_state,
                 hwnd_item: hwnd, dc, rect: r, item_data: 0,
             };
-            send(parent, WM_DRAWITEM, id, &dis as *const _ as isize, true);
+            lend(&mut dis, |l| send(parent, WM_DRAWITEM, id, l as isize, true));
         } else if matches!(kind, 2 | 3 | 4 | 6 | 9) {
             // Checkbox or radio button.
             gdi32::fill_rect(dc, r, gdi32::system_color_brush(COLOR_3DFACE));
@@ -588,7 +593,7 @@ unsafe extern "win64" fn combobox_proc(hwnd: Hwnd, message: u32, w: usize, l: is
     match message {
         WM_CREATE => {
             // In dialog templates, a ComboBox's height is the dropped height; clamp the closed bar to 1 row.
-            let cs = &*(l as *const CreateStruct);
+            let cs = read(l as *const CreateStruct);
             let closed_h = 22;
             let drop_h = (cs.height - closed_h).max(80);
             CONTROLS.lock().unwrap().entry(hwnd).or_default().drop_height = drop_h;
@@ -949,7 +954,7 @@ unsafe extern "win64" fn listbox_proc(hwnd: Hwnd, message: u32, w: usize, l: isi
                     let mut mis = MeasureItemStruct {
                         ctl_type: 2, ctl_id: id as u32, item_id: 0, item_width: 0, item_height: 18, item_data: 0,
                     };
-                    send(parent, WM_MEASUREITEM, id, &mut mis as *mut _ as isize, true);
+                    lend(&mut mis, |l| send(parent, WM_MEASUREITEM, id, l as isize, true));
                     if mis.item_height > 0 {
                         CONTROLS.lock().unwrap().entry(hwnd).or_default().item_height = mis.item_height as i32;
                     }
@@ -1161,11 +1166,11 @@ unsafe fn paint_listbox(hwnd: Hwnd) {
             let ir = Rect::new(r.left + 1, y, r.right - 1, (y + ih).min(r.bottom - 1));
             if style & LBS_OWNERDRAWFIXED != 0 && parent != 0 {
                 let item_state = if idx as isize == selected { 1 } else { 0 };
-                let dis = DrawItemStruct {
+                let mut dis = DrawItemStruct {
                     ctl_type: 2, ctl_id: id as u32, item_id: idx as u32, item_action: 1, item_state,
                     hwnd_item: hwnd, dc, rect: ir, item_data: *data,
                 };
-                send(parent, WM_DRAWITEM, id, &dis as *const _ as isize, true);
+                lend(&mut dis, |l| send(parent, WM_DRAWITEM, id, l as isize, true));
             } else {
                 if idx as isize == selected {
                     gdi32::fill_rect(dc, ir, gdi32::system_color_brush(COLOR_HIGHLIGHT));
@@ -1199,6 +1204,7 @@ struct EditStream {
     error: u32,
     callback: usize,
 }
+narrow::shape!(EditStream { cookie: usize, error: u32, callback: usize });
 
 unsafe fn edit_common(hwnd: Hwnd, message: u32, w: usize, l: isize, unicode: bool) -> isize {
     if let Some(res) = common_message(hwnd, message, w, l) {
@@ -1206,7 +1212,7 @@ unsafe fn edit_common(hwnd: Hwnd, message: u32, w: usize, l: isize, unicode: boo
     }
     match message {
         WM_CREATE => {
-            let cs = &*(l as *const CreateStruct);
+            let cs = read(l as *const CreateStruct);
             CONTROLS.lock().unwrap().entry(hwnd).or_default().read_only = cs.style & ES_READONLY != 0;
             0
         }
@@ -1256,7 +1262,7 @@ unsafe fn edit_common(hwnd: Hwnd, message: u32, w: usize, l: isize, unicode: boo
             if l == 0 {
                 return 0;
             }
-            let es = &mut *(l as *mut EditStream);
+            let mut es = read(l as *const EditStream);
             let mut bytes = Vec::new();
             let mut chunk = [0u8; 4096];
             while es.callback != 0 {
@@ -1266,6 +1272,7 @@ unsafe fn edit_common(hwnd: Hwnd, message: u32, w: usize, l: isize, unicode: boo
                 );
                 if err != 0 || got <= 0 {
                     es.error = err as u32;
+                    write(l as *mut EditStream, EditStream { ..es });
                     break;
                 }
                 bytes.extend_from_slice(&chunk[..got as usize]);
@@ -1357,6 +1364,7 @@ struct TcItem {
     image: i32,
     lparam: isize,
 }
+narrow::shape!(TcItem { mask: u32, state: u32, state_mask: u32, text: usize, text_max: i32, image: i32, lparam: isize });
 
 fn tab_rect(index: usize, count: usize, total_w: i32) -> Rect {
     let tab_w = (total_w / count.max(1) as i32).clamp(64, 120);
@@ -1374,7 +1382,7 @@ unsafe extern "win64" fn tab_proc(hwnd: Hwnd, message: u32, w: usize, l: isize) 
             if l == 0 {
                 return -1;
             }
-            let item = &*(l as *const TcItem);
+            let item = read(l as *const TcItem);
             let text = if item.mask & 1 != 0 { read_msg_string(item.text as isize, message == TCM_INSERTITEMW) } else { Vec::new() };
             let param = if item.mask & 8 != 0 { item.lparam } else { 0 };
             let mut map = CONTROLS.lock().unwrap();
@@ -1392,7 +1400,7 @@ unsafe extern "win64" fn tab_proc(hwnd: Hwnd, message: u32, w: usize, l: isize) 
             if l == 0 {
                 return 0;
             }
-            let item = &*(l as *const TcItem);
+            let item = read(l as *const TcItem);
             let mut map = CONTROLS.lock().unwrap();
             let Some(tab) = map.get_mut(&hwnd).and_then(|c| c.tabs.get_mut(w)) else { return 0 };
             if item.mask & 1 != 0 {
@@ -1409,7 +1417,7 @@ unsafe extern "win64" fn tab_proc(hwnd: Hwnd, message: u32, w: usize, l: isize) 
             if l == 0 {
                 return 0;
             }
-            let item = &mut *(l as *mut TcItem);
+            let mut item = read(l as *const TcItem);
             let map = CONTROLS.lock().unwrap();
             let Some(tab) = map.get(&hwnd).and_then(|c| c.tabs.get(w)) else { return 0 };
             if item.mask & 1 != 0 && item.text != 0 && item.text_max > 0 {
@@ -1421,6 +1429,7 @@ unsafe extern "win64" fn tab_proc(hwnd: Hwnd, message: u32, w: usize, l: isize) 
             }
             if item.mask & 8 != 0 {
                 item.lparam = tab.1;
+                write(l as *mut TcItem, item);
             }
             1
         }

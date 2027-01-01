@@ -45,6 +45,10 @@ mod wasapi;
 mod wic;
 mod winmm;
 mod wintrust;
+mod x86;
+
+#[global_allocator]
+static ALLOCATOR: narrow::low::Allocator = narrow::low::Allocator;
 
 pub const EXIT_LOADER_ERROR: i32 = 127;
 
@@ -87,6 +91,7 @@ fn run() -> Result<std::convert::Infallible, String> {
         _ => {}
     }
     let path = args.first().ok_or(USAGE)?;
+    x86::start(path);
     drive::choose(std::path::Path::new(path));
     redist::prepare();
     if let Err(e) = bundle::enter(path) {

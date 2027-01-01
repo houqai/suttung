@@ -26,6 +26,7 @@ pub struct QueueDesc {
     flags: u32,
     nodes: u32,
 }
+narrow::same!(QueueDesc);
 pub struct Queue {
     pub device: Back<Device>,
     desc: QueueDesc,
@@ -80,7 +81,7 @@ pub unsafe extern "win64" fn CreateCommandQueue(
         None => E_FAIL,
     }
 }
-unsafe extern "win64" fn ExecuteCommandLists(this: This<Queue>, count: u32, lists: *const This<List>) {
+unsafe extern "win64" fn ExecuteCommandLists(this: This<Queue>, count: u32, lists: narrow::List<This<List>>) {
     let _pool = Pool::new();
     let mut player = this.player.lock().unwrap();
     this.mappings.lock().unwrap().send(&mut player);

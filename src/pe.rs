@@ -1,4 +1,4 @@
-//! PE32+ header parsing. Works on the raw file; every read is bounds-checked.
+//! Parsing of headers, both of PE32 (x86) and of PE32+ (x64). Works on the raw file; every read is bounds-checked.
 
 pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
@@ -48,6 +48,15 @@ fn u32_at(d: &[u8], off: usize) -> Result<usize, String> {
     bytes(d, off).map(|b| u32::from_le_bytes(b) as usize)
 }
 
+const X86: u16 = 0x14c;
+const X64: u16 = 0x8664;
+/// Whether the start of a file is that of a program or DLL of 32 bits.
+pub fn is_32(d: &[u8]) -> bool {
+    let machine = || u16_at(d, u32_at(d, 0x3c)? + 4);
+    d.starts_with(b"MZ") && machine() == Ok(X86)
+}
+
+/// Only the kind that this process can run is valid.
 pub fn parse(d: &[u8]) -> Result<Pe, String> {
     if d.get(..2) != Some(b"MZ") {
         return Err("not a Windows executable (no MZ header)".into());
@@ -57,19 +66,26 @@ pub fn parse(d: &[u8]) -> Result<Pe, String> {
         return Err("no PE signature".into());
     }
     let machine = u16_at(d, nt + 4)?;
-    if machine != 0x8664 {
-        return Err(format!("unsupported machine {machine:#x}, only x64 (0x8664) works"));
+    let is_32 = narrow::is_on();
+    match machine {
+        X86 if is_32 => {}
+        X64 if !is_32 => {}
+        X86 | X64 => return Err(format!("it has {} bits, and the program does not", if is_32 { 64 } else { 32 })),
+        _ => return Err(format!("unsupported machine {machine:#x}, only x86 (0x14c) and x64 (0x8664) work")),
     }
     let is_dll = u16_at(d, nt + 22)? & 0x2000 != 0;
     let opt = nt + 24;
-    if u16_at(d, opt)? != 0x20b {
-        return Err("not a PE32+ image".into());
+    if u16_at(d, opt)? != if is_32 { 0x10b } else { 0x20b } {
+        return Err("the headers do not fit the machine".into());
     }
+    // Addresses and sizes of the program are as wide as its registers, which moves what follows them.
+    let word = |off: usize| if is_32 { u32_at(d, off) } else { bytes(d, off).map(|b| u64::from_le_bytes(b) as usize) };
+    let (base, list) = if is_32 { (28, 92) } else { (24, 108) };
 
     let mut dirs = [(0, 0); 16];
-    let dir_count = u32_at(d, opt + 108)?.min(16);
+    let dir_count = u32_at(d, opt + list)?.min(16);
     for (i, dir) in dirs.iter_mut().enumerate().take(dir_count) {
-        *dir = (u32_at(d, opt + 112 + i * 8)?, u32_at(d, opt + 116 + i * 8)?);
+        *dir = (u32_at(d, opt + list + 4 + i * 8)?, u32_at(d, opt + list + 8 + i * 8)?);
     }
 
     let table = opt + u16_at(d, nt + 20)? as usize;
@@ -89,10 +105,10 @@ pub fn parse(d: &[u8]) -> Result<Pe, String> {
         is_dll,
         has_windows: u16_at(d, opt + 68)? == 2,
         entry_rva: u32_at(d, opt + 16)?,
-        image_base: u64::from_le_bytes(bytes(d, opt + 24)?) as usize,
+        image_base: word(opt + base)?,
         image_size: u32_at(d, opt + 56)?,
         headers_size: u32_at(d, opt + 60)?,
-        stack_size: u64::from_le_bytes(bytes(d, opt + 72)?) as usize,
+        stack_size: word(opt + 72)?,
         dirs,
         sections,
     })

@@ -56,8 +56,6 @@ api! {
 }
 
 extern "C" {
-    fn realloc(p: *mut c_void, n: usize) -> *mut c_void;
-    fn malloc_size(p: *mut c_void) -> usize;
     fn getrusage(who: c_int, out: *mut Usage) -> c_int;
     fn clock_gettime(clock: c_int, out: *mut [i64; 2]) -> c_int;
     fn isatty(fd: c_int) -> c_int;
@@ -98,11 +96,11 @@ unsafe extern "win64" fn HeapReAlloc(heap: Handle, flags: u32, p: *mut c_void, n
         }
         return new as *mut c_void;
     }
-    let old = malloc_size(p);
+    let old = sys::malloc_size(p);
     if flags & IN_PLACE_ONLY != 0 {
         return if n <= old { p } else { std::ptr::null_mut() };
     }
-    let new = realloc(p, n.max(1));
+    let new = sys::realloc(p, n.max(1));
     if flags & ZERO_MEMORY != 0 && !new.is_null() && n > old {
         std::ptr::write_bytes((new as *mut u8).add(old), 0, n - old);
     }
@@ -112,7 +110,7 @@ unsafe extern "win64" fn HeapSize(heap: Handle, _flags: u32, p: *mut c_void) -> 
     if heap::is_executable(heap) {
         return heap::size(heap, p as usize).unwrap_or(usize::MAX);
     }
-    if p.is_null() { usize::MAX } else { malloc_size(p) }
+    if p.is_null() { usize::MAX } else { sys::malloc_size(p) }
 }
 unsafe extern "win64" fn RtlReAllocateHeap(heap: Handle, flags: u32, p: *mut c_void, n: usize) -> *mut c_void {
     HeapReAlloc(heap, flags, p, n)
@@ -273,10 +271,12 @@ struct ListHead {
     first: *mut ListEntry,
     len: usize,
 }
+narrow::unknown!(ListHead);
 #[repr(C)]
 struct ListEntry {
     next: *mut ListEntry,
 }
+narrow::unknown!(ListEntry);
 static LISTS: Mutex<()> = Mutex::new(());
 
 unsafe extern "win64" fn InitializeSListHead(list: *mut ListHead) {
@@ -342,15 +342,24 @@ const RELATION_GROUP: u32 = 4;
 const RELATION_ALL: u32 = 0xffff;
 
 /// Every logical processor counts as a core.
-unsafe extern "win64" fn GetLogicalProcessorInformation(out: *mut [u64; 4], len: *mut u32) -> Bool {
-    let mut list: Vec<[u64; 4]> = (0..processors()).map(|i| [1 << i, u64::from(RELATION_CORE), 0, 0]).collect();
-    list.push([all_processors() as u64, u64::from(RELATION_NUMA_NODE), 0, 0]);
-    let needed = (list.len() * size_of::<[u64; 4]>()) as u32;
+/// SYSTEM_LOGICAL_PROCESSOR_INFORMATION
+#[repr(C)]
+struct Processors {
+    mask: usize,
+    relation: u32,
+    more: [u64; 2],
+}
+narrow::shape!(Processors { mask: usize, relation: u32, more: [u64; 2] });
+unsafe extern "win64" fn GetLogicalProcessorInformation(out: narrow::List<Processors>, len: *mut u32) -> Bool {
+    let entry = |mask, relation| Processors { mask, relation, more: [0; 2] };
+    let mut list: Vec<Processors> = (0..processors()).map(|i| entry(1 << i, RELATION_CORE)).collect();
+    list.push(entry(all_processors() as usize, RELATION_NUMA_NODE));
+    let needed = (list.len() * narrow::types::size::<Processors>()) as u32;
     let room = std::mem::replace(&mut *len, needed);
     if room < needed {
         return fail(ERROR_INSUFFICIENT_BUFFER, 0);
     }
-    std::ptr::copy_nonoverlapping(list.as_ptr(), out, list.len());
+    list.into_iter().enumerate().for_each(|(i, entry)| out.set(i, entry));
     1
 }
 unsafe extern "win64" fn GetLogicalProcessorInformationEx(relation: u32, out: *mut u64, len: *mut u32) -> Bool {
@@ -398,11 +407,18 @@ unsafe extern "win64" fn GetCurrentProcessorNumberEx(out: *mut [u16; 2]) {
     *out = [0, GetCurrentProcessorNumber() as u16]; // the group and the number
 }
 // macOS chooses the processors itself.
-unsafe extern "win64" fn GetThreadGroupAffinity(_thread: Handle, out: *mut [u64; 2]) -> Bool {
-    *out = [all_processors() as u64, 0];
+/// GROUP_AFFINITY. All but the first of the small numbers have no meaning.
+#[repr(C)]
+struct GroupAffinity {
+    mask: usize,
+    group: [u16; 4],
+}
+narrow::shape!(GroupAffinity { mask: usize, group: [u16; 4] });
+unsafe extern "win64" fn GetThreadGroupAffinity(_thread: Handle, out: *mut GroupAffinity) -> Bool {
+    *out = GroupAffinity { mask: all_processors() as usize, group: [0; 4] };
     1
 }
-unsafe extern "win64" fn SetThreadGroupAffinity(thread: Handle, _new: *const [u64; 2], old: *mut [u64; 2]) -> Bool {
+unsafe extern "win64" fn SetThreadGroupAffinity(thread: Handle, _new: *const GroupAffinity, old: *mut GroupAffinity) -> Bool {
     if old.is_null() { 1 } else { GetThreadGroupAffinity(thread, old) }
 }
 /// Makes all other threads of the process see what this one has written before.
@@ -793,19 +809,21 @@ unsafe extern "win64" fn K32EnumProcesses(out: *mut u32, room: u32, needed: *mut
 unsafe extern "win64" fn EnumProcesses(out: *mut u32, room: u32, needed: *mut u32) -> Bool {
     K32EnumProcesses(out, room, needed)
 }
-unsafe extern "win64" fn K32EnumProcessModules(process: Handle, out: *mut Handle, room: u32, needed: *mut u32) -> Bool {
+unsafe extern "win64" fn K32EnumProcessModules(process: Handle, out: narrow::List<Handle>, room: u32, needed: *mut u32) -> Bool {
     let all = parent::by_handle(process).map_or_else(loader::handles, |p| vec![p.module[0]]);
-    let n = all.len().min(room as usize / size_of::<Handle>());
-    std::ptr::copy_nonoverlapping(all.as_ptr(), out, n);
-    *needed = (all.len() * size_of::<Handle>()) as u32;
+    let size = narrow::types::size::<Handle>();
+    for (i, handle) in all.iter().enumerate().take(room as usize / size) {
+        out.set(i, *handle);
+    }
+    *needed = (all.len() * size) as u32;
     1
 }
 unsafe extern "win64" fn K32EnumProcessModulesEx(
-    process: Handle, out: *mut Handle, room: u32, needed: *mut u32, _filter: u32,
+    process: Handle, out: narrow::List<Handle>, room: u32, needed: *mut u32, _filter: u32,
 ) -> Bool {
     K32EnumProcessModules(process, out, room, needed)
 }
-unsafe extern "win64" fn EnumProcessModules(process: Handle, out: *mut Handle, room: u32, needed: *mut u32) -> Bool {
+unsafe extern "win64" fn EnumProcessModules(process: Handle, out: narrow::List<Handle>, room: u32, needed: *mut u32) -> Bool {
     K32EnumProcessModules(process, out, room, needed)
 }
 unsafe extern "win64" fn K32GetModuleFileNameExA(process: Handle, module: Handle, out: *mut u8, room: u32) -> u32 {
@@ -847,11 +865,12 @@ struct PageFile {
     used: usize,
     most_used: usize,
 }
+narrow::sized_shape!(PageFile { size: u32, reserved: u32, total: usize, used: usize, most_used: usize });
 /// macOS makes files for swapping as it needs them. To programs they look like one that has its full size already.
-unsafe fn tell_page_file<T>(call: usize, context: usize, name: &[T]) -> Bool {
+unsafe fn tell_page_file<T: narrow::Shape>(call: usize, context: usize, name: &[T]) -> Bool {
     let total = super::system::swap_room() as usize / 0x1000;
-    let mut file = PageFile { size: size_of::<PageFile>() as u32, reserved: 0, total, used: 0, most_used: 0 };
-    let call: unsafe extern "win64" fn(usize, *mut PageFile, *const T) -> Bool = std::mem::transmute(call);
+    let mut file = PageFile { size: 40, reserved: 0, total, used: 0, most_used: 0 };
+    let call: unsafe extern "win64" fn(usize, *mut PageFile, *const T) -> Bool = narrow::function_at(call);
     call(context, &mut file, name.as_ptr());
     1
 }

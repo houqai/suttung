@@ -604,6 +604,7 @@ struct DataFormat {
     n: u32,
     objects: *const ObjectFormat,
 }
+narrow::shape!(DataFormat { size: u32, object_size: u32, flags: u32, data_size: u32, n: u32, objects: *const ObjectFormat });
 #[repr(C)]
 struct ObjectFormat {
     guid: *const Guid,
@@ -611,10 +612,11 @@ struct ObjectFormat {
     id: u32,
     flags: u32,
 }
+narrow::shape!(ObjectFormat { guid: *const Guid, offset: u32, id: u32, flags: u32 });
 unsafe extern "win64" fn SetDataFormat(this: This<Device>, format: *const DataFormat) -> Status {
     const DIDF_ABSAXIS: u32 = 1;
     let Some(format) = format.as_ref() else { return E_POINTER };
-    let sizes = (size_of::<DataFormat>() as u32, size_of::<ObjectFormat>() as u32);
+    let sizes = (narrow::types::size::<DataFormat>() as u32, narrow::types::size::<ObjectFormat>() as u32);
     if (format.size, format.object_size) != sizes {
         return DIERR_INVALIDPARAM;
     }
@@ -625,7 +627,7 @@ unsafe extern "win64" fn SetDataFormat(this: This<Device>, format: *const DataFo
     let objects: Vec<(usize, Object)> = this.kind.objects().collect();
     let mut found: Vec<(usize, u32)> = Vec::new();
     for i in 0..format.n as usize {
-        let wanted = &*format.objects.add(i);
+        let wanted = narrow::List::from(format.objects).get(i);
         let instance = wanted.id >> 8 & ANY_INSTANCE;
         let suits = |(index, object): &&(usize, Object)| {
             (wanted.guid.is_null() || *wanted.guid == object.guid)

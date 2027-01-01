@@ -2,7 +2,7 @@
 //! read the headers and the list of exported functions of a DLL themselves, or change the first
 //! instructions of a function. So each of our DLLs has an image with headers, exports, and a
 //! short piece of code for each function that jumps to the real one.
-use crate::image::missing_import;
+use crate::image::{missing_import, missing_slot};
 use crate::{sys, syscalls, watch};
 use std::collections::HashMap;
 
@@ -59,19 +59,26 @@ impl Facade {
 
         const HEADERS: usize = 0x80;
         const OPTIONAL: usize = HEADERS + 24;
-        const OPTIONAL_LEN: usize = 240;
+        // All fields behind the base are at other places in programs of 32 bits.
+        let is_32 = narrow::is_on();
+        let (optional_len, list) = if is_32 { (224, 92) } else { (240, 108) };
         put(image, 0, b"MZ");
         put32(image, 0x3c, HEADERS);
         put(image, HEADERS, b"PE\0\0");
-        put16(image, HEADERS + 4, 0x8664);
+        put16(image, HEADERS + 4, if is_32 { 0x14c } else { 0x8664 });
         put16(image, HEADERS + 6, if is_ntdll { 3 } else { 2 }); // sections
-        put16(image, HEADERS + 20, OPTIONAL_LEN);
-        put16(image, HEADERS + 22, 0x2022); // a DLL that can be anywhere
-        put16(image, OPTIONAL, 0x20b);
+        put16(image, HEADERS + 20, optional_len);
+        put16(image, HEADERS + 22, if is_32 { 0x2102 } else { 0x2022 }); // a DLL
+        put16(image, OPTIONAL, if is_32 { 0x10b } else { 0x20b });
         put32(image, OPTIONAL + 4, exports - code);
         put32(image, OPTIONAL + 8, size - exports);
         put32(image, OPTIONAL + 20, code);
-        put(image, OPTIONAL + 24, &base.to_le_bytes());
+        if is_32 {
+            put32(image, OPTIONAL + 24, exports);
+            put32(image, OPTIONAL + 28, base);
+        } else {
+            put(image, OPTIONAL + 24, &base.to_le_bytes());
+        }
         put32(image, OPTIONAL + 32, PAGE);
         put32(image, OPTIONAL + 36, PAGE); // the same in the file
         put16(image, OPTIONAL + 40, 10); // the version of Windows
@@ -80,15 +87,15 @@ impl Facade {
         put32(image, OPTIONAL + 60, PAGE);
         put16(image, OPTIONAL + 68, 3);
         put16(image, OPTIONAL + 70, 0x160);
-        put32(image, OPTIONAL + 108, 16);
-        put32(image, OPTIONAL + 112, exports);
-        put32(image, OPTIONAL + 116, exports_len);
+        put32(image, OPTIONAL + list, 16);
+        put32(image, OPTIONAL + list + 4, exports);
+        put32(image, OPTIONAL + list + 8, exports_len);
         let mut sections = vec![(".text", code, exports - code, 0x6000_0020), (".rdata", exports, data - exports, 0x4000_0040)];
         if is_ntdll {
             sections.push((".data", data, PAGE, 0xc000_0040));
         }
         for (i, (name, start, len, flags)) in sections.into_iter().enumerate() {
-            let at = OPTIONAL + OPTIONAL_LEN + i * 40;
+            let at = OPTIONAL + optional_len + i * 40;
             put(image, at, name.as_bytes());
             for (field, value) in [(8, len), (12, start), (16, len), (20, start), (36, flags)] {
                 put32(image, at + field, value);
@@ -114,6 +121,18 @@ impl Facade {
         for (i, (name, function)) in functions.into_iter().enumerate() {
             let stub = code + i * STUB;
             image[stub..stub + STUB].fill(0xcc);
+            if is_32 {
+                let target = function.unwrap_or_else(|| missing_slot(&format!("{dll}!{name}")));
+                // Programs that change functions replace the first five bytes, and expect these: mov edi, edi;
+                // push ebp; mov ebp, esp. Here pop ebp and a jump follow.
+                put(image, stub, &[0x8b, 0xff, 0x55, 0x8b, 0xec, 0x5d, 0xe9]);
+                put32(image, stub + 7, target.wrapping_sub(base + stub + 11));
+                name_function(image, i, stub, &mut text, name);
+                if function.is_some() {
+                    found.insert(name, base + stub);
+                }
+                continue;
+            }
             if is_ntdll && name == "KiUserExceptionDispatcher" {
                 // Exactly as in Windows, since programs locate Wow64PrepareForException here.
                 put(image, stub, &[0xfc, 0x48, 0x8b, 0x05]); // cld; mov rax, [rip + Wow64PrepareForException]
@@ -157,7 +176,7 @@ impl Facade {
         watch::add(&format!("{dll} headers"), base, code);
         watch::add(&format!("{dll} code"), base + code, exports - code);
         watch::add(&format!("{dll} exports"), base + exports, data - exports);
-        let prepare_for_exception = is_ntdll.then_some(base + data);
+        let prepare_for_exception = (is_ntdll && !is_32).then_some(base + data);
         Some(Facade { base, size, file, prepare_for_exception, functions: found })
     }
     pub fn function(&self, name: &str) -> Option<usize> {

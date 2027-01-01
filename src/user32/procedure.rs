@@ -25,6 +25,9 @@ api! {
 
 /// Calls a function of the program with up to four parameters.
 pub fn call_program(f: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
+    if narrow::is_on() {
+        return unsafe { narrow::call(f, &[a as u32, b as u32, c as u32, d as u32]) } as i32 as isize;
+    }
     // The functions that it calls note their own entry in the same place, see `thread::returns`.
     unsafe {
         let entry: usize;
@@ -56,7 +59,7 @@ pub(super) fn call(f: usize, to_unicode: bool, hwnd: Hwnd, message: u32, w: usiz
     unsafe {
         match message {
             WM_CREATE | WM_NCCREATE if l != 0 => {
-                let mut c = std::ptr::read(l as *const CreateStruct);
+                let mut c = narrow::types::read(l as *const CreateStruct);
                 let (name, class);
                 if c.name >= 0x1_0000 {
                     name = convert(c.name, unicode);
@@ -66,7 +69,7 @@ pub(super) fn call(f: usize, to_unicode: bool, hwnd: Hwnd, message: u32, w: usiz
                     class = convert(c.class, unicode);
                     c.class = class.as_ptr() as usize;
                 }
-                plain(w, &c as *const _ as isize)
+                narrow::types::lend(&mut c, |l| plain(w, l as isize))
             }
             WM_SETTEXT if l != 0 => plain(w, convert(l as usize, unicode).as_ptr() as isize),
             WM_GETTEXT if w > 0 => {
@@ -259,7 +262,7 @@ pub(super) unsafe fn default(hwnd: Hwnd, message: u32, w: usize, l: isize, unico
         }
         WM_ERASEBKGND | WM_PRINTCLIENT => paint::erase(hwnd, w) as isize,
         WM_WINDOWPOSCHANGED => {
-            let p = &*(l as *const WindowPos);
+            let p = narrow::types::read(l as *const WindowPos);
             let Some((client, style)) = state().windows.get(&hwnd).map(|w| (w.client(), w.style)) else { return 0 };
             if p.flags & SWP_NOCLIENTMOVE == 0 {
                 send(hwnd, WM_MOVE, 0, pack(client.left, client.top), true);
@@ -342,7 +345,7 @@ unsafe extern "win64" fn DefWindowProcW(hwnd: Hwnd, message: u32, w: usize, l: i
     default(hwnd, message, w, l, true)
 }
 pub(super) fn def_dlg_proc_w_addr() -> usize {
-    DefDlgProcW as *const () as usize
+    narrow::address!(DefDlgProcW)
 }
 unsafe extern "win64" fn DefDlgProcA(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
     dialogs::def_dlg_proc(hwnd, message, w, l, false)

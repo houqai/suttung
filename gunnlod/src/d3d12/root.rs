@@ -375,12 +375,14 @@ pub struct Desc {
     samplers: *const StaticSampler,
     flags: u32,
 }
+narrow::unknown!(Desc);
 /// D3D12_VERSIONED_ROOT_SIGNATURE_DESC
 #[repr(C)]
 pub struct VersionedDesc {
     version: u32,
     desc: Desc,
 }
+narrow::unknown!(VersionedDesc);
 
 unsafe fn serialize(desc: &Desc, version: u32, out: *mut usize, error: *mut usize) -> Hresult {
     if !error.is_null() {

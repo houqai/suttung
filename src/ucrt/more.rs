@@ -416,6 +416,7 @@ unsafe extern "win64" fn __toascii(ch: c_int) -> c_int {
 unsafe extern "win64" fn iswascii(ch: u16) -> c_int {
     (ch < 128) as c_int
 }
+// parameters: 1 iswalnum iswalpha iswdigit iswlower iswspace iswupper iswxdigit iswprint iswpunct iswcntrl iswgraph
 wide_classes! {
     iswalnum c"alnum" iswalpha c"alpha" iswdigit c"digit" iswlower c"lower" iswspace c"space" iswupper c"upper"
     iswxdigit c"xdigit" iswprint c"print" iswpunct c"punct" iswcntrl c"cntrl" iswgraph c"graph"

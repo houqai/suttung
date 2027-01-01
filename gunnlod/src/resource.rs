@@ -252,6 +252,7 @@ pub struct Data {
     pub row: u32,
     pub slice: u32,
 }
+narrow::shape!(Data { memory: *const u8, row: u32, slice: u32 });
 
 /// Copies rows with a length that the source and the target have in common.
 pub unsafe fn copy_rows(from: *const u8, from_row: usize, to: *mut u8, to_row: usize, len: usize, rows: usize) {
@@ -373,12 +374,12 @@ fn descriptors(desc: &Desc, is_sparse: bool, is_shared: bool) -> Option<Vec<Obj>
 }
 
 /// Fills a new texture. Runs before all commands that are not sent off yet.
-unsafe fn fill(device: &Device, desc: &Desc, planes: &[Obj], data: *const Data) {
+unsafe fn fill(device: &Device, desc: &Desc, planes: &[Obj], data: narrow::List<Data>) {
     let _pool = Pool::new();
     let commands = msg!(device.gpu.queue.0, "commandBuffer"; Id);
     let blit = msg!(commands, "blitCommandEncoder"; Id);
     for sub in 0..desc.mips * desc.array {
-        let data = *data.add(sub as usize);
+        let data = data.get(sub as usize);
         for (plane, texture) in planes.iter().enumerate() {
             let place = desc.place(sub, plane);
             let f = desc.plane_format(plane);
@@ -409,7 +410,7 @@ unsafe fn fill(device: &Device, desc: &Desc, planes: &[Obj], data: *const Data) 
 }
 
 /// Checks a description and makes the resource. With `out` null it only checks.
-pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: *const Data, out: *mut usize) -> Hresult {
+pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: narrow::List<Data>, out: *mut usize) -> Hresult {
     let is_buffer = desc.dimension == Dimension::Buffer;
     let biggest = match desc.dimension {
         Dimension::Buffer => u32::MAX,
@@ -447,7 +448,7 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: *const Data, ou
         if data.is_null() {
             memory.contents().write_bytes(0, desc.width as usize);
         } else {
-            std::ptr::copy_nonoverlapping((*data).memory, memory.contents(), desc.width as usize);
+            std::ptr::copy_nonoverlapping(data.read().memory, memory.contents(), desc.width as usize);
         }
         Storage::Buffer(Mutex::new(memory))
     } else if desc.usage == usage::STAGING {
@@ -455,7 +456,7 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: *const Data, ou
         let Some(memory) = device.gpu.allocate(size) else { return E_OUTOFMEMORY };
         memory.contents().write_bytes(0, size);
         for sub in 0..if data.is_null() { 0 } else { desc.mips * desc.array } {
-            let data = *data.add(sub as usize);
+            let data = data.get(sub as usize);
             for plane in 0..desc.planes() {
                 let place = desc.place(sub, plane);
                 let len = row_bytes(&desc.plane_format(plane), place.width);

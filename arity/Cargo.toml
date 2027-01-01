@@ -1,0 +1,9 @@
+[package]
+name = "arity"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Turns the name of a function into a pointer that shows its type"
+
+[lib]
+proc-macro = true

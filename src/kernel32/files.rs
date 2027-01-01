@@ -55,12 +55,36 @@ fn done(result: std::io::Result<()>) -> Bool {
 
 // --- Overlapped reading and writing. It happens at once, so nothing is ever really pending. ---
 
-#[repr(C)]
-pub struct Overlapped {
-    pub(crate) status: usize,
-    pub(crate) count: usize,
-    offset: u64,
-    pub(crate) event: Handle,
+/// Two words, the offset in 64 bits, and the handle of an event. The program keeps it in its memory during the
+/// whole operation, and there a word is as wide as an address.
+#[repr(transparent)]
+pub struct Overlapped([u8; 0]);
+narrow::same!(Overlapped);
+impl Overlapped {
+    fn word(o: *const Overlapped, i: usize) -> narrow::List<usize> {
+        let word = narrow::types::size::<usize>();
+        narrow::List((o as usize + if i < 2 { i * word } else { 2 * word + 8 }) as *mut usize)
+    }
+    pub unsafe fn status(o: *const Overlapped) -> usize {
+        Self::word(o, 0).read()
+    }
+    /// After this the program may use the memory for something else.
+    pub unsafe fn set_status(o: *mut Overlapped, status: usize) {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        Self::word(o, 0).write(status)
+    }
+    pub unsafe fn count(o: *const Overlapped) -> usize {
+        Self::word(o, 1).read()
+    }
+    pub unsafe fn set_count(o: *mut Overlapped, count: usize) {
+        Self::word(o, 1).write(count)
+    }
+    unsafe fn offset(o: *const Overlapped) -> u64 {
+        ((o as usize + 2 * narrow::types::size::<usize>()) as *const u64).read_unaligned()
+    }
+    pub unsafe fn event(o: *const Overlapped) -> Handle {
+        Self::word(o, 2).read()
+    }
 }
 const STATUS_END_OF_FILE: usize = 0xc000_0011;
 
@@ -71,18 +95,19 @@ pub unsafe fn overlapped(h: Handle, buf: *mut c_void, n: u32, done: *mut u32, o:
         fn pwrite(fd: c_int, buf: *const c_void, n: usize, at: i64) -> isize;
     }
     let Some(fd) = to_fd(h) else { return fail(ERROR_INVALID_HANDLE, 0) };
-    let at = (*o).offset as i64;
+    let at = Overlapped::offset(o) as i64;
     let count = if write { pwrite(fd, buf, n as usize, at) } else { pread(fd, buf, n as usize, at) };
     if count < 0 {
         return fail_errno(0);
     }
     let at_end = !write && count == 0 && n > 0;
-    ((*o).status, (*o).count) = (if at_end { STATUS_END_OF_FILE } else { 0 }, count as usize);
+    Overlapped::set_count(o, count as usize);
+    Overlapped::set_status(o, if at_end { STATUS_END_OF_FILE } else { 0 });
     if !done.is_null() {
         *done = count as u32;
     }
-    if (*o).event != 0 {
-        sync::set_event((*o).event, true);
+    if Overlapped::event(o) != 0 {
+        sync::set_event(Overlapped::event(o), true);
     }
     if at_end {
         return fail(ERROR_HANDLE_EOF, 0);
@@ -94,8 +119,8 @@ pub unsafe fn overlapped(h: Handle, buf: *mut c_void, n: u32, done: *mut u32, o:
     1
 }
 pub unsafe fn overlapped_result(o: *const Overlapped, done: *mut u32) -> Bool {
-    *done = (*o).count as u32;
-    if (*o).status == STATUS_END_OF_FILE { fail(ERROR_HANDLE_EOF, 0) } else { 1 }
+    *done = Overlapped::count(o) as u32;
+    if Overlapped::status(o) == STATUS_END_OF_FILE { fail(ERROR_HANDLE_EOF, 0) } else { 1 }
 }
 
 // --- Properties ---
@@ -170,6 +195,7 @@ struct FileInformation {
     links: u32,
     index: [u32; 2],
 }
+narrow::same!(FileInformation);
 unsafe extern "win64" fn GetFileInformationByHandle(h: Handle, out: *mut FileInformation) -> Bool {
     let Some(data) = super::system::metadata(h) else { return 0 };
     let p = properties(&data);
@@ -368,6 +394,7 @@ struct StreamData {
     size: i64,
     name: [u16; MAX_PATH + 36],
 }
+narrow::same!(StreamData);
 unsafe extern "win64" fn FindFirstStreamW(path: *const u16, level: u32, out: *mut StreamData, flags: u32) -> Handle {
     if path.is_null() || level != 0 || out.is_null() || flags != 0 {
         return fail(ERROR_INVALID_PARAMETER, INVALID_HANDLE);

@@ -393,6 +393,13 @@ impl Library {
 
     /// Calls the TLS callbacks and the entry point of a DLL.
     fn notify(&self, reason: u32) -> bool {
+        if narrow::is_on() {
+            let parameters = [self.image.base as u32, reason, 0];
+            for f in self.tls_callbacks.get().into_iter().flatten() {
+                unsafe { narrow::call(*f, &parameters) };
+            }
+            return !self.is_dll || self.entry == 0 || unsafe { narrow::call(self.entry, &parameters) } as u32 != 0;
+        }
         for f in self.tls_callbacks.get().into_iter().flatten() {
             let f: unsafe extern "win64" fn(usize, u32, usize) = unsafe { std::mem::transmute(*f) };
             unsafe { f(self.image.base, reason, 0) };

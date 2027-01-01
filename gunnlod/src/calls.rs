@@ -70,7 +70,7 @@ impl Class for Context {
 type C = This<Context>;
 
 /// Replaces a part of a list. Too many are ignored. The old ones are let go without the lock.
-unsafe fn replace<T: Class>(slots: &mut [Option<Ref<T>>], start: u32, count: u32, new: *const This<T>) -> Vec<Option<Ref<T>>> {
+unsafe fn replace<T: Class>(slots: &mut [Option<Ref<T>>], start: u32, count: u32, new: narrow::List<This<T>>) -> Vec<Option<Ref<T>>> {
     let mut objects = list(new, count);
     for (slot, object) in slots.iter_mut().skip(start as usize).zip(&mut objects) {
         std::mem::swap(slot, object);
@@ -105,7 +105,7 @@ unsafe extern "win64" fn GetShader<const S: usize>(this: C, out: *mut usize, _in
     }
     give_all(std::slice::from_ref(&this.lock().bound.stages[S].shader), 0, 1, out);
 }
-unsafe extern "win64" fn SetShaderResources<const S: usize>(this: C, start: u32, count: u32, views: *const This<View>) {
+unsafe extern "win64" fn SetShaderResources<const S: usize>(this: C, start: u32, count: u32, views: narrow::List<This<View>>) {
     let mut state = this.change_only(changed::stage(S));
     let old = replace(&mut state.bound.stages[S].views, start, count, views);
     if state.is_deferred() {
@@ -118,7 +118,7 @@ unsafe extern "win64" fn SetShaderResources<const S: usize>(this: C, start: u32,
 unsafe extern "win64" fn GetShaderResources<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
     give_all(&this.lock().bound.stages[S].views, start, count, out);
 }
-unsafe extern "win64" fn SetSamplers<const S: usize>(this: C, start: u32, count: u32, samplers: *const This<Sampler>) {
+unsafe extern "win64" fn SetSamplers<const S: usize>(this: C, start: u32, count: u32, samplers: narrow::List<This<Sampler>>) {
     let mut state = this.change_only(changed::stage(S));
     let old = replace(&mut state.bound.stages[S].samplers, start, count, samplers);
     if state.is_deferred() {
@@ -131,11 +131,11 @@ unsafe extern "win64" fn SetSamplers<const S: usize>(this: C, start: u32, count:
 unsafe extern "win64" fn GetSamplers<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
     give_all(&this.lock().bound.stages[S].samplers, start, count, out);
 }
-unsafe extern "win64" fn SetConstantBuffers<const S: usize>(this: C, start: u32, count: u32, buffers: *const This<Resource>) {
+unsafe extern "win64" fn SetConstantBuffers<const S: usize>(this: C, start: u32, count: u32, buffers: narrow::List<This<Resource>>) {
     SetConstantBuffers1::<S>(this, start, count, buffers, std::ptr::null(), std::ptr::null());
 }
 unsafe extern "win64" fn SetConstantBuffers1<const S: usize>(
-    this: C, start: u32, count: u32, buffers: *const This<Resource>, first: *const u32, len: *const u32,
+    this: C, start: u32, count: u32, buffers: narrow::List<This<Resource>>, first: *const u32, len: *const u32,
 ) {
     const ALL: u32 = 4096;
     let number = |p: *const u32, i: usize, default: u32| if p.is_null() { default } else { *p.add(i) };
@@ -145,7 +145,7 @@ unsafe extern "win64" fn SetConstantBuffers1<const S: usize>(
     let slots = state.bound.stages[S].constants.iter_mut().skip(start as usize).take(count as usize);
     let mut is_new = false;
     for (i, (slot, old)) in slots.zip(&mut old).enumerate() {
-        let buffer = if buffers.is_null() { None } else { Some(*buffers.add(i)) };
+        let buffer = if buffers.is_null() { None } else { Some(buffers.get(i)) };
         let (first, count) = (number(first, i, 0), number(len, i, ALL));
         match (slot.as_mut(), buffer) {
             // Programs often only move on in the same buffer.
@@ -205,14 +205,14 @@ unsafe extern "win64" fn IAGetInputLayout(this: C, out: *mut usize) {
     give_all(std::slice::from_ref(&this.lock().bound.layout), 0, 1, out);
 }
 unsafe extern "win64" fn IASetVertexBuffers(
-    this: C, start: u32, count: u32, buffers: *const This<Resource>, strides: *const u32, offsets: *const u32,
+    this: C, start: u32, count: u32, buffers: narrow::List<This<Resource>>, strides: *const u32, offsets: *const u32,
 ) {
     let mut old = [const { None::<VertexBuffer> }; VERTEX_BUFFERS];
     let mut state = this.lock();
     let mut what = 0;
     let slots = state.bound.vertices.iter_mut().skip(start as usize).take(count as usize);
     for (i, (slot, old)) in slots.zip(&mut old).enumerate() {
-        let new = if buffers.is_null() { None } else { (*buffers.add(i)).get() };
+        let new = if buffers.is_null() { None } else { buffers.get(i).get() };
         let new = new.map(|buffer| VertexBuffer { buffer, stride: *strides.add(i), offset: *offsets.add(i) });
         if slot.as_ref().map(|v| v.stride) != new.as_ref().map(|v| v.stride) {
             what |= changed::PIPELINE;
@@ -403,7 +403,7 @@ unsafe fn start_counters(context: &Context, views: &[Option<Ref<View>>], counts:
         }
     }
 }
-unsafe extern "win64" fn OMSetRenderTargets(this: C, count: u32, targets: *const This<View>, depth: This<View>) {
+unsafe extern "win64" fn OMSetRenderTargets(this: C, count: u32, targets: narrow::List<This<View>>, depth: This<View>) {
     let targets = list(targets, count.min(8));
     let mut state = this.change();
     let old = state.set_targets(targets, depth.get());
@@ -417,7 +417,7 @@ unsafe extern "win64" fn OMSetRenderTargets(this: C, count: u32, targets: *const
     drop((old, old_uavs));
 }
 unsafe extern "win64" fn OMSetRenderTargetsAndUnorderedAccessViews(
-    this: C, count: u32, targets: *const This<View>, depth: This<View>, start: u32, uav_count: u32, uavs: *const This<View>,
+    this: C, count: u32, targets: narrow::List<This<View>>, depth: This<View>, start: u32, uav_count: u32, uavs: narrow::List<This<View>>,
     counts: *const u32,
 ) {
     let mut old = Vec::new();
@@ -463,7 +463,7 @@ unsafe extern "win64" fn OMGetRenderTargetsAndUnorderedAccessViews(
     OMGetRenderTargets(this, count, targets, depth);
     give_all(&this.lock().bound.uavs[0], start, uav_count, uavs);
 }
-unsafe extern "win64" fn CSSetUnorderedAccessViews(this: C, start: u32, count: u32, uavs: *const This<View>, counts: *const u32) {
+unsafe extern "win64" fn CSSetUnorderedAccessViews(this: C, start: u32, count: u32, uavs: narrow::List<This<View>>, counts: *const u32) {
     let values = list(uavs, count.min(8));
     let mut state = this.change();
     if state.is_deferred() {
@@ -903,8 +903,9 @@ fn this_of<T: Class>(object: Option<&Ref<T>>) -> This<T> {
     unsafe { from_address::<T>(object.map_or(0, Ref::address)) }
 }
 /// Interface pointers in memory, as functions that take lists want them.
+/// As the functions here read them, which are also those of the program.
 fn addresses<T: Class>(list: &[Option<Ref<T>>]) -> Vec<usize> {
-    list.iter().map(|o| o.as_ref().map_or(0, Ref::address)).collect()
+    table(list.iter().map(|o| o.as_ref().map_or(0, Ref::address)).collect())
 }
 
 unsafe fn apply(context: &Ref<Context>, command: &Command) {
@@ -927,25 +928,25 @@ unsafe fn apply(context: &Ref<Context>, command: &Command) {
             let buffers: Vec<usize> = values.iter().map(|c| c.as_ref().map_or(0, |c| c.buffer.address())).collect();
             let first: Vec<u32> = values.iter().map(|c| c.as_ref().map_or(0, |c| c.first)).collect();
             let len: Vec<u32> = values.iter().map(|c| c.as_ref().map_or(4096, |c| c.count)).collect();
-            let (count, buffers) = (values.len() as u32, buffers.as_ptr() as *const This<Resource>);
+            let (count, buffers) = (values.len() as u32, narrow::List(buffers.as_ptr() as *mut This<Resource>));
             by_stage!(stage, SetConstantBuffers1, *start, count, buffers, first.as_ptr(), len.as_ptr());
         }
         Command::Views(stage, start, values) => {
             let pointers = addresses(values);
-            let (count, pointers) = (values.len() as u32, pointers.as_ptr() as *const This<View>);
+            let (count, pointers) = (values.len() as u32, narrow::List(pointers.as_ptr() as *mut This<View>));
             by_stage!(stage, SetShaderResources, *start, count, pointers);
         }
         Command::Samplers(stage, start, values) => {
             let pointers = addresses(values);
-            let (count, pointers) = (values.len() as u32, pointers.as_ptr() as *const This<Sampler>);
+            let (count, pointers) = (values.len() as u32, narrow::List(pointers.as_ptr() as *mut This<Sampler>));
             by_stage!(stage, SetSamplers, *start, count, pointers);
         }
         Command::Layout(layout) => IASetInputLayout(this, this_of(layout.as_ref())),
         Command::VertexBuffers(start, values) => {
-            let buffers: Vec<usize> = values.iter().map(|v| v.as_ref().map_or(0, |v| v.buffer.address())).collect();
+            let buffers = table(values.iter().map(|v| v.as_ref().map_or(0, |v| v.buffer.address())).collect());
             let strides: Vec<u32> = values.iter().map(|v| v.as_ref().map_or(0, |v| v.stride)).collect();
             let offsets: Vec<u32> = values.iter().map(|v| v.as_ref().map_or(0, |v| v.offset)).collect();
-            let buffers = buffers.as_ptr() as *const This<Resource>;
+            let buffers = narrow::List(buffers.as_ptr() as *mut This<Resource>);
             IASetVertexBuffers(this, *start, values.len() as u32, buffers, strides.as_ptr(), offsets.as_ptr());
         }
         Command::IndexBuffer(indices) => match indices {
@@ -956,15 +957,15 @@ unsafe fn apply(context: &Ref<Context>, command: &Command) {
         Command::Topology(topology) => IASetPrimitiveTopology(this, *topology),
         Command::Targets(targets, depth) => {
             let pointers = addresses(&targets[..]);
-            OMSetRenderTargets(this, TARGETS as u32, pointers.as_ptr() as *const This<View>, this_of(depth.as_ref()));
+            OMSetRenderTargets(this, TARGETS as u32, narrow::List(pointers.as_ptr() as *mut This<View>), this_of(depth.as_ref()));
         }
         Command::Uavs(which, start, values) => {
             let pointers = addresses(values);
-            let pointers = pointers.as_ptr() as *const This<View>;
+            let pointers = narrow::List(pointers.as_ptr() as *mut This<View>);
             if *which == 0 {
                 let keep = KEEP;
                 OMSetRenderTargetsAndUnorderedAccessViews(
-                    this, keep, std::ptr::null(), this_of::<View>(None), *start, values.len() as u32, pointers,
+                    this, keep, narrow::List(std::ptr::null_mut()), this_of::<View>(None), *start, values.len() as u32, pointers,
                     std::ptr::null(),
                 );
             } else {

@@ -35,6 +35,7 @@ pub(super) struct Msg {
     pub time: u32,
     pub at: Point,
 }
+narrow::shape!(Msg { hwnd: Hwnd, message: u32, w: usize, l: isize, time: u32, at: Point });
 
 /// A message from another thread, which waits for the answer.
 struct Sent {
@@ -488,14 +489,14 @@ unsafe extern "win64" fn WaitMessage() -> Bool {
     1
 }
 unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
-    n: u32, handles: *const Handle, ms: u32, _mask: u32, flags: u32,
+    n: u32, handles: narrow::List<Handle>, ms: u32, _mask: u32, flags: u32,
 ) -> u32 {
     const MWMO_WAITALL: u32 = 1;
     const MWMO_INPUTAVAILABLE: u32 = 4;
     const ERROR_INVALID_HANDLE: u32 = 6;
     let list: Option<Vec<_>> = {
         let objects = objects();
-        (0..n as usize).map(|i| objects.get(*handles.add(i))).collect()
+        (0..n as usize).map(|i| objects.get(handles.get(i))).collect()
     };
     let Some(list) = list else { return fail(ERROR_INVALID_HANDLE, u32::MAX) };
     present_all();
@@ -504,7 +505,7 @@ unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(
     }
     wait_with(list, flags & MWMO_WAITALL != 0, ms)
 }
-unsafe extern "win64" fn MsgWaitForMultipleObjects(n: u32, handles: *const Handle, all: Bool, ms: u32, mask: u32) -> u32 {
+unsafe extern "win64" fn MsgWaitForMultipleObjects(n: u32, handles: narrow::List<Handle>, all: Bool, ms: u32, mask: u32) -> u32 {
     MsgWaitForMultipleObjectsEx(n, handles, ms, mask, (all != 0) as u32)
 }
 

@@ -275,6 +275,7 @@ pub struct Stat {
     pub modified: i64,
     pub changed: i64,
 }
+narrow::same!(Stat);
 /// `struct _stat64i32`, with a small size
 #[repr(C)]
 struct Stat32 {
@@ -290,6 +291,7 @@ struct Stat32 {
     modified: i64,
     changed: i64,
 }
+narrow::same!(Stat32);
 const _: () = assert!(size_of::<Stat>() == 56 && size_of::<Stat32>() == 48);
 impl From<Stat> for Stat32 {
     fn from(s: Stat) -> Stat32 {

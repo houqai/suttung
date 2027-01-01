@@ -460,6 +460,8 @@ macro_rules! create_shaders {
         }
     )*};
 }
+// parameters: 5 CreateVertexShader CreatePixelShader CreateGeometryShader CreateHullShader CreateDomainShader
+// parameters: 5 CreateComputeShader
 create_shaders!(CreateVertexShader Vertex, CreatePixelShader Pixel, CreateGeometryShader Geometry, CreateHullShader Hull,
     CreateDomainShader Domain, CreateComputeShader Compute);
 
@@ -473,9 +475,10 @@ pub struct StreamDecl {
     count: u8,
     buffer: u8,
 }
+narrow::shape!(StreamDecl { stream: u32, name: *const c_char, index: u32, start: u8, count: u8, buffer: u8 });
 /// A null geometry shader that writes the outputs of the vertex shader to buffers.
 pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
-    this: This<Device>, p: *const u8, len: usize, decl: *const StreamDecl, count: u32, strides: *const u32,
+    this: This<Device>, p: *const u8, len: usize, decl: narrow::List<StreamDecl>, count: u32, strides: *const u32,
     stride_count: u32, rasterized: u32, _linkage: usize, out: *mut usize,
 ) -> Hresult {
     const NO_RASTERIZED_STREAM: u32 = 0xffff_ffff;
@@ -509,7 +512,7 @@ pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
     };
     let mut entries = Vec::new();
     for i in 0..count as usize {
-        let e = &*decl.add(i);
+        let e = decl.get(i);
         let (start, count, buffer) = (e.start as u32, e.count as u32, e.buffer as u32);
         if e.name.is_null() || e.stream >= 4 || buffer >= 4 || buffer >= stride_count
             || start + count > 4 || count == 0
@@ -591,15 +594,17 @@ pub struct InputElement {
     per_instance: u32,
     step: u32,
 }
+narrow::shape!(InputElement { name: *const c_char, index: u32, format: u32, slot: u32, offset: u32, per_instance: u32,
+    step: u32 });
 /// Reads the description of an input layout. None if something in it is wrong.
-pub unsafe fn attributes(elements: *const InputElement, count: u32) -> Option<Vec<Attribute>> {
+pub unsafe fn attributes(elements: narrow::List<InputElement>, count: u32) -> Option<Vec<Attribute>> {
     if count > 32 || (count != 0 && elements.is_null()) {
         return None;
     }
     let mut ends = [0; 32];
     let mut attributes = Vec::new();
     for i in 0..count as usize {
-        let e = &*elements.add(i);
+        let e = elements.get(i);
         let Some(format) = format(e.format).filter(|f| f.vertex != 0) else {
             once(format!("vertices with the format {} are not supported", e.format));
             return None;
@@ -625,7 +630,7 @@ pub unsafe fn attributes(elements: *const InputElement, count: u32) -> Option<Ve
     Some(attributes)
 }
 pub unsafe extern "win64" fn CreateInputLayout(
-    this: This<Device>, elements: *const InputElement, count: u32, code_: *const u8, len: usize, out: *mut usize,
+    this: This<Device>, elements: narrow::List<InputElement>, count: u32, code_: *const u8, len: usize, out: *mut usize,
 ) -> Hresult {
     let Some(code) = code(code_, len) else { return E_INVALIDARG };
     let Ok(inputs) = dxbc::inputs(code) else { return E_INVALIDARG };
@@ -676,6 +681,7 @@ pub struct BlendDesc<T> {
     pub independent: i32,
     pub targets: [T; 8],
 }
+narrow::same!(BlendDesc<TargetBlend0>, BlendDesc<TargetBlend>);
 pub struct Blend {
     owner: Option<Owner>,
     pub id: u64,
@@ -783,6 +789,7 @@ pub struct DepthDesc {
     /// Operations for fail, depth fail and pass, and the comparison. Front faces come first.
     faces: [[u32; 4]; 2],
 }
+narrow::same!(DepthDesc);
 pub struct Depth {
     owner: Owner,
     desc: DepthDesc,
@@ -887,6 +894,7 @@ pub struct RasterDesc {
     pub smooth_lines: i32,
     pub forced_samples: u32,
 }
+narrow::same!(RasterDesc);
 impl RasterDesc {
     pub const DEFAULT: RasterDesc = RasterDesc {
         fill: 3, cull: 3, front_counter_clockwise: 0, bias: 0, bias_clamp: 0.0, slope_bias: 0.0, depth_clip: 1,
@@ -948,6 +956,7 @@ pub struct SamplerDesc {
     pub min_lod: f32,
     pub max_lod: f32,
 }
+narrow::same!(SamplerDesc);
 impl SamplerDesc {
     pub fn is_valid(&self) -> bool {
         const COMPARES: u32 = 0x80;

@@ -855,6 +855,7 @@ struct Components {
     path: Component,
     extra: Component,
 }
+narrow::unknown!(Components);
 unsafe extern "win64" fn WinHttpCrackUrl(url: *const u16, len: u32, _flags: u32, out: *mut Components) -> Bool {
     const HTTP: u32 = 1;
     const HTTPS: u32 = 2;

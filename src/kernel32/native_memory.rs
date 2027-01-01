@@ -1,7 +1,7 @@
 //! Memory and mapped files as ntdll offers them, on top of the functions of kernel32.
 use super::native::{is_own, STATUS_INFO_LENGTH_MISMATCH, STATUS_INVALID_INFO_CLASS, STATUS_SUCCESS};
 use super::native_files::last_status;
-use super::{files, process, Bool, MemoryBasicInformation, VirtualAlloc, VirtualFree, VirtualQuery, INVALID_HANDLE};
+use super::{files, process, Bool, MemoryBasicInformation, VirtualAlloc, VirtualFree, query_memory, INVALID_HANDLE};
 use crate::modules::{api, Handle};
 use crate::sync::INFINITE;
 
@@ -46,14 +46,15 @@ unsafe extern "win64" fn NtQueryVirtualMemory(
         gunnlod::once(format!("NtQueryVirtualMemory: class {class} is missing"));
         return STATUS_INVALID_INFO_CLASS;
     }
-    if room < size_of::<MemoryBasicInformation>() {
+    if room < narrow::types::size::<MemoryBasicInformation>() {
         return STATUS_INFO_LENGTH_MISMATCH;
     }
-    let len = VirtualQuery(at, out as *mut MemoryBasicInformation, room);
+    let Some(info) = query_memory(at) else { return last_status() };
+    narrow::types::write(out as *mut MemoryBasicInformation, info);
     if !needed.is_null() {
-        *needed = len;
+        *needed = narrow::types::size::<MemoryBasicInformation>();
     }
-    if len != 0 { STATUS_SUCCESS } else { last_status() }
+    STATUS_SUCCESS
 }
 fn status(ok: Bool) -> u32 {
     if ok != 0 { STATUS_SUCCESS } else { last_status() }

@@ -286,9 +286,10 @@ unsafe extern "win64" fn WSAIoctl(
     std::ptr::copy_nonoverlapping(answer.as_ptr(), out, answer.len());
     // It is never pending.
     if !overlapped.is_null() {
-        ((*overlapped).status, (*overlapped).count) = (0, answer.len());
-        if (*overlapped).event & !1 != 0 {
-            crate::sync::set_event((*overlapped).event & !1, true);
+        Overlapped::set_count(overlapped, answer.len());
+        Overlapped::set_status(overlapped, 0);
+        if Overlapped::event(overlapped) & !1 != 0 {
+            crate::sync::set_event(Overlapped::event(overlapped) & !1, true);
         }
     }
     0

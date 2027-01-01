@@ -182,6 +182,7 @@ pub struct HeapDesc {
     flags: u32,
     nodes: u32,
 }
+narrow::same!(HeapDesc);
 pub struct DescriptorHeap {
     device: Back<Device>,
     desc: HeapDesc,
@@ -342,6 +343,7 @@ pub struct ConstantsDesc {
     address: u64,
     size: u32,
 }
+narrow::same!(ConstantsDesc);
 pub unsafe extern "win64" fn CreateConstantBufferView(_this: This<Device>, desc: *const ConstantsDesc, handle: usize) {
     let view = desc.as_ref().and_then(|d| {
         let place = find(d.address)?;
@@ -435,6 +437,7 @@ pub struct ResourceViewDesc {
     _pad: u32,
     n: [u32; 6],
 }
+narrow::same!(ResourceViewDesc);
 fn shader_resource(body: &Arc<Body>, desc: Option<&ResourceViewDesc>) -> Option<Descriptor> {
     const DEFAULT_MAPPING: u32 = 0x1688;
     const ALL: u32 = u32::MAX;
@@ -513,6 +516,7 @@ pub struct AccessViewDesc {
     dimension: u32,
     n: [u32; 8],
 }
+narrow::same!(AccessViewDesc);
 fn unordered_access(body: &Arc<Body>, counter: Option<&Arc<Body>>, desc: Option<&AccessViewDesc>) -> Option<Descriptor> {
     let texture = body.desc();
     let (dxgi, dimension, n) = match (desc, texture) {
@@ -597,6 +601,7 @@ pub struct TargetViewDesc {
     dimension: u32,
     n: [u32; 4],
 }
+narrow::same!(TargetViewDesc);
 pub unsafe extern "win64" fn CreateRenderTargetView(
     _this: This<Device>, resource: This<Resource>, desc: *const TargetViewDesc, handle: usize,
 ) {
@@ -629,6 +634,7 @@ pub struct DepthViewDesc {
     flags: u32,
     n: [u32; 3],
 }
+narrow::same!(DepthViewDesc);
 pub unsafe extern "win64" fn CreateDepthStencilView(
     _this: This<Device>, resource: This<Resource>, desc: *const DepthViewDesc, handle: usize,
 ) {

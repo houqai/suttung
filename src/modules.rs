@@ -20,6 +20,9 @@ macro_rules! api {
     (@ $note:literal; $lookup:ident: $($f:ident)*) => {
         pub fn $lookup(name: &str) -> Option<usize> {
             match name {
+                $(stringify!($f) if narrow::is_on() => {
+                    $crate::x86::publish(stringify!($f), narrow::slot!($f), file!())
+                })*
                 $(stringify!($f) => {
                     #[unsafe(naked)]
                     unsafe extern "win64" fn from_program() {
@@ -69,6 +72,7 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| exceptions::lookup(name))
         .or_else(|| notices::lookup(name))
         .or_else(|| rare::lookup_kernel(name))
+        .or_else(|| crate::x86::lookup(name))
 }
 const NTDLL: usize = 2;
 static BUILTINS: [Builtin; 57] = [

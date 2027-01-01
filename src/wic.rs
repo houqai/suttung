@@ -143,9 +143,8 @@ unsafe fn read_stream(stream: usize) -> Result<Vec<u8>, u32> {
     if stream == 0 {
         return Err(E_INVALIDARG);
     }
-    let methods = *(stream as *const *const usize);
-    let read: unsafe extern "win64" fn(usize, *mut u8, u32, *mut u32) -> u32 = std::mem::transmute(*methods.add(3));
-    let seek: unsafe extern "win64" fn(usize, i64, u32, *mut u64) -> u32 = std::mem::transmute(*methods.add(5));
+    let read: unsafe extern "win64" fn(usize, *mut u8, u32, *mut u32) -> u32 = narrow::method(stream, 3);
+    let seek: unsafe extern "win64" fn(usize, i64, u32, *mut u64) -> u32 = narrow::method(stream, 5);
     let mut place = 0;
     let _ = seek(stream, 0, 0, &mut place); // some can only be read once, from the start
     let mut all = Vec::new();

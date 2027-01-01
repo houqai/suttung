@@ -44,6 +44,7 @@ struct TrustData {
     ui_context: u32,
     settings: *mut Settings,
 }
+narrow::unknown!(TrustData);
 #[repr(C)]
 struct FileInfo {
     size: u32,

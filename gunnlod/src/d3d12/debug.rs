@@ -87,6 +87,7 @@ pub(crate) struct Message {
     description: *const c_char,
     description_len: usize,
 }
+narrow::unknown!(Message);
 /// D3D12_INFO_QUEUE_FILTER_DESC
 #[repr(C)]
 struct FilterDesc {
@@ -103,6 +104,7 @@ pub(crate) struct Filter {
     allow: FilterDesc,
     deny: FilterDesc,
 }
+narrow::unknown!(Filter);
 
 #[derive(Clone, Default)]
 struct Rules {

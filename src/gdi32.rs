@@ -741,6 +741,7 @@ struct BitmapInfo {
     bpp: u16,
     bits: usize,
 }
+narrow::shape!(BitmapInfo { kind: i32, width: i32, height: i32, stride: i32, planes: u16, bpp: u16, bits: usize });
 #[repr(C)]
 #[derive(Clone, std::marker::Copy)]
 struct LogFont<T> {
@@ -759,6 +760,7 @@ struct LogFont<T> {
     pitch_and_family: u8,
     face: [T; 32],
 }
+narrow::same!(LogFont<u8>, LogFont<u16>);
 impl<T: std::marker::Copy + Default + PartialEq> LogFont<T> {
     fn new(d: &Description, name: impl Iterator<Item = T>) -> LogFont<T> {
         let mut face = [T::default(); 32];
@@ -780,13 +782,13 @@ impl<T: std::marker::Copy + Default + PartialEq> LogFont<T> {
 }
 
 /// Copies a structure if there is room for it, and returns its size.
-unsafe fn give<T>(value: T, room: i32, out: *mut u8) -> i32 {
-    let size = size_of::<T>();
+unsafe fn give<T: narrow::Shape>(mut value: T, room: i32, out: *mut u8) -> i32 {
+    let size = narrow::types::size::<T>();
     if out.is_null() {
         return size as i32;
     }
     let len = size.min(room.max(0) as usize);
-    std::ptr::copy_nonoverlapping(&value as *const T as *const u8, out, len);
+    narrow::types::lend(&mut value, |value| std::ptr::copy_nonoverlapping(value as *const u8, out, len));
     len as i32
 }
 unsafe fn get_object(handle: Handle, room: i32, out: *mut u8, wide: bool) -> i32 {
@@ -804,7 +806,8 @@ unsafe fn get_object(handle: Handle, room: i32, out: *mut u8, wide: bool) -> i32
                 handle: usize,
                 offset: u32,
             }
-            if b.is_section && room as usize >= size_of::<Section>() {
+            narrow::shape!(Section { info: BitmapInfo, header: Header, masks: [u32; 3], handle: usize, offset: u32 });
+            if b.is_section && room as usize >= narrow::types::size::<Section>() {
                 return give(Section { info, header: Header::of(&b), masks: [0; 3], handle: 0, offset: 0 }, room, out);
             }
             give(info, room, out)
@@ -819,7 +822,7 @@ unsafe fn get_object(handle: Handle, room: i32, out: *mut u8, wide: bool) -> i32
                 Brush::Pattern(_) => (3, 0),
                 Brush::Dc => (0, 0xffffff),
             };
-            give((style, color, 0usize), room, out)
+            give(LogBrush { style, color, hatch: 0 }, room, out)
         }
         _ => fail(ERROR_INVALID_HANDLE, 0),
     }
@@ -861,6 +864,7 @@ struct LogBrush {
     color: u32,
     hatch: usize,
 }
+narrow::shape!(LogBrush { style: u32, color: u32, hatch: usize });
 unsafe extern "win64" fn CreateBrushIndirect(b: *const LogBrush) -> Handle {
     let b = &*b;
     match b.style {
@@ -883,6 +887,7 @@ struct LogPen {
     width: (i32, i32),
     color: u32,
 }
+narrow::same!(LogPen);
 unsafe extern "win64" fn CreatePenIndirect(p: *const LogPen) -> Handle {
     CreatePen((*p).style as i32, (*p).width.0, (*p).color)
 }
@@ -929,6 +934,7 @@ macro_rules! create_font {
         }
     };
 }
+// parameters: 14 CreateFontA CreateFontW
 create_font!(CreateFontA, i8, str_a);
 create_font!(CreateFontW, u16, str_w);
 
@@ -944,6 +950,8 @@ macro_rules! setting {
         }
     };
 }
+// parameters: 1 GetTextAlign GetROP2 GetStretchBltMode
+// parameters: 2 SetTextAlign SetROP2 SetStretchBltMode SetTextColor SetBkColor SetDCBrushColor SetDCPenColor
 setting!(SetTextAlign, GetTextAlign, align, u32);
 setting!(SetROP2, GetROP2, rop2, i32);
 setting!(SetStretchBltMode, GetStretchBltMode, stretch_mode, i32);
@@ -1204,6 +1212,7 @@ struct Header {
     per_meter: [i32; 2],
     colors: [u32; 2],
 }
+narrow::same!(Header);
 impl Header {
     fn of(b: &Bitmap) -> Header {
         Header {
@@ -1717,6 +1726,7 @@ struct GlyphMetrics {
     origin: [i32; 2],
     advance: [i16; 2],
 }
+narrow::same!(GlyphMetrics);
 /// Returns the size of the picture. The matrix is taken for the one that changes nothing.
 unsafe extern "win64" fn GetGlyphOutlineW(
     dc: Handle, unit: u32, format: u32, metrics: *mut GlyphMetrics, room: u32, out: *mut u8, matrix: *const [u16; 8],
@@ -1814,6 +1824,7 @@ struct TextMetric<T> {
     pitch_and_family: u8,
     char_set: u8,
 }
+narrow::same!(TextMetric<u8>, TextMetric<u16>);
 fn metrics<T>(dc: Handle, characters: [T; 4]) -> Option<TextMetric<T>> {
     const VARIABLE_PITCH: u8 = 1;
     const VECTOR_AND_TRUETYPE: u8 = 6;
@@ -1869,6 +1880,7 @@ struct EnumLogFontEx<T> {
     style: [T; 32],
     script: [T; 32],
 }
+narrow::same!(EnumLogFontEx<u8>, EnumLogFontEx<u16>);
 #[repr(C)]
 struct NewTextMetricEx<T> {
     metric: TextMetric<T>,
@@ -1878,6 +1890,7 @@ struct NewTextMetricEx<T> {
     avg_width: u32,
     signature: [u32; 6],
 }
+narrow::same!(NewTextMetricEx<u8>, NewTextMetricEx<u16>);
 type EnumFontProc<T> = unsafe extern "win64" fn(*const EnumLogFontEx<T>, *const NewTextMetricEx<T>, u32, isize) -> i32;
 unsafe fn enum_fonts<T: std::marker::Copy + Default + PartialEq>(
     dc: Handle, wanted: &str, callback: Option<EnumFontProc<T>>, param: isize, characters: [T; 4],

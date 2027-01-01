@@ -10,6 +10,7 @@ pub struct Trustee {
     /// A name or a SID, depending on `form`.
     who: *const u16,
 }
+narrow::unknown!(Trustee);
 /// EXPLICIT_ACCESS
 #[repr(C)]
 pub struct Access {
@@ -18,6 +19,7 @@ pub struct Access {
     flags: u32,
     trustee: Trustee,
 }
+narrow::unknown!(Access);
 const BY_SID: u32 = 0;
 const BY_NAME: u32 = 1;
 

@@ -458,6 +458,7 @@ pub struct Mapped {
     pub row: u32,
     pub slice: u32,
 }
+narrow::shape!(Mapped { memory: *mut u8, row: u32, slice: u32 });
 impl Default for Mapped {
     fn default() -> Mapped {
         Mapped { memory: std::ptr::null_mut(), row: 0, slice: 0 }
@@ -474,6 +475,7 @@ pub struct Region {
     pub bottom: u32,
     pub back: u32,
 }
+narrow::same!(Region);
 impl Region {
     fn whole(place: &Place) -> Region {
         Region { left: 0, top: 0, front: 0, right: place.width, bottom: place.height, back: place.depth }

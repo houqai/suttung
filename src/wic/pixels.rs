@@ -78,11 +78,10 @@ impl Pixels {
         if source == 0 {
             return Err(E_INVALIDARG);
         }
-        let methods = *(source as *const *const usize);
-        let size: unsafe extern "win64" fn(usize, *mut u32, *mut u32) -> u32 = std::mem::transmute(*methods.add(3));
-        let format: unsafe extern "win64" fn(usize, *mut Guid) -> u32 = std::mem::transmute(*methods.add(4));
-        let dpi: unsafe extern "win64" fn(usize, *mut f64, *mut f64) -> u32 = std::mem::transmute(*methods.add(5));
-        let copy: unsafe extern "win64" fn(usize, *const i32, u32, u32, *mut u8) -> u32 = std::mem::transmute(*methods.add(7));
+        let size: unsafe extern "win64" fn(usize, *mut u32, *mut u32) -> u32 = narrow::method(source, 3);
+        let format: unsafe extern "win64" fn(usize, *mut Guid) -> u32 = narrow::method(source, 4);
+        let dpi: unsafe extern "win64" fn(usize, *mut f64, *mut f64) -> u32 = narrow::method(source, 5);
+        let copy: unsafe extern "win64" fn(usize, *const i32, u32, u32, *mut u8) -> u32 = narrow::method(source, 7);
         let check = |code: u32| if (code as i32) < 0 { Err(code) } else { Ok(()) };
         let (mut width, mut height, mut id) = (0, 0, Guid::default());
         check(size(source, &mut width, &mut height))?;

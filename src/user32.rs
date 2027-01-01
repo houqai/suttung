@@ -24,6 +24,7 @@ mod pointer;
 pub mod procedure;
 pub mod system;
 
+use narrow::types::lend;
 use crate::cocoa::{self, Frame, Native};
 use crate::gdi32::bitmap::{Bitmap, Copy};
 pub use crate::gdi32::region::{Rect, Region};
@@ -333,8 +334,12 @@ struct WndClass {
     menu: usize,
     name: usize,
 }
-/// The fields of WNDCLASSEX after its size. In memory they are packed differently.
-struct WndClassTail {
+narrow::shape!(WndClass { style: u32, procedure: usize, class_extra: i32, window_extra: i32, instance: usize, icon: usize,
+    cursor: usize, brush: usize, menu: usize, name: usize });
+/// WNDCLASSEX
+#[repr(C)]
+struct WndClassEx {
+    size: u32,
     style: u32,
     procedure: usize,
     class_extra: i32,
@@ -347,6 +352,8 @@ struct WndClassTail {
     name: usize,
     small_icon: usize,
 }
+narrow::sized_shape!(WndClassEx { size: u32, style: u32, procedure: usize, class_extra: i32, window_extra: i32, instance: usize,
+    icon: usize, cursor: usize, brush: usize, menu: usize, name: usize, small_icon: usize });
 
 /// A string of the program in the form that it uses.
 unsafe fn string(p: usize, unicode: bool) -> String {
@@ -392,7 +399,7 @@ unsafe fn register(c: &WndClass, small_icon: usize, unicode: bool) -> u16 {
     state.classes.insert(atom, class);
     atom
 }
-unsafe fn register_ex(c: &WndClassTail, unicode: bool) -> u16 {
+unsafe fn register_ex(c: &WndClassEx, unicode: bool) -> u16 {
     let class = WndClass {
         style: c.style, procedure: c.procedure, class_extra: c.class_extra, window_extra: c.window_extra,
         instance: c.instance, icon: c.icon, cursor: c.cursor, brush: c.brush, menu: c.menu, name: c.name,
@@ -405,21 +412,11 @@ unsafe extern "win64" fn RegisterClassA(c: *const WndClass) -> u16 {
 unsafe extern "win64" fn RegisterClassW(c: *const WndClass) -> u16 {
     register(&*c, 0, true)
 }
-unsafe extern "win64" fn RegisterClassExA(c: *const u8) -> u16 {
-    register_ex(&ex_tail(c), false)
+unsafe extern "win64" fn RegisterClassExA(c: *const WndClassEx) -> u16 {
+    register_ex(&*c, false)
 }
-unsafe extern "win64" fn RegisterClassExW(c: *const u8) -> u16 {
-    register_ex(&ex_tail(c), true)
-}
-/// The size and the style share the first 8 bytes of WNDCLASSEX.
-unsafe fn ex_tail(c: *const u8) -> WndClassTail {
-    let u32_at = |at: usize| (c.add(at) as *const u32).read();
-    let usize_at = |at: usize| (c.add(at) as *const usize).read();
-    WndClassTail {
-        style: u32_at(4), procedure: usize_at(8), class_extra: u32_at(16) as i32, window_extra: u32_at(20) as i32,
-        instance: usize_at(24), icon: usize_at(32), cursor: usize_at(40), brush: usize_at(48), menu: usize_at(56),
-        name: usize_at(64), small_icon: usize_at(72),
-    }
+unsafe extern "win64" fn RegisterClassExW(c: *const WndClassEx) -> u16 {
+    register_ex(&*c, true)
 }
 unsafe fn unregister(name: usize, unicode: bool) -> Bool {
     let mut state = state();
@@ -436,12 +433,12 @@ unsafe extern "win64" fn UnregisterClassA(name: usize, _instance: usize) -> Bool
 unsafe extern "win64" fn UnregisterClassW(name: usize, _instance: usize) -> Bool {
     unregister(name, true)
 }
-unsafe fn class_info(name: usize, unicode: bool, give: impl FnOnce(WndClassTail)) -> Bool {
+unsafe fn class_info(name: usize, unicode: bool, give: impl FnOnce(WndClassEx)) -> Bool {
     let state = state();
     let Some(atom) = find_class(&state, name, unicode) else { return fail(ERROR_CLASS_DOES_NOT_EXIST, 0) };
     let c = &state.classes[&atom];
-    give(WndClassTail {
-        style: c.style, procedure: c.procedure, class_extra: c.extra.len() as i32, window_extra: c.window_extra as i32,
+    give(WndClassEx {
+        size: 0, style: c.style, procedure: c.procedure, class_extra: c.extra.len() as i32, window_extra: c.window_extra as i32,
         instance: c.instance, icon: c.icon, cursor: c.cursor, brush: c.brush, menu: c.menu, name, small_icon: c.small_icon,
     });
     atom.into()
@@ -454,14 +451,8 @@ unsafe fn class_info_plain(name: usize, unicode: bool, out: *mut WndClass) -> Bo
         }
     })
 }
-unsafe fn class_info_ex(name: usize, unicode: bool, out: *mut u8) -> Bool {
-    class_info(name, unicode, |c| {
-        (out.add(4) as *mut u32).write(c.style);
-        (out.add(16) as *mut [i32; 2]).write([c.class_extra, c.window_extra]);
-        (out.add(8) as *mut usize).write(c.procedure);
-        let rest = [c.instance, c.icon, c.cursor, c.brush, c.menu, c.name, c.small_icon];
-        (out.add(24) as *mut [usize; 7]).write(rest);
-    })
+unsafe fn class_info_ex(name: usize, unicode: bool, out: *mut WndClassEx) -> Bool {
+    class_info(name, unicode, |c| *out = WndClassEx { size: (*out).size, ..c })
 }
 unsafe extern "win64" fn GetClassInfoA(_instance: usize, name: usize, out: *mut WndClass) -> Bool {
     class_info_plain(name, false, out)
@@ -469,10 +460,10 @@ unsafe extern "win64" fn GetClassInfoA(_instance: usize, name: usize, out: *mut 
 unsafe extern "win64" fn GetClassInfoW(_instance: usize, name: usize, out: *mut WndClass) -> Bool {
     class_info_plain(name, true, out)
 }
-unsafe extern "win64" fn GetClassInfoExA(_instance: usize, name: usize, out: *mut u8) -> Bool {
+unsafe extern "win64" fn GetClassInfoExA(_instance: usize, name: usize, out: *mut WndClassEx) -> Bool {
     class_info_ex(name, false, out)
 }
-unsafe extern "win64" fn GetClassInfoExW(_instance: usize, name: usize, out: *mut u8) -> Bool {
+unsafe extern "win64" fn GetClassInfoExW(_instance: usize, name: usize, out: *mut WndClassEx) -> Bool {
     class_info_ex(name, true, out)
 }
 /// Copies text with a NUL, cut off if necessary. Returns the length without the NUL.
@@ -546,6 +537,8 @@ macro_rules! class_longs {
         }
     )* };
 }
+// parameters: 2 GetClassLongA GetClassLongW GetClassLongPtrA GetClassLongPtrW
+// parameters: 3 SetClassLongA SetClassLongW SetClassLongPtrA SetClassLongPtrW
 class_longs! {
     GetClassLongA SetClassLongA u32;
     GetClassLongW SetClassLongW u32;
@@ -570,6 +563,8 @@ struct CreateStruct {
     class: usize,
     ex_style: u32,
 }
+narrow::shape!(CreateStruct { parameter: usize, instance: usize, menu: usize, parent: Hwnd, height: i32, width: i32,
+    y: i32, x: i32, style: u32, name: usize, class: usize, ex_style: u32 });
 #[repr(C)]
 struct MinMaxInfo {
     reserved: Point,
@@ -677,8 +672,7 @@ unsafe fn create(mut c: CreateStruct, unicode: bool) -> Hwnd {
             MinMaxInfo { reserved: (0, 0), max_size: size, max_position: (0, 0), min_track: (136, 39), max_track: size };
         send(hwnd, WM_GETMINMAXINFO, 0, &mut info as *mut _ as isize, unicode);
     }
-    let l = &c as *const _ as isize;
-    if send(hwnd, WM_NCCREATE, 0, l, unicode) == 0 {
+    if lend(&mut c, |l| send(hwnd, WM_NCCREATE, 0, l as isize, unicode)) == 0 {
         destroy(hwnd);
         return 0;
     }
@@ -691,7 +685,7 @@ unsafe fn create(mut c: CreateStruct, unicode: bool) -> Hwnd {
         }
         paint::fit_surface(hwnd);
     }
-    if send(hwnd, WM_CREATE, 0, l, unicode) == -1 {
+    if lend(&mut c, |l| send(hwnd, WM_CREATE, 0, l as isize, unicode)) == -1 {
         destroy(hwnd);
         return 0;
     }
@@ -742,6 +736,7 @@ macro_rules! create_window {
         }
     };
 }
+// parameters: 12 CreateWindowExA CreateWindowExW
 create_window!(CreateWindowExA, false);
 create_window!(CreateWindowExW, true);
 
@@ -855,6 +850,7 @@ struct WindowPos {
     height: i32,
     flags: u32,
 }
+narrow::shape!(WindowPos { hwnd: Hwnd, after: Hwnd, x: i32, y: i32, width: i32, height: i32, flags: u32 });
 const KEEP_PLACE: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
 
 /// Does the work of SetWindowPos. `r` has the new position and size, as far as `flags` do not exclude them.
@@ -872,7 +868,7 @@ fn set_position(hwnd: Hwnd, after: Hwnd, r: Rect, flags: u32, by_user: bool) -> 
     };
     keep(&mut p);
     if flags & SWP_NOSENDCHANGING == 0 {
-        send(hwnd, WM_WINDOWPOSCHANGING, 0, &mut p as *mut _ as isize, true);
+        lend(&mut p, |l| send(hwnd, WM_WINDOWPOSCHANGING, 0, l as isize, true));
         keep(&mut p);
     }
     let flags = p.flags;
@@ -963,7 +959,7 @@ fn set_position(hwnd: Hwnd, after: Hwnd, r: Rect, flags: u32, by_user: bool) -> 
     }
     let same = moved || sized || shown || hidden || new != old || flags & (SWP_FRAMECHANGED | SWP_STATECHANGED) != 0;
     if same || flags & SWP_NOZORDER == 0 {
-        send(hwnd, WM_WINDOWPOSCHANGED, 0, &p as *const _ as isize, true);
+        lend(&mut p, |l| send(hwnd, WM_WINDOWPOSCHANGED, 0, l as isize, true));
     }
     if hidden {
         leave(hwnd);
@@ -1199,6 +1195,7 @@ struct WindowPlacement {
     max: Point,
     normal: Rect,
 }
+narrow::same!(WindowPlacement);
 unsafe extern "win64" fn GetWindowPlacement(hwnd: Hwnd, out: *mut WindowPlacement) -> Bool {
     let state = state();
     let Some(w) = state.get(hwnd) else { return 0 };
@@ -1341,6 +1338,8 @@ macro_rules! window_longs {
         }
     )* };
 }
+// parameters: 2 GetWindowLongA GetWindowLongW GetWindowLongPtrA GetWindowLongPtrW
+// parameters: 3 SetWindowLongA SetWindowLongW SetWindowLongPtrA SetWindowLongPtrW
 window_longs! {
     GetWindowLongA SetWindowLongA i32, false;
     GetWindowLongW SetWindowLongW i32, true;

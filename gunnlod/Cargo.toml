@@ -6,3 +6,4 @@ license = "GPL-3.0-only"
 description = "Direct3D 11 and 12 on top of Metal"
 
 [dependencies]
+narrow = { path = "../narrow" }

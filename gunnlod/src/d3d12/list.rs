@@ -997,6 +997,7 @@ struct LocationDesc {
     kind: u32,
     footprint: Footprint,
 }
+narrow::unknown!(LocationDesc);
 impl LocationDesc {
     unsafe fn read(&self) -> Option<Location> {
         const PLACED: u32 = 1;
@@ -1062,6 +1063,7 @@ struct Immediate {
     address: u64,
     value: u32,
 }
+narrow::same!(Immediate);
 unsafe extern "win64" fn WriteBufferImmediate(this: L, count: u32, all: *const Immediate, _modes: *const u32) {
     for i in 0..count as usize {
         let one = &*all.add(i);
@@ -1112,6 +1114,7 @@ struct IndexView {
     size: u32,
     format: u32,
 }
+narrow::same!(IndexView);
 unsafe extern "win64" fn IASetIndexBuffer(this: L, view: *const IndexView) {
     let current = view.as_ref().map(|v| (v.address, v.size, v.format));
     *this.indices.lock().unwrap() = current;
@@ -1125,6 +1128,7 @@ struct VertexView {
     size: u32,
     stride: u32,
 }
+narrow::same!(VertexView);
 unsafe extern "win64" fn IASetVertexBuffers(this: L, start: u32, count: u32, views: *const VertexView) {
     {
         let mut buffers = this.vertices.lock().unwrap();
@@ -1156,7 +1160,7 @@ unsafe extern "win64" fn SetPredication(this: L, buffer: This<Resource>, offset:
 // --- Arguments for shaders ---
 
 /// Handles are addresses, so only shaders that choose descriptors themselves need the heaps.
-unsafe extern "win64" fn SetDescriptorHeaps(this: L, count: u32, heaps: *const This<DescriptorHeap>) {
+unsafe extern "win64" fn SetDescriptorHeaps(this: L, count: u32, heaps: narrow::List<This<DescriptorHeap>>) {
     let entries = list(heaps, count);
     if this.checking() {
         let mut kinds = [false; 2];
@@ -1365,6 +1369,7 @@ struct PassTarget {
     beginning: Beginning,
     ending: Ending,
 }
+narrow::unknown!(PassTarget);
 /// D3D12_RENDER_PASS_DEPTH_STENCIL_DESC: first for depth, then for stencil.
 #[repr(C)]
 struct PassDepth {
@@ -1372,6 +1377,7 @@ struct PassDepth {
     beginnings: [Beginning; 2],
     endings: [Ending; 2],
 }
+narrow::unknown!(PassDepth);
 impl Beginning {
     fn clears(&self) -> bool {
         const CLEAR: u32 = 2;
@@ -1448,6 +1454,7 @@ struct BarrierGroup {
     count: u32,
     barriers: *const u8,
 }
+narrow::unknown!(BarrierGroup);
 /// The start of D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER and D3D12_BUFFER_BARRIER.
 #[repr(C)]
 struct Access {
@@ -1506,6 +1513,7 @@ struct OldBarrier {
     before: u32,
     after: u32,
 }
+narrow::unknown!(OldBarrier);
 /// Metal keeps the order of commands by itself. Only drawing in one pass needs help.
 unsafe extern "win64" fn ResourceBarrier(this: L, count: u32, barriers: *const OldBarrier) {
     const TRANSITION: u32 = 0;
@@ -1741,6 +1749,7 @@ pub struct SignatureDesc {
     arguments: *const [u32; 4],
     nodes: u32,
 }
+narrow::unknown!(SignatureDesc);
 pub unsafe extern "win64" fn CreateCommandSignature(
     this: This<Device>, desc: *const SignatureDesc, root: This<RootSignature>, id: *const Guid, out: *mut usize,
 ) -> Hresult {
