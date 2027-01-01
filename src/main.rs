@@ -83,6 +83,17 @@ fn run() -> Result<std::convert::Infallible, String> {
             if is_removal { steam::setup::remove()? } else { steam::setup::run(&args[1..])? }
             std::process::exit(0);
         }
+        // The launcher asks this before it adds a program, and starts it with `--app`, which reads its settings.
+        Some("--about") => {
+            let path = args.get(1).ok_or(USAGE)?;
+            x86::start(path); // otherwise files with 32 bits are not read
+            println!("{}", about::describe(std::path::Path::new(path), args.get(2).map(std::path::Path::new))?);
+            std::process::exit(0);
+        }
+        Some("--app") => {
+            args.remove(0);
+            steam::setup::preferences();
+        }
         // Steam starts games this way, see `steam::setup`.
         Some("--steam") => {
             let what = args.get(1).map_or("", |a| a);

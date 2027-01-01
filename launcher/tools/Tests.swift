@@ -76,17 +76,68 @@ import CryptoKit
 
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
-        NSApp.applicationIconImage = NSImage(contentsOf: engine.deletingLastPathComponent()
-            .appendingPathComponent("Suttung.app/Contents/Resources/Suttung.icns"))
+        assert(logo != nil)
+        for (english, all) in Language.texts {
+            assert(all.count == Language.allCases.count && !all.contains(""), "\(english): \(all.count) languages")
+        }
+        // Every text in the code has to be in the list.
+        let sources = URL(fileURLWithPath: ProcessInfo.processInfo.environment["LAUNCHER_TEXTS"]!).deletingLastPathComponent()
+        let call = try NSRegularExpression(pattern: #"(?:tr\(|option\("[A-Z_]+", )"([^"]+)"|\["(Library)", "(Settings)", "(Diagnostics)"\]"#)
+        var used = Set<String>()
+        for name in ["App.swift", "Model.swift"] {
+            let code = try String(contentsOf: sources.appendingPathComponent(name), encoding: .utf8)
+            for match in call.matches(in: code, range: NSRange(code.startIndex..., in: code)) {
+                for i in 1..<match.numberOfRanges { if let r = Range(match.range(at: i), in: code) { used.insert(String(code[r])) } }
+            }
+        }
+        assert(used == Set(Language.texts.keys), "\(used.symmetricDifference(Language.texts.keys))")
+        assert(Language.best(for: ["xx", "zh-Hant-TW"]) == .zhHant && Language.best(for: ["zh-CN"]) == .zhHans)
+        assert(Language.best(for: ["pt-BR", "ru"]) == .pt && Language.best(for: ["xx"]) == .en)
+
         let model = Model()
         model.engine = Engine(version: version, url: engine)
+        func idle() async throws { for _ in 0..<1000 where model.busy { try await Task.sleep(nanoseconds: 10_000_000) } }
+
+        // A folder with several programs: helpers and files that are not programs do not count.
+        let folder = home.appendingPathComponent("My Game")
+        model.search(folder)
+        try await idle()
+        assert(model.choice?.programs.map(\.path) == ["bin/MyGame.exe", "bin/Other.exe"], "\(String(describing: model.choice))")
+        model.add(Array(model.choice!.programs.prefix(1)), from: folder)
+        try await idle()
+        let entry = model.library.entries[0]
+        assert(model.choice == nil && model.library.entries.count == 1 && entry.name == "My Game" && entry.drive == "MyGame")
+        assert(Library.load().entries == [entry])
+        model.add([Program(path: "bin/MyGame.exe", url: folder.appendingPathComponent("bin/MyGame.exe"), score: 0)], from: folder)
+        try await idle()
+        assert(model.library.entries.count == 1)
+        model.rename(entry.id, "  Renamed ")
+        let renamed = model.library.entries[0]
+        assert(renamed.name == "Renamed")
+        model.start(renamed)
+        assert(model.games.count == 1 && model.problem.isEmpty, model.problem)
+        for _ in 0..<3000 where !model.games.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        assert(model.games.isEmpty && model.notice.isEmpty, model.notice)
+        let own = Session.list(in: logFolder).first { $0.game == renamed.tag }!
+        let ownReport = try own.report()
+        assert(ownReport.contains("Windows program") && ownReport.contains("Runtime " + version) && !ownReport.contains("Renamed"))
+        assert(model.title(own) == "Renamed")
+        assert(Entry.state("/Volumes/No such disk/Game/a.exe") == .away && Entry.state(home.path + "/none/a.exe") == .gone)
+        let second = Entry(name: "Away", folder: "/Volumes/No such disk/Game", program: "/Volumes/No such disk/Game/a.exe", drive: "a")
+        model.library.entries.append(second)
+        model.tidy()
+        assert(model.library.entries.count == 2 && model.away == [second.id])
+        let shown = model.library
+
+        model.selected = Session.list(in: logFolder).first { $0.game == "480" }!.id
         model.reload()
         for _ in 0..<100 where model.report.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
         assert(model.report == report)
         UserDefaults.standard.set("ru", forKey: "language")
+        assert(tr("Library") == "Библиотека")
         for page in Page.allCases {
             let view = NSHostingView(rootView: Panel(model: model, page: page))
-            view.frame = NSRect(x: 0, y: 0, width: 830, height: 600)
+            view.frame = NSRect(x: 0, y: 0, width: 760, height: 540)
             view.layoutSubtreeIfNeeded()
             if page == .logs {
                 try await Task.sleep(nanoseconds: 100_000_000)
@@ -98,6 +149,14 @@ import CryptoKit
             try bitmap.representation(using: .png, properties: [:])!.write(to:
                 home.appendingPathComponent("page-\(page.rawValue).png"))
         }
+        // When the folder goes, so does the entry. The one on the other disk stays.
+        assert(shown == model.library)
+        try files.removeItem(at: folder)
+        model.tidy()
+        assert(model.library.entries == [second] && Library.load().entries == [second])
+        model.forget(second)
+        assert(Library.load().entries.isEmpty)
+
         let fake = home.appendingPathComponent("mock")
         let steam = home.appendingPathComponent("Library/Application Support/Steam")
         for path in ["Steam.AppBundle/Steam/Contents/MacOS", "config"] {
@@ -113,6 +172,6 @@ import CryptoKit
         let latest = Session.list(in: logFolder).first!
         let launch = try latest.report()
         assert(launch.contains("Steam launch requested"))
-        print("Preferences, reports, update, four panels and mock launch passed")
+        print("Preferences, reports, update, languages, library, panels and mock launch passed")
     }
 }

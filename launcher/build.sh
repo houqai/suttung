@@ -12,7 +12,8 @@ for arch in arm64 x86_64; do
     swiftc -O -parse-as-library -target "$arch-apple-macosx13.0" launcher/*.swift -o "$out/Launcher-$arch"
 done
 lipo -create "$out/Launcher-arm64" "$out/Launcher-x86_64" -output "$app/Contents/MacOS/Launcher"
-swift launcher/tools/Icon.swift "$out/Suttung.iconset"
+swift launcher/tools/Icon.swift "$out/Suttung.iconset" launcher/Logo.svg
+cp launcher/Logo.svg launcher/Texts.txt "$app/Contents/Resources/"
 iconutil -c icns "$out/Suttung.iconset" -o "$app/Contents/Resources/Suttung.icns"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 cat > "$app/Contents/Info.plist" <<EOF
@@ -26,7 +27,9 @@ cat > "$app/Contents/Info.plist" <<EOF
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundleVersion</key><string>$version</string>
 <key>CFBundleDevelopmentRegion</key><string>en</string>
-<key>CFBundleLocalizations</key><array><string>en</string><string>ru</string></array>
+<key>CFBundleLocalizations</key><array><string>en</string><string>ru</string><string>uk</string><string>de</string><string>fr</string>
+<string>es</string><string>pt</string><string>it</string><string>pl</string><string>tr</string><string>zh-Hans</string>
+<string>zh-Hant</string><string>ja</string><string>ko</string></array>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

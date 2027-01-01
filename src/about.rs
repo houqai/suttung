@@ -36,6 +36,17 @@ impl<'a> Program<'a> {
     }
 }
 
+/// Returns the name of a program, and saves its icon as an .ico file if it has one.
+pub fn describe(path: &Path, icon: Option<&Path>) -> Result<String, String> {
+    let error = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = std::fs::read(path).map_err(error)?;
+    let program = Program { path, file: &file, pe: &pe::parse(&file)? };
+    if let (Some(to), Some(bytes)) = (icon, program.icon()) {
+        std::fs::write(to, bytes).map_err(error)?;
+    }
+    Ok(program.name().replace(['\n', '\r'], " "))
+}
+
 /// In a resource, the pictures of an icon have numbers. In a file, they have positions instead.
 fn icon_file<'a>(group: &[u8], picture: impl Fn(u32) -> Option<&'a [u8]>) -> Option<Vec<u8>> {
     const HEADER: usize = 6;

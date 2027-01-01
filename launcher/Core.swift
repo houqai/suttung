@@ -22,7 +22,7 @@ func versionParts(_ value: String) -> [Int]? {
 }
 
 enum Failure: Error {
-    case invalid, unavailable, running, launch, timeout, missingSteam, invalidGames, trace
+    case invalid, unavailable, running, launch, timeout, missingSteam, invalidGames, trace, noPrograms
 }
 
 struct Preferences: Equatable {
@@ -87,6 +87,17 @@ struct Session: Identifiable {
         }
     }
 
+    /// A new log for a program of the user. Its name does not tell which program it is.
+    static func file(for entry: Entry) throws -> FileHandle {
+        try files.createDirectory(at: logFolder, withIntermediateDirectories: true)
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyyMMdd-HHmmss"
+        let path = logFolder.appendingPathComponent("\(entry.tag)-\(format.string(from: Date()))-\(UUID().uuidString.prefix(6))")
+        files.createFile(atPath: path.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        return try FileHandle(forWritingTo: path)
+    }
+
     static func list(in folder: URL) -> [Session] {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .contentModificationDateKey]
         let paths = (try? files.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(keys))) ?? []
@@ -96,6 +107,9 @@ struct Session: Identifiable {
                   values.isSymbolicLink == false, let date = values.contentModificationDate else { return nil }
             if name.hasPrefix("launcher-"), name.hasSuffix(".log") {
                 return Session(id: url, game: "Steam", date: date)
+            }
+            if name.range(of: #"^app-[0-9a-f]{8}-[0-9]{8}-[0-9]{6}-[0-9A-F]{6}$"#, options: .regularExpression) != nil {
+                return Session(id: url, game: String(name.prefix(12)), date: date)
             }
             guard name.range(of: #"^steam-[0-9]{1,10}(-[0-9]{8}-[0-9]{6}-[A-Za-z0-9]{6}|\.log)$"#,
                              options: .regularExpression) != nil else { return nil }
@@ -133,7 +147,7 @@ struct Session: Identifiable {
             data.append(try handle.read(upToCount: Int(limit)) ?? Data())
         }
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        let title = game == "Steam" ? "Steam" : "Steam App " + game
+        let title = game == "Steam" ? "Steam" : game.hasPrefix("app-") ? "Windows program" : "Steam App " + game
         var header = ["Suttung • " + title, ISO8601DateFormatter().string(from: date),
                       "macOS \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"]
         var messages = [String](), times = [String]()

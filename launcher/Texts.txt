@@ -1,0 +1,1139 @@
+Library
+Библиотека
+Бібліотека
+Bibliothek
+Bibliothèque
+Biblioteca
+Biblioteca
+Libreria
+Biblioteka
+Kitaplık
+游戏库
+遊戲庫
+ライブラリ
+라이브러리
+
+Settings
+Настройки
+Налаштування
+Einstellungen
+Réglages
+Ajustes
+Ajustes
+Impostazioni
+Ustawienia
+Ayarlar
+设置
+設定
+設定
+설정
+
+Diagnostics
+Диагностика
+Діагностика
+Diagnose
+Diagnostic
+Diagnóstico
+Diagnóstico
+Diagnostica
+Diagnostyka
+Tanılama
+诊断
+診斷
+診断
+진단
+
+Something went wrong
+Что-то пошло не так
+Щось пішло не так
+Etwas ist schiefgelaufen
+Un problème est survenu
+Algo ha salido mal
+Algo deu errado
+Qualcosa è andato storto
+Coś poszło nie tak
+Bir sorun oluştu
+出了点问题
+發生問題
+問題が発生しました
+문제가 발생했습니다
+
+Running
+Запущено
+Запущено
+Läuft
+En cours
+En ejecución
+Em execução
+In esecuzione
+Uruchomiono
+Çalışıyor
+运行中
+執行中
+実行中
+실행 중
+
+Closed
+Закрыт
+Закрито
+Geschlossen
+Fermé
+Cerrado
+Fechado
+Chiuso
+Zamknięty
+Kapalı
+已关闭
+已關閉
+終了しています
+종료됨
+
+Start Steam
+Запустить Steam
+Запустити Steam
+Steam starten
+Lancer Steam
+Iniciar Steam
+Iniciar o Steam
+Avvia Steam
+Uruchom Steam
+Steam'i başlat
+启动 Steam
+啟動 Steam
+Steamを起動
+Steam 시작
+
+Restart with Suttung
+Перезапустить с Suttung
+Перезапустити із Suttung
+Mit Suttung neu starten
+Relancer avec Suttung
+Reiniciar con Suttung
+Reiniciar com o Suttung
+Riavvia con Suttung
+Uruchom ponownie z Suttung
+Suttung ile yeniden başlat
+用 Suttung 重新启动
+以 Suttung 重新啟動
+Suttungで再起動
+Suttung으로 재시작
+
+Always start Steam here while Windows games are installed. Otherwise it may delete their files.
+Пока установлены игры Windows, запускайте Steam отсюда. Иначе он может удалить их файлы.
+Поки встановлено ігри Windows, запускайте Steam звідси. Інакше він може видалити їхні файли.
+Starten Sie Steam immer hier, solange Windows-Spiele installiert sind. Sonst löscht es womöglich deren Dateien.
+Lancez toujours Steam d'ici tant que des jeux Windows sont installés. Sinon, il risque de supprimer leurs fichiers.
+Inicia Steam siempre desde aquí mientras haya juegos de Windows instalados. Si no, podría borrar sus archivos.
+Inicie o Steam sempre por aqui enquanto houver jogos do Windows instalados. Senão, ele pode apagar os arquivos deles.
+Avvia Steam sempre da qui finché sono installati giochi Windows. Altrimenti potrebbe eliminarne i file.
+Dopóki masz zainstalowane gry Windows, uruchamiaj Steam stąd. Inaczej może usunąć ich pliki.
+Windows oyunları yüklüyken Steam'i her zaman buradan başlatın. Yoksa dosyalarını silebilir.
+安装了 Windows 游戏时，请始终从这里启动 Steam，否则它可能会删除游戏文件。
+安裝了 Windows 遊戲時，請一律從這裡啟動 Steam，否則它可能會刪除遊戲檔案。
+Windowsゲームがある間は、必ずここからSteamを起動してください。そうしないとファイルが削除されることがあります。
+Windows 게임이 설치되어 있는 동안에는 항상 여기서 Steam을 시작하세요. 그러지 않으면 게임 파일이 삭제될 수 있습니다.
+
+Restart Steam?
+Перезапустить Steam?
+Перезапустити Steam?
+Steam neu starten?
+Relancer Steam ?
+¿Reiniciar Steam?
+Reiniciar o Steam?
+Riavviare Steam?
+Uruchomić Steam ponownie?
+Steam yeniden başlatılsın mı?
+重新启动 Steam？
+重新啟動 Steam？
+Steamを再起動しますか？
+Steam을 재시작할까요?
+
+Restart
+Перезапустить
+Перезапустити
+Neu starten
+Relancer
+Reiniciar
+Reiniciar
+Riavvia
+Uruchom ponownie
+Yeniden başlat
+重新启动
+重新啟動
+再起動
+재시작
+
+Cancel
+Отмена
+Скасувати
+Abbrechen
+Annuler
+Cancelar
+Cancelar
+Annulla
+Anuluj
+Vazgeç
+取消
+取消
+キャンセル
+취소
+
+Finish games first. Downloads may pause.
+Сначала завершите игры. Загрузки могут прерваться.
+Спершу завершіть ігри. Завантаження можуть перерватися.
+Beenden Sie zuerst laufende Spiele. Downloads können pausieren.
+Quittez d'abord vos jeux. Les téléchargements peuvent être suspendus.
+Cierra antes los juegos. Las descargas pueden pausarse.
+Feche os jogos antes. Os downloads podem ser pausados.
+Chiudi prima i giochi. I download potrebbero interrompersi.
+Najpierw zamknij gry. Pobieranie może zostać wstrzymane.
+Önce oyunları kapatın. İndirmeler duraklayabilir.
+请先退出游戏。下载可能会暂停。
+請先結束遊戲。下載可能會暫停。
+先にゲームを終了してください。ダウンロードは一時停止することがあります。
+먼저 게임을 종료하세요. 다운로드가 일시 중지될 수 있습니다.
+
+Add a folder with a Windows game or app
+Добавьте папку с игрой или программой для Windows
+Додайте теку з грою або програмою для Windows
+Fügen Sie einen Ordner mit einem Windows-Spiel oder -Programm hinzu
+Ajoutez un dossier contenant un jeu ou une app Windows
+Añade una carpeta con un juego o una app de Windows
+Adicione uma pasta com um jogo ou app do Windows
+Aggiungi una cartella con un gioco o un'app Windows
+Dodaj folder z grą lub programem dla Windows
+Windows oyunu veya uygulaması olan bir klasör ekleyin
+添加包含 Windows 游戏或应用的文件夹
+加入包含 Windows 遊戲或 App 的檔案夾
+Windowsのゲームやアプリのフォルダを追加してください
+Windows 게임이나 앱이 있는 폴더를 추가하세요
+
+Add…
+Добавить…
+Додати…
+Hinzufügen …
+Ajouter…
+Añadir…
+Adicionar…
+Aggiungi…
+Dodaj…
+Ekle…
+添加…
+加入…
+追加…
+추가…
+
+Add
+Добавить
+Додати
+Hinzufügen
+Ajouter
+Añadir
+Adicionar
+Aggiungi
+Dodaj
+Ekle
+添加
+加入
+追加
+추가
+
+What to add?
+Что добавить?
+Що додати?
+Was soll hinzugefügt werden?
+Que faut-il ajouter ?
+¿Qué quieres añadir?
+O que adicionar?
+Cosa vuoi aggiungere?
+Co dodać?
+Ne eklensin?
+要添加什么？
+要加入什麼？
+何を追加しますか？
+무엇을 추가할까요?
+
+Looking for programs…
+Ищем программы…
+Шукаємо програми…
+Programme werden gesucht …
+Recherche de programmes…
+Buscando programas…
+Procurando programas…
+Ricerca dei programmi…
+Szukanie programów…
+Programlar aranıyor…
+正在查找程序…
+正在尋找程式…
+プログラムを探しています…
+프로그램을 찾는 중…
+
+There are no Windows programs in this folder.
+В этой папке нет программ для Windows.
+У цій теці немає програм для Windows.
+In diesem Ordner sind keine Windows-Programme.
+Ce dossier ne contient aucun programme Windows.
+En esta carpeta no hay programas de Windows.
+Não há programas do Windows nesta pasta.
+In questa cartella non ci sono programmi Windows.
+W tym folderze nie ma programów dla Windows.
+Bu klasörde Windows programı yok.
+此文件夹中没有 Windows 程序。
+此檔案夾中沒有 Windows 程式。
+このフォルダにWindowsのプログラムはありません。
+이 폴더에는 Windows 프로그램이 없습니다.
+
+Disk not connected
+Диск не подключён
+Диск не під'єднано
+Laufwerk nicht verbunden
+Disque non connecté
+Disco no conectado
+Disco não conectado
+Disco non collegato
+Dysk niepodłączony
+Disk bağlı değil
+磁盘未连接
+磁碟未連接
+ディスクが接続されていません
+디스크가 연결되지 않음
+
+Open
+Открыть
+Відкрити
+Öffnen
+Ouvrir
+Abrir
+Abrir
+Apri
+Otwórz
+Aç
+打开
+打開
+開く
+열기
+
+Force quit
+Завершить принудительно
+Завершити примусово
+Sofort beenden
+Forcer à quitter
+Forzar salida
+Forçar encerramento
+Uscita forzata
+Wymuś zakończenie
+Çıkmaya zorla
+强制退出
+強制結束
+強制終了
+강제 종료
+
+Show in Finder
+Показать в Finder
+Показати у Finder
+Im Finder zeigen
+Afficher dans le Finder
+Mostrar en el Finder
+Mostrar no Finder
+Mostra nel Finder
+Pokaż w Finderze
+Finder'da göster
+在访达中显示
+顯示於 Finder
+Finderに表示
+Finder에서 보기
+
+Rename
+Переименовать
+Перейменувати
+Umbenennen
+Renommer
+Cambiar nombre
+Renomear
+Rinomina
+Zmień nazwę
+Yeniden adlandır
+重命名
+重新命名
+名称を変更
+이름 변경
+
+Remove from library
+Убрать из библиотеки
+Прибрати з бібліотеки
+Aus Bibliothek entfernen
+Retirer de la bibliothèque
+Quitar de la biblioteca
+Remover da biblioteca
+Rimuovi dalla libreria
+Usuń z biblioteki
+Kitaplıktan kaldır
+从游戏库移除
+從遊戲庫移除
+ライブラリから削除
+라이브러리에서 제거
+
+Save
+Сохранить
+Зберегти
+Sichern
+Enregistrer
+Guardar
+Salvar
+Salva
+Zapisz
+Kaydet
+保存
+儲存
+保存
+저장
+
+closed with an error. See Diagnostics.
+закрылось с ошибкой. Подробнее в «Диагностике».
+закрилося з помилкою. Докладніше в «Діагностиці».
+wurde mit einem Fehler beendet. Siehe Diagnose.
+s'est fermé avec une erreur. Voir Diagnostic.
+se cerró con un error. Consulta Diagnóstico.
+fechou com um erro. Veja Diagnóstico.
+si è chiuso con un errore. Vedi Diagnostica.
+zamknięto z błędem. Zobacz Diagnostykę.
+bir hatayla kapandı. Tanılama'ya bakın.
+因错误而关闭。请查看“诊断”。
+因錯誤而關閉。請查看「診斷」。
+エラーで終了しました。「診断」を確認してください。
+오류로 종료되었습니다. 진단을 확인하세요.
+
+Language
+Язык
+Мова
+Sprache
+Langue
+Idioma
+Idioma
+Lingua
+Język
+Dil
+语言
+語言
+言語
+언어
+
+Install
+Установить
+Встановити
+Installieren
+Installer
+Instalar
+Instalar
+Installa
+Zainstaluj
+Yükle
+安装
+安裝
+インストール
+설치
+
+Check for updates
+Проверить обновления
+Перевірити оновлення
+Nach Updates suchen
+Rechercher des mises à jour
+Buscar actualizaciones
+Buscar atualizações
+Cerca aggiornamenti
+Sprawdź aktualizacje
+Güncellemeleri denetle
+检查更新
+檢查更新
+アップデートを確認
+업데이트 확인
+
+Games
+Игры
+Ігри
+Spiele
+Jeux
+Juegos
+Jogos
+Giochi
+Gry
+Oyunlar
+游戏
+遊戲
+ゲーム
+게임
+
+Show FPS and load
+Показывать FPS и нагрузку
+Показувати FPS і навантаження
+FPS und Auslastung anzeigen
+Afficher les FPS et la charge
+Mostrar FPS y carga
+Mostrar FPS e uso
+Mostra FPS e carico
+Pokazuj FPS i obciążenie
+FPS ve yükü göster
+显示帧率和负载
+顯示幀率與負載
+FPSと負荷を表示
+FPS와 부하 표시
+
+Retina resolution
+Разрешение Retina
+Роздільність Retina
+Retina-Auflösung
+Résolution Retina
+Resolución Retina
+Resolução Retina
+Risoluzione Retina
+Rozdzielczość Retina
+Retina çözünürlüğü
+Retina 分辨率
+Retina 解析度
+Retina解像度
+Retina 해상도
+
+Ray tracing
+Трассировка лучей
+Трасування променів
+Raytracing
+Ray tracing
+Trazado de rayos
+Ray tracing
+Ray tracing
+Śledzenie promieni
+Işın izleme
+光线追踪
+光線追蹤
+レイトレーシング
+레이 트레이싱
+
+Software cursor in full screen
+Программный курсор на весь экран
+Програмний курсор на весь екран
+Software-Cursor im Vollbild
+Curseur logiciel en plein écran
+Cursor por software en pantalla completa
+Cursor por software em tela cheia
+Cursore software a schermo intero
+Programowy kursor na pełnym ekranie
+Tam ekranda yazılımsal imleç
+全屏时使用软件光标
+全螢幕時使用軟體游標
+全画面でソフトウェアカーソルを使う
+전체 화면에서 소프트웨어 커서 사용
+
+More games
+Другие игры
+Інші ігри
+Weitere Spiele
+Autres jeux
+Más juegos
+Mais jogos
+Altri giochi
+Inne gry
+Diğer oyunlar
+更多游戏
+更多遊戲
+その他のゲーム
+추가 게임
+
+App IDs or store links
+Номера или ссылки на магазин
+Номери або посилання на крамницю
+App-IDs oder Shop-Links
+Identifiants ou liens du magasin
+ID o enlaces de la tienda
+IDs ou links da loja
+ID o link del negozio
+Numery lub linki do sklepu
+Uygulama kimlikleri veya mağaza bağlantıları
+应用 ID 或商店链接
+App ID 或商店連結
+App IDまたはストアのリンク
+앱 ID 또는 상점 링크
+
+Turn off Steam support…
+Отключить поддержку Steam…
+Вимкнути підтримку Steam…
+Steam-Unterstützung deaktivieren …
+Désactiver la prise en charge de Steam…
+Desactivar la compatibilidad con Steam…
+Desativar o suporte ao Steam…
+Disattiva il supporto per Steam…
+Wyłącz obsługę Steam…
+Steam desteğini kapat…
+关闭 Steam 支持…
+關閉 Steam 支援…
+Steam対応をオフにする…
+Steam 지원 끄기…
+
+Turn off Steam support?
+Отключить поддержку Steam?
+Вимкнути підтримку Steam?
+Steam-Unterstützung deaktivieren?
+Désactiver la prise en charge de Steam ?
+¿Desactivar la compatibilidad con Steam?
+Desativar o suporte ao Steam?
+Disattivare il supporto per Steam?
+Wyłączyć obsługę Steam?
+Steam desteği kapatılsın mı?
+关闭 Steam 支持？
+關閉 Steam 支援？
+Steam対応をオフにしますか？
+Steam 지원을 끌까요?
+
+Turn off
+Отключить
+Вимкнути
+Deaktivieren
+Désactiver
+Desactivar
+Desativar
+Disattiva
+Wyłącz
+Kapat
+关闭
+關閉
+オフにする
+끄기
+
+Steam may delete the files of Windows games when it starts normally.
+При обычном запуске Steam может удалить файлы игр Windows.
+За звичайного запуску Steam може видалити файли ігор Windows.
+Steam löscht bei einem normalen Start womöglich die Dateien von Windows-Spielen.
+Steam peut supprimer les fichiers des jeux Windows lors d'un lancement normal.
+Steam puede borrar los archivos de los juegos de Windows al iniciarse normalmente.
+O Steam pode apagar os arquivos dos jogos do Windows ao iniciar normalmente.
+All'avvio normale Steam potrebbe eliminare i file dei giochi Windows.
+Przy zwykłym uruchomieniu Steam może usunąć pliki gier Windows.
+Steam normal başlatıldığında Windows oyunlarının dosyalarını silebilir.
+正常启动时，Steam 可能会删除 Windows 游戏的文件。
+正常啟動時，Steam 可能會刪除 Windows 遊戲的檔案。
+通常どおり起動すると、SteamがWindowsゲームのファイルを削除することがあります。
+Steam을 일반적으로 시작하면 Windows 게임 파일이 삭제될 수 있습니다.
+
+Windows-only games are added automatically. Separate others with commas.
+Игры только для Windows добавляются сами. Остальные укажите через запятую.
+Ігри лише для Windows додаються самі. Решту вкажіть через кому.
+Reine Windows-Spiele werden automatisch hinzugefügt. Trennen Sie andere durch Kommas.
+Les jeux réservés à Windows sont ajoutés automatiquement. Séparez les autres par des virgules.
+Los juegos exclusivos de Windows se añaden solos. Separa los demás con comas.
+Jogos exclusivos do Windows são adicionados automaticamente. Separe os outros com vírgulas.
+I giochi solo per Windows vengono aggiunti automaticamente. Separa gli altri con virgole.
+Gry tylko dla Windows są dodawane automatycznie. Pozostałe oddziel przecinkami.
+Yalnızca Windows oyunları otomatik eklenir. Diğerlerini virgülle ayırın.
+仅支持 Windows 的游戏会自动添加。其他游戏请用逗号分隔。
+僅支援 Windows 的遊戲會自動加入。其他遊戲請以逗號分隔。
+Windows専用ゲームは自動で追加されます。その他はカンマで区切ってください。
+Windows 전용 게임은 자동으로 추가됩니다. 나머지는 쉼표로 구분하세요.
+
+For troubleshooting
+Для поиска проблем
+Для пошуку проблем
+Zur Fehlersuche
+Pour le dépannage
+Para solucionar problemas
+Para solução de problemas
+Per la risoluzione dei problemi
+Do rozwiązywania problemów
+Sorun giderme için
+用于排查问题
+用於疑難排解
+トラブルシューティング用
+문제 해결용
+
+Log frame times
+Записывать время кадров
+Записувати час кадрів
+Frame-Zeiten protokollieren
+Consigner la durée des images
+Registrar tiempos de fotograma
+Registrar tempos de quadro
+Registra i tempi dei fotogrammi
+Zapisuj czasy klatek
+Kare sürelerini kaydet
+记录帧时间
+記錄幀時間
+フレーム時間を記録
+프레임 시간 기록
+
+Log missing Windows functions
+Записывать недостающие функции Windows
+Записувати відсутні функції Windows
+Fehlende Windows-Funktionen protokollieren
+Consigner les fonctions Windows manquantes
+Registrar funciones de Windows que faltan
+Registrar funções do Windows ausentes
+Registra le funzioni Windows mancanti
+Zapisuj brakujące funkcje Windows
+Eksik Windows işlevlerini kaydet
+记录缺失的 Windows 函数
+記錄缺少的 Windows 函式
+不足しているWindows関数を記録
+누락된 Windows 함수 기록
+
+Log audio gaps
+Записывать пропуски звука
+Записувати пропуски звуку
+Tonaussetzer protokollieren
+Consigner les coupures audio
+Registrar cortes de audio
+Registrar falhas de áudio
+Registra le interruzioni audio
+Zapisuj przerwy w dźwięku
+Ses kesintilerini kaydet
+记录音频中断
+記錄音訊中斷
+音切れを記録
+오디오 끊김 기록
+
+Log secure connections
+Записывать защищённые соединения
+Записувати захищені з'єднання
+Sichere Verbindungen protokollieren
+Consigner les connexions sécurisées
+Registrar conexiones seguras
+Registrar conexões seguras
+Registra le connessioni sicure
+Zapisuj bezpieczne połączenia
+Güvenli bağlantıları kaydet
+记录安全连接
+記錄安全連線
+安全な接続を記録
+보안 연결 기록
+
+Metal validation
+Проверки Metal
+Перевірки Metal
+Metal-Validierung
+Validation Metal
+Validación de Metal
+Validação do Metal
+Convalida Metal
+Walidacja Metal
+Metal doğrulaması
+Metal 验证
+Metal 驗證
+Metalの検証
+Metal 유효성 검사
+
+Log shaders
+Записывать шейдеры
+Записувати шейдери
+Shader protokollieren
+Consigner les shaders
+Registrar sombreadores
+Registrar shaders
+Registra gli shader
+Zapisuj shadery
+Gölgelendiricileri kaydet
+记录着色器
+記錄著色器
+シェーダを記録
+셰이더 기록
+
+Save a picture every second
+Сохранять кадр каждую секунду
+Зберігати кадр щосекунди
+Jede Sekunde ein Bild sichern
+Enregistrer une image par seconde
+Guardar una imagen cada segundo
+Salvar uma imagem por segundo
+Salva un'immagine ogni secondo
+Zapisuj obraz co sekundę
+Her saniye bir görüntü kaydet
+每秒保存一张画面
+每秒儲存一張畫面
+毎秒画像を保存
+매초 이미지 저장
+
+Log reads of system DLLs
+Записывать чтение системных DLL
+Записувати читання системних DLL
+Lesen von System-DLLs protokollieren
+Consigner les lectures des DLL système
+Registrar lecturas de DLL del sistema
+Registrar leituras de DLLs do sistema
+Registra le letture delle DLL di sistema
+Zapisuj odczyty systemowych DLL
+Sistem DLL okumalarını kaydet
+记录对系统 DLL 的读取
+記錄對系統 DLL 的讀取
+システムDLLの読み取りを記録
+시스템 DLL 읽기 기록
+
+Log thread fields on a crash
+Записывать поля потоков при сбое
+Записувати поля потоків у разі збою
+Thread-Felder bei Absturz protokollieren
+Consigner les champs des threads en cas de plantage
+Registrar campos de hilos en un fallo
+Registrar campos das threads em uma falha
+Registra i campi dei thread in caso di arresto anomalo
+Zapisuj pola wątków przy awarii
+Çökmede iş parçacığı alanlarını kaydet
+崩溃时记录线程字段
+當機時記錄執行緒欄位
+クラッシュ時にスレッドのフィールドを記録
+충돌 시 스레드 필드 기록
+
+Reports appear here after the first launch.
+Отчёты появятся здесь после первого запуска.
+Звіти з'являться тут після першого запуску.
+Nach dem ersten Start erscheinen hier Berichte.
+Les rapports apparaissent ici après le premier lancement.
+Los informes aparecerán aquí tras el primer inicio.
+Os relatórios aparecem aqui após a primeira execução.
+I report appaiono qui dopo il primo avvio.
+Raporty pojawią się tu po pierwszym uruchomieniu.
+Raporlar ilk başlatmadan sonra burada görünür.
+首次启动后，报告会显示在这里。
+首次啟動後，報告會顯示在這裡。
+最初の起動後、ここにレポートが表示されます。
+처음 실행한 후 여기에 보고서가 표시됩니다.
+
+Launch
+Запуск
+Запуск
+Start
+Lancement
+Inicio
+Execução
+Avvio
+Uruchomienie
+Başlatma
+启动记录
+啟動記錄
+起動
+실행
+
+Open logs
+Открыть журналы
+Відкрити журнали
+Protokolle öffnen
+Ouvrir les journaux
+Abrir registros
+Abrir registros
+Apri i log
+Otwórz dzienniki
+Günlükleri aç
+打开日志
+打開記錄檔
+ログを開く
+로그 열기
+
+Raw logs may contain personal data. Share only the report.
+В журналах могут быть личные данные. Отправляйте только отчёт.
+У журналах можуть бути особисті дані. Надсилайте лише звіт.
+Protokolle können persönliche Daten enthalten. Teilen Sie nur den Bericht.
+Les journaux peuvent contenir des données personnelles. Ne partagez que le rapport.
+Los registros pueden contener datos personales. Comparte solo el informe.
+Os registros podem conter dados pessoais. Compartilhe só o relatório.
+I log possono contenere dati personali. Condividi solo il report.
+Dzienniki mogą zawierać dane osobowe. Udostępniaj tylko raport.
+Günlükler kişisel veri içerebilir. Yalnızca raporu paylaşın.
+原始日志可能包含个人数据。请仅分享报告。
+原始記錄檔可能包含個人資料。請僅分享報告。
+ログには個人情報が含まれることがあります。レポートだけを共有してください。
+로그에는 개인 정보가 포함될 수 있습니다. 보고서만 공유하세요.
+
+Share
+Поделиться
+Поділитися
+Teilen
+Partager
+Compartir
+Compartilhar
+Condividi
+Udostępnij
+Paylaş
+分享
+分享
+共有
+공유
+
+Save report…
+Сохранить отчёт…
+Зберегти звіт…
+Bericht sichern …
+Enregistrer le rapport…
+Guardar informe…
+Salvar relatório…
+Salva report…
+Zapisz raport…
+Raporu kaydet…
+保存报告…
+儲存報告…
+レポートを保存…
+보고서 저장…
+
+The update did not pass verification.
+Обновление не прошло проверку.
+Оновлення не пройшло перевірку.
+Das Update hat die Überprüfung nicht bestanden.
+La mise à jour n'a pas passé la vérification.
+La actualización no superó la verificación.
+A atualização não passou na verificação.
+L'aggiornamento non ha superato la verifica.
+Aktualizacja nie przeszła weryfikacji.
+Güncelleme doğrulamadan geçemedi.
+更新未通过验证。
+更新未通過驗證。
+アップデートの検証に失敗しました。
+업데이트 검증에 실패했습니다.
+
+No release is available. Private ones need a signed-in GitHub CLI (gh).
+Релиз недоступен. Для закрытых нужен вход через GitHub CLI (gh).
+Реліз недоступний. Для закритих потрібен вхід через GitHub CLI (gh).
+Keine Version verfügbar. Private Versionen erfordern eine angemeldete GitHub CLI (gh).
+Aucune version disponible. Les versions privées nécessitent GitHub CLI (gh) connecté.
+No hay ninguna versión disponible. Las privadas requieren GitHub CLI (gh) con sesión iniciada.
+Nenhuma versão disponível. As privadas exigem o GitHub CLI (gh) conectado.
+Nessuna versione disponibile. Quelle private richiedono GitHub CLI (gh) con accesso effettuato.
+Brak dostępnego wydania. Prywatne wymagają zalogowanego GitHub CLI (gh).
+Kullanılabilir sürüm yok. Özel sürümler için oturum açılmış GitHub CLI (gh) gerekir.
+没有可用的版本。私有版本需要已登录的 GitHub CLI (gh)。
+沒有可用的版本。私人版本需要已登入的 GitHub CLI (gh)。
+利用できるリリースがありません。非公開の場合はGitHub CLI (gh)へのログインが必要です。
+사용 가능한 릴리스가 없습니다. 비공개 릴리스에는 로그인된 GitHub CLI(gh)가 필요합니다.
+
+Quit Steam first.
+Сначала закройте Steam.
+Спершу закрийте Steam.
+Beenden Sie zuerst Steam.
+Quittez d'abord Steam.
+Cierra Steam primero.
+Feche o Steam primeiro.
+Chiudi prima Steam.
+Najpierw zamknij Steam.
+Önce Steam'i kapatın.
+请先退出 Steam。
+請先結束 Steam。
+先にSteamを終了してください。
+먼저 Steam을 종료하세요.
+
+It could not be started. Check that Steam and Rosetta are installed.
+Не удалось запустить. Проверьте, установлены ли Steam и Rosetta.
+Не вдалося запустити. Перевірте, чи встановлено Steam і Rosetta.
+Der Start ist fehlgeschlagen. Prüfen Sie, ob Steam und Rosetta installiert sind.
+Le lancement a échoué. Vérifiez que Steam et Rosetta sont installés.
+No se pudo iniciar. Comprueba que Steam y Rosetta estén instalados.
+Não foi possível iniciar. Verifique se o Steam e o Rosetta estão instalados.
+Avvio non riuscito. Controlla che Steam e Rosetta siano installati.
+Nie udało się uruchomić. Sprawdź, czy Steam i Rosetta są zainstalowane.
+Başlatılamadı. Steam ve Rosetta'nın yüklü olduğunu denetleyin.
+无法启动。请检查是否已安装 Steam 和 Rosetta。
+無法啟動。請檢查是否已安裝 Steam 和 Rosetta。
+起動できませんでした。SteamとRosettaがインストールされているか確認してください。
+시작할 수 없습니다. Steam과 Rosetta가 설치되어 있는지 확인하세요.
+
+Steam is still running. Quit it and try again.
+Steam ещё работает. Закройте его и попробуйте снова.
+Steam ще працює. Закрийте його та спробуйте знову.
+Steam läuft noch. Beenden Sie es und versuchen Sie es erneut.
+Steam est encore ouvert. Quittez-le et réessayez.
+Steam sigue abierto. Ciérralo e inténtalo de nuevo.
+O Steam ainda está aberto. Feche-o e tente novamente.
+Steam è ancora in esecuzione. Chiudilo e riprova.
+Steam nadal działa. Zamknij go i spróbuj ponownie.
+Steam hâlâ çalışıyor. Kapatıp yeniden deneyin.
+Steam 仍在运行。请退出后重试。
+Steam 仍在執行。請結束後再試一次。
+Steamがまだ実行中です。終了してからもう一度お試しください。
+Steam이 아직 실행 중입니다. 종료한 후 다시 시도하세요.
+
+Install Steam and sign in once first.
+Сначала установите Steam и один раз войдите в него.
+Спершу встановіть Steam і один раз увійдіть у нього.
+Installieren Sie zuerst Steam und melden Sie sich einmal an.
+Installez d'abord Steam et connectez-vous une fois.
+Primero instala Steam e inicia sesión una vez.
+Primeiro instale o Steam e entre na conta uma vez.
+Installa prima Steam e accedi una volta.
+Najpierw zainstaluj Steam i zaloguj się raz.
+Önce Steam'i yükleyip bir kez oturum açın.
+请先安装 Steam 并登录一次。
+請先安裝 Steam 並登入一次。
+先にSteamをインストールし、一度ログインしてください。
+먼저 Steam을 설치하고 한 번 로그인하세요.
+
+Use App IDs or links to the Steam store.
+Укажите номера игр или ссылки на магазин Steam.
+Вкажіть номери ігор або посилання на крамницю Steam.
+Verwenden Sie App-IDs oder Links zum Steam-Shop.
+Utilisez des identifiants ou des liens du magasin Steam.
+Usa ID o enlaces de la tienda de Steam.
+Use IDs ou links da loja Steam.
+Usa ID o link del negozio di Steam.
+Podaj numery gier lub linki do sklepu Steam.
+Uygulama kimliği veya Steam mağazası bağlantısı kullanın.
+请使用应用 ID 或 Steam 商店链接。
+請使用 App ID 或 Steam 商店連結。
+App IDまたはSteamストアのリンクを入力してください。
+앱 ID나 Steam 상점 링크를 사용하세요.
+
+The trace filter is not valid.
+Неверный фильтр трассировки.
+Неправильний фільтр трасування.
+Der Trace-Filter ist ungültig.
+Le filtre de trace n'est pas valide.
+El filtro de traza no es válido.
+O filtro de rastreamento não é válido.
+Il filtro di traccia non è valido.
+Filtr śledzenia jest nieprawidłowy.
+İzleme filtresi geçerli değil.
+跟踪过滤器无效。
+追蹤篩選條件無效。
+トレースフィルタが正しくありません。
+추적 필터가 올바르지 않습니다.
+
+Check permissions and the connection.
+Проверьте права доступа и сеть.
+Перевірте права доступу та мережу.
+Prüfen Sie Zugriffsrechte und Verbindung.
+Vérifiez les autorisations et la connexion.
+Comprueba los permisos y la conexión.
+Verifique as permissões e a conexão.
+Controlla i permessi e la connessione.
+Sprawdź uprawnienia i połączenie.
+İzinleri ve bağlantıyı denetleyin.
+请检查权限和网络连接。
+請檢查權限和網路連線。
+アクセス権と接続を確認してください。
+권한과 연결을 확인하세요.
+
+Saved. Applies to the next launch.
+Сохранено. Подействует при следующем запуске.
+Збережено. Подіє під час наступного запуску.
+Gesichert. Gilt ab dem nächsten Start.
+Enregistré. S'applique au prochain lancement.
+Guardado. Se aplica en el próximo inicio.
+Salvo. Vale a partir da próxima execução.
+Salvato. Vale dal prossimo avvio.
+Zapisano. Zadziała przy następnym uruchomieniu.
+Kaydedildi. Sonraki başlatmada geçerli olur.
+已保存，下次启动时生效。
+已儲存，下次啟動時生效。
+保存しました。次回の起動から有効です。
+저장되었습니다. 다음 실행부터 적용됩니다.
+
+Waiting for Steam to quit…
+Ждём завершения Steam…
+Чекаємо завершення Steam…
+Warten, bis Steam beendet ist …
+En attente de la fermeture de Steam…
+Esperando a que Steam se cierre…
+Aguardando o Steam fechar…
+In attesa della chiusura di Steam…
+Czekanie na zamknięcie Steam…
+Steam'in kapanması bekleniyor…
+正在等待 Steam 退出…
+正在等待 Steam 結束…
+Steamの終了を待っています…
+Steam 종료를 기다리는 중…
+
+Starting Steam…
+Запускаем Steam…
+Запускаємо Steam…
+Steam wird gestartet …
+Lancement de Steam…
+Iniciando Steam…
+Iniciando o Steam…
+Avvio di Steam…
+Uruchamianie Steam…
+Steam başlatılıyor…
+正在启动 Steam…
+正在啟動 Steam…
+Steamを起動しています…
+Steam 시작 중…
+
+Steam support is off.
+Поддержка Steam отключена.
+Підтримку Steam вимкнено.
+Die Steam-Unterstützung ist deaktiviert.
+La prise en charge de Steam est désactivée.
+La compatibilidad con Steam está desactivada.
+O suporte ao Steam está desativado.
+Il supporto per Steam è disattivato.
+Obsługa Steam jest wyłączona.
+Steam desteği kapalı.
+Steam 支持已关闭。
+Steam 支援已關閉。
+Steam対応はオフです。
+Steam 지원이 꺼졌습니다.
+
+Steam is starting. Choose a game in your library.
+Steam запускается. Выберите игру в его библиотеке.
+Steam запускається. Виберіть гру в його бібліотеці.
+Steam startet. Wählen Sie ein Spiel in Ihrer Bibliothek.
+Steam démarre. Choisissez un jeu dans votre bibliothèque.
+Steam se está iniciando. Elige un juego en tu biblioteca.
+O Steam está iniciando. Escolha um jogo na sua biblioteca.
+Steam si sta avviando. Scegli un gioco nella tua libreria.
+Steam się uruchamia. Wybierz grę w swojej bibliotece.
+Steam başlatılıyor. Kitaplığınızdan bir oyun seçin.
+Steam 正在启动。请在库中选择游戏。
+Steam 正在啟動。請在收藏庫中選擇遊戲。
+Steamを起動しています。ライブラリからゲームを選んでください。
+Steam이 시작됩니다. 라이브러리에서 게임을 선택하세요.
+
+Checking…
+Проверяем…
+Перевіряємо…
+Wird geprüft …
+Vérification…
+Comprobando…
+Verificando…
+Verifica in corso…
+Sprawdzanie…
+Denetleniyor…
+正在检查…
+正在檢查…
+確認しています…
+확인 중…
+
+You have the latest version.
+Установлена последняя версия.
+Встановлено останню версію.
+Sie haben die neueste Version.
+Vous avez la dernière version.
+Tienes la última versión.
+Você tem a versão mais recente.
+Hai la versione più recente.
+Masz najnowszą wersję.
+En son sürüme sahipsiniz.
+已是最新版本。
+已是最新版本。
+最新バージョンです。
+최신 버전입니다.
+
+Downloading and verifying…
+Скачиваем и проверяем…
+Завантажуємо й перевіряємо…
+Wird geladen und geprüft …
+Téléchargement et vérification…
+Descargando y verificando…
+Baixando e verificando…
+Download e verifica in corso…
+Pobieranie i weryfikacja…
+İndiriliyor ve doğrulanıyor…
+正在下载并验证…
+正在下載並驗證…
+ダウンロードして検証しています…
+다운로드 및 검증 중…
+
+Updated. Applies to the next launch.
+Обновлено. Подействует при следующем запуске.
+Оновлено. Подіє під час наступного запуску.
+Aktualisiert. Gilt ab dem nächsten Start.
+Mis à jour. S'applique au prochain lancement.
+Actualizado. Se aplica en el próximo inicio.
+Atualizado. Vale a partir da próxima execução.
+Aggiornato. Vale dal prossimo avvio.
+Zaktualizowano. Zadziała przy następnym uruchomieniu.
+Güncellendi. Sonraki başlatmada geçerli olur.
+已更新，下次启动时生效。
+已更新，下次啟動時生效。
+アップデートしました。次回の起動から有効です。
+업데이트되었습니다. 다음 실행부터 적용됩니다.
