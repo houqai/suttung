@@ -538,6 +538,10 @@ fn direct_sound() {
     old_directx("dsound", &["-lole32"]);
 }
 #[test]
+fn directdraw_and_direct3d_up_to_7() {
+    old_directx("ddraw", &["-lddraw", "-lwinmm"]);
+}
+#[test]
 fn direct3d_8() {
     old_directx("d3d8", &[]);
 }

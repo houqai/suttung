@@ -26,6 +26,7 @@ pub const R10G10B10A2_UNORM: u32 = 24;
 pub const R10G10B10A2_UINT: u32 = 25;
 pub const R8G8B8A8_UNORM: u32 = 28;
 pub const B8G8R8A8_UNORM: u32 = 87;
+pub const B8G8R8X8_UNORM: u32 = 88;
 pub const B8G8R8A8_UNORM_SRGB: u32 = 91;
 pub const R32_UINT: u32 = 42;
 pub const R8G8_UNORM: u32 = 49;

@@ -33,7 +33,8 @@ fn component(value: u32, mask: u32) -> u32 {
         return 0;
     }
     let max = mask >> mask.trailing_zeros();
-    ((value & mask) >> mask.trailing_zeros()) * 255 / max
+    // To the nearest number, like Windows does.
+    (((value & mask) >> mask.trailing_zeros()) * 255 + max / 2) / max
 }
 fn to_component(value: u32, mask: u32) -> u32 {
     if mask == 0 {

@@ -62,7 +62,7 @@ unsafe extern "win64" fn GetAdapterCount(_this: This<Factory>) -> u32 {
 // --- The graphics card ---
 
 /// D3DADAPTER_IDENTIFIER9. Direct3D 8 has no name of the screen.
-fn identifier(with_screen: bool) -> Vec<u8> {
+pub fn identifier(with_screen: bool) -> Vec<u8> {
     const APPLE: u32 = 0x106b;
     const VERSION: u64 = 0x0009_0000_0001_0000;
     let _pool = Pool::new();

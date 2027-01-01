@@ -3,7 +3,7 @@
 //! Settings are only translated when something is drawn. `dirty` says which parts have changed since the last time.
 use super::asm;
 use super::device::Device;
-use super::fixed::{self, at, Combine, Coordinates, FixedPixel, FixedVertex};
+use super::fixed::{self, at, ColorKey, Combine, Coordinates, FixedPixel, FixedVertex};
 use super::formats::{self, color};
 use super::objects::{Declaration, Program, VertexElement};
 use super::resource::{kind, new_buffer, Texture};
@@ -82,6 +82,8 @@ pub struct Inner {
     pub chains: Vec<Ref<SwapChain>>,
     pub palettes: HashMap<u32, Box<[[u8; 4]; 256]>>,
     pub palette: u32,
+    /// For Direct3D up to version 7: whether a stage leaves out texels without alpha, which have the colour of a key.
+    pub keys: [ColorKey; 8],
     /// Of Direct3D 8, which has numbers for shaders and state blocks.
     pub handles: Vec<Option<super::eight::Handle>>,
 
@@ -206,7 +208,7 @@ impl Inner {
         let ring = || Ring { buffer: None, used: 0 };
         Inner {
             now, dirty: dirty::ALL, recording: None, targets: Default::default(), depth: None, chains: Vec::new(),
-            palettes: HashMap::new(), palette: 0, handles: Vec::new(), vertex: None, pixel: None, drew_points: false, is_on_screen: false,
+            palettes: HashMap::new(), palette: 0, keys: Default::default(), handles: Vec::new(), vertex: None, pixel: None, drew_points: false, is_on_screen: false,
             vertices: ring(), constants: ring(), vertex_shaders: HashMap::new(), pixel_shaders: HashMap::new(),
             fixed_vertex: HashMap::new(), fixed_pixel: HashMap::new(), layouts: HashMap::new(), fvfs: HashMap::new(),
             blends: HashMap::new(), depths: HashMap::new(), rasters: Vec::new(), samplers: HashMap::new(),
@@ -492,7 +494,7 @@ impl Inner {
             None => {
                 base.projected = (0..8).filter(|i| is_projected(*i)).fold(0, |bits, i| bits | 1 << i);
                 base.adds_specular = r[rs::SPECULAR] != 0;
-                let key = FixedPixel { stages: self.combines(), base };
+                let key = FixedPixel { stages: self.combines(), keys: self.keys, base };
                 needed = key.needed();
                 cached(&mut self.fixed_pixel, &key, || finished(device, fixed::pixel(&key)))
             }

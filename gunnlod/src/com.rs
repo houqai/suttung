@@ -168,8 +168,12 @@ pub trait Class: Sized + 'static {
     fn interfaces(&self) -> &'static [Interface];
     /// The program has got its first reference, or has let go of the last one.
     fn used(&self, _yes: bool) {}
+    /// Answers questions for interfaces that belong to another object.
+    unsafe fn other(_this: &Ref<Self>, _id: &Guid, _out: *mut usize) -> Option<Hresult> {
+        None
+    }
 }
-const FACES: usize = 5;
+const FACES: usize = 8;
 
 /// What an interface pointer points to.
 #[repr(C)]
@@ -223,6 +227,13 @@ impl<T: Class> Ref<T> {
     pub unsafe fn give_to(&self, out: *mut usize) {
         if !out.is_null() {
             *out = self.give();
+        }
+    }
+    /// The same with one of the other interfaces.
+    pub unsafe fn give_as(&self, id: &Guid, out: *mut usize) {
+        if let Some(address) = self.address_of(id).filter(|_| !out.is_null()) {
+            self.add_program();
+            *out = address;
         }
     }
     /// The pointer to another interface without a new reference.
@@ -379,7 +390,7 @@ pub unsafe extern "win64" fn query<T: Class>(this: This<T>, id: *const Guid, out
         }
         None => {
             *out = 0;
-            E_NOINTERFACE
+            T::other(&object, &*id, out).unwrap_or(E_NOINTERFACE)
         }
     }
 }

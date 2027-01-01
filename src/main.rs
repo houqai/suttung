@@ -20,6 +20,7 @@ mod kernel32;
 mod loader;
 mod locks;
 mod media;
+mod mmio;
 mod modules;
 mod mscoree;
 mod net;

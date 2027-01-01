@@ -45,7 +45,7 @@ api! {
     CreateSolidBrush CreateBrushIndirect CreateHatchBrush CreatePatternBrush CreatePen CreatePenIndirect ExtCreatePen
     CreateFontA CreateFontW CreateFontIndirectA CreateFontIndirectW
     EnumFontFamiliesA EnumFontFamiliesW EnumFontFamiliesExA EnumFontFamiliesExW
-    TextOutA TextOutW ExtTextOutA ExtTextOutW GetTextMetricsA GetTextMetricsW GetTextFaceA GetTextFaceW
+    TextOutA TextOutW ExtTextOutA ExtTextOutW GetTextMetricsA GetTextMetricsW GetOutlineTextMetricsA GetOutlineTextMetricsW GetTextFaceA GetTextFaceW
     GetTextExtentPoint32A GetTextExtentPoint32W GetTextExtentPointA GetTextExtentPointW GetTextExtentExPointW
     GetCharABCWidthsA GetCharABCWidthsW GetCharABCWidthsI GetGlyphOutlineA GetGlyphOutlineW
     GetCharWidth32A GetCharWidth32W GetCharWidthA GetCharWidthW
@@ -1939,6 +1939,62 @@ unsafe extern "win64" fn GetTextMetricsA(dc: Handle, out: *mut TextMetric<u8>) -
 }
 unsafe extern "win64" fn GetTextMetricsW(dc: Handle, out: *mut TextMetric<u16>) -> Bool {
     metrics(dc, [0x20, 0xfffd, 0x1f, 0x20]).map(|m| out.write(m)).is_some() as Bool
+}
+/// OUTLINETEXTMETRIC: the usual numbers, more about the shape, and the offsets of four names that follow at the end.
+unsafe fn outline_metrics<T: std::marker::Copy>(
+    dc: Handle, room: u32, out: usize, characters: [T; 4], units: fn(&str) -> Vec<T>,
+) -> u32 {
+    let Some(m) = metrics(dc, characters) else { return 0 };
+    let names = with(dc, None, |dc| {
+        let d = &dc.state.font.1.description;
+        let style = match (d.weight > 500, d.italic) {
+            (false, false) => "Regular",
+            (true, false) => "Bold",
+            (false, true) => "Italic",
+            (true, true) => "Bold Italic",
+        };
+        Some([d.face.clone(), d.face.clone(), style.into(), format!("{} {style}", d.face)])
+    });
+    let Some(names) = names else { return 0 };
+    let names = names.map(|n| units(&(n + "\0")));
+    let (usual, address) = (std::mem::size_of::<TextMetric<T>>(), if narrow::is_on() { 4 } else { 8 });
+    // A byte for alignment and ten that classify the font come between the usual numbers and these.
+    let more = (4 + usual + 1 + 10).next_multiple_of(4);
+    const NUMBERS: usize = 31;
+    let offsets = (more + NUMBERS * 4).next_multiple_of(address);
+    let fixed = offsets + 4 * address;
+    let size = fixed + names.iter().map(|n| std::mem::size_of_val(&n[..])).sum::<usize>();
+    if out == 0 {
+        return size as u32;
+    }
+    if (room as usize) < size {
+        return 0;
+    }
+    std::ptr::write_bytes(out as *mut u8, 0, size);
+    let size_em = m.height - m.internal_leading;
+    let style = if m.weight > 500 { 0x20 } else { 0x40 } | (m.italic != 0) as i32;
+    let part = |n: i32| size_em * n / 100;
+    let numbers: [i32; NUMBERS] = [
+        style, 0, 1, 0, 0, 2048, m.ascent, -m.descent, m.external_leading, part(70), part(50), 0, m.ascent, m.maximum_width, -m.descent,
+        m.ascent, -m.descent, m.external_leading, 9, part(65), part(60), 0, part(15), part(65), part(60), 0, part(35), part(5).max(1),
+        part(26), part(5).max(1), -part(10),
+    ];
+    (out as *mut u32).write_unaligned(size as u32);
+    ((out + 4) as *mut TextMetric<T>).write_unaligned(m);
+    ((out + more) as *mut [i32; NUMBERS]).write_unaligned(numbers);
+    let mut at = fixed;
+    for (i, name) in names.iter().enumerate() {
+        std::ptr::copy_nonoverlapping(name.as_ptr(), (out + at) as *mut T, name.len());
+        std::ptr::copy_nonoverlapping(at.to_le_bytes().as_ptr(), (out + offsets + i * address) as *mut u8, address);
+        at += std::mem::size_of_val(&name[..]);
+    }
+    size as u32
+}
+unsafe extern "win64" fn GetOutlineTextMetricsA(dc: Handle, room: u32, out: usize) -> u32 {
+    outline_metrics(dc, room, out, [0x20, 0xff, 0x1f, 0x20], |s| s.as_bytes().to_vec())
+}
+unsafe extern "win64" fn GetOutlineTextMetricsW(dc: Handle, room: u32, out: usize) -> u32 {
+    outline_metrics(dc, room, out, [0x20u16, 0xfffd, 0x1f, 0x20], |s| s.encode_utf16().collect())
 }
 unsafe fn face<T: std::marker::Copy + Default>(dc: Handle, room: i32, out: *mut T, units: fn(&str) -> Vec<T>) -> i32 {
     let mut name = with(dc, Vec::new(), |dc| units(&dc.state.font.1.description.face));

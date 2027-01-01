@@ -3380,7 +3380,7 @@ pub unsafe fn write_frame(file: &std::path::Path, format: u32, width: u32, heigh
             let number = u32::from_le_bytes(texel.try_into().unwrap());
             out.extend(match format {
                 format::R10G10B10A2_UNORM => [(number >> 2) as u8, (number >> 12) as u8, (number >> 22) as u8],
-                format::B8G8R8A8_UNORM | format::B8G8R8A8_UNORM_SRGB => [texel[2], texel[1], texel[0]],
+                format::B8G8R8A8_UNORM | format::B8G8R8A8_UNORM_SRGB | format::B8G8R8X8_UNORM => [texel[2], texel[1], texel[0]],
                 _ => [texel[0], texel[1], texel[2]],
             });
         }

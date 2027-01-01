@@ -75,14 +75,14 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| crate::x86::lookup(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 63] = [
+static BUILTINS: [Builtin; 64] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| crate::x86::runtime::lookup(name).or_else(|| ucrt::lookup(name)).or_else(|| exceptions::lookup(name))),
     dll(&["ntdll"], lookup_system),
     dll(&["user32"], |name| user32::lookup(name).or_else(|| rare::lookup_user(name)).or_else(|| old::lookup_user(name))),
     dll(&["gdi32", "gdi32full", "msimg32"], |name| gdi32::lookup(name).or_else(|| old::lookup_gdi(name))),
-    dll(&["winmm"], |name| winmm::lookup(name).or_else(|| old::lookup_media(name))),
+    dll(&["winmm"], |name| winmm::lookup(name).or_else(|| old::lookup_media(name)).or_else(|| crate::mmio::lookup(name))),
     dll(&["ole32", "combase"], |name| ole32::lookup(name).or_else(|| old::lookup_ole(name))),
     Builtin { names: &["oleaut32"], lookup: |name| ole32::lookup(name).or_else(|| old::lookup_ole(name)), ordinals: ole32::OLEAUT32_ORDINALS },
     dll(&["shell32"], |name| shell::lookup(name).or_else(|| old::lookup_shell(name))),
@@ -95,6 +95,7 @@ static BUILTINS: [Builtin; 63] = [
     dll(&["imm32"], shell::lookup),
     Builtin { names: &["comctl32"], lookup: shell::lookup, ordinals: shell::COMCTL32_ORDINALS },
     dll(&["riched20", "msftedit"], small::lookup),
+    dll(&["ddraw"], graphics::lookup_ddraw),
     dll(&["d3d8"], graphics::lookup_d3d8),
     dll(&["d3d9"], graphics::lookup_d3d9),
     dll(&["d3d10", "d3d10core", "d3d10_1", "d3d10_1core"], graphics::lookup_d3d10),

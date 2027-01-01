@@ -14,6 +14,7 @@ mod commands;
 mod context;
 mod d3d12;
 pub mod d3d9;
+pub mod ddraw;
 mod device;
 mod doubles;
 mod dxbc;
@@ -64,6 +65,8 @@ pub struct Host {
     pub remove_layer: fn(layer: metal::Obj),
     pub cursor: fn(window: usize, layer: usize, can_draw: bool) -> Option<Cursor>,
     pub client_size: fn(window: usize) -> (u32, u32),
+    /// Where the client area begins on the screen.
+    pub client_origin: fn(window: usize) -> (i32, i32),
     /// Changes the size of the client area.
     pub resize: fn(window: usize, width: u32, height: u32),
     pub set_fullscreen: fn(window: usize, on: bool),

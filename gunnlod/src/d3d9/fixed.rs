@@ -402,9 +402,19 @@ pub struct Combine {
     pub to_temporary: bool,
     pub has_texture: bool,
 }
+/// How a texture shows which of its texels have the colour of the key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Debug)]
+pub enum ColorKey {
+    #[default]
+    None,
+    /// The format of the program has no alpha, so all that is left counts as opaque.
+    Opaque,
+    WithAlpha,
+}
 #[derive(Clone, PartialEq, Eq, Hash, Default, Debug)]
 pub struct FixedPixel {
     pub base: PixelKey,
+    pub keys: [ColorKey; 8],
     /// Up to the first one that is off.
     pub stages: Vec<Combine>,
 }
@@ -479,6 +489,15 @@ pub fn pixel(key: &FixedPixel) -> Result<Shader> {
                 a.line(&format!("mov {texel}.xyzw, {texel}.xxxx"))?;
             } else {
                 a.line(&format!("sample {texel}.xyzw, {place}.xyzw, t{i}.xyzw, s{i}"))?;
+            }
+            if key.keys[i] != ColorKey::None {
+                let least = if key.keys[i] == ColorKey::Opaque { "0.5" } else { "0.002" };
+                let t = a.temporary();
+                a.line(&format!("lt {t}.x, {texel}.w, l({least})"))?;
+                a.line(&format!("discard_nz {t}.x"))?;
+                if key.keys[i] == ColorKey::Opaque {
+                    a.line(&format!("mov {texel}.w, l(1.0)"))?;
+                }
             }
             if let Some((before, by, true)) = &moves {
                 let scale = format!("cb{STATE}[{}]", 4 + before * 2);
@@ -610,7 +629,7 @@ mod tests {
             let stage = Combine { color: [op, 2, 0x11, 0x23], alpha: [op.min(21), 2, 1, 3], has_texture: true, to_temporary: false };
             let bump = Combine { color: [23, 2, 1, 1], alpha: [1, 2, 1, 1], ..stage };
             let base = PixelKey { alpha_test: 5, fog: Fog::Exp2(false), adds_specular: true, ..PixelKey::default() };
-            check(pixel(&FixedPixel { base, stages: vec![bump, stage] }).unwrap());
+            check(pixel(&FixedPixel { base, keys: [ColorKey::Opaque; 8], stages: vec![bump, stage] }).unwrap());
         }
     }
     #[test]

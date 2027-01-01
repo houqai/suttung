@@ -31,6 +31,11 @@ pub fn client_size(hwnd: Hwnd) -> (u32, u32) {
     let client = state().windows.get(&hwnd).map_or(Rect::default(), Window::client);
     ((client.right - client.left).max(0) as u32, (client.bottom - client.top).max(0) as u32)
 }
+/// Where the client area begins on the screen.
+pub fn client_origin(hwnd: Hwnd) -> (i32, i32) {
+    let client = state().client_on_screen(hwnd);
+    (client.left, client.top)
+}
 pub fn resize(hwnd: Hwnd, width: u32, height: u32) {
     let Some(rect) = state().windows.get(&hwnd).map(|w| {
         let (client, r) = (w.client(), w.rect);

@@ -162,6 +162,9 @@ unsafe extern "win64" fn CoCreateInstance(
     if crate::wic::FACTORIES.contains(&*class) && outer == 0 {
         return crate::wic::create_factory(interface, out);
     }
+    if gunnlod::ddraw::CLASSES.contains(&*class) && outer == 0 {
+        return gunnlod::ddraw::create_instance(&*class, interface, out);
+    }
     if crate::dsound::CLASSES.contains(&*class) && outer == 0 {
         return crate::dsound::create_instance(interface, out);
     }

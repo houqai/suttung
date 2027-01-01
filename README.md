@@ -1,6 +1,6 @@
 # Suttung
 
-Runs Windows x64 programs on macOS. Written from scratch in Rust, without dependencies.
+Runs Windows programs for x64 and x86 on macOS. Written from scratch in Rust, without dependencies.
 
 Early stage: programs built with mingw-w64 work, on the console and with simple windows of
 their own. SDL2 works, and draws through Direct3D 11 on Metal. That part is called Gunnlod, and
@@ -135,7 +135,7 @@ neither do games that need protection against cheating.
   and `DisplayConfigGetDeviceInfo`. Programs can choose another resolution: the Mac keeps its own one, and the
   windows of the program are stretched.
 - Drawing with GDI: shapes, bitmaps, text, regions.
-- Sound output through `waveOut`, WASAPI, DirectSound with places in space, and sounds of DirectMusic, and texts on the clipboard, shared with macOS.
+- Sound output through `waveOut`, WASAPI, DirectSound with places in space, sounds of DirectMusic, files of `mmio`, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.
 - Visual C++ runtime DLLs that a program brings along. If it does not, they come from the Microsoft
   Visual C++ 2010–2022 installers that Steam downloads with many games. They are unpacked once, into
@@ -170,6 +170,8 @@ neither do games that need protection against cheating.
 - Programs of 32 bits, with the functions that exist for the others.
 - Direct3D 9, 9Ex and 8: the fixed pipeline with lights, fog and texture stages, shaders up to model 3, state
   blocks, multisampling and queries.
+- DirectDraw and Direct3D 1 to 7: surfaces with palettes, colour keys and clippers, small modes of the screen, execute
+  buffers, and viewports, lights and materials as objects.
 - Direct3D 10 and 10.1, as further interfaces of the objects of Direct3D 11.
 - Direct3D 11 with feature level 11.0: vertex, geometry, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, atomic functions on textures, reading depth
@@ -227,7 +229,9 @@ neither do games that need protection against cheating.
   or missing root arguments, missing or invalid vertex and index buffers, inconsistent buffer and
   texture transitions within a command list, and copies of resources in the wrong state. It does
   not check most other misuse of the API.
-- OpenGL, DirectDraw, and Direct3D up to version 7.
+- OpenGL.
+- In DirectDraw and Direct3D up to version 7: overlays, lists of surfaces, duplicates that share their memory, drawing to
+  surfaces with a palette, picking, and lights in `ProcessVertices`. Files of `mmio` have no procedures of the program.
 - In Direct3D 10: effects, compiling shaders, state blocks, descriptions of shaders through `D3D10ReflectShader`,
   counters, shared resources, and queries of pipeline statistics.
 - In Direct3D 9 and 8: patches, `ProcessVertices`, gamma, and presenting to another window.
@@ -326,6 +330,7 @@ are drawn in every frame may be missing from a few frames.
 | `gunnlod/src/work.rs` | Compiling shaders and pipelines in the background |
 | `gunnlod/src/d3d12/` | Direct3D 12: `list.rs` records commands, and `player.rs` gives them to Metal |
 | `gunnlod/src/d3d9/` | Direct3D 9 and 8 on the objects of Direct3D 11 |
+| `gunnlod/src/ddraw/` | DirectDraw on the processor, and Direct3D 1 to 7 on the device of Direct3D 8 |
 | `gunnlod/src/dxgi.rs` | The graphics card, the screen and swap chains |
 
 ## License

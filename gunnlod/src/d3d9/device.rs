@@ -44,17 +44,26 @@ impl Device {
         if p.window == 0 {
             p.window = creation.window;
         }
-        let eleven = crate::device::Device::new(crate::dxgi::default_adapter(), &[], 0, false).map_err(|_| NOT_AVAILABLE)?;
-        let tools = Tools::new(&eleven)?;
-        let settings = Settings::new(factory.is_eight, false, 1, 1);
-        let device = Ref::new(Device {
-            eleven, is_eight: factory.is_eight, is_ex: factory.is_ex, factory: factory.clone(), creation, tools,
-            inner: Mutex::new(Inner::new(settings)),
-        });
+        let device = Device::without_window(factory, creation)?;
         let chain = SwapChain::new(&device, p)?;
         device.lock().chains.push(chain);
         device.start(p)?;
         Ok(device)
+    }
+    fn without_window(factory: &Ref<Factory>, creation: Creation) -> Result<Ref<Device>, Hresult> {
+        let eleven = crate::device::Device::new(crate::dxgi::default_adapter(), &[], 0, false).map_err(|_| NOT_AVAILABLE)?;
+        let tools = Tools::new(&eleven)?;
+        let settings = Settings::new(factory.is_eight, false, 1, 1);
+        Ok(Ref::new(Device {
+            eleven, is_eight: factory.is_eight, is_ex: factory.is_ex, factory: factory.clone(), creation, tools,
+            inner: Mutex::new(Inner::new(settings)),
+        }))
+    }
+    /// For the older versions, which draw to surfaces of DirectDraw. The rest works as in Direct3D 8.
+    pub fn for_directdraw() -> Result<Ref<Device>, Hresult> {
+        let _pool = Pool::new();
+        let factory = Ref::new(Factory { is_eight: true, is_ex: false });
+        Device::without_window(&factory, Creation { adapter: 0, kind: 1, window: 0, flags: 0 })
     }
     pub fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap()

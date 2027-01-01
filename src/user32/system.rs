@@ -209,6 +209,12 @@ unsafe extern "win64" fn EnumDisplayMonitors(_dc: Handle, _clip: *const Rect, f:
     callback(f, MONITOR, 0, &mut screen as *mut _ as usize, parameter) as Bool
 }
 
+/// Sizes that older programs want. Screens of today may not have them, so macOS does not name them.
+const OLD_SIZES: [(i32, i32); 6] = [(320, 240), (640, 480), (800, 600), (1024, 768), (1152, 864), (1280, 1024)];
+fn old_sizes() -> impl Iterator<Item = (i32, i32)> {
+    let (width, height) = cocoa::usual_size();
+    OLD_SIZES.into_iter().filter(move |s| s.0 <= width && s.1 <= height)
+}
 /// The Mac keeps its resolution. Other modes only exist for the program, see `cocoa::set_mode`.
 /// `at` has the offsets of the fields from dmSize to dmDisplayFrequency in DEVMODE.
 unsafe fn display_mode(mode: u32, out: *mut u8, at: [usize; 6], size: u16) -> Bool {
@@ -225,6 +231,12 @@ unsafe fn display_mode(mode: u32, out: *mut u8, at: [usize; 6], size: u16) -> Bo
             let mut sizes = SIZES.lock().unwrap();
             if mode == 0 {
                 *sizes = cocoa::screen_sizes();
+                // Newer games show the whole list to the player.
+                if narrow::is_on() {
+                    sizes.extend(old_sizes());
+                    sizes.sort();
+                    sizes.dedup();
+                }
             }
             let Some(size) = sizes.get(mode as usize) else { return 0 };
             *size
@@ -283,7 +295,7 @@ unsafe fn change_mode(mode: *const u8, [fields_at, width_at]: [usize; 2], flags:
     if new == old {
         return DISP_CHANGE_SUCCESSFUL;
     }
-    if !cocoa::screen_sizes().contains(&new) {
+    if !cocoa::screen_sizes().contains(&new) && !old_sizes().any(|s| s == new) {
         return DISP_CHANGE_BADMODE;
     }
     if flags & CDS_TEST == 0 {

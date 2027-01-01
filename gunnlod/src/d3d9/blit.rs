@@ -17,6 +17,8 @@ pub struct Tools {
     vertex: Ref<Shader>,
     fill: Ref<Shader>,
     copy: Ref<Shader>,
+    /// Leaves out texels without alpha.
+    copy_keyed: Ref<Shader>,
     layout: Ref<InputLayout>,
     buffer: Ref<Resource>,
     raster: Ref<Raster>,
@@ -55,6 +57,18 @@ impl Tools {
             a.texture(0, Shape::Flat);
             a.line(&format!("sample {to}.xyzw, {from}.xyxx, t0.xyzw, s0"))
         })?;
+        let copy_keyed = shader(Stage::Pixel, |a| {
+            a.input_from("SV_POSITION", 0, system::POSITION, Component::Float, super::asm::LINEAR);
+            let from = a.input("TEXCOORD", 0, Component::Float);
+            let to = a.output("SV_TARGET", 0);
+            a.texture(0, Shape::Flat);
+            let t = a.temporary();
+            a.lines(&format!("
+                sample {t}.xyzw, {from}.xyxx, t0.xyzw, s0
+                mov {to}.xyzw, {t}.xyzw
+                lt {t}.x, {t}.w, l(0.002)
+                discard_nz {t}.x"))
+        })?;
         const FLOATS: u32 = 2;
         let attribute = |name, offset| Attribute::new(name, 0, FLOATS, 0, offset, None).unwrap();
         let address = device.address();
@@ -80,7 +94,7 @@ impl Tools {
         let blend = BlendDesc { alpha_to_coverage: 0, independent: 0, targets: [TargetBlend::DEFAULT; 8] };
         const LINEAR_FILTER: u32 = 0x14;
         Ok(Tools {
-            vertex, fill, copy, layout: InputLayout::from_attributes(device, vec![attribute("POSITION", 0), attribute("TEXCOORD", 16)]),
+            vertex, fill, copy, copy_keyed, layout: InputLayout::from_attributes(device, vec![attribute("POSITION", 0), attribute("TEXCOORD", 16)]),
             buffer: new_buffer(device, 4 * 32)?,
             raster: made(|out| unsafe { CreateRasterizerState1(from_address(address), &raster, out) })?,
             blend: made(|out| unsafe { CreateBlendState1(from_address(address), &blend, out) })?,
@@ -172,6 +186,22 @@ pub fn stretch(
     device: &Device, from: &Ref<Texture>, from_sub: u32, source: Option<Region>, to: &Ref<Texture>, to_sub: u32,
     target: Option<Region>, is_smooth: bool,
 ) -> bool {
+    let shader = device.tools.copy.clone();
+    stretch_with(device, from, from_sub, source, to, to_sub, target, is_smooth, shader, false)
+}
+/// The same without texels that have no alpha.
+pub fn stretch_keyed(
+    device: &Device, from: &Ref<Texture>, from_sub: u32, source: Option<Region>, to: &Ref<Texture>, to_sub: u32,
+    target: Option<Region>,
+) -> bool {
+    let shader = device.tools.copy_keyed.clone();
+    stretch_with(device, from, from_sub, source, to, to_sub, target, false, shader, true)
+}
+#[allow(clippy::too_many_arguments)]
+fn stretch_with(
+    device: &Device, from: &Ref<Texture>, from_sub: u32, source: Option<Region>, to: &Ref<Texture>, to_sub: u32,
+    target: Option<Region>, is_smooth: bool, shader: Ref<Shader>, must_draw: bool,
+) -> bool {
     let _pool = Pool::new();
     let whole = |t: &Texture, sub| {
         let [right, bottom, back] = t.size(sub);
@@ -197,7 +227,7 @@ pub fn stretch(
         context.lock().resolve(&single, 0, &resource, sub);
         (resource, sub) = (single, 0);
     }
-    if size(&source) == size(&target) && resource.desc.format == to_resource.desc.format {
+    if !must_draw && size(&source) == size(&target) && resource.desc.format == to_resource.desc.format {
         context.lock().copy(&to_resource, to_sub, [target.left, target.top, 0], &resource, sub, Some(source));
         to.was_drawn(to_sub);
         return true;
@@ -224,7 +254,7 @@ pub fn stretch(
     let [width, height, _] = to.size(to_sub);
     let part = [target.left, target.top, target.right.min(width), target.bottom.min(height)];
     draw(device, [Some(&view), None], [width, height], part, 0.0, corners, |tools, bound| {
-        bound.stages[PIXEL].shader = Some(tools.copy.clone());
+        bound.stages[PIXEL].shader = Some(shader);
         bound.stages[PIXEL].views[0] = Some(input);
         bound.stages[PIXEL].samplers[0] = Some(tools.samplers[is_smooth as usize].clone());
         bound.depth = Some(tools.depths[0].clone());

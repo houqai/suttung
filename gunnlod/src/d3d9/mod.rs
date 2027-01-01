@@ -9,19 +9,19 @@
 //! - `factory` is where programs begin. `device` is for both versions, and `common`, `nine` and `eight` have its methods.
 #![allow(non_snake_case)]
 mod asm;
-mod blit;
-mod common;
-mod device;
-mod draw;
+pub(crate) mod blit;
+pub(crate) mod common;
+pub(crate) mod device;
+pub(crate) mod draw;
 mod eight;
-mod factory;
-mod fixed;
-mod formats;
+pub(crate) mod factory;
+pub(crate) mod fixed;
+pub(crate) mod formats;
 mod nine;
-mod objects;
-mod resource;
-mod settings;
-mod shader;
-mod swap;
+pub(crate) mod objects;
+pub(crate) mod resource;
+pub(crate) mod settings;
+pub(crate) mod shader;
+pub(crate) mod swap;
 
 pub use factory::{Direct3DCreate8, Direct3DCreate9, Direct3DCreate9Ex};

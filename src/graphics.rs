@@ -1,4 +1,4 @@
-//! d3d8.dll, d3d9.dll, d3d11.dll, d3d12.dll, dxgi.dll, and what d3dcompiler_47.dll has for compiled shaders. The work is done by Gunnlod, which gets its windows from here.
+//! ddraw.dll, d3d8.dll, d3d9.dll, d3d11.dll, d3d12.dll, dxgi.dll, and what d3dcompiler_47.dll has for compiled shaders. The work is done by Gunnlod, which gets its windows from here.
 #![allow(non_snake_case)]
 use crate::modules::api;
 use crate::thread::{self, Blocking};
@@ -9,6 +9,14 @@ use gunnlod::{D3D12CreateDevice, D3D12GetDebugInterface, D3D12SerializeRootSigna
 
 use gunnlod::d3d9::{Direct3DCreate8, Direct3DCreate9, Direct3DCreate9Ex};
 api! { lookup_d3d8: Direct3DCreate8 }
+use gunnlod::ddraw::{
+    DirectDrawCreate, DirectDrawCreateClipper, DirectDrawCreateEx, DirectDrawEnumerateA, DirectDrawEnumerateExA,
+    DirectDrawEnumerateExW, DirectDrawEnumerateW,
+};
+api! {
+    lookup_ddraw: DirectDrawCreate DirectDrawCreateClipper DirectDrawCreateEx DirectDrawEnumerateA DirectDrawEnumerateExA
+    DirectDrawEnumerateExW DirectDrawEnumerateW
+}
 api! {
     lookup_d3d9: Direct3DCreate9 Direct3DCreate9Ex D3DPERF_BeginEvent D3DPERF_EndEvent D3DPERF_SetMarker D3DPERF_SetRegion
     D3DPERF_GetStatus D3DPERF_SetOptions D3DPERF_QueryRepeatFrame Direct3DShaderValidatorCreate9
@@ -71,6 +79,9 @@ api! {
 }
 
 // parameters: 1 Direct3DCreate8 Direct3DCreate9
+// parameters: 2 DirectDrawEnumerateA DirectDrawEnumerateW
+// parameters: 3 DirectDrawCreate DirectDrawCreateClipper DirectDrawEnumerateExA DirectDrawEnumerateExW
+// parameters: 4 DirectDrawCreateEx
 // parameters: 2 Direct3DCreate9Ex
 // parameters: 2 CreateDXGIFactory CreateDXGIFactory1 D3D12GetDebugInterface D3DCreateBlob
 // parameters: 3 CreateDXGIFactory2 D3DGetInputAndOutputSignatureBlob D3DGetInputSignatureBlob D3DGetOutputSignatureBlob
@@ -90,6 +101,7 @@ pub fn init() {
             cocoa::remove_layer(layer);
         },
         client_size: user32::graphics::client_size,
+        client_origin: user32::graphics::client_origin,
         resize: user32::graphics::resize,
         set_fullscreen: user32::graphics::set_fullscreen,
         screen: || {
