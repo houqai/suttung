@@ -1,6 +1,6 @@
 //! Effects of Direct3D 10: files with shaders, states and variables, and techniques that say what belongs together.
 //!
-//! - `file` reads what the compiler has written. Programs must bring compiled effects, or a DLL with the compiler.
+//! - `file` reads what the compiler has written. Ours is in `hlsl/effect.rs`.
 //! - `expression` calculates, for passes whose settings depend on variables.
 //! - `variables` has the methods of variables and types, and `passes` those of techniques and passes.
 //!
@@ -116,9 +116,18 @@ struct Core {
     own: Vec<Box<Variable>>,
     types: Vec<Box<Type>>,
     shaders: Vec<Arc<EffectShader>>,
-    _pool: Option<Ref<Effect>>,
+    /// Elements of samplers that name a texture, for functions such as `tex2D`, with the name and the element of it.
+    textures: Vec<(*const Variable, usize, *const c_char, u32)>,
+    pool: Option<Ref<Effect>>,
 }
 impl Core {
+    /// The texture that belongs to an element of a sampler.
+    fn texture_of(&self, sampler: *const Variable, i: usize) -> Option<(*const Variable, u32)> {
+        match self.textures.iter().find(|(v, n, ..)| (*v, *n) == (sampler, i)) {
+            Some((.., name, element)) => Some((self.find(unsafe { CStr::from_ptr(*name) })?, *element)),
+            None => self.pool.as_ref()?.core.texture_of(sampler, i),
+        }
+    }
     fn find(&self, name: &CStr) -> Option<*const Variable> {
         self.variables.iter().copied().find(|v| unsafe { is((**v).name, name.as_ptr()) })
     }
@@ -220,7 +229,7 @@ unsafe extern "win64" fn GetDesc(this: E, out: *mut [u32; 6]) -> Hresult {
     let c = &this.core;
     let [buffers, variables] = c.shared;
     let (own_buffers, own_variables) = (c.buffers.len() - buffers, c.variables.len() - variables);
-    *out = [c._pool.is_some() as u32, own_buffers as u32, buffers as u32, own_variables as u32, variables as u32,
+    *out = [c.pool.is_some() as u32, own_buffers as u32, buffers as u32, own_variables as u32, variables as u32,
         c.techniques.len() as u32];
     S_OK
 }

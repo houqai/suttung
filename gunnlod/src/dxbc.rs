@@ -231,7 +231,7 @@ pub fn container_size(header: &[u8]) -> Result<usize> {
 }
 
 /// The parts of a container with their names.
-fn parts(data: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
+pub fn parts(data: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
     container_size(data)?;
     let count = word(data, 28)? as usize;
     if count > 64 {
@@ -360,6 +360,29 @@ pub fn parse(data: &[u8]) -> Result<Shader> {
     let registers = if version & 0xff == MODEL_5_1 { number_resources(&mut code)? } else { Registers::default() };
     Ok(Shader { stage, inputs: inputs(data).unwrap_or_default(), outputs, patch, tess, gs, hull_phase: None, code, registers })
 }
+/// The control point phase of a shader that has none, which means that the points stay as they are.
+fn copy_points(shader: &Shader) -> Vec<Instruction> {
+    use crate::op::*;
+    const POINT_NUMBER: u32 = 22;
+    let operand = |file, mask, index| Operand {
+        file, components: 4, mask, swizzle: [0, 1, 2, 3], index, negate: false, absolute: false, immediate: [0; 4],
+    };
+    let at = |offset| Index { offset, relative: None };
+    let point = Operand { components: 1, swizzle: [0; 4], ..operand(File::Other(POINT_NUMBER), 1, Vec::new()) };
+    let instruction = |op, operands| Instruction { op, token: op, offset: [0; 3], operands, rest: Vec::new() };
+    let mut code = Vec::new();
+    for e in &shader.outputs {
+        const DCL_OUTPUT: u32 = 101;
+        let to = operand(File::Output, e.mask, vec![at(e.register)]);
+        code.push(instruction(DCL_OUTPUT, vec![to.clone()]));
+    }
+    for e in &shader.outputs {
+        let from = vec![Index { offset: 0, relative: Some(Box::new(point.clone())) }, at(e.register)];
+        code.push(instruction(MOV, vec![operand(File::Output, e.mask, vec![at(e.register)]), operand(File::Input, 0, from)]));
+    }
+    code.push(instruction(RET, Vec::new()));
+    code
+}
 /// Splits a hull shader into its control point phase and its patch constant phases.
 pub fn hull_phases(shader: &Shader) -> Result<Vec<Shader>> {
     use crate::op::*;
@@ -397,7 +420,7 @@ pub fn hull_phases(shader: &Shader) -> Result<Vec<Shader>> {
         }
     }
     if !phases.iter().any(|(kind, _)| *kind == HullPhase::Control) {
-        return Err("a hull shader has no control point phase".into());
+        phases.insert(0, (HullPhase::Control, copy_points(shader)));
     }
     let mut result = Vec::new();
     for (kind, phase) in phases {

@@ -250,7 +250,10 @@ fn replacement(dll: &str) -> Option<Module> {
     if module.file_name() == "steamclient64.dll" && steam::windows_files().is_some() {
         return None;
     }
-    let own = || program().path.with_file_name(module.file_name()).exists();
+    // A module can have several names, such as those of all versions of the shader compiler. The one that is asked for counts.
+    let file = dll.rsplit(['\\', '/']).next().unwrap_or(dll).to_ascii_lowercase();
+    let file = if file.ends_with(".dll") { file } else { file + ".dll" };
+    let own = || program().path.with_file_name(&file).exists();
     (!module.is_often_brought_along() || !own()).then_some(module)
 }
 

@@ -1,6 +1,6 @@
 //! What a compiled shader says about itself: the buffers, textures and values that it needs. This is
-//! the part of d3dcompiler_47.dll that programs use for shaders that are compiled already. There is
-//! no compiler for HLSL.
+//! the part of d3dcompiler_47.dll that programs use for shaders that are compiled already. The
+//! compiler is in `hlsl`.
 //!
 //! The part RDEF of the container has tables of numbers, with places of names and of other tables.
 //! The objects for buffers, variables and types have no reference counts. They live as long as the

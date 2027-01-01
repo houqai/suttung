@@ -59,7 +59,7 @@ const fn dll(names: &'static [&'static str], lookup: fn(&str) -> Option<usize>) 
 }
 const KERNEL32: usize = 0;
 const UCRT: usize = 1;
-/// These DLLs come along with some programs, whose own ones are more complete.
+/// These DLLs come along with some programs, whose own ones are more complete. The first one stands for all its versions.
 const OFTEN_BROUGHT_ALONG: [&str; 3] = ["d3dcompiler_47", "dbghelp", "dinput8"];
 /// For both kernel32 and ntdll: nobody minds functions that belong to the other one.
 fn lookup_system(name: &str) -> Option<usize> {
@@ -102,7 +102,13 @@ static BUILTINS: [Builtin; 64] = [
     dll(&["d3d11"], graphics::lookup_d3d11),
     Builtin { names: &["d3d12"], lookup: graphics::lookup_d3d12, ordinals: graphics::D3D12_ORDINALS },
     dll(&["dxgi"], graphics::lookup_dxgi),
-    dll(&["d3dcompiler_47"], graphics::lookup_compiler),
+    dll(
+        &[
+            "d3dcompiler_47", "d3dcompiler_46", "d3dcompiler_43", "d3dcompiler_42", "d3dcompiler_41", "d3dcompiler_40", "d3dcompiler_39",
+            "d3dcompiler_38", "d3dcompiler_37", "d3dcompiler_36", "d3dcompiler_35", "d3dcompiler_34", "d3dcompiler_33",
+        ],
+        |name| graphics::lookup_compiler(name).or_else(|| crate::hlsl::lookup_compiler(name)),
+    ),
     Builtin { names: &["ws2_32", "wsock32"], lookup: net::lookup, ordinals: net::ORDINALS },
     dll(&["mswsock"], net::lookup),
     dll(&["mscoree"], mscoree::lookup),

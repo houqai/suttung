@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <initguid.h>
 #include <d3d10_1.h>
+#include <cmath>
 #include <cstdio>
 #include "shader.h"
 
@@ -439,13 +440,79 @@ static void effect_contents(ID3D10Effect *e) {
     OK(tint->GetDesc(&vd)), OK(tint->GetType()->GetDesc(&td)), CHECK(vd.StartOffset == 64 && vd.Size == 16 && vd.DefaultValue && td.Class == D3D10_SVC_VECTOR && td.Columns == 4);
     about->Release();
 }
-static void effects() {
-    std::string code = file("effect.fxo"), child_code = file("effect_child.fxo");
+/// Compiles an effect with our own compiler.
+static std::string compiled_effect(const std::string &source, UINT flags, UINT effect_flags) {
+    auto compile = (HRESULT(WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, UINT, UINT, ID3D10Blob **, ID3D10Blob **))(void *)GetProcAddress(GetModuleHandleA("d3d10.dll"), "D3D10CompileEffectFromMemory");
+    ID3D10Blob *code = nullptr, *errors = nullptr;
+    OK(compile(source.data(), source.size(), "effect.fx", nullptr, nullptr, flags, effect_flags, &code, &errors));
+    if (errors) printf("%s\n", (const char *)errors->GetBufferPointer()), errors->Release();
+    if (!code) return "";
+    std::string bytes((const char *)code->GetBufferPointer(), code->GetBufferSize());
+    code->Release();
+    return bytes;
+}
+static void draw_to_target() {
+    D3D10_VIEWPORT port = {0, 0, 64, 64, 0, 1};
+    device->ClearState(), device->RSSetViewports(1, &port), device->OMSetRenderTargets(1, &target_view, nullptr);
+}
+/// A sampler that names its texture, a calculation of every kind in a pass, and factors for each target.
+static void compiled_effects() {
+    const char source[] = R"(
+        texture Picture; float4 F = {1, 2, 3, 4}; int I = 2; float3 List[3] = {1, 2, 3, 4, 5, 6, 7, 8, 9}; row_major float4x4 M; bool B = true;
+        sampler2D Old = sampler_state { Texture = <Picture>; Filter = MIN_MAG_MIP_POINT; };
+        string Names[2] = {"one", "two"};
+        BlendState Blend { BlendEnable[0] = TRUE; SrcBlend = ONE; DestBlend = ZERO; BlendOp = MAX; };
+        float4 vs(float4 p : POSITION) : SV_Position { return p; }
+        float4 ps(float4 p : SV_Position) : SV_Target { return tex2D(Old, 0.5); }
+        technique Old9 { pass { } }
+        technique10 T {
+            pass A { SetVertexShader(CompileShader(vs_4_0, vs())); SetGeometryShader(NULL); SetPixelShader(CompileShader(ps_4_0, ps()));
+                SetBlendState(NULL, F * 2 + List[I].xyzz, I | 12); SetDepthStencilState(NULL, I * 3 % 4); SetRasterizerState(NULL); }
+            pass B { SetBlendState(NULL, float4(dot(F, F), sin(F.x), max(F.y, -F.w), floor(F.z / 2)), 1); }
+            pass C { SetBlendState(NULL, B ? mul(F, M) : normalize(F), 1); }
+            pass D { SetBlendState(Blend, (F > 2) + saturate(F.x), I < 3 && F.x == 1 ? 5 : 6); AB_SampleMask = 9; }
+        })";
+    const UINT compatible = 1 << 12;
+    std::string code = compiled_effect(source, compatible, 0);
+    ID3D10Effect *e = nullptr;
+    OK(D3D10CreateEffectFromMemory(&code[0], code.size(), 0, device, nullptr, &e));
+    if (!e) return;
+    const char *text = nullptr;
+    OK(e->GetVariableByName("Names")->GetElement(1)->AsString()->GetString(&text)), CHECK(!strcmp(text, "two"));
+    float m[16] = {1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 1, 1, 1, 1};
+    OK(e->GetVariableByName("M")->AsMatrix()->SetMatrix(m));
+    ID3D10ShaderResourceView *green = plain_texture(0xff00ff00);
+    OK(e->GetVariableByName("Picture")->AsShaderResource()->SetResource(green));
+    D3D10_EFFECT_DESC d;
+    OK(e->GetDesc(&d)), CHECK(d.Techniques == 1);
+    const float expected[4][4] = {{9, 12, 15, 17}, {30, 0.84147f, 2, 1}, {5, 8, 13, 4}, {1, 1, 2, 2}};
+    const UINT masks[4] = {14, 1, 1, 9}, references[4] = {2, 0, 0, 0};
+    for (int i = 0; i < 4; i++) {
+        D3D10_PASS_DESC pass;
+        OK(e->GetTechniqueByName("T")->GetPassByIndex(i)->GetDesc(&pass));
+        CHECK(pass.SampleMask == masks[i] && pass.StencilRef == references[i]);
+        for (int k = 0; k < 4; k++) if (fabsf(pass.BlendFactor[k] - expected[i][k]) > 1e-4f) CHECK(!"factor"), printf("pass %d, %d: %g\n", i, k, pass.BlendFactor[k]);
+    }
+    draw_to_target(), clear(1, 0, 0);
+    OK(e->GetTechniqueByIndex(0)->GetPassByIndex(0)->Apply(0)), device->OMSetBlendState(nullptr, nullptr, ~0u);
+    D3D10_PASS_DESC pass;
+    OK(e->GetTechniqueByIndex(0)->GetPassByIndex(0)->GetDesc(&pass));
+    D3D10_INPUT_ELEMENT_DESC element = {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D10_INPUT_PER_VERTEX_DATA, 0};
+    ID3D10InputLayout *own = nullptr;
+    OK(device->CreateInputLayout(&element, 1, pass.pIAInputSignature, pass.IAInputSignatureSize, &own));
+    device->IASetInputLayout(own), rect(-1, 1, 1, -1, 0, 0);
+    CHECK(close_to(pixel(3, 3), 0, 255, 0));
+    device->ClearState();
+    green->Release(), own->Release();
+    CHECK(e->Release() == 0);
+}
+static void effects(std::string code, std::string child_code) {
     ID3D10Effect *e = nullptr, *child = nullptr;
     ID3D10EffectPool *pool = nullptr;
     CHECK(FAILED(D3D10CreateEffectFromMemory(&code[0], 200, 0, device, nullptr, &e)) && !e);
     OK(D3D10CreateEffectFromMemory(&code[0], code.size(), 0, device, nullptr, &e));
     if (!e) return;
+    draw_to_target();
     effect_contents(e);
     float one[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     OK(e->GetVariableByName("World")->AsMatrix()->SetMatrix(one));
@@ -507,12 +574,14 @@ static void effects() {
     device->ClearState();
     red->Release(), green->Release(), own->Release();
     CHECK(e->Release() == 0);
-    // No compiler here
+}
+static void compiler() {
     ID3D10Blob *blob = nullptr;
     auto compile = (HRESULT(WINAPI *)(const char *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, ID3D10Blob **, ID3D10Blob **))(void *)GetProcAddress(GetModuleHandleA("d3d10.dll"), "D3D10CompileShader");
     const char source[] = "float4 main() : SV_Target { return 0.5; }";
-    HRESULT r = compile(source, sizeof source - 1, "a", nullptr, nullptr, "main", "ps_4_0", 0, &blob, nullptr);
-    if (blob) OK(r), blob->Release(), puts("compiled"); else CHECK(FAILED(r));
+    OK(compile(source, sizeof source - 1, "a", nullptr, nullptr, "main", "ps_4_0", 0, &blob, nullptr));
+    ID3D10PixelShader *shader = nullptr;
+    if (blob) OK(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), &shader)), shader->Release(), blob->Release();
 }
 
 static void device_itself() {
@@ -572,7 +641,14 @@ int main(int argc, char **argv) {
     if (r == DXGI_ERROR_UNSUPPORTED) return 43;
     OK(r);
     setup(), drawing(), textures(), depth_and_blending(), queries(), sharing(), stream_output(), device_itself(), swap_chain(), state_blocks();
-    if (argc > 1) folder = argv[1], effects();
+    compiler(), compiled_effects();
+    if (argc > 1) {
+        folder = argv[1];
+        // What the original compiler makes of the same source, and ours
+        effects(file("effect.fxo"), file("effect_child.fxo"));
+        const UINT child = 1;
+        effects(compiled_effect(file("effect.fx"), 0, 0), compiled_effect(file("effect.fx"), 0, child));
+    }
     device->ClearState();
     target_view->Release(), target->Release(), vs->Release(), color_ps->Release(), texture_ps->Release(), layout->Release();
     CHECK(device->Release() == 0);

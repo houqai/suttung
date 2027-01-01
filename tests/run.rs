@@ -268,6 +268,7 @@ fn dlls() {
     link(dir, &["-shared", "first.o", exports, "-o", "first.dll", "-Wl,--out-implib,libfirst.a"]);
     link(dir, &["-shared", "second.o", "libfirst.a", "-o", "second.dll"]);
     link(dir, &["-shared", "refuses.o", "-o", "refuses.dll"]);
+    std::fs::copy(dir.join("refuses.dll"), dir.join("d3dcompiler_43.dll")).unwrap();
     link(dir, &["dll.o", "libfirst.a", "-ldbghelp", "-lpsapi", "-o", "dll.exe"]);
     let exe = dir.join("dll.exe");
     for flags in [&[][..], &["--relocate"]] {
@@ -511,6 +512,16 @@ fn direct3d_10() {
     let exe = build("d3d10.cpp", &[&["-static", "-std=c++17"][..], &libraries].concat());
     for exe in [exe, build_x86_cpp("d3d10", &libraries)] {
         let out = suttung(&[exe.to_str().unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe")]);
+        assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
+    }
+}
+
+#[test]
+fn shader_compiler() {
+    let libraries = ["-ld3d11", "-ld3d9", "-ldxgi", "-lgdi32", "-luser32", "-luuid", "-ldxguid"];
+    let exe = build("hlsl.cpp", &[&["-static", "-std=c++17"][..], &libraries].concat());
+    for exe in [exe, build_x86_cpp("hlsl", &libraries)] {
+        let out = suttung(&[exe.to_str().unwrap()]);
         assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
     }
 }

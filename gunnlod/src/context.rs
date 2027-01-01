@@ -2416,9 +2416,11 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return None;
         }
         let patches_per_instance = count / input_count;
-        if patches_per_instance == 0 || count % input_count != 0 {
+        if patches_per_instance == 0 {
             return None;
         }
+        // Points that do not fill the last patch are left out.
+        let count = patches_per_instance * input_count;
         let total_patches = patches_per_instance.checked_mul(instances)?;
         let factor_count = match hull.tess.domain {
             1 => 2,

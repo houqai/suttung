@@ -158,6 +158,9 @@ int main(void) {
     CHECK(!LoadLibraryA("absent.dll") && GetLastError() == ERROR_MOD_NOT_FOUND);
     CHECK(!LoadLibraryA("refuses.dll") && GetLastError() == ERROR_DLL_INIT_FAILED);
     CHECK(!GetModuleHandleA("refuses.dll"));
+    // The same file next to the program goes before our own compiler, but only for the version that it is.
+    CHECK(!LoadLibraryA("D3DCompiler_43.dll") && GetLastError() == ERROR_DLL_INIT_FAILED);
+    CHECK(GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile"));
 
     AddVectoredExceptionHandler(1, handler);
     seen = 0;

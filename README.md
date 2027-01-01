@@ -164,8 +164,9 @@ neither do games that need protection against cheating.
   both triggers and the directional pad of up to four controllers, the guide button for programs
   that ask for it by its old number, and vibration where the controller can do it. DirectInput
   still has no game controllers.
-- Descriptions of compiled shaders (`D3DReflect` and the functions for signatures). There is no compiler for HLSL,
-  so programs that need one must bring `d3dcompiler_47.dll` along.
+- A compiler for HLSL of our own, for programs that do not bring a `d3dcompiler_*.dll` along: shaders of models 2 to 5
+  in all stages, and effects of Direct3D 10. Descriptions of compiled shaders (`D3DReflect` and the functions for
+  signatures).
 - DLLs of C++/CLI, as long as only their machine code is used. There is no .NET.
 - Programs of 32 bits, with the functions that exist for the others.
 - Direct3D 9, 9Ex and 8: the fixed pipeline with lights, fog and texture stages, shaders up to model 3, state
@@ -173,7 +174,7 @@ neither do games that need protection against cheating.
 - DirectDraw and Direct3D 1 to 7: surfaces with palettes, colour keys and clippers, overlays, small modes of the screen,
   execute buffers, picking, gamma, and viewports, lights and materials as objects.
 - Direct3D 10 and 10.1, as further interfaces of the objects of Direct3D 11, with state blocks, descriptions of shaders,
-  and compiled effects with pools. Functions that compile shaders and effects use the `d3dcompiler_*.dll` of the program.
+  and effects with pools, compiled or as text.
 - Direct3D 11 with feature level 11.0: vertex, geometry, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, atomic functions on textures, reading depth
   and stencil buffers, multisampling, queries, swap chains with HDR10 and scRGB, deferred contexts
@@ -233,9 +234,13 @@ neither do games that need protection against cheating.
   not check most other misuse of the API.
 - OpenGL.
 - Files of `mmio` have no procedures of the program.
-- In Direct3D 10 and 11: a compiler of our own. Other processes can only open flat textures with one level and without
-  depth, and buffers. There are no counters of the graphics card, and programs are told so. In the statistics of the pipeline, vertices from the cache count again,
-  primitives outside of the screen count as drawn, and pixels only count if they pass the depth test.
+- In the compiler for HLSL: numbers of 64 bits, interfaces and namespaces, effects of Direct3D 9 and 11, showing the
+  instructions of a shader as text, and values at other places of a pixel (`EvaluateAttribute...`). Shaders of model 6
+  have to be compiled already.
+- In Direct3D 10 and 11: other processes can only open flat textures with one level and without depth, and buffers.
+  There are no counters of the graphics card, and programs are told so. In the statistics of the pipeline, vertices from
+  the cache count again, primitives outside of the screen count as drawn, and pixels only count if they pass the depth
+  test.
 - In Direct3D 9Ex: shared vertex and index buffers, and textures around memory of the program.
 - In `SetThreadContext`: breakpoints of the processor for reads and writes. Those for instructions only work where a jump
   or a call leads to, such as the start of a function, because Rosetta ignores the others.
@@ -329,6 +334,7 @@ are drawn in every frame may be missing from a few frames.
 | `gunnlod/src/com.rs` | COM objects written in Rust |
 | `gunnlod/src/dxbc.rs`, `gunnlod/src/msl.rs` | Reading shaders, and translating them for Metal |
 | `gunnlod/src/bitcode.rs`, `gunnlod/src/dxil.rs` | The same for shaders of model 6 |
+| `gunnlod/src/hlsl/` | The compiler for HLSL |
 | `gunnlod/src/device.rs`, `resource.rs`, `state.rs` | The device and the objects that it makes |
 | `gunnlod/src/calls.rs`, `context.rs` | Drawing |
 | `gunnlod/src/shared.rs`, `global.rs`, `statistics.rs` | Resources that devices and processes share, and counting what the pipeline does |

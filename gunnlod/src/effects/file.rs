@@ -55,6 +55,8 @@ struct Reader<'a> {
     at: usize,
     version: u32,
     types: HashMap<u32, *const Type>,
+    /// What the last sampler says about its texture: the name and the element.
+    texture: Option<(u32, u32)>,
 }
 impl Reader<'_> {
     fn next(&mut self) -> Result<u32> {
@@ -281,7 +283,9 @@ impl Reader<'_> {
         let kind = self.kind(kind, 0)?;
         let t = unsafe { &*kind };
         let mut slots = Vec::new();
-        for _ in 0..t.elements.max(1) {
+        let mut textures = Vec::new();
+        for i in 0..t.elements.max(1) as usize {
+            self.texture = None;
             slots.push(Mutex::new(match t.object {
                 kind::TEXT => {
                     let at = self.next()?;
@@ -298,6 +302,9 @@ impl Reader<'_> {
                 }
                 _ => Slot::Empty,
             }));
+            if let Some((name, element)) = self.texture.filter(|(name, _)| *name != 0) {
+                textures.push((i, self.name(name)?, element));
+            }
         }
         let mut made = Variable::new(self.name(name)?, self.name(semantic)?, kind, Store::Objects(slots.into(), 0));
         if register != u32::MAX {
@@ -306,6 +313,7 @@ impl Reader<'_> {
         made.annotations = self.annotations()?;
         let made = self.keep(made);
         self.core.variables.push(made);
+        self.core.textures.extend(textures.into_iter().map(|(i, name, element)| (made, i, name, element)));
         Ok(())
     }
 
@@ -352,7 +360,12 @@ impl Reader<'_> {
             let [setting, index, form, at] = self.words()?;
             const TEXTURE: u32 = 55;
             if setting == TEXTURE {
-                continue; // only for shaders of older models
+                self.texture = match form {
+                    form::VARIABLE => Some((at, 0)),
+                    form::ELEMENT => Some((word(self.data, at as usize)?, word(self.data, at as usize + 4)?)),
+                    _ => None,
+                };
+                continue;
             }
             if form != form::NUMBERS {
                 return Err(format!("the state {setting} has a value of the form {form}"));
@@ -547,6 +560,15 @@ fn link(core: &Core, shader: &EffectShader) {
             continue;
         };
         for i in 0..need.count as usize {
+            // `tex2D` only knows a sampler, so the shader gives its name to the texture as well.
+            let texture = found.filter(|_| need.kind != SAMPLER).and_then(|v| core.texture_of(v, first + i));
+            if let Some((texture, element)) = texture {
+                if let Some((slots, start)) = unsafe { &*texture }.slots() {
+                    let from = Source::View(slots.clone(), start + element as usize);
+                    links.push(Link { register: need.register as usize + i, from });
+                }
+                continue;
+            }
             let (place, slots) = (start + first + i, slots.clone());
             if place >= slots.len() {
                 break;
@@ -577,9 +599,10 @@ pub(super) fn read(data: &[u8], device: &Ref<Device>, pool: Option<Ref<Effect>>)
     let mut core = Box::new(Core {
         device: device.clone(), _data: own, buffers: Vec::new(), variables: Vec::new(), techniques: Vec::new(),
         shared: [shared_buffers as usize, (shared_numbers + shared_objects) as usize], own: Vec::new(), types: Vec::new(),
-        shaders: Vec::new(), _pool: pool.clone(),
+        shaders: Vec::new(), textures: Vec::new(), pool: pool.clone(),
     });
-    let mut r = Reader { core: &mut core, data: bytes, tables: &rest[size as usize..], at: 0, version, types: HashMap::new() };
+    let tables = &rest[size as usize..];
+    let mut r = Reader { core: &mut core, data: bytes, tables, at: 0, version, types: HashMap::new(), texture: None };
     for _ in 0..buffers.min(MOST) {
         r.buffer(None)?;
     }

@@ -1,4 +1,4 @@
-// Puts shaders together from single instructions, since there is no compiler for HLSL here.
+// Puts shaders together from single instructions, so that tests do not depend on what the compiler for HLSL makes.
 // The format is described in d3d11TokenizedProgramFormat.hpp.
 #include <cstdint>
 #include <cstring>

@@ -24,6 +24,7 @@ mod dxil;
 mod format;
 mod global;
 mod heat;
+pub mod hlsl;
 mod effects;
 mod hud;
 mod memory;
