@@ -26,6 +26,7 @@ const ID3D11_UNORDERED_ACCESS_VIEW: Guid = guid(0x28acf509, 0x7f5c, 0x48f6, 0x86
 pub mod bind {
     pub const CONSTANT_BUFFER: u32 = 4;
     pub const SHADER_RESOURCE: u32 = 8;
+    pub const STREAM_OUTPUT: u32 = 0x10;
     pub const RENDER_TARGET: u32 = 0x20;
     pub const DEPTH_STENCIL: u32 = 0x40;
     pub const UNORDERED_ACCESS: u32 = 0x80;
@@ -133,6 +134,12 @@ impl Desc {
     }
     pub fn linear_size(&self) -> usize {
         (0..self.mips * self.array).map(|i| self.planes_size(&self.level(i % self.mips, 0))).sum()
+    }
+    /// New memory for a buffer like this.
+    pub fn memory(&self, gpu: &Arc<Gpu>) -> Option<crate::memory::Memory> {
+        let is_written = self.bind & (bind::UNORDERED_ACCESS | bind::RENDER_TARGET | bind::STREAM_OUTPUT) != 0;
+        let size = self.width as usize;
+        if is_written { gpu.allocate_alone(size) } else { gpu.allocate(size) }
     }
     /// MTLTextureType
     pub fn metal_type(&self) -> usize {
@@ -532,7 +539,7 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: narrow::List<Da
     let storage = if is_buffer {
         let memory = match known {
             Some(Storage::Buffer(memory)) => memory.into_inner().unwrap(),
-            _ => match device.gpu.allocate(desc.width as usize) {
+            _ => match desc.memory(&device.gpu) {
                 Some(memory) => memory,
                 None => return E_OUTOFMEMORY,
             },

@@ -610,7 +610,7 @@ fn map_deferred(this: &Context, r: &Ref<Resource>, sub: u32, how: u32, out: &mut
     let desc = &r.desc;
     match &r.storage {
         Storage::Buffer(_) => {
-            let Some(memory) = this.gpu.allocate(desc.width as usize) else { return E_OUTOFMEMORY };
+            let Some(memory) = desc.memory(&this.gpu) else { return E_OUTOFMEMORY };
             *out = Mapped { memory: memory.contents(), row: desc.width, slice: desc.width };
             r.mapped.lock().unwrap().push((sub, memory));
             S_OK

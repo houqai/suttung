@@ -3,7 +3,7 @@ use crate::metal::{Id, Obj, Pool};
 use crate::HOST;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -20,8 +20,7 @@ pub struct Gpu {
     sender: OnceLock<Mutex<Sender<Obj>>>,
     spare: Mutex<Spare>,
     ring: Mutex<Ring>,
-    /// For small buffers of programs of 32 bits, where a Metal buffer of its own would take 64 KB.
-    small: Mutex<Ring>,
+    slots: Mutex<Slots>,
     /// Devices that share resources with this one, and which of their command buffers this one has waited for.
     pub partners: Mutex<Vec<(Arc<Gpu>, u64)>>,
     pub has_partners: AtomicBool,
@@ -91,21 +90,93 @@ impl Spare {
         evicted
     }
 }
+/// A Metal buffer that many small buffers of the same size share. Metal gives at least 16 KB to a buffer of 4 KB
+/// and more, and programs have thousands of those.
+struct Slab {
+    buffer: Buffer,
+    /// How many of its slots are in use.
+    used: AtomicUsize,
+}
+impl Slab {
+    const SIZE: usize = 256 << 10;
+}
+/// A place in a slab.
+struct Slot {
+    slab: Arc<Slab>,
+    offset: usize,
+}
+/// The free slots of each size, and the command buffers that may still read them, oldest first.
+#[derive(Default)]
+struct Slots(HashMap<usize, VecDeque<(u64, Slot)>>);
+impl Slots {
+    fn take(&mut self, size: usize, finished: u64) -> Option<Slot> {
+        let list = self.0.get_mut(&size)?;
+        if list.front()?.0 > finished {
+            return None;
+        }
+        let (_, slot) = list.pop_front()?;
+        slot.slab.used.fetch_add(1, SeqCst);
+        Some(slot)
+    }
+    fn add(&mut self, size: usize, slab: &Arc<Slab>) {
+        let list = self.0.entry(size).or_default();
+        for i in (0..Slab::SIZE / size).rev() {
+            list.push_front((0, Slot { slab: slab.clone(), offset: i * size }));
+        }
+    }
+    /// Returns the slots of a slab that nobody needs any more, to drop outside the lock. Some free ones stay, since
+    /// programs that replace a buffer in each frame would otherwise make new slabs all the time.
+    fn put(&mut self, serial: u64, size: usize, slot: Slot) -> Vec<(u64, Slot)> {
+        let slab = slot.slab.clone();
+        let is_empty = slab.used.fetch_sub(1, SeqCst) == 1;
+        let list = self.0.entry(size).or_default();
+        list.push_back((serial, slot));
+        if !is_empty || list.len() < 2 * (Slab::SIZE / size) {
+            return Vec::new();
+        }
+        let (old, rest) = list.drain(..).partition(|(_, slot)| Arc::ptr_eq(&slot.slab, &slab));
+        *list = rest;
+        Vec::from(old)
+    }
+}
+/// What a chunk is a part of.
+enum Source {
+    Whole(Buffer),
+    /// The size of the slot too.
+    Slot(Slot, usize),
+}
 struct Chunk {
-    buffer: Option<Buffer>,
+    /// None only while it is dropped.
+    source: Option<Source>,
     gpu: Arc<Gpu>,
     /// Others use the memory too, so it must not serve for something else later.
     is_global: bool,
 }
+impl Chunk {
+    fn buffer(&self) -> &Buffer {
+        match self.source.as_ref().unwrap() {
+            Source::Whole(buffer) => buffer,
+            Source::Slot(slot, _) => &slot.slab.buffer,
+        }
+    }
+}
 impl Drop for Chunk {
     fn drop(&mut self) {
-        let buffer = self.buffer.take().unwrap();
         if self.is_global {
             return;
         }
         // Commands that are not finished yet may still read it.
-        let evicted = self.gpu.spare.lock().unwrap().put(self.gpu.open.load(SeqCst), buffer);
-        drop(evicted);
+        let serial = self.gpu.open.load(SeqCst);
+        match self.source.take().unwrap() {
+            Source::Whole(buffer) => {
+                let evicted = self.gpu.spare.lock().unwrap().put(serial, buffer);
+                drop(evicted);
+            }
+            Source::Slot(slot, size) => {
+                let old = self.gpu.slots.lock().unwrap().put(serial, size, slot);
+                drop(old);
+            }
+        }
     }
 }
 
@@ -117,10 +188,10 @@ pub struct Memory {
 }
 impl Memory {
     pub fn buffer(&self) -> Id {
-        self.chunk.buffer.as_ref().unwrap().buffer.0
+        self.chunk.buffer().buffer.0
     }
     pub fn contents(&self) -> *mut u8 {
-        (self.chunk.buffer.as_ref().unwrap().contents + self.offset) as *mut u8
+        (self.chunk.buffer().contents + self.offset) as *mut u8
     }
     /// The part that starts some bytes later.
     pub fn at(&self, offset: usize) -> Memory {
@@ -182,12 +253,23 @@ const ALIGNMENT: usize = 256;
 /// Rounds a buffer size up to a small set of reusable sizes, keeping waste low.
 fn bucket(size: usize) -> usize {
     let size = size.max(ALIGNMENT);
-    if size <= 64 << 10 {
+    if size <= 32 << 10 {
         size.next_power_of_two()
+    } else if size <= 64 << 10 {
+        size.next_multiple_of(16 << 10) // Metal has no finer steps
     } else {
         let step = (size.next_power_of_two() >> 4).max(4096);
         size.next_multiple_of(step)
     }
+}
+/// The size of the slot for a small buffer, or None if it does not belong into a slab.
+fn slot_size(size: usize, is_narrow: bool) -> Option<usize> {
+    const MOST: usize = 16 << 10;
+    // Metal itself puts the smallest buffers together, but not those with memory of ours below 2 GB.
+    let least = if is_narrow { 0 } else { 2048 };
+    let size = size.max(1);
+    let step = (size.next_power_of_two() / 8).max(ALIGNMENT);
+    (size > least && size <= MOST).then(|| size.next_multiple_of(step))
 }
 
 impl Gpu {
@@ -202,7 +284,7 @@ impl Gpu {
             sender: OnceLock::new(),
             spare: Mutex::new(Spare::default()),
             ring: Mutex::new(None),
-            small: Mutex::new(None),
+            slots: Mutex::default(),
             partners: Mutex::new(Vec::new()),
             has_partners: AtomicBool::new(false),
         }))
@@ -286,17 +368,31 @@ impl Gpu {
     }
     /// Memory for a buffer that stays alive beyond the current command.
     pub fn allocate(self: &Arc<Gpu>, size: usize) -> Option<Memory> {
-        const SMALL: usize = 16 << 10;
-        if narrow::is_on() && size <= SMALL {
-            return self.part(&self.small, size);
+        let Some(size) = slot_size(size, narrow::is_on()) else { return self.allocate_alone(size) };
+        let slot = self.slot(size)?;
+        let offset = slot.offset;
+        Some(self.memory(Source::Slot(slot, size), false, offset))
+    }
+    /// The same with a Metal buffer of its own. Buffers that shaders write to need it: Metal makes passes wait for each
+    /// other by whole buffers, so passes that have nothing in common would otherwise run one after the other.
+    pub fn allocate_alone(self: &Arc<Gpu>, size: usize) -> Option<Memory> {
+        Some(self.memory(Source::Whole(self.buffer(bucket(size))?), false, 0))
+    }
+    fn memory(self: &Arc<Gpu>, source: Source, is_global: bool, offset: usize) -> Memory {
+        Memory { chunk: Arc::new(Chunk { source: Some(source), gpu: self.clone(), is_global }), offset }
+    }
+    fn slot(&self, size: usize) -> Option<Slot> {
+        let mut slots = self.slots.lock().unwrap();
+        if let Some(slot) = slots.take(size, self.seen.load(SeqCst)).or_else(|| slots.take(size, self.finished())) {
+            return Some(slot);
         }
-        let size = bucket(size);
-        Some(Memory { chunk: Arc::new(Chunk { buffer: Some(self.buffer(size)?), gpu: self.clone(), is_global: false }), offset: 0 })
+        let slab = Arc::new(Slab { buffer: self.buffer(Slab::SIZE)?, used: AtomicUsize::new(0) });
+        slots.add(size, &slab);
+        slots.take(size, 0)
     }
     /// The memory of a buffer that other processes use too.
     pub fn around(self: &Arc<Gpu>, buffer: Obj, contents: usize, size: usize) -> Memory {
-        let buffer = Buffer { buffer, contents, size, allocated: size };
-        Memory { chunk: Arc::new(Chunk { buffer: Some(buffer), gpu: self.clone(), is_global: true }), offset: 0 }
+        self.memory(Source::Whole(Buffer { buffer, contents, size, allocated: size }), true, 0)
     }
     /// Memory for a temporary staging copy that is dropped as soon as the command is recorded.
     /// Keeping a slice across frames would pin the whole chunk in memory.
@@ -304,15 +400,12 @@ impl Gpu {
         if size > CHUNK / 4 {
             return self.allocate(size);
         }
-        self.part(&self.ring, size)
-    }
-    /// The next part of a chunk, which lives as long as any of its parts.
-    fn part(self: &Arc<Gpu>, ring: &Mutex<Ring>, size: usize) -> Option<Memory> {
+        // The next part of a chunk, which lives as long as any of its parts.
         let size = size.max(1).next_multiple_of(ALIGNMENT);
-        let mut ring = ring.lock().unwrap();
+        let mut ring = self.ring.lock().unwrap();
         if ring.as_ref().is_none_or(|(_, used)| used + size > CHUNK) {
-            let chunk = Arc::new(Chunk { buffer: Some(self.buffer(CHUNK)?), gpu: self.clone(), is_global: false });
-            *ring = Some((chunk, 0));
+            let chunk = Chunk { source: Some(Source::Whole(self.buffer(CHUNK)?)), gpu: self.clone(), is_global: false };
+            *ring = Some((Arc::new(chunk), 0));
         }
         let (chunk, used) = ring.as_mut().unwrap();
         let memory = Memory { chunk: chunk.clone(), offset: *used };
@@ -334,6 +427,45 @@ mod tests {
         assert_eq!(bucket(65536), 65536);
         assert_eq!(bucket(65537), 65536 + 8192);
         assert_eq!(bucket(CHUNK), CHUNK);
+        assert_eq!(bucket(40 << 10), 48 << 10);
+        assert_eq!([2048, 2049, 4096, 4097, 16384, 16385].map(|n| slot_size(n, false)),
+            [None, Some(2560), Some(4096), Some(5120), Some(16384), None]);
+        assert_eq!(slot_size(0, true), Some(256));
+    }
+
+    #[test]
+    fn small_buffers_share_slabs() {
+        let _pool = Pool::new();
+        let Some(device) = crate::metal::device() else { return };
+        let gpu = Gpu::new(device).unwrap();
+        const SIZE: usize = 5000;
+        let in_slab = Slab::SIZE / slot_size(SIZE, false).unwrap();
+
+        let mut all: Vec<Memory> = (0..in_slab * 4).map(|_| gpu.allocate(SIZE).unwrap()).collect();
+        let buffers: std::collections::HashSet<_> = all.iter().map(|m| m.buffer() as usize).collect();
+        assert_eq!(buffers.len(), 4);
+        for (i, memory) in all.iter().enumerate() {
+            unsafe { memory.contents().write_bytes(i as u8, SIZE) };
+        }
+        let is_whole = |(i, m): (usize, &Memory)| unsafe { std::slice::from_raw_parts(m.contents(), SIZE) }.iter().all(|b| *b == i as u8);
+        assert!(all.iter().enumerate().all(is_whole));
+        assert!(gpu.allocate_alone(SIZE).unwrap().offset == 0);
+
+        // A slot serves again only after the commands that may read it.
+        let id = all.pop().unwrap().id();
+        let other = gpu.allocate(SIZE).unwrap();
+        assert!(other.id() != id);
+        gpu.open.store(2, SeqCst);
+        msg!(gpu.event.0, "setSignaledValue:", 1u64 => u64; ());
+        let mut more: Vec<Memory> = (0..in_slab).map(|_| gpu.allocate(SIZE).unwrap()).collect();
+        assert!(more.iter().any(|m| m.id() == id));
+
+        // Slabs that are empty go, except for a few.
+        all.clear();
+        more.clear();
+        drop(other);
+        let free = gpu.slots.lock().unwrap().0.values().map(VecDeque::len).sum::<usize>();
+        assert!((1..=in_slab * 2).contains(&free), "{free}");
     }
 
     #[test]

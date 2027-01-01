@@ -606,7 +606,7 @@ impl Context {
         match &r.storage {
             Storage::Buffer(memory) => {
                 if how == WRITE_DISCARD && !self.gpu.is_finished(r.last_use.load(SeqCst)) {
-                    let Some(new) = self.gpu.allocate(desc.width as usize) else { return E_OUTOFMEMORY };
+                    let Some(new) = desc.memory(&self.gpu) else { return E_OUTOFMEMORY };
                     *memory.lock().unwrap() = new;
                     r.last_use.store(0, SeqCst);
                     drop(self.change_only(changed::MEMORY));
@@ -666,7 +666,7 @@ impl Context {
             // Other devices keep the memory of a shared buffer, and may still need what is in it.
             if !is_idle() || r.shared.is_some() {
                 if len == desc.width as usize && r.shared.is_none() {
-                    let Some(new) = self.gpu.allocate(len) else { return };
+                    let Some(new) = desc.memory(&self.gpu) else { return };
                     std::ptr::copy_nonoverlapping(data, new.contents(), len);
                     *memory.lock().unwrap() = new;
                     r.last_use.store(0, SeqCst);
