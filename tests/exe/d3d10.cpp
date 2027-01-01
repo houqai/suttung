@@ -1,0 +1,337 @@
+// Direct3D 10 and 10.1: drawing, textures, states, queries and stream output.
+#include <windows.h>
+#include <initguid.h>
+#include <d3d10_1.h>
+#include <cstdio>
+#include "shader.h"
+
+static int failures;
+#define CHECK(x) ((x) ? (void)0 : (void)(failures++, printf("%s:%d: %s\n", __func__, __LINE__, #x)))
+#define OK(x) CHECK((x) == S_OK)
+
+static ID3D10Device1 *device;
+static ID3D10Texture2D *target;
+static ID3D10RenderTargetView *target_view;
+static ID3D10VertexShader *vs;
+static ID3D10PixelShader *color_ps, *texture_ps;
+static ID3D10InputLayout *layout;
+static std::string vs_code;
+
+struct Vertex { float x, y, z; float u, v; uint32_t color; };
+
+static std::string vertex_shader() {
+    Shader s{VERTEX, {{"POSITION", 0, 0, 3, 0, 0x707}, {"TEXCOORD", 0, 0, 3, 1, 0x303}, {"COLOR", 0, 0, 3, 2, 0xf0f}},
+             {{"SV_Position", 0, 1, 3, 0, 0xf}, {"TEXCOORD", 0, 0, 3, 1, 0xc03}, {"COLOR", 0, 0, 3, 2, 0xf}}};
+    s.model = 0x40;
+    s.constants(0, 1).op(95, {to(INPUTS, 0, "xyz")}).op(95, {to(INPUTS, 1, "xy")}).op(95, {to(INPUTS, 2)});
+    s.op(103, {to(OUTPUT, 0)}, {1}).op(101, {to(OUTPUT, 1, "xy")}).op(101, {to(OUTPUT, 2)});
+    s.op(MOV, {to(OUTPUT, 0, "xyz"), from(INPUTS, 0)}).op(MOV, {to(OUTPUT, 0, "w"), flt(1)});
+    s.op(MOV, {to(OUTPUT, 1, "xy"), from(INPUTS, 1)}).op(MUL, {to(OUTPUT, 2), from(INPUTS, 2), cb(0, 0)}).op(RET);
+    return s.build();
+}
+static std::string pixel_shader(bool has_texture) {
+    Shader s{PIXEL, {{"SV_Position", 0, 1, 3, 0, 0xf}, {"TEXCOORD", 0, 0, 3, 1, 0x303}, {"COLOR", 0, 0, 3, 2, 0xf0f}},
+             {{"SV_Target", 0, 0, 3, 0, 0xf}}};
+    s.model = 0x40;
+    if (has_texture) s.dcl_sampler(0).texture(0, 3);
+    s.op(98 | 2 << 11, {to(INPUTS, 1, "xy")}).op(98 | 2 << 11, {to(INPUTS, 2)}).op(101, {to(OUTPUT, 0)}).temps(1);
+    if (has_texture) {
+        s.op(SAMPLE, {rw(0), from(INPUTS, 1, "xyxx"), from(TEXTURE, 0), sampler(0)}).op(MUL, {to(OUTPUT, 0), r(0), from(INPUTS, 2)});
+    } else {
+        s.op(MOV, {to(OUTPUT, 0), from(INPUTS, 2)});
+    }
+    return s.op(RET).build();
+}
+static ID3D10Buffer *buffer(UINT size, UINT bind, const void *data, D3D10_USAGE usage = D3D10_USAGE_DEFAULT) {
+    D3D10_BUFFER_DESC d = {size, usage, bind, usage == D3D10_USAGE_DYNAMIC ? (UINT)D3D10_CPU_ACCESS_WRITE : 0, 0};
+    D3D10_SUBRESOURCE_DATA init = {data};
+    ID3D10Buffer *b = nullptr;
+    OK(device->CreateBuffer(&d, data ? &init : nullptr, &b));
+    return b;
+}
+static uint32_t pixel(UINT x, UINT y, ID3D10Texture2D *from = target) {
+    D3D10_TEXTURE2D_DESC d;
+    from->GetDesc(&d);
+    d.Usage = D3D10_USAGE_STAGING, d.BindFlags = d.MiscFlags = 0, d.CPUAccessFlags = D3D10_CPU_ACCESS_READ;
+    ID3D10Texture2D *copy = nullptr;
+    OK(device->CreateTexture2D(&d, nullptr, &copy));
+    device->CopyResource(copy, from);
+    D3D10_MAPPED_TEXTURE2D m = {};
+    OK(copy->Map(0, D3D10_MAP_READ, 0, &m));
+    uint32_t value = ((uint32_t *)((char *)m.pData + y * m.RowPitch))[x];
+    copy->Unmap(0);
+    copy->Release();
+    return value;
+}
+static void rect(float l, float t, float r, float b, float z, uint32_t color) {
+    Vertex v[4] = {{l, t, z, 0, 0, color}, {r, t, z, 1, 0, color}, {l, b, z, 0, 1, color}, {r, b, z, 1, 1, color}};
+    ID3D10Buffer *vertices = buffer(sizeof v, D3D10_BIND_VERTEX_BUFFER, nullptr, D3D10_USAGE_DYNAMIC);
+    void *memory = nullptr;
+    OK(vertices->Map(D3D10_MAP_WRITE_DISCARD, 0, &memory));
+    memcpy(memory, v, sizeof v);
+    vertices->Unmap();
+    UINT stride = sizeof *v, offset = 0;
+    device->IASetVertexBuffers(0, 1, &vertices, &stride, &offset);
+    device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    device->Draw(4, 0);
+    vertices->Release();
+}
+static void clear(float r, float g, float b) {
+    float c[4] = {r, g, b, 1};
+    device->ClearRenderTargetView(target_view, c);
+}
+
+static void setup() {
+    D3D10_TEXTURE2D_DESC d = {64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_DEFAULT, D3D10_BIND_RENDER_TARGET};
+    OK(device->CreateTexture2D(&d, nullptr, &target));
+    OK(device->CreateRenderTargetView(target, nullptr, &target_view));
+    device->OMSetRenderTargets(1, &target_view, nullptr);
+    D3D10_VIEWPORT port = {0, 0, 64, 64, 0, 1}, same = {};
+    device->RSSetViewports(1, &port);
+    UINT count = 1;
+    device->RSGetViewports(&count, &same);
+    CHECK(count == 1 && !memcmp(&port, &same, sizeof port));
+    vs_code = vertex_shader();
+    std::string color = pixel_shader(false), texture = pixel_shader(true);
+    OK(device->CreateVertexShader(vs_code.data(), vs_code.size(), &vs));
+    OK(device->CreatePixelShader(color.data(), color.size(), &color_ps));
+    OK(device->CreatePixelShader(texture.data(), texture.size(), &texture_ps));
+    D3D10_INPUT_ELEMENT_DESC elements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D10_INPUT_PER_VERTEX_DATA, 0},
+        {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, D3D10_APPEND_ALIGNED_ELEMENT, D3D10_INPUT_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R8G8B8A8_UNORM, 0, D3D10_APPEND_ALIGNED_ELEMENT, D3D10_INPUT_PER_VERTEX_DATA, 0},
+    };
+    OK(device->CreateInputLayout(elements, 3, vs_code.data(), vs_code.size(), &layout));
+    float ones[4] = {1, 1, 1, 1};
+    ID3D10Buffer *constants = buffer(16, D3D10_BIND_CONSTANT_BUFFER, ones);
+    device->VSSetConstantBuffers(0, 1, &constants);
+    device->VSSetShader(vs);
+    device->PSSetShader(color_ps);
+    device->IASetInputLayout(layout);
+    constants->Release();
+}
+
+static void drawing() {
+    clear(0, 0, 1);
+    CHECK(pixel(3, 3) == 0xffff0000);
+    rect(-1, 1, 0, -1, 0, 0xff00ff00);
+    CHECK(pixel(10, 30) == 0xff00ff00 && pixel(40, 30) == 0xffff0000);
+    // The constants change.
+    float half[4] = {1, 0, 1, 1};
+    ID3D10Buffer *constants[2] = {};
+    device->VSGetConstantBuffers(0, 2, constants);
+    CHECK(constants[0] && !constants[1]);
+    device->UpdateSubresource(constants[0], 0, nullptr, half, 0, 0);
+    rect(-1, 1, 1, -1, 0, 0xffffffff);
+    CHECK(pixel(40, 30) == 0xffff00ff);
+    half[1] = 1;
+    device->UpdateSubresource(constants[0], 0, nullptr, half, 0, 0);
+    constants[0]->Release();
+    D3D10_RECT part = {0, 0, 8, 8};
+    D3D10_RASTERIZER_DESC raster = {D3D10_FILL_SOLID, D3D10_CULL_NONE, FALSE, 0, 0, 0, TRUE, TRUE, FALSE, FALSE}, got = {};
+    ID3D10RasterizerState *state = nullptr, *same = nullptr;
+    OK(device->CreateRasterizerState(&raster, &state));
+    state->GetDesc(&got);
+    CHECK(!memcmp(&raster, &got, sizeof got));
+    device->RSSetState(state);
+    device->RSSetScissorRects(1, &part);
+    clear(0, 0, 0);
+    rect(-1, 1, 1, -1, 0, 0xffffffff);
+    CHECK(pixel(7, 7) == 0xffffffff && pixel(8, 7) == 0xff000000);
+    device->RSGetState(&same);
+    CHECK(same == state);
+    device->RSSetState(nullptr);
+    same->Release();
+    CHECK(state->Release() == 0);
+}
+
+static void textures() {
+    uint32_t colors[4] = {0xff0000ff, 0xff00ff00, 0xffff0000, 0xffffffff};
+    D3D10_TEXTURE2D_DESC d = {2, 2, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_DEFAULT, D3D10_BIND_SHADER_RESOURCE};
+    D3D10_SUBRESOURCE_DATA init = {colors, 8};
+    ID3D10Texture2D *t = nullptr;
+    ID3D10ShaderResourceView *view = nullptr, *views[3];
+    OK(device->CreateTexture2D(&d, &init, &t));
+    D3D10_SHADER_RESOURCE_VIEW_DESC v = {DXGI_FORMAT_R8G8B8A8_UNORM, D3D10_SRV_DIMENSION_TEXTURE2D}, got = {};
+    v.Texture2D.MipLevels = 1;
+    OK(device->CreateShaderResourceView(t, &v, &view));
+    view->GetDesc(&got);
+    CHECK(got.Format == v.Format && got.ViewDimension == v.ViewDimension && got.Texture2D.MipLevels == 1);
+    ID3D10Resource *back = nullptr;
+    view->GetResource(&back);
+    D3D10_RESOURCE_DIMENSION kind;
+    back->GetType(&kind);
+    CHECK(back == t && kind == D3D10_RESOURCE_DIMENSION_TEXTURE2D);
+    back->Release();
+    D3D10_SAMPLER_DESC sd = {D3D10_FILTER_MIN_MAG_MIP_POINT, D3D10_TEXTURE_ADDRESS_CLAMP, D3D10_TEXTURE_ADDRESS_CLAMP,
+                             D3D10_TEXTURE_ADDRESS_CLAMP, 0, 1, D3D10_COMPARISON_NEVER, {}, 0, 100};
+    ID3D10SamplerState *sampler = nullptr;
+    OK(device->CreateSamplerState(&sd, &sampler));
+    device->PSSetShader(texture_ps);
+    device->PSSetShaderResources(0, 1, &view);
+    device->PSSetSamplers(0, 1, &sampler);
+    rect(-1, 1, 1, -1, 0, 0xffffffff);
+    CHECK(pixel(5, 5) == colors[0] && pixel(60, 5) == colors[1] && pixel(5, 60) == colors[2] && pixel(60, 60) == colors[3]);
+    // An array of pointers, with something behind it that must stay.
+    views[2] = (ID3D10ShaderResourceView *)0x1234;
+    device->PSGetShaderResources(0, 2, views);
+    CHECK(views[0] == view && !views[1] && views[2] == (ID3D10ShaderResourceView *)0x1234);
+    views[0]->Release();
+    device->PSSetShader(color_ps);
+    ID3D10ShaderResourceView *none = nullptr;
+    device->PSSetShaderResources(0, 1, &none);
+    view->Release(), sampler->Release();
+    CHECK(t->Release() == 0);
+}
+
+static void depth_and_blending() {
+    D3D10_TEXTURE2D_DESC d = {64, 64, 1, 1, DXGI_FORMAT_D24_UNORM_S8_UINT, {1, 0}, D3D10_USAGE_DEFAULT, D3D10_BIND_DEPTH_STENCIL};
+    ID3D10Texture2D *t = nullptr;
+    ID3D10DepthStencilView *view = nullptr;
+    OK(device->CreateTexture2D(&d, nullptr, &t));
+    D3D10_DEPTH_STENCIL_VIEW_DESC v = {DXGI_FORMAT_D24_UNORM_S8_UINT, D3D10_DSV_DIMENSION_TEXTURE2D}, got = {};
+    OK(device->CreateDepthStencilView(t, &v, &view));
+    view->GetDesc(&got);
+    CHECK(got.Format == v.Format && got.ViewDimension == v.ViewDimension && got.Texture2D.MipSlice == 0);
+    device->OMSetRenderTargets(1, &target_view, view);
+    device->ClearDepthStencilView(view, D3D10_CLEAR_DEPTH | D3D10_CLEAR_STENCIL, 0.5f, 0);
+    clear(0, 0, 0);
+    rect(-1, 1, 0, -1, 0.25f, 0xff0000ff);
+    rect(0, 1, 1, -1, 0.75f, 0xff0000ff);
+    CHECK(pixel(10, 30) == 0xff0000ff && pixel(40, 30) == 0xff000000);
+    device->OMSetRenderTargets(1, &target_view, nullptr);
+    view->Release(), t->Release();
+
+    D3D10_BLEND_DESC b = {};
+    b.BlendEnable[0] = TRUE;
+    b.SrcBlend = b.DestBlend = b.SrcBlendAlpha = b.DestBlendAlpha = D3D10_BLEND_ONE;
+    b.BlendOp = b.BlendOpAlpha = D3D10_BLEND_OP_ADD;
+    for (auto &mask : b.RenderTargetWriteMask) mask = 15;
+    b.RenderTargetWriteMask[1] = 3;
+    ID3D10BlendState *state = nullptr, *same = nullptr;
+    OK(device->CreateBlendState(&b, &state));
+    D3D10_BLEND_DESC gotten = {};
+    state->GetDesc(&gotten);
+    CHECK(!memcmp(&b, &gotten, sizeof b));
+    float factor[4] = {1, 1, 1, 1}, same_factor[4] = {};
+    device->OMSetBlendState(state, factor, ~0u);
+    clear(0, 1, 0);
+    rect(-1, 1, 1, -1, 0, 0xff0000ff);
+    CHECK(pixel(10, 30) == 0xff00ffff);
+    UINT mask = 0;
+    device->OMGetBlendState(&same, same_factor, &mask);
+    CHECK(same == state && same_factor[2] == 1 && mask == ~0u);
+    same->Release();
+    device->OMSetBlendState(nullptr, factor, ~0u);
+    state->Release();
+}
+
+static void queries() {
+    D3D10_QUERY_DESC d = {D3D10_QUERY_OCCLUSION, 0};
+    ID3D10Query *query = nullptr;
+    OK(device->CreateQuery(&d, &query));
+    CHECK(query->GetDataSize() == 8);
+    query->Begin();
+    rect(-1, 1, 0, 0, 0, 0xffffffff);
+    query->End();
+    UINT64 samples = 0;
+    HRESULT r;
+    for (int i = 0; i < 5000 && (r = query->GetData(&samples, sizeof samples, 0)) == S_FALSE; i++) Sleep(1);
+    CHECK(r == S_OK && samples == 32 * 32);
+    query->Release();
+}
+
+static void stream_output() {
+    D3D10_SO_DECLARATION_ENTRY entries[] = {{"SV_Position", 0, 0, 4, 0}, {"TEXCOORD", 0, 0, 2, 0}};
+    ID3D10GeometryShader *gs = nullptr;
+    OK(device->CreateGeometryShaderWithStreamOutput(vs_code.data(), vs_code.size(), entries, 2, 24, &gs));
+    ID3D10Buffer *out = buffer(24 * 4, D3D10_BIND_STREAM_OUTPUT, nullptr), *got[2] = {};
+    UINT offset = 0, offsets[2] = {7, 7};
+    device->SOSetTargets(1, &out, &offset);
+    device->SOGetTargets(1, got, offsets);
+    CHECK(got[0] == out && offsets[0] == 0 && offsets[1] == 7);
+    got[0]->Release();
+    device->GSSetShader(gs);
+    Vertex v[3] = {{0.5f, 0.25f, 0, 3, 4, 0}, {1, 0, 0, 5, 6, 0}, {0, 1, 0, 7, 8, 0}};
+    ID3D10Buffer *vertices = buffer(sizeof v, D3D10_BIND_VERTEX_BUFFER, v);
+    UINT stride = sizeof *v;
+    device->IASetVertexBuffers(0, 1, &vertices, &stride, &offset);
+    device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
+    device->Draw(3, 0);
+    ID3D10Buffer *none = nullptr;
+    device->SOSetTargets(1, &none, &offset);
+    device->GSSetShader(nullptr);
+    D3D10_BUFFER_DESC d = {24 * 4, D3D10_USAGE_STAGING, 0, D3D10_CPU_ACCESS_READ, 0};
+    ID3D10Buffer *copy = nullptr;
+    OK(device->CreateBuffer(&d, nullptr, &copy));
+    device->CopyResource(copy, out);
+    float *f = nullptr;
+    OK(copy->Map(D3D10_MAP_READ, 0, (void **)&f));
+    CHECK(f[0] == 0.5f && f[1] == 0.25f && f[3] == 1 && f[4] == 3 && f[5] == 4 && f[10] == 5 && f[17] == 8);
+    copy->Unmap();
+    copy->Release(), out->Release(), vertices->Release(), gs->Release();
+}
+
+static void device_itself() {
+    ID3D10Device *same = nullptr;
+    target->GetDevice(&same);
+    CHECK(same == device);
+    same->Release();
+    CHECK(device->GetFeatureLevel() == D3D10_FEATURE_LEVEL_10_1);
+    UINT support = 0, levels = 0;
+    OK(device->CheckFormatSupport(DXGI_FORMAT_R8G8B8A8_UNORM, &support));
+    CHECK(support & D3D10_FORMAT_SUPPORT_RENDER_TARGET && support & D3D10_FORMAT_SUPPORT_TEXTURE2D);
+    OK(device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM, 4, &levels));
+    CHECK(levels);
+    IDXGIDevice *dxgi = nullptr;
+    OK(device->QueryInterface(IID_IDXGIDevice, (void **)&dxgi));
+    dxgi->Release();
+    // A texture with a cube, whose flag and the one for GDI have other numbers than in Direct3D 11.
+    D3D10_TEXTURE2D_DESC d = {4, 4, 1, 6, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_DEFAULT, D3D10_BIND_SHADER_RESOURCE, 0,
+                              D3D10_RESOURCE_MISC_TEXTURECUBE}, got;
+    ID3D10Texture2D *cube = nullptr;
+    OK(device->CreateTexture2D(&d, nullptr, &cube));
+    cube->GetDesc(&got);
+    CHECK(!memcmp(&d, &got, sizeof d));
+    cube->Release();
+}
+
+static void swap_chain() {
+    WNDCLASSA c = {0, DefWindowProcA, 0, 0, GetModuleHandleA(nullptr), 0, 0, 0, 0, "ten"};
+    RegisterClassA(&c);
+    HWND window = CreateWindowA("ten", "", WS_POPUP, 0, 0, 320, 200, nullptr, nullptr, c.hInstance, nullptr);
+    DXGI_SWAP_CHAIN_DESC d = {};
+    d.BufferDesc = {320, 200, {60, 1}, DXGI_FORMAT_R8G8B8A8_UNORM};
+    d.SampleDesc.Count = 1, d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT, d.BufferCount = 1;
+    d.OutputWindow = window, d.Windowed = TRUE;
+    IDXGISwapChain *chain = nullptr;
+    ID3D10Device *ten = nullptr;
+    OK(D3D10CreateDeviceAndSwapChain(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &d, &chain, &ten));
+    ID3D10Texture2D *back = nullptr;
+    OK(chain->GetBuffer(0, IID_ID3D10Texture2D, (void **)&back));
+    ID3D10RenderTargetView *view = nullptr;
+    OK(ten->CreateRenderTargetView(back, nullptr, &view));
+    float red[4] = {1, 0, 0, 1};
+    ten->ClearRenderTargetView(view, red);
+    OK(chain->Present(0, 0));
+    ID3D10Device *same = nullptr;
+    OK(chain->GetDevice(IID_ID3D10Device, (void **)&same));
+    CHECK(same == ten);
+    same->Release(), view->Release(), back->Release(), chain->Release();
+    CHECK(ten->Release() == 0);
+    DestroyWindow(window);
+}
+
+int main() {
+    // There is no import library for this one.
+    auto create = (decltype(&D3D10CreateDevice1))(void *)GetProcAddress(LoadLibraryA("d3d10_1.dll"), "D3D10CreateDevice1");
+    HRESULT r = create(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_FEATURE_LEVEL_10_1, D3D10_1_SDK_VERSION, &device);
+    if (r == DXGI_ERROR_UNSUPPORTED) return 43;
+    OK(r);
+    setup(), drawing(), textures(), depth_and_blending(), queries(), stream_output(), device_itself(), swap_chain();
+    device->ClearState();
+    target_view->Release(), target->Release(), vs->Release(), color_ps->Release(), texture_ps->Release(), layout->Release();
+    CHECK(device->Release() == 0);
+    puts(failures ? "failed" : "done");
+    return failures ? 1 : 42;
+}

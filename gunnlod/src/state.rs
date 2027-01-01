@@ -1,4 +1,5 @@
 //! Shaders, input layouts, the fixed states of the pipeline, and queries.
+use crate::calls::ten;
 use crate::com::*;
 use crate::device::{Device, Owner};
 use crate::dxbc::{self, Element, Stage};
@@ -167,16 +168,19 @@ pub struct Compiled {
 impl Class for Shader {
     fn interfaces(&self) -> &'static [Interface] {
         macro_rules! shader {
-            ($name:literal, $id:ident) => {
+            ($name:literal, $id:ident $(, $ten:expr)?) => {
                 interfaces!(Shader, $name; [$id, ID3D11_DEVICE_CHILD] {
                     (get_device::<Shader>) (get_private::<Shader>) (set_private::<Shader>) (set_private_interface::<Shader>)
-                })
+                }
+                $([$ten, ten::ID3D10_DEVICE_CHILD] {
+                    (ten::GetDevice10::<Shader>) (get_private::<Shader>) (set_private::<Shader>) (set_private_interface::<Shader>)
+                })?)
             };
         }
         match self.stage {
-            Stage::Vertex => shader!("ID3D11VertexShader", ID3D11_VERTEX_SHADER),
-            Stage::Pixel => shader!("ID3D11PixelShader", ID3D11_PIXEL_SHADER),
-            Stage::Geometry => shader!("ID3D11GeometryShader", ID3D11_GEOMETRY_SHADER),
+            Stage::Vertex => shader!("ID3D11VertexShader", ID3D11_VERTEX_SHADER, ten::ID3D10_VERTEX_SHADER),
+            Stage::Pixel => shader!("ID3D11PixelShader", ID3D11_PIXEL_SHADER, ten::ID3D10_PIXEL_SHADER),
+            Stage::Geometry => shader!("ID3D11GeometryShader", ID3D11_GEOMETRY_SHADER, ten::ID3D10_GEOMETRY_SHADER),
             Stage::Hull => shader!("ID3D11HullShader", ID3D11_HULL_SHADER),
             Stage::Domain => shader!("ID3D11DomainShader", ID3D11_DOMAIN_SHADER),
             _ => shader!("ID3D11ComputeShader", ID3D11_COMPUTE_SHADER),
@@ -480,12 +484,12 @@ create_shaders!(CreateVertexShader Vertex, CreatePixelShader Pixel, CreateGeomet
 /// D3D11_SO_DECLARATION_ENTRY
 #[repr(C)]
 pub struct StreamDecl {
-    stream: u32,
-    name: *const c_char,
-    index: u32,
-    start: u8,
-    count: u8,
-    buffer: u8,
+    pub stream: u32,
+    pub name: *const c_char,
+    pub index: u32,
+    pub start: u8,
+    pub count: u8,
+    pub buffer: u8,
 }
 narrow::shape!(StreamDecl { stream: u32, name: *const c_char, index: u32, start: u8, count: u8, buffer: u8 });
 /// A null geometry shader that writes the outputs of the vertex shader to buffers.
@@ -493,13 +497,20 @@ pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
     this: This<Device>, p: *const u8, len: usize, decl: narrow::List<StreamDecl>, count: u32, strides: *const u32,
     stride_count: u32, rasterized: u32, _linkage: usize, out: *mut usize,
 ) -> Hresult {
-    const NO_RASTERIZED_STREAM: u32 = 0xffff_ffff;
     if count > 128 || stride_count > 4 || decl.is_null() && count != 0 || strides.is_null() && stride_count != 0 {
         return E_INVALIDARG;
     }
+    let strides = if stride_count == 0 { &[] } else { std::slice::from_raw_parts(strides, stride_count as usize) };
+    create_stream_output(&this.object(), p, len, &decl.to_vec(count as usize), strides, rasterized, out)
+}
+/// The same for both versions of Direct3D that have it. There are at most four strides.
+pub unsafe fn create_stream_output(
+    device: &Ref<Device>, p: *const u8, len: usize, decl: &[StreamDecl], strides: &[u32], rasterized: u32, out: *mut usize,
+) -> Hresult {
+    const NO_RASTERIZED_STREAM: u32 = 0xffff_ffff;
     let Some(bytes) = code(p, len) else { return E_INVALIDARG };
     let mut code = Arc::new(Code::new(Stage::Geometry, None));
-    if dxbc::part(bytes, b"SHEX").is_some() {
+    if dxbc::part(bytes, b"SHEX").or_else(|| dxbc::part(bytes, b"SHDR")).is_some() {
         match dxbc::parse(bytes) {
             Ok(shader) if shader.stage == Stage::Vertex => {}
             Ok(shader) if shader.stage == Stage::Geometry => {
@@ -523,10 +534,9 @@ pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
         _ => return E_INVALIDARG,
     };
     let mut entries = Vec::new();
-    for i in 0..count as usize {
-        let e = decl.get(i);
+    for e in decl {
         let (start, count, buffer) = (e.start as u32, e.count as u32, e.buffer as u32);
-        if e.name.is_null() || e.stream >= 4 || buffer >= 4 || buffer >= stride_count
+        if e.name.is_null() || e.stream >= 4 || buffer >= 4 || buffer as usize >= strides.len()
             || start + count > 4 || count == 0
         {
             return E_INVALIDARG;
@@ -537,14 +547,12 @@ pub unsafe extern "win64" fn CreateGeometryShaderWithStreamOutput(
         });
     }
     let mut all_strides = [0; 4];
-    for i in 0..stride_count as usize {
-        all_strides[i] = *strides.add(i);
-    }
+    all_strides[..strides.len()].copy_from_slice(strides);
     if out.is_null() {
         return S_FALSE;
     }
     let shader = Ref::new(Shader {
-        owner: Owner::new(&this.object()),
+        owner: Owner::new(device),
         id: new_id(),
         stage: Stage::Geometry,
         code,
@@ -578,6 +586,10 @@ impl Class for InputLayout {
     fn interfaces(&self) -> &'static [Interface] {
         interfaces!(InputLayout, "ID3D11InputLayout"; [ID3D11_INPUT_LAYOUT, ID3D11_DEVICE_CHILD] {
             (get_device::<InputLayout>) (get_private::<InputLayout>) (set_private::<InputLayout>)
+            (set_private_interface::<InputLayout>)
+        }
+        [ten::ID3D10_INPUT_LAYOUT, ten::ID3D10_DEVICE_CHILD] {
+            (ten::GetDevice10::<InputLayout>) (get_private::<InputLayout>) (set_private::<InputLayout>)
             (set_private_interface::<InputLayout>)
         })
     }
@@ -723,6 +735,10 @@ impl Class for Blend {
         interfaces!(Blend, "ID3D11BlendState"; [ID3D11_BLEND_STATE, ID3D11_BLEND_STATE1, ID3D11_DEVICE_CHILD] {
             (get_device::<Blend>) (get_private::<Blend>) (set_private::<Blend>) (set_private_interface::<Blend>)
             GetBlendDesc GetBlendDesc1
+        }
+        [ten::ID3D10_BLEND_STATE, ten::ID3D10_BLEND_STATE1, ten::ID3D10_DEVICE_CHILD] {
+            (ten::GetDevice10::<Blend>) (get_private::<Blend>) (set_private::<Blend>) (set_private_interface::<Blend>)
+            (ten::GetBlendDesc10) GetBlendDesc
         })
     }
     fn used(&self, yes: bool) {
@@ -823,6 +839,10 @@ impl Class for Depth {
     fn interfaces(&self) -> &'static [Interface] {
         interfaces!(Depth, "ID3D11DepthStencilState"; [ID3D11_DEPTH_STENCIL_STATE, ID3D11_DEVICE_CHILD] {
             (get_device::<Depth>) (get_private::<Depth>) (set_private::<Depth>) (set_private_interface::<Depth>)
+            GetDepthDesc
+        }
+        [ten::ID3D10_DEPTH_STENCIL_STATE, ten::ID3D10_DEVICE_CHILD] {
+            (ten::GetDevice10::<Depth>) (get_private::<Depth>) (set_private::<Depth>) (set_private_interface::<Depth>)
             GetDepthDesc
         })
     }
@@ -934,6 +954,10 @@ impl Class for Raster {
         interfaces!(Raster, "ID3D11RasterizerState"; [ID3D11_RASTERIZER_STATE, ID3D11_RASTERIZER_STATE1, ID3D11_DEVICE_CHILD] {
             (get_device::<Raster>) (get_private::<Raster>) (set_private::<Raster>) (set_private_interface::<Raster>)
             GetRasterDesc GetRasterDesc1
+        }
+        [ten::ID3D10_RASTERIZER_STATE, ten::ID3D10_DEVICE_CHILD] {
+            (ten::GetDevice10::<Raster>) (get_private::<Raster>) (set_private::<Raster>) (set_private_interface::<Raster>)
+            GetRasterDesc
         })
     }
     fn used(&self, yes: bool) {
@@ -996,6 +1020,10 @@ impl Class for Sampler {
     fn interfaces(&self) -> &'static [Interface] {
         interfaces!(Sampler, "ID3D11SamplerState"; [ID3D11_SAMPLER_STATE, ID3D11_DEVICE_CHILD] {
             (get_device::<Sampler>) (get_private::<Sampler>) (set_private::<Sampler>) (set_private_interface::<Sampler>)
+            GetSamplerDesc
+        }
+        [ten::ID3D10_SAMPLER_STATE, ten::ID3D10_DEVICE_CHILD] {
+            (ten::GetDevice10::<Sampler>) (get_private::<Sampler>) (set_private::<Sampler>) (set_private_interface::<Sampler>)
             GetSamplerDesc
         })
     }
@@ -1115,6 +1143,10 @@ impl Class for Query {
         interfaces!(Query, "ID3D11Query"; [ID3D11_QUERY, ID3D11_PREDICATE, ID3D11_ASYNCHRONOUS, ID3D11_DEVICE_CHILD] {
             (get_device::<Query>) (get_private::<Query>) (set_private::<Query>) (set_private_interface::<Query>)
             GetDataSize GetQueryDesc
+        }
+        [ten::ID3D10_QUERY, ten::ID3D10_PREDICATE, ten::ID3D10_ASYNCHRONOUS, ten::ID3D10_DEVICE_CHILD] {
+            (ten::GetDevice10::<Query>) (get_private::<Query>) (set_private::<Query>) (set_private_interface::<Query>)
+            (ten::Begin10) (ten::End10) (ten::GetData10) GetDataSize GetQueryDesc
         })
     }
     fn used(&self, yes: bool) {

@@ -44,6 +44,20 @@ fn build_x86_with(name: &str, flags: &[&str]) -> PathBuf {
     assert!(status.success());
     exe
 }
+/// A C++ program of 32 bits with its C runtime. It calculates with SSE, as programs of 64 bits do.
+fn build_x86_cpp(name: &str, libraries: &[&str]) -> PathBuf {
+    let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_x86.exe"));
+    let status = Command::new("i686-w64-mingw32-g++")
+        .args(["-O1", "-w", "-msse2", "-mfpmath=sse", "-static", "-std=c++17"])
+        .arg(format!("{}/tests/exe/{name}.cpp", env!("CARGO_MANIFEST_DIR")))
+        .arg("-o")
+        .arg(&exe)
+        .args(libraries)
+        .status()
+        .expect("needs mingw-w64: brew install mingw-w64");
+    assert!(status.success());
+    exe
+}
 /// Compiles with clang, which knows `__try` and real thread-local variables, unlike gcc.
 /// It uses the headers of mingw-w64.
 fn compile(dir: &Path, source: &str, flags: &[&str], object: &str) {
@@ -482,6 +496,23 @@ fn direct3d_11() {
     let exe = build("d3d11.cpp", &["-static", "-std=c++17", "-ld3d11", "-ldxgi", "-lgdi32", "-luser32", "-luuid"]);
     let out = suttung(&[exe.to_str().unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe")]);
     assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
+}
+
+#[test]
+fn direct3d_11_of_32_bits() {
+    let exe = build_x86_cpp("d3d11", &["-ld3d11", "-ldxgi", "-lgdi32", "-luser32", "-luuid", "-ldxguid"]);
+    let out = suttung(&[exe.to_str().unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe")]);
+    assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
+}
+
+#[test]
+fn direct3d_10() {
+    let libraries = ["-ld3d10", "-ldxgi", "-lgdi32", "-luser32", "-luuid"];
+    let exe = build("d3d10.cpp", &[&["-static", "-std=c++17"][..], &libraries].concat());
+    for exe in [exe, build_x86_cpp("d3d10", &libraries)] {
+        let out = suttung(&[exe.to_str().unwrap()]);
+        assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
+    }
 }
 
 #[test]

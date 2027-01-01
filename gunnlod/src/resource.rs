@@ -1,4 +1,5 @@
 //! Buffers and textures, and views of them.
+use crate::calls::ten;
 use crate::com::*;
 use crate::device::{Device, Owner};
 use crate::format::{self, format, Format};
@@ -168,11 +169,21 @@ impl Class for Resource {
                 [ID3D11_BUFFER, ID3D11_RESOURCE, ID3D11_DEVICE_CHILD] {
                     (get_device::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority GetBufferDesc
+                }
+                [ten::ID3D10_BUFFER, ten::ID3D10_RESOURCE, ten::ID3D10_DEVICE_CHILD] {
+                    (ten::GetDevice10::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
+                    (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority
+                    (ten::MapBuffer10) (ten::UnmapBuffer10) (ten::GetBufferDesc10)
                 }),
             Dimension::D1 => interfaces!(Resource, "ID3D11Texture1D";
                 [ID3D11_TEXTURE1D, ID3D11_RESOURCE, ID3D11_DEVICE_CHILD] {
                     (get_device::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority GetDesc1D
+                }
+                [ten::ID3D10_TEXTURE1D, ten::ID3D10_RESOURCE, ten::ID3D10_DEVICE_CHILD] {
+                    (ten::GetDevice10::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
+                    (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority
+                    (ten::MapTexture1D10) (ten::UnmapTexture10) (ten::GetDesc1D10)
                 }),
             Dimension::D2 => interfaces!(Resource, "ID3D11Texture2D";
                 [ID3D11_TEXTURE2D, ID3D11_RESOURCE, ID3D11_DEVICE_CHILD] {
@@ -182,11 +193,21 @@ impl Class for Resource {
                 [dxgi::IDXGI_SURFACE, dxgi::IDXGI_SURFACE1, dxgi::IDXGI_DEVICE_SUB_OBJECT, dxgi::IDXGI_OBJECT] {
                     (set_private::<Resource>) (set_private_interface::<Resource>) (get_private::<Resource>)
                     "GetParent" (GetSubObjectDevice::<Resource>) GetSurfaceDesc MapSurface UnmapSurface "GetDC" "ReleaseDC"
+                }
+                [ten::ID3D10_TEXTURE2D, ten::ID3D10_RESOURCE, ten::ID3D10_DEVICE_CHILD] {
+                    (ten::GetDevice10::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
+                    (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority
+                    (ten::MapTexture2D10) (ten::UnmapTexture10) (ten::GetDesc2D10)
                 }),
             Dimension::D3 => interfaces!(Resource, "ID3D11Texture3D";
                 [ID3D11_TEXTURE3D, ID3D11_RESOURCE, ID3D11_DEVICE_CHILD] {
                     (get_device::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority GetDesc3D
+                }
+                [ten::ID3D10_TEXTURE3D, ten::ID3D10_RESOURCE, ten::ID3D10_DEVICE_CHILD] {
+                    (ten::GetDevice10::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
+                    (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority
+                    (ten::MapTexture3D10) (ten::UnmapTexture10) (ten::GetDesc3D10)
                 }),
         }
     }
@@ -622,16 +643,28 @@ impl Class for View {
                 [ID3D11_SHADER_RESOURCE_VIEW, ID3D11_VIEW, ID3D11_DEVICE_CHILD] {
                     (get_device::<View>) (get_private::<View>) (set_private::<View>) (set_private_interface::<View>)
                     GetResource (GetViewDesc::<6>)
+                }
+                [ten::ID3D10_SHADER_RESOURCE_VIEW, ten::ID3D10_SHADER_RESOURCE_VIEW1, ten::ID3D10_VIEW, ten::ID3D10_DEVICE_CHILD] {
+                    (ten::GetDevice10::<View>) (get_private::<View>) (set_private::<View>) (set_private_interface::<View>)
+                    (ten::GetResource10) (GetViewDesc::<6>) (GetViewDesc::<6>)
                 }),
             ViewKind::RenderTarget => interfaces!(View, "ID3D11RenderTargetView";
                 [ID3D11_RENDER_TARGET_VIEW, ID3D11_VIEW, ID3D11_DEVICE_CHILD] {
                     (get_device::<View>) (get_private::<View>) (set_private::<View>) (set_private_interface::<View>)
                     GetResource (GetViewDesc::<5>)
+                }
+                [ten::ID3D10_RENDER_TARGET_VIEW, ten::ID3D10_VIEW, ten::ID3D10_DEVICE_CHILD] {
+                    (ten::GetDevice10::<View>) (get_private::<View>) (set_private::<View>) (set_private_interface::<View>)
+                    (ten::GetResource10) (GetViewDesc::<5>)
                 }),
             ViewKind::DepthStencil => interfaces!(View, "ID3D11DepthStencilView";
                 [ID3D11_DEPTH_STENCIL_VIEW, ID3D11_VIEW, ID3D11_DEVICE_CHILD] {
                     (get_device::<View>) (get_private::<View>) (set_private::<View>) (set_private_interface::<View>)
                     GetResource (GetViewDesc::<6>)
+                }
+                [ten::ID3D10_DEPTH_STENCIL_VIEW, ten::ID3D10_VIEW, ten::ID3D10_DEVICE_CHILD] {
+                    (ten::GetDevice10::<View>) (get_private::<View>) (set_private::<View>) (set_private_interface::<View>)
+                    (ten::GetResource10) GetDepthViewDesc10
                 }),
             ViewKind::UnorderedAccess => interfaces!(View, "ID3D11UnorderedAccessView";
                 [ID3D11_UNORDERED_ACCESS_VIEW, ID3D11_VIEW, ID3D11_DEVICE_CHILD] {
@@ -649,6 +682,11 @@ unsafe extern "win64" fn GetResource(this: This<View>, out: *mut usize) {
 }
 unsafe extern "win64" fn GetViewDesc<const N: usize>(this: This<View>, out: *mut [u32; N]) {
     (*out).copy_from_slice(&this.desc[..N]);
+}
+/// Direct3D 10 has no flags after the format and the dimension.
+unsafe extern "win64" fn GetDepthViewDesc10(this: This<View>, out: *mut [u32; 5]) {
+    let d = &this.desc;
+    *out = [d[0], d[1], d[3], d[4], d[5]];
 }
 
 impl View {

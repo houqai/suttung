@@ -17,6 +17,7 @@ mod scan;
 pub mod stream;
 mod threads;
 
+use narrow::List;
 use crate::kernel32::{command_line, str_a, str_w, unix_path};
 use crate::modules::api;
 use format::VaList;
@@ -454,24 +455,25 @@ unsafe fn invalid_parameter() {
     }
 }
 
-unsafe extern "win64" fn _initterm(mut f: *const Option<Callback>, end: *const Option<Callback>) {
-    while f < end {
-        if let Some(f) = *f {
+/// The entries are read one by one, because programs of 32 bits have shorter ones.
+unsafe extern "win64" fn _initterm(mut f: List<Option<Callback>>, end: List<Option<Callback>>) {
+    while f.address() < end.address() {
+        if let Some(f) = f.read() {
             f();
         }
-        f = f.add(1);
+        f = f.at(1);
     }
 }
 type FallibleCallback = unsafe extern "win64" fn() -> c_int;
-unsafe extern "win64" fn _initterm_e(mut f: *const Option<FallibleCallback>, end: *const Option<FallibleCallback>) -> c_int {
-    while f < end {
-        if let Some(f) = *f {
+unsafe extern "win64" fn _initterm_e(mut f: List<Option<FallibleCallback>>, end: List<Option<FallibleCallback>>) -> c_int {
+    while f.address() < end.address() {
+        if let Some(f) = f.read() {
             let code = f();
             if code != 0 {
                 return code;
             }
         }
-        f = f.add(1);
+        f = f.at(1);
     }
     0
 }

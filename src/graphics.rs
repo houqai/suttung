@@ -32,6 +32,32 @@ unsafe extern "win64" fn D3DPERF_QueryRepeatFrame() -> i32 {
 unsafe extern "win64" fn Direct3DShaderValidatorCreate9() -> usize {
     0
 }
+use gunnlod::{D3D10CreateDevice, D3D10CreateDevice1, D3D10CreateDeviceAndSwapChain, D3D10CreateDeviceAndSwapChain1};
+use gunnlod::{
+    D3DCreateBlob as D3D10CreateBlob, D3DGetInputAndOutputSignatureBlob as D3D10GetInputAndOutputSignatureBlob,
+    D3DGetInputSignatureBlob as D3D10GetInputSignatureBlob, D3DGetOutputSignatureBlob as D3D10GetOutputSignatureBlob,
+};
+// parameters: 6 D3D10CreateDevice
+// parameters: 7 D3D10CreateDevice1
+// parameters: 8 D3D10CreateDeviceAndSwapChain
+// parameters: 9 D3D10CreateDeviceAndSwapChain1
+// parameters: 2 D3D10CreateBlob
+// parameters: 3 D3D10GetInputAndOutputSignatureBlob D3D10GetInputSignatureBlob D3D10GetOutputSignatureBlob
+api! {
+    lookup_d3d10: D3D10CreateDevice D3D10CreateDevice1 D3D10CreateDeviceAndSwapChain D3D10CreateDeviceAndSwapChain1
+    D3D10CreateBlob D3D10GetInputAndOutputSignatureBlob D3D10GetInputSignatureBlob D3D10GetOutputSignatureBlob
+    D3D10GetVertexShaderProfile D3D10GetGeometryShaderProfile D3D10GetPixelShaderProfile
+}
+/// The newest shaders that the device can use.
+unsafe extern "win64" fn D3D10GetVertexShaderProfile(_device: usize) -> *const u8 {
+    c"vs_4_0".as_ptr().cast()
+}
+unsafe extern "win64" fn D3D10GetGeometryShaderProfile(_device: usize) -> *const u8 {
+    c"gs_4_0".as_ptr().cast()
+}
+unsafe extern "win64" fn D3D10GetPixelShaderProfile(_device: usize) -> *const u8 {
+    c"ps_4_0".as_ptr().cast()
+}
 api! { lookup_d3d11: D3D11CreateDevice D3D11CreateDeviceAndSwapChain }
 api! {
     lookup_d3d12: D3D12CreateDevice D3D12GetDebugInterface D3D12SerializeRootSignature D3D12SerializeVersionedRootSignature

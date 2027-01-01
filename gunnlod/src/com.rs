@@ -225,6 +225,10 @@ impl<T: Class> Ref<T> {
             *out = self.give();
         }
     }
+    /// The pointer to another interface without a new reference.
+    pub fn address_of(&self, id: &Guid) -> Option<usize> {
+        self.interfaces().iter().position(|i| i.ids.contains(id)).map(|i| self.face(i))
+    }
     /// The main interface pointer without a new reference.
     pub fn address(&self) -> usize {
         self.face(0)

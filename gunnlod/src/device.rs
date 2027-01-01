@@ -1,4 +1,5 @@
 //! The device, which makes all other objects.
+use crate::calls::ten;
 use crate::com::*;
 use crate::context::Context;
 use crate::dxgi::{self, Adapter};
@@ -21,6 +22,7 @@ pub struct Device {
     pub gpu: Arc<Gpu>,
     level: u32,
     flags: u32,
+    is_ten: bool,
     context: OnceLock<Ref<Context>>,
     pub adapter: Ref<Adapter>,
     /// How many frames the program may be ahead of the screen.
@@ -43,7 +45,9 @@ impl Owner {
 
 impl Class for Device {
     fn interfaces(&self) -> &'static [Interface] {
-        interfaces!(Device, "ID3D11Device";
+        use crate::context::{PIXEL as PS, VERTEX as VS};
+        const GS: usize = 2;
+        let all = interfaces!(Device, "ID3D11Device";
             [ID3D11_DEVICE, ID3D11_DEVICE1] {
                 CreateBuffer CreateTexture1D CreateTexture2D CreateTexture3D
                 (resource::CreateShaderResourceView) (resource::CreateUnorderedAccessView)
@@ -66,12 +70,44 @@ impl Class for Device {
             [ID3D11_MULTITHREAD] {
                 (Nothing::<Device>) (Nothing::<Device>) (SetMultithreadProtected::<Device>)
                 (GetMultithreadProtected::<Device>)
-            })
+            }
+            [ten::ID3D10_DEVICE, ten::ID3D10_DEVICE1] {
+                (ten::SetConstantBuffers10::<VS>) (ten::SetShaderResources10::<PS>) (ten::SetShader10::<PS>)
+                (ten::SetSamplers10::<PS>) (ten::SetShader10::<VS>) (ten::DrawIndexed10) (ten::Draw10)
+                (ten::SetConstantBuffers10::<PS>) (ten::SetInputLayout10) (ten::SetVertexBuffers10) (ten::SetIndexBuffer10)
+                (ten::DrawIndexedInstanced10) (ten::DrawInstanced10) (ten::SetConstantBuffers10::<GS>)
+                (ten::SetShader10::<GS>) (ten::SetTopology10) (ten::SetShaderResources10::<VS>) (ten::SetSamplers10::<VS>)
+                (ten::SetPredication10) (ten::SetShaderResources10::<GS>) (ten::SetSamplers10::<GS>)
+                (ten::SetRenderTargets10) (ten::SetBlendState10) (ten::SetDepthStencilState10) (ten::SetStreamTargets10)
+                (ten::DrawAuto10) (ten::SetRasterizer10) (ten::SetViewports10) (ten::SetScissorRects10)
+                (ten::CopySubresourceRegion10) (ten::CopyResource10) (ten::UpdateSubresource10)
+                (ten::ClearRenderTargetView10) (ten::ClearDepthStencilView10) (ten::GenerateMips10)
+                (ten::ResolveSubresource10) (ten::GetConstantBuffers10::<VS>) (ten::GetShaderResources10::<PS>)
+                (ten::GetShader10::<PS>) (ten::GetSamplers10::<PS>) (ten::GetShader10::<VS>)
+                (ten::GetConstantBuffers10::<PS>) (ten::GetInputLayout10) (ten::GetVertexBuffers10) (ten::GetIndexBuffer10)
+                (ten::GetConstantBuffers10::<GS>) (ten::GetShader10::<GS>) (ten::GetTopology10)
+                (ten::GetShaderResources10::<VS>) (ten::GetSamplers10::<VS>) (ten::GetPredication10)
+                (ten::GetShaderResources10::<GS>) (ten::GetSamplers10::<GS>) (ten::GetRenderTargets10)
+                (ten::GetBlendState10) (ten::GetDepthStencilState10) (ten::GetStreamTargets10) (ten::GetRasterizer10)
+                (ten::GetViewports10) (ten::GetScissorRects10) GetDeviceRemovedReason SetExceptionMode GetExceptionMode
+                (get_private::<Device>) (set_private::<Device>) (set_private_interface::<Device>)
+                (ten::ClearState10) (ten::Flush10) (ten::CreateBuffer10) (ten::CreateTexture1D10) (ten::CreateTexture2D10)
+                (ten::CreateTexture3D10) (ten::CreateShaderResourceView10) (ten::CreateRenderTargetView10)
+                (ten::CreateDepthStencilView10) (ten::CreateInputLayout10) (ten::CreateVertexShader10)
+                (ten::CreateGeometryShader10) (ten::CreateGeometryShaderWithStreamOutput10) (ten::CreatePixelShader10)
+                (ten::CreateBlendState10) (ten::CreateDepthStencilState10) (ten::CreateRasterizerState10)
+                (ten::CreateSamplerState10) (ten::CreateQuery10) (ten::CreateQuery10) "CreateCounter@12"
+                (ten::CheckFormatSupport10) CheckMultisampleQualityLevels CheckCounterInfo "CheckCounter@40"
+                GetCreationFlags "OpenSharedResource@16" (ten::SetTextFilterSize) (ten::GetTextFilterSize)
+                (ten::CreateShaderResourceView10) (ten::CreateBlendState101) GetFeatureLevel
+            });
+        if self.is_ten { all } else { &all[..all.len() - 1] }
     }
 }
 impl Device {
     /// `levels` are the feature levels that the program wants, the best one first.
-    pub fn new(adapter: Ref<Adapter>, levels: &[u32], flags: u32) -> Result<Ref<Device>, Hresult> {
+    /// Only programs that ask for Direct3D 10 see its interface.
+    pub fn new(adapter: Ref<Adapter>, levels: &[u32], flags: u32, is_ten: bool) -> Result<Ref<Device>, Hresult> {
         const LEVEL_11_0: u32 = 0xb000;
         const LEVEL_9_1: u32 = 0x9100;
         let level = levels.iter().copied().find(|l| (LEVEL_9_1..=LEVEL_11_0).contains(l));
@@ -81,6 +117,7 @@ impl Device {
             gpu,
             level,
             flags,
+            is_ten,
             context: OnceLock::new(),
             adapter,
             latency: AtomicU32::new(3),
@@ -369,7 +406,15 @@ unsafe extern "win64" fn Trim(_this: This<Device>) {}
 // --- Functions of d3d11.dll ---
 
 pub unsafe extern "win64" fn D3D11CreateDeviceAndSwapChain(
-    adapter: This<Adapter>, driver: u32, _software: usize, flags: u32, levels: *const u32, count: u32, _version: u32,
+    adapter: This<Adapter>, driver: u32, software: usize, flags: u32, levels: *const u32, count: u32, _version: u32,
+    swap_desc: *const dxgi::SwapDesc, swap_out: *mut usize, device_out: *mut usize, level_out: *mut u32, context_out: *mut usize,
+) -> Hresult {
+    let levels = if levels.is_null() { &[] } else { std::slice::from_raw_parts(levels, count as usize) };
+    create_device(false, adapter, driver, software, flags, levels, swap_desc, swap_out, device_out, level_out, context_out)
+}
+/// The same for Direct3D 10.
+pub unsafe fn create_device(
+    is_ten: bool, adapter: This<Adapter>, driver: u32, _software: usize, flags: u32, levels: &[u32],
     swap_desc: *const dxgi::SwapDesc, swap_out: *mut usize, device_out: *mut usize, level_out: *mut u32, context_out: *mut usize,
 ) -> Hresult {
     let _pool = Pool::new();
@@ -389,8 +434,7 @@ pub unsafe extern "win64" fn D3D11CreateDeviceAndSwapChain(
         return E_INVALIDARG;
     }
     let adapter = adapter.unwrap_or_else(dxgi::default_adapter);
-    let levels = if levels.is_null() { &[] } else { std::slice::from_raw_parts(levels, count as usize) };
-    let device = match Device::new(adapter, levels, flags) {
+    let device = match Device::new(adapter, levels, flags, is_ten) {
         Ok(device) => device,
         Err(e) => {
             once("there is no graphics card for Metal, or the program wants a feature level that is missing".into());

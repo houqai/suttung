@@ -187,12 +187,17 @@ struct AdapterDesc {
     video_memory: usize,
     system_memory: usize,
     shared_memory: usize,
-    luid: u64,
+    luid: [u32; 2],
     flags: u32,
     preemption: [u32; 2],
 }
+narrow::shape!(AdapterDesc { name: [u16; 128], vendor: u32, device: u32, subsystem: u32, revision: u32, video_memory: usize,
+    system_memory: usize, shared_memory: usize, luid: [u32; 2], flags: u32, preemption: [u32; 2] });
 pub fn video_memory() -> usize {
-    metal::device().map_or(0, |d| msg!(d, "recommendedMaxWorkingSetSize"; u64)) as usize
+    /// Programs of 32 bits cannot address more, and may take the number as signed.
+    const MOST: usize = 0x7fff_0000;
+    let all = metal::device().map_or(0, |d| msg!(d, "recommendedMaxWorkingSetSize"; u64)) as usize;
+    if narrow::is_on() { all.min(MOST) } else { all }
 }
 unsafe extern "win64" fn GetAdapterDesc<const LEN: usize>(_this: This<Adapter>, out: *mut u8) -> Hresult {
     const APPLE: u32 = 0x106b;
@@ -202,13 +207,20 @@ unsafe extern "win64" fn GetAdapterDesc<const LEN: usize>(_this: This<Adapter>, 
     }
     let mut desc = AdapterDesc {
         name: [0; 128], vendor: APPLE, device: 1, subsystem: 0, revision: 0, video_memory: video_memory(), system_memory: 0,
-        shared_memory: video_memory(), luid: LUID, flags: 0, preemption: [0; 2],
+        shared_memory: video_memory(), luid: [LUID as u32, (LUID >> 32) as u32], flags: 0, preemption: [0; 2],
     };
     let name = metal::device().map_or(String::new(), |d| metal::text(msg!(d, "name"; Id)));
     for (to, from) in desc.name[..127].iter_mut().zip(name.encode_utf16()) {
         *to = from;
     }
-    std::ptr::copy_nonoverlapping(&desc as *const _ as *const u8, out, LEN);
+    // Without the padding at the end, a structure of 32 bits misses 4 bytes for each of the three sizes of memory,
+    // and the longer ones 4 bytes more.
+    let len = match LEN {
+        _ if !narrow::is_on() => LEN,
+        304 => 292,
+        _ => LEN - 16,
+    };
+    narrow::types::lend(&mut desc, |desc| std::ptr::copy_nonoverlapping(desc as *const u8, out, len));
     S_OK
 }
 unsafe extern "win64" fn GetAdapterParent(_this: This<Adapter>, id: *const Guid, out: *mut usize) -> Hresult {
@@ -656,8 +668,7 @@ unsafe fn old_chain(source: Source, desc: &SwapDesc) -> Result<Ref<Chain>, Hresu
 unsafe fn source_of(object: usize) -> Option<Source> {
     /// Asks for an interface that only this class has.
     unsafe fn ask<T: Class>(object: &Unknown, id: &Guid) -> Option<Ref<T>> {
-        let methods = *(object.0 as *const *const usize);
-        let query: unsafe extern "win64" fn(usize, *const Guid, *mut usize) -> Hresult = std::mem::transmute(*methods);
+        let query: unsafe extern "win64" fn(usize, *const Guid, *mut usize) -> Hresult = narrow::method(object.0, 0);
         let mut out = 0;
         if query(object.0, id, &mut out) != S_OK {
             return None;

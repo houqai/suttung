@@ -170,6 +170,7 @@ neither do games that need protection against cheating.
 - Programs of 32 bits, with the functions that exist for the others.
 - Direct3D 9, 9Ex and 8: the fixed pipeline with lights, fog and texture stages, shaders up to model 3, state
   blocks, multisampling and queries.
+- Direct3D 10 and 10.1, as further interfaces of the objects of Direct3D 11.
 - Direct3D 11 with feature level 11.0: vertex, geometry, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, atomic functions on textures, reading depth
   and stencil buffers, multisampling, queries, swap chains with HDR10 and scRGB, deferred contexts
@@ -226,7 +227,9 @@ neither do games that need protection against cheating.
   or missing root arguments, missing or invalid vertex and index buffers, inconsistent buffer and
   texture transitions within a command list, and copies of resources in the wrong state. It does
   not check most other misuse of the API.
-- OpenGL, and all other versions of Direct3D.
+- OpenGL, DirectDraw, and Direct3D up to version 7.
+- In Direct3D 10: effects, compiling shaders, state blocks, descriptions of shaders through `D3D10ReflectShader`,
+  counters, shared resources, and queries of pipeline statistics.
 - In Direct3D 9 and 8: patches, `ProcessVertices`, gamma, and presenting to another window.
 - In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program

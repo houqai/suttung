@@ -44,7 +44,7 @@ impl Device {
         if p.window == 0 {
             p.window = creation.window;
         }
-        let eleven = crate::device::Device::new(crate::dxgi::default_adapter(), &[], 0).map_err(|_| NOT_AVAILABLE)?;
+        let eleven = crate::device::Device::new(crate::dxgi::default_adapter(), &[], 0, false).map_err(|_| NOT_AVAILABLE)?;
         let tools = Tools::new(&eleven)?;
         let settings = Settings::new(factory.is_eight, false, 1, 1);
         let device = Ref::new(Device {

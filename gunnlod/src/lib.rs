@@ -37,6 +37,7 @@ pub use d3d12::{
     D3D12CreateDevice, D3D12GetDebugInterface, D3D12SerializeRootSignature, D3D12SerializeVersionedRootSignature,
 };
 
+pub use calls::ten::{D3D10CreateDevice, D3D10CreateDevice1, D3D10CreateDeviceAndSwapChain, D3D10CreateDeviceAndSwapChain1};
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
 pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2, LUID};
 pub use reflect::{

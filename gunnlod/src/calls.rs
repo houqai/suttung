@@ -7,6 +7,9 @@ use crate::device::{GetMultithreadProtected, Nothing, Owner, SetMultithreadProte
 use crate::metal::Pool;
 use crate::resource::*;
 use crate::state::*;
+use narrow::List;
+
+pub mod ten;
 
 const ID3D11_DEVICE_CONTEXT: Guid = guid(0xc0bfa96c, 0xe089, 0x44fb, 0x8eaf_26f8796190da);
 const ID3D11_DEVICE_CONTEXT1: Guid = guid(0xbb2c6faa, 0xb5fb, 0x4082, 0x8e6b_388b8cfa90e1);
@@ -78,12 +81,17 @@ unsafe fn replace<T: Class>(slots: &mut [Option<Ref<T>>], start: u32, count: u32
     objects
 }
 /// Hands out references to a part of a list.
-unsafe fn give_all<T: Class>(slots: &[Option<Ref<T>>], start: u32, count: u32, out: *mut usize) {
+unsafe fn give_all<T: Class>(slots: &[Option<Ref<T>>], start: u32, count: u32, out: List<usize>) {
     if out.is_null() {
         return;
     }
     for i in 0..count as usize {
-        *out.add(i) = slots.get(start as usize + i).and_then(Option::as_ref).map_or(0, Ref::give);
+        out.set(i, slots.get(start as usize + i).and_then(Option::as_ref).map_or(0, Ref::give));
+    }
+}
+unsafe fn give_one<T: Class>(slot: &Option<Ref<T>>, out: *mut usize) {
+    if !out.is_null() {
+        *out = slot.as_ref().map_or(0, Ref::give);
     }
 }
 
@@ -103,7 +111,7 @@ unsafe extern "win64" fn GetShader<const S: usize>(this: C, out: *mut usize, _in
     if !count.is_null() {
         *count = 0;
     }
-    give_all(std::slice::from_ref(&this.lock().bound.stages[S].shader), 0, 1, out);
+    give_one(&this.lock().bound.stages[S].shader, out);
 }
 unsafe extern "win64" fn SetShaderResources<const S: usize>(this: C, start: u32, count: u32, views: narrow::List<This<View>>) {
     let mut state = this.change_only(changed::stage(S));
@@ -115,7 +123,7 @@ unsafe extern "win64" fn SetShaderResources<const S: usize>(this: C, start: u32,
     drop(state);
     drop(old);
 }
-unsafe extern "win64" fn GetShaderResources<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
+unsafe extern "win64" fn GetShaderResources<const S: usize>(this: C, start: u32, count: u32, out: List<usize>) {
     give_all(&this.lock().bound.stages[S].views, start, count, out);
 }
 unsafe extern "win64" fn SetSamplers<const S: usize>(this: C, start: u32, count: u32, samplers: narrow::List<This<Sampler>>) {
@@ -128,7 +136,7 @@ unsafe extern "win64" fn SetSamplers<const S: usize>(this: C, start: u32, count:
     drop(state);
     drop(old);
 }
-unsafe extern "win64" fn GetSamplers<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
+unsafe extern "win64" fn GetSamplers<const S: usize>(this: C, start: u32, count: u32, out: List<usize>) {
     give_all(&this.lock().bound.stages[S].samplers, start, count, out);
 }
 unsafe extern "win64" fn SetConstantBuffers<const S: usize>(this: C, start: u32, count: u32, buffers: narrow::List<This<Resource>>) {
@@ -168,17 +176,17 @@ unsafe extern "win64" fn SetConstantBuffers1<const S: usize>(
     }
     drop(state);
 }
-unsafe extern "win64" fn GetConstantBuffers<const S: usize>(this: C, start: u32, count: u32, out: *mut usize) {
+unsafe extern "win64" fn GetConstantBuffers<const S: usize>(this: C, start: u32, count: u32, out: List<usize>) {
     GetConstantBuffers1::<S>(this, start, count, out, std::ptr::null_mut(), std::ptr::null_mut());
 }
 unsafe extern "win64" fn GetConstantBuffers1<const S: usize>(
-    this: C, start: u32, count: u32, out: *mut usize, first: *mut u32, len: *mut u32,
+    this: C, start: u32, count: u32, out: List<usize>, first: *mut u32, len: *mut u32,
 ) {
     let state = this.lock();
     for i in 0..count as usize {
         let c = state.bound.stages[S].constants.get(start as usize + i).and_then(Option::as_ref);
         if !out.is_null() {
-            *out.add(i) = c.map_or(0, |c| c.buffer.give());
+            out.set(i, c.map_or(0, |c| c.buffer.give()));
         }
         if !first.is_null() {
             *first.add(i) = c.map_or(0, |c| c.first);
@@ -202,7 +210,7 @@ unsafe extern "win64" fn IASetInputLayout(this: C, layout: This<InputLayout>) {
     drop(old);
 }
 unsafe extern "win64" fn IAGetInputLayout(this: C, out: *mut usize) {
-    give_all(std::slice::from_ref(&this.lock().bound.layout), 0, 1, out);
+    give_one(&this.lock().bound.layout, out);
 }
 unsafe extern "win64" fn IASetVertexBuffers(
     this: C, start: u32, count: u32, buffers: narrow::List<This<Resource>>, strides: *const u32, offsets: *const u32,
@@ -227,12 +235,12 @@ unsafe extern "win64" fn IASetVertexBuffers(
     }
     drop(state);
 }
-unsafe extern "win64" fn IAGetVertexBuffers(this: C, start: u32, count: u32, out: *mut usize, strides: *mut u32, offsets: *mut u32) {
+unsafe extern "win64" fn IAGetVertexBuffers(this: C, start: u32, count: u32, out: List<usize>, strides: *mut u32, offsets: *mut u32) {
     let state = this.lock();
     for i in 0..count as usize {
         let v = state.bound.vertices.get(start as usize + i).and_then(Option::as_ref);
         if !out.is_null() {
-            *out.add(i) = v.map_or(0, |v| v.buffer.give());
+            out.set(i, v.map_or(0, |v| v.buffer.give()));
         }
         if !strides.is_null() {
             *strides.add(i) = v.map_or(0, |v| v.stride);
@@ -275,15 +283,11 @@ unsafe extern "win64" fn IASetPrimitiveTopology(this: C, topology: u32) {
 unsafe extern "win64" fn IAGetPrimitiveTopology(this: C, out: *mut u32) {
     *out = this.lock().bound.topology;
 }
-unsafe extern "win64" fn SOSetTargets(this: C, count: u32, buffers: *const usize, offsets: *const u32) {
+unsafe extern "win64" fn SOSetTargets(this: C, count: u32, buffers: List<This<Resource>>, offsets: *const u32) {
     let mut state = this.lock();
     let mut targets: [Option<StreamTarget>; 4] = std::array::from_fn(|_| None);
-    for i in 0..count.min(4) as usize {
-        let handle = if buffers.is_null() { 0 } else { *buffers.add(i) };
-        if handle == 0 {
-            continue;
-        }
-        let buffer = from_address::<Resource>(handle).object();
+    for (i, buffer) in list(buffers, count.min(4)).into_iter().enumerate() {
+        let Some(buffer) = buffer else { continue };
         let offset = if offsets.is_null() { 0 } else { *offsets.add(i) };
         targets[i] = Some(StreamTarget { buffer, offset, vertices: 0 });
     }
@@ -307,13 +311,12 @@ fn bind_streams(state: &mut State, mut targets: [Option<StreamTarget>; 4]) {
     }
     state.bound.stream_targets = targets;
 }
-unsafe extern "win64" fn SOGetTargets(this: C, count: u32, out: *mut usize) {
+unsafe extern "win64" fn SOGetTargets(this: C, count: u32, out: List<usize>) {
     if !out.is_null() {
         let state = this.lock();
         for i in 0..count as usize {
-            *out.add(i) = state.bound.stream_targets.get(i)
-                .and_then(Option::as_ref)
-                .map_or(0, |target| target.buffer.give());
+            let target = state.bound.stream_targets.get(i).and_then(Option::as_ref);
+            out.set(i, target.map_or(0, |target| target.buffer.give()));
         }
     }
 }
@@ -452,13 +455,13 @@ unsafe extern "win64" fn OMSetRenderTargetsAndUnorderedAccessViews(
     }
     drop(old);
 }
-unsafe extern "win64" fn OMGetRenderTargets(this: C, count: u32, targets: *mut usize, depth: *mut usize) {
+unsafe extern "win64" fn OMGetRenderTargets(this: C, count: u32, targets: List<usize>, depth: *mut usize) {
     let state = this.lock();
     give_all(&state.bound.targets, 0, count, targets);
-    give_all(std::slice::from_ref(&state.bound.depth_target), 0, 1, depth);
+    give_one(&state.bound.depth_target, depth);
 }
 unsafe extern "win64" fn OMGetRenderTargetsAndUnorderedAccessViews(
-    this: C, count: u32, targets: *mut usize, depth: *mut usize, start: u32, uav_count: u32, uavs: *mut usize,
+    this: C, count: u32, targets: List<usize>, depth: *mut usize, start: u32, uav_count: u32, uavs: List<usize>,
 ) {
     OMGetRenderTargets(this, count, targets, depth);
     give_all(&this.lock().bound.uavs[0], start, uav_count, uavs);
@@ -482,7 +485,7 @@ unsafe extern "win64" fn CSSetUnorderedAccessViews(this: C, start: u32, count: u
     drop(state);
     drop(old);
 }
-unsafe extern "win64" fn CSGetUnorderedAccessViews(this: C, start: u32, count: u32, out: *mut usize) {
+unsafe extern "win64" fn CSGetUnorderedAccessViews(this: C, start: u32, count: u32, out: List<usize>) {
     give_all(&this.lock().bound.uavs[1], start, count, out);
 }
 unsafe extern "win64" fn OMSetBlendState(this: C, blend: This<Blend>, factor: *const [f32; 4], mask: u32) {
@@ -500,7 +503,7 @@ unsafe extern "win64" fn OMSetBlendState(this: C, blend: This<Blend>, factor: *c
 }
 unsafe extern "win64" fn OMGetBlendState(this: C, out: *mut usize, factor: *mut [f32; 4], mask: *mut u32) {
     let state = this.lock();
-    give_all(std::slice::from_ref(&state.bound.blend), 0, 1, out);
+    give_one(&state.bound.blend, out);
     if !factor.is_null() {
         *factor = state.bound.blend_factor;
     }
@@ -521,7 +524,7 @@ unsafe extern "win64" fn OMSetDepthStencilState(this: C, depth: This<Depth>, ref
 }
 unsafe extern "win64" fn OMGetDepthStencilState(this: C, out: *mut usize, reference: *mut u32) {
     let state = this.lock();
-    give_all(std::slice::from_ref(&state.bound.depth), 0, 1, out);
+    give_one(&state.bound.depth, out);
     if !reference.is_null() {
         *reference = state.bound.stencil_reference;
     }
@@ -540,7 +543,7 @@ unsafe extern "win64" fn RSSetState(this: C, raster: This<Raster>) {
     drop(old);
 }
 unsafe extern "win64" fn RSGetState(this: C, out: *mut usize) {
-    give_all(std::slice::from_ref(&this.lock().bound.raster), 0, 1, out);
+    give_one(&this.lock().bound.raster, out);
 }
 /// Metal has no more viewports than Direct3D.
 unsafe fn copy_in<T: Copy>(p: *const T, count: u32) -> Vec<T> {
@@ -811,7 +814,7 @@ unsafe extern "win64" fn SetPredication(this: C, query: This<Query>, value: i32)
 }
 unsafe extern "win64" fn GetPredication(this: C, out: *mut usize, value: *mut i32) {
     let state = this.lock();
-    give_all(std::slice::from_ref(&state.bound.predicate), 0, 1, out);
+    give_one(&state.bound.predicate, out);
     if !value.is_null() {
         *value = state.bound.predicate_value;
     }
