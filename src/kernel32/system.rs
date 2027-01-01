@@ -375,6 +375,12 @@ fn system_value<T: Default>(name: &CStr) -> Option<T> {
 pub fn physical_memory() -> u64 {
     system_value(c"hw.memsize").unwrap_or(8 << 30)
 }
+fn free_percent() -> u64 {
+    system_value::<c_int>(c"kern.memorystatus_level").unwrap_or(50).clamp(1, 100) as u64
+}
+pub fn free_memory() -> u64 {
+    physical_memory() / 100 * free_percent()
+}
 /// In kilobytes.
 unsafe extern "win64" fn GetPhysicallyInstalledSystemMemory(out: *mut u64) -> Bool {
     if out.is_null() {
@@ -420,10 +426,8 @@ unsafe extern "win64" fn GlobalMemoryStatusEx(out: *mut MemoryStatus) -> Bool {
     if (*out).len as usize != size_of::<MemoryStatus>() {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let all = physical_memory();
-    // How much is free, in percent.
-    let free = system_value::<c_int>(c"kern.memorystatus_level").unwrap_or(50).clamp(1, 100) as u64;
-    let memory = [all, all / 100 * free];
+    let free = free_percent();
+    let memory = [physical_memory(), free_memory()];
     const ADDRESSES: u64 = 0x7fff_fffe_0000;
     let load = 100 - free as u32;
     out.write(MemoryStatus {

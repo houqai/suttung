@@ -6,6 +6,8 @@ use crate::modules::{api, Handle};
 use crate::sys;
 use gunnlod::once;
 
+pub mod rest;
+
 const ERROR_NOT_SUPPORTED: u32 = 50;
 
 // --- userenv ---

@@ -780,8 +780,8 @@ api! {
 struct Extension {
     name: *const i8,
     is_critical: Bool,
-    len: u32,
-    value: *const u8,
+    /// The value is a structure of its own, and begins where a pointer can.
+    value: (u32, *const u8),
 }
 narrow::unknown!(Extension);
 unsafe extern "win64" fn CertFindExtension(name: *const i8, count: u32, list: *const Extension) -> *const Extension {

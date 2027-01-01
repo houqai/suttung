@@ -246,7 +246,30 @@ static int chains(HCERTSTORE store) {
     CHECK(chain_errors(server, NULL, NULL, szOID_PKIX_KP_SERVER_AUTH) == CERT_TRUST_IS_UNTRUSTED_ROOT);
     DWORD both = CERT_TRUST_IS_UNTRUSTED_ROOT | CERT_TRUST_IS_NOT_VALID_FOR_USAGE;
     CHECK(chain_errors(server, NULL, NULL, szOID_PKIX_KP_EMAIL_PROTECTION) == both && CertFreeCertificateContext(server));
+    // An authority may sign certificates. Its extensions say so.
+    BYTE usage[2] = {9, 9};
+    CERT_INFO *info = c->pCertInfo;
+    CHECK(info->cExtension > 0 && CertVerifyTimeValidity(NULL, info) == 0);
+    for (DWORD i = 0; i < info->cExtension; i++) {
+        CHECK(!strncmp(info->rgExtension[i].pszObjId, "2.5.29.", 7) || strchr(info->rgExtension[i].pszObjId, '.'));
+        if (!strcmp(info->rgExtension[i].pszObjId, szOID_KEY_USAGE)) {
+            CHECK(CertGetIntendedKeyUsage(X509_ASN_ENCODING, info, usage, 2) && usage[1] == 0);
+            CHECK(usage[0] & CERT_KEY_CERT_SIGN_KEY_USAGE);
+        }
+    }
+    CERT_EXTENSION *last = &info->rgExtension[info->cExtension - 1];
+    CHECK(CertFindExtension(last->pszObjId, info->cExtension, info->rgExtension) == last && last->Value.cbData);
+    CHECK(!CertFindExtension("1.2.3", info->cExtension, info->rgExtension));
+    FILETIME old = {0, 0x01000000}; // in the year 1829
+    CHECK(CertVerifyTimeValidity(&old, info) == -1);
+    CHECK(CertCompareCertificateName(X509_ASN_ENCODING, &info->Issuer, &info->Subject)); // it has signed itself
+    CHECK(!CertFindChainInStore(store, X509_ASN_ENCODING, 0, CERT_CHAIN_FIND_BY_ISSUER, NULL, NULL));
+    // A program must not believe that it can take part in the checks, or that a signature is good.
+    CHECK(!CryptInstallOIDFunctionAddress(NULL, X509_ASN_ENCODING, CRYPT_OID_VERIFY_REVOCATION_FUNC, 0, NULL, 0));
+    CHECK(!CryptVerifyCertificateSignatureEx(0, X509_ASN_ENCODING, CRYPT_VERIFY_CERT_SIGN_SUBJECT_CERT, (void *)c,
+                                             CRYPT_VERIFY_CERT_SIGN_ISSUER_CERT, (void *)c, 0, NULL));
     FILETIME late = {0, 0x02400000}; // in the year 2119
+    CHECK(CertVerifyTimeValidity(&late, info) == 1);
     CHECK(chain_errors(c, NULL, &late, NULL) == CERT_TRUST_IS_NOT_TIME_VALID);
     BYTE *der = malloc(c->cbCertEncoded);
     memcpy(der, c->pbCertEncoded, c->cbCertEncoded);

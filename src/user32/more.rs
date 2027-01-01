@@ -58,7 +58,7 @@ unsafe extern "win64" fn GetWindowInfo(hwnd: Hwnd, out: *mut WindowInfo) -> Bool
 }
 
 /// The session of the user, which can show windows.
-const STATION: usize = 0x5e90_0000;
+pub const STATION: usize = 0x5e90_0000;
 unsafe extern "win64" fn GetProcessWindowStation() -> usize {
     STATION
 }

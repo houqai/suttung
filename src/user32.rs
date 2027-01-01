@@ -20,6 +20,7 @@ pub mod input;
 mod menus;
 pub mod messages;
 mod more;
+pub use more::STATION;
 pub mod paint;
 mod pointer;
 pub mod procedure;

@@ -38,7 +38,7 @@ pub const ERROR_INVALID_HANDLE: u32 = 6;
 pub const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 const ERROR_BAD_LENGTH: u32 = 24;
 const ERROR_GEN_FAILURE: u32 = 31;
-const ERROR_NOT_SUPPORTED: u32 = 50;
+pub const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_FILE_EXISTS: u32 = 80;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -593,9 +593,9 @@ pub struct MemoryBasicInformation {
     allocation_protect: u32,
     partition: narrow::types::OnlyWide<u16>,
     size: usize,
-    state: u32,
-    protect: u32,
-    kind: u32,
+    pub state: u32,
+    pub protect: u32,
+    pub kind: u32,
 }
 narrow::shape!(MemoryBasicInformation { base: usize, allocation_base: usize, allocation_protect: u32, partition: narrow::types::OnlyWide<u16>,
     size: usize, state: u32, protect: u32, kind: u32 });
@@ -616,7 +616,7 @@ unsafe extern "win64" fn VirtualQuery(addr: usize, out: *mut MemoryBasicInformat
     out.write(info);
     n
 }
-unsafe fn query_memory(addr: usize) -> Option<MemoryBasicInformation> {
+pub unsafe fn query_memory(addr: usize) -> Option<MemoryBasicInformation> {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_FREE: u32 = 0x1_0000;
     const MEM_RESERVE: u32 = 0x2000;
@@ -818,7 +818,7 @@ pub fn file_time(time: std::time::SystemTime) -> u64 {
     let since = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     UNIX_EPOCH + (since.as_nanos() / 100) as u64
 }
-unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
+pub unsafe extern "win64" fn GetSystemTimeAsFileTime(out: *mut u64) {
     out.write_unaligned(file_time(std::time::SystemTime::now()))
 }
 

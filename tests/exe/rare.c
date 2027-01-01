@@ -454,6 +454,17 @@ static void rights_of_files(void) {
     HANDLE request = PowerCreateRequest(&reason);
     CHECK(request && request != INVALID_HANDLE_VALUE && PowerSetRequest(request, PowerRequestDisplayRequired));
     CHECK(PowerClearRequest(request, PowerRequestDisplayRequired) && CloseHandle(request) && !PowerSetRequest(NULL, 0));
+    // Which pages are in memory: one that is used, one that is not, and one that does not exist.
+    // They are far apart, since pages of a Mac are larger.
+    BYTE *pages = VirtualAlloc(NULL, 0x80000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    pages[5] = 1;
+    struct { void *at; ULONG_PTR flags; } set[] = {{pages + 5, 9}, {pages + 0x40000, 9}, {(void *)0x10, 9}};
+    BOOL (WINAPI *in_memory)(HANDLE, void *, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "K32QueryWorkingSetEx");
+    CHECK(in_memory && in_memory(GetCurrentProcess(), set, sizeof set) && !in_memory(GetCurrentProcess(), set, 7));
+    CHECK((set[0].flags & 1) && (set[0].flags >> 4 & 0x7ff) == PAGE_READWRITE && !(set[1].flags & 1) && !set[2].flags);
+    SIZE_T numbers[13];
+    BOOL (WINAPI *performance)(void *, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32"), "K32GetPerformanceInfo");
+    CHECK(performance && performance(numbers, sizeof numbers) && numbers[10] == 0x1000 && numbers[4] > numbers[5] && numbers[5]);
     HDC screen = GetDC(NULL), memory = CreateCompatibleDC(screen);
     CHECK(WindowFromDC(screen) == GetDesktopWindow() && !WindowFromDC(memory) && DeleteDC(memory) && ReleaseDC(NULL, screen));
     // There is a DLL for OpenGL, which says that it can make no context.

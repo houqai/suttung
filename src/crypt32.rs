@@ -18,7 +18,9 @@ api! {
     CertFreeCertificateContext CertDuplicateCertificateContext CertGetCertificateContextProperty
     CertAddEncodedCertificateToStore CertAddCertificateContextToStore
     CertGetCertificateChain CertDuplicateCertificateChain CertFreeCertificateChain
-    CertVerifyCertificateChainPolicy
+    CertVerifyCertificateChainPolicy CertVerifyTimeValidity CertCompareCertificateName CertGetIntendedKeyUsage
+    CertSetCertificateContextProperty CertFindChainInStore CryptAcquireCertificatePrivateKey
+    CryptInstallOIDFunctionAddress CryptVerifyCertificateSignatureEx
     CertNameToStrA CertNameToStrW
     CryptQueryObject CryptMsgOpenToDecode CryptMsgUpdate CryptMsgGetParam CryptMsgClose CryptDecodeObjectEx
     CryptMemAlloc CryptMemRealloc CryptMemFree CryptProtectData CryptUnprotectData
@@ -153,6 +155,8 @@ narrow::unknown!(Certificate);
 /// Where these are in CERT_INFO, in words.
 const INFO_SERIAL: usize = 1;
 const INFO_ISSUER: usize = 6;
+const INFO_TIMES: usize = 8;
+const INFO_EXTENSIONS: usize = 24;
 const INFO_WORDS: usize = 26;
 
 fn certificate_info(from: &[u8]) -> Option<Vec<u64>> {
@@ -172,7 +176,21 @@ fn certificate_info(from: &[u8]) -> Option<Vec<u64>> {
         let (unused, bits) = key.get(1)?.body.split_first()?;
         info.extend(b.blob(bits));
         info.push(u64::from(*unused));
-        info.extend([0; 8]); // unique identifiers, which nobody has, and extensions
+        info.extend([0; 6]); // unique identifiers, which nobody has
+        const EXTENSIONS: u8 = 0xa3;
+        const BOOLEAN: u8 = 1;
+        let extensions = match list.iter().find(|i| i.tag == EXTENSIONS) {
+            Some(all) => items(item(all.body)?.body)?,
+            None => Vec::new(),
+        };
+        let mut all = Vec::new();
+        for extension in &extensions {
+            let parts = items(extension.body)?;
+            let is_critical = parts.get(1).is_some_and(|p| p.tag == BOOLEAN && p.body != [0]);
+            let [len, at] = b.blob(parts.last()?.body);
+            all.extend([b.name(parts.first()?.body), u64::from(is_critical), len, at]);
+        }
+        info.extend([extensions.len() as u64, if all.is_empty() { 0 } else { b.words(&all) }]);
         Some(b.finish(&info))
     };
     // The addresses inside depend on where it is.
@@ -672,6 +690,72 @@ unsafe extern "win64" fn CertFreeCertificateChain(chain: *mut ChainContext) {
             CertFreeCertificateContext(element.certificate);
         }
     }
+}
+
+/// -1 if the certificate is not valid yet, and 1 if it is no longer.
+unsafe extern "win64" fn CertVerifyTimeValidity(at: *const u64, info: *const u64) -> i32 {
+    let mut now = 0u64;
+    if at.is_null() {
+        crate::kernel32::GetSystemTimeAsFileTime(&mut now);
+    } else {
+        now = at.read_unaligned();
+    }
+    let [from, to] = [0, 1].map(|i| *info.add(INFO_TIMES + i));
+    if now < from { -1 } else { (now > to) as i32 }
+}
+unsafe extern "win64" fn CertCompareCertificateName(_encoding: u32, a: *const Blob, b: *const Blob) -> Bool {
+    ((*a).get() == (*b).get()) as Bool
+}
+/// The bits for what the key may be used for. Without them the last error is 0.
+unsafe extern "win64" fn CertGetIntendedKeyUsage(_encoding: u32, info: *const u64, out: *mut u8, room: u32) -> Bool {
+    const KEY_USAGE: &str = "2.5.29.15";
+    std::ptr::write_bytes(out, 0, room as usize);
+    let count = *info.add(INFO_EXTENSIONS) as u32 as usize;
+    for i in 0..count {
+        let extension = (*info.add(INFO_EXTENSIONS + 1) as *const u64).add(i * 4);
+        if str_a(*extension as *const i8) != KEY_USAGE {
+            continue;
+        }
+        let value = (*extension.add(2).cast::<Blob>()).get();
+        // The first byte tells how many bits at the end are not used.
+        let Some((_, bits)) = item(value).and_then(|i| i.body.split_first()) else { break };
+        out.copy_from_nonoverlapping(bits.as_ptr(), bits.len().min(room as usize));
+        return 1;
+    }
+    fail(0, 0)
+}
+/// Our certificates only have the properties that can be worked out from them.
+unsafe extern "win64" fn CertSetCertificateContextProperty(_: *const Certificate, id: u32, _flags: u32, _data: usize) -> Bool {
+    gunnlod::once(format!("suttung: property {id} of certificates cannot be set"));
+    fail(crate::kernel32::ERROR_NOT_SUPPORTED, 0)
+}
+/// Looks for certificates that tell a server who the user is. There are none, since we have no private keys.
+unsafe extern "win64" fn CertFindChainInStore(
+    _store: Handle, _encoding: u32, _flags: u32, _kind: u32, _wanted: usize, previous: *mut ChainContext,
+) -> *mut ChainContext {
+    CertFreeCertificateChain(previous);
+    fail(CRYPT_E_NOT_FOUND, std::ptr::null_mut())
+}
+unsafe extern "win64" fn CryptAcquireCertificatePrivateKey(
+    _: *const Certificate, _flags: u32, _parameters: usize, _key: usize, _kind: usize, _must_free: usize,
+) -> Bool {
+    const CRYPT_E_NO_KEY_PROPERTY: u32 = 0x8009_200b;
+    fail(CRYPT_E_NO_KEY_PROPERTY, 0)
+}
+/// Chromium wants its own list of revoked certificates to be asked too. macOS checks the chains, and never asks the
+/// program, so it must not believe that.
+unsafe extern "win64" fn CryptInstallOIDFunctionAddress(
+    _module: Handle, _encoding: u32, _name: usize, _count: u32, _functions: usize, _flags: u32,
+) -> Bool {
+    gunnlod::once("suttung: programs cannot take part in checking certificates".into());
+    fail(crate::kernel32::ERROR_NOT_SUPPORTED, 0)
+}
+/// Never says that a signature is good without a check.
+unsafe extern "win64" fn CryptVerifyCertificateSignatureEx(
+    _provider: usize, _encoding: u32, _kind: u32, _subject: usize, _issuer_kind: u32, _issuer: usize, _flags: u32, _extra: usize,
+) -> Bool {
+    gunnlod::once("suttung: CryptVerifyCertificateSignatureEx is not supported".into());
+    fail(crate::kernel32::ERROR_NOT_SUPPORTED, 0)
 }
 
 unsafe extern "win64" fn CertGetCertificateContextProperty(
