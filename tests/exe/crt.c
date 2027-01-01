@@ -132,6 +132,12 @@ int main(int argc, char **argv) {
     struct { struct tm tm; int guard; } local = {*localtime(&day), 1234};
     CHECK(mktime(&local.tm) == day && local.guard == 1234);
     CHECK(getenv("SUTTUNG_TEST") && !strcmp(getenv("suttung_test"), "yes"));
+    // The variables of every Windows are there for all ways to ask, and later changes are seen.
+    CHECK(getenv("APPDATA") && !strncmp(getenv("APPDATA"), "C:\\", 3));
+    int has_folder = 0;
+    for (char **e = _environ; *e; e++) has_folder |= !_strnicmp(*e, "APPDATA=C:\\", 11);
+    CHECK(has_folder);
+    CHECK(!_putenv("SUTTUNG_NEW=1") && getenv("SUTTUNG_NEW") && !strcmp(getenv("SUTTUNG_NEW"), "1"));
 
     CHECK(scanf("%d %63s", &a, buf) == 2);
     printf("read %d %s, argc=%d argv[1]=%s\n", a, buf, argc, argv[1]);

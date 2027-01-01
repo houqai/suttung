@@ -813,7 +813,7 @@ unsafe extern "win64" fn StreamClone(this: com::This<GlobalStream>, out: *mut us
     com::Ref::new(GlobalStream { buffer: this.buffer.clone(), at: std::sync::Mutex::new(at) }).give_to(out);
     S_OK
 }
-unsafe extern "win64" fn CreateStreamOnHGlobal(handle: *mut c_void, delete_on_release: Bool, out: *mut usize) -> u32 {
+pub unsafe extern "win64" fn CreateStreamOnHGlobal(handle: *mut c_void, delete_on_release: Bool, out: *mut usize) -> u32 {
     if out.is_null() {
         return E_INVALIDARG;
     }

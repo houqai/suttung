@@ -1152,8 +1152,11 @@ unsafe extern "win64" fn IsZoomed(hwnd: Hwnd) -> Bool {
 unsafe extern "win64" fn BringWindowToTop(hwnd: Hwnd) -> Bool {
     set_position(hwnd, HWND_TOP, Rect::default(), SWP_NOMOVE | SWP_NOSIZE, false) as Bool
 }
+pub fn exists(hwnd: Hwnd) -> bool {
+    hwnd == DESKTOP || state().get(hwnd).is_some()
+}
 unsafe extern "win64" fn IsWindow(hwnd: Hwnd) -> Bool {
-    (hwnd == DESKTOP || state().get(hwnd).is_some()) as Bool
+    exists(hwnd) as Bool
 }
 unsafe extern "win64" fn IsWindowVisible(hwnd: Hwnd) -> Bool {
     (hwnd == DESKTOP || state().is_shown(hwnd)) as Bool

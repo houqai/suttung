@@ -59,6 +59,7 @@ test profile and compares it with the local build.
 | `src/dwrite.rs`, `src/dwrite/` | DirectWrite on Core Text |
 | `src/wic.rs`, `src/wic/` | The Windows Imaging Component on ImageIO |
 | `src/ole32.rs`, `src/shell.rs`, `src/small.rs` | COM basics, and small parts of other system DLLs |
+| `src/browser.rs` | Functions that mostly Chromium asks for |
 | `src/media.rs` | Movies: Media Foundation on top of AVFoundation |
 | `src/about.rs`, `src/bundle.rs` | The name and the icon of the program, and an application of macOS that shows them |
 | `src/net.rs`, `src/net/` | Sockets, names and network adapters on those of macOS, and WinHTTP on CFNetwork |

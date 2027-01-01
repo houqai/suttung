@@ -292,6 +292,36 @@ static void coming_back(void) {
     }
 }
 
+/// Asks the kernel without ntdll, over and over.
+static volatile LONG is_over;
+static DWORD WINAPI asks(void *unused) {
+    DWORD wrong = 0;
+    while (!is_over) {
+        MEMORY_BASIC_INFORMATION info = {0};
+        register void *address __asm__("r8") = NULL;
+        register void *out __asm__("r9") = &info;
+        LONG_PTR status = 0x23; // NtQueryVirtualMemory
+        __asm__ volatile("sub $0x40, %%rsp\n movq %4, 0x28(%%rsp)\n movq $0, 0x30(%%rsp)\n mov $-1, %%r10\n"
+            "mov %5, %%rdx\n syscall\n add $0x40, %%rsp"
+            : "+a"(status) : "r"(address), "r"(out), "0"(status), "r"(sizeof info), "r"((void *)asks)
+            : "rcx", "rdx", "r10", "r11", "memory");
+        wrong += status != 0 || info.Type != MEM_IMAGE;
+    }
+    return wrong;
+}
+/// A thread may be suspended right at its system call. Both are signals of macOS, which then come together.
+static void system_calls(void) {
+    HANDLE h = CreateThread(NULL, 0, asks, NULL, 0, NULL);
+    CONTEXT c = {.ContextFlags = CONTEXT_FULL};
+    for (ULONGLONG end = GetTickCount64() + 1500; GetTickCount64() < end;) {
+        SuspendThread(h), GetThreadContext(h, &c), ResumeThread(h);
+    }
+    is_over = 1;
+    DWORD wrong = 1;
+    CHECK(WaitForSingleObject(h, 5000) == 0 && GetExitCodeThread(h, &wrong) && wrong == 0);
+    CloseHandle(h);
+}
+
 static void priorities(void) {
     HANDLE me = GetCurrentThread();
     CHECK(GetThreadPriority(me) == THREAD_PRIORITY_NORMAL);
@@ -340,6 +370,7 @@ int main(void) {
     changing_registers();
     breakpoints();
     coming_back();
+    system_calls();
     priorities();
     files();
     puts(failures ? "failed" : "done");

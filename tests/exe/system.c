@@ -193,6 +193,17 @@ static void listing(void) {
         HANDLE h = CreateFileW(folder, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
         CHECK(h != INVALID_HANDLE_VALUE);
         ULONG_PTR io[2];
+        // Node.js asks for everything about a file at once, and for the number of its volume.
+        typedef LONG(NTAPI * About)(HANDLE, void *, void *, ULONG, int);
+        About about = (About)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationFile");
+        About volume = (About)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryVolumeInformationFile");
+        DECLSPEC_ALIGN(8) BYTE all[104];
+        DWORD of_volume[6];
+        BY_HANDLE_FILE_INFORMATION same;
+        CHECK(GetFileInformationByHandle(h, &same) && about && volume);
+        CHECK(about(h, io, all, sizeof all, 18) == (LONG)0x80000005 && *(DWORD *)(all + 32) == FILE_ATTRIBUTE_DIRECTORY);
+        CHECK(all[61] == 1 && *(DWORD *)(all + 64) == same.nFileIndexLow && *(WCHAR *)(all + 100) == L'\\');
+        CHECK(!volume(h, io, of_volume, sizeof of_volume, 1) && of_volume[2] == same.dwVolumeSerialNumber);
         DECLSPEC_ALIGN(8) BYTE buffer[200]; // too small for all of them
         int files = 0, folders = 0, calls = 0;
         LONG status;

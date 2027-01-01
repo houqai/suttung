@@ -353,7 +353,6 @@ struct Globals {
     wargv: usize,
     environ: usize,
     wide_environ: usize,
-    env: Vec<(String, CString)>,
 }
 static GLOBALS: OnceLock<Globals> = OnceLock::new();
 
@@ -364,8 +363,11 @@ pub fn init(args: &[String]) {
     let pointers = |list: Vec<usize>| Box::leak(as_read(list).into_boxed_slice()).as_ptr() as usize;
     let narrow = |s: &str| CString::new(s).map_or(0, |s| s.into_raw() as usize);
     let wide = |s: &String| pointers_u16(s);
+    // Python looks for its variables in this list only, so those that every Windows has must be there too.
+    let usual = crate::kernel32::system::missing_variables().into_iter().map(|(k, v)| (k.to_string(), v));
     let vars: Vec<(String, String)> = std::env::vars_os()
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .chain(usual)
         .collect();
     let _ = GLOBALS.set(Globals {
         argc: args.len() as c_int,
@@ -373,7 +375,6 @@ pub fn init(args: &[String]) {
         wargv: pointers(args.iter().map(wide).chain([0]).collect()),
         environ: pointers(vars.iter().map(|(k, v)| narrow(&format!("{k}={v}"))).chain([0]).collect()),
         wide_environ: pointers(vars.iter().map(|(k, v)| pointers_u16(&format!("{k}={v}"))).chain([0]).collect()),
-        env: vars.into_iter().filter_map(|(k, v)| Some((k, CString::new(v).ok()?))).collect(),
     });
 }
 fn pointers_u16(s: &str) -> usize {
@@ -416,9 +417,11 @@ unsafe extern "win64" fn _get_initial_wide_environment() -> usize {
 }
 /// Names are not case-sensitive on Windows.
 unsafe extern "win64" fn getenv(name: Str) -> Str {
-    let name = str_a(name);
-    let found = globals().env.iter().find(|(k, _)| k.eq_ignore_ascii_case(&name));
-    found.map_or(std::ptr::null(), |(_, v)| v.as_ptr())
+    /// The result stays valid, also when the variable changes.
+    static KNOWN: Mutex<Option<HashMap<String, &'static CStr>>> = Mutex::new(None);
+    let Some((_, value)) = crate::kernel32::system::variable(&str_a(name)) else { return std::ptr::null() };
+    let Ok(text) = CString::new(value.as_str()) else { return std::ptr::null() };
+    KNOWN.lock().unwrap().get_or_insert_default().entry(value).or_insert_with(|| Box::leak(text.into_boxed_c_str())).as_ptr()
 }
 
 static COMMODE: AtomicU32 = AtomicU32::new(0);

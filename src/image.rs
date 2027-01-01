@@ -196,7 +196,8 @@ impl Image {
 
     pub fn protect(&self, pe: &Pe) -> Result<(), String> {
         for s in &pe.sections {
-            let len = page_up(s.virtual_size.max(s.file_size));
+            // As in `map`. Godot puts a whole game into a section that is only a few bytes long in memory.
+            let len = page_up(if s.virtual_size == 0 { s.file_size } else { s.virtual_size });
             if len == 0 {
                 continue;
             }
@@ -275,7 +276,11 @@ pub fn missing_stub(name: &str) -> Vec<u8> {
     stub.extend([0xff, 0xe0]); // jmp rax
     stub
 }
-pub unsafe extern "win64" fn missing_import(name: *const c_char) -> ! {
+/// Ends the program. With `SUTTUNG_MISSING=survive` it goes on with the result 0, which shows in one run what else is missing.
+pub unsafe extern "win64" fn missing_import(name: *const c_char) -> u64 {
     eprintln!("suttung: called unimplemented function {}", CStr::from_ptr(name).to_string_lossy());
+    if std::env::var_os("SUTTUNG_MISSING").is_some_and(|v| v == "survive") {
+        return 0;
+    }
     std::process::exit(crate::EXIT_LOADER_ERROR);
 }

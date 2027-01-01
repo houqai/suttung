@@ -116,7 +116,7 @@ unsafe extern "win64" fn GetFileTime(h: Handle, created: *mut u64, used: *mut u6
     }
     1
 }
-unsafe extern "win64" fn GetFileType(h: Handle) -> u32 {
+pub unsafe extern "win64" fn GetFileType(h: Handle) -> u32 {
     const FILE_TYPE_DISK: u32 = 1;
     const FILE_TYPE_CHAR: u32 = 2;
     const FILE_TYPE_PIPE: u32 = 3;

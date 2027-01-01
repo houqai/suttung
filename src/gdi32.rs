@@ -477,6 +477,9 @@ pub fn window_dc(hwnd: Hwnd, flags: u32, paint: Option<Region>) -> Handle {
 pub fn screen_dc() -> Handle {
     new_dc(Target::Screen)
 }
+pub fn is_screen(dc: Handle) -> bool {
+    with(dc, false, |dc| matches!(dc.target, Target::Screen))
+}
 /// The window that a device context draws to.
 pub fn window_of(dc: Handle) -> Option<Hwnd> {
     with(dc, None, |dc| match &dc.target {

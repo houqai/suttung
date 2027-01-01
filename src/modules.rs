@@ -1,6 +1,6 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
 use crate::facade::Facade;
-use crate::{exceptions, gdi32, graphics, kernel32, locks, media, mscoree, net, old, ole32, registry, security, shell, small, steam, sync, thread, ucrt, user32, winmm};
+use crate::{browser, exceptions, gdi32, graphics, kernel32, locks, media, mscoree, net, old, ole32, registry, security, shell, small, steam, sync, thread, ucrt, user32, winmm};
 use crate::{gamepad, hashes, notices, peb, rare, trace};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -72,21 +72,29 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| exceptions::lookup(name))
         .or_else(|| notices::lookup(name))
         .or_else(|| rare::lookup_kernel(name))
+        .or_else(|| browser::lookup_kernel(name))
         .or_else(|| crate::x86::lookup(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 66] = [
+static BUILTINS: [Builtin; 69] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| crate::x86::runtime::lookup(name).or_else(|| ucrt::lookup(name)).or_else(|| exceptions::lookup(name))),
     dll(&["ntdll"], lookup_system),
-    dll(&["user32"], |name| user32::lookup(name).or_else(|| rare::lookup_user(name)).or_else(|| old::lookup_user(name))),
+    dll(&["user32"], |name| user32::lookup(name).or_else(|| rare::lookup_user(name)).or_else(|| old::lookup_user(name)).or_else(|| browser::lookup_user(name))),
     dll(&["gdi32", "gdi32full", "msimg32"], |name| gdi32::lookup(name).or_else(|| old::lookup_gdi(name))),
     dll(&["winmm"], |name| winmm::lookup(name).or_else(|| old::lookup_media(name)).or_else(|| crate::mmio::lookup(name))),
     dll(&["ole32", "combase"], |name| ole32::lookup(name).or_else(|| old::lookup_ole(name))),
     Builtin { names: &["oleaut32"], lookup: |name| ole32::lookup(name).or_else(|| old::lookup_ole(name)), ordinals: ole32::OLEAUT32_ORDINALS },
-    dll(&["shell32"], |name| shell::lookup(name).or_else(|| old::lookup_shell(name)).or_else(|| rare::lookup_shell(name))),
-    dll(&["advapi32"], |name| shell::lookup(name).or_else(|| rare::lookup_passwords(name)).or_else(|| registry::lookup(name)).or_else(|| hashes::lookup_old(name)).or_else(|| rare::lookup_keys(name)).or_else(|| security::lookup(name))),
+    Builtin {
+        names: &["shell32"],
+        lookup: |name| {
+            let found = shell::lookup(name).or_else(|| old::lookup_shell(name)).or_else(|| rare::lookup_shell(name));
+            found.or_else(|| crate::properties::lookup(name)).or_else(|| browser::lookup_shell(name))
+        },
+        ordinals: browser::SHELL32_ORDINALS,
+    },
+    dll(&["advapi32"], |name| shell::lookup(name).or_else(|| rare::lookup_passwords(name)).or_else(|| registry::lookup(name)).or_else(|| hashes::lookup_old(name)).or_else(|| rare::lookup_keys(name)).or_else(|| security::lookup(name)).or_else(|| browser::lookup_registry(name))),
     dll(&["mpr"], old::lookup_network_drives),
     dll(&["winspool.drv", "winspool"], old::lookup_printers),
     dll(&["comdlg32", "oledlg"], old::lookup_dialogs),
@@ -109,24 +117,27 @@ static BUILTINS: [Builtin; 66] = [
         ],
         |name| graphics::lookup_compiler(name).or_else(|| crate::hlsl::lookup_compiler(name)),
     ),
-    Builtin { names: &["ws2_32", "wsock32"], lookup: net::lookup, ordinals: net::ORDINALS },
+    Builtin { names: &["ws2_32", "wsock32"], lookup: |name| net::lookup(name).or_else(|| browser::lookup_services(name)), ordinals: net::ORDINALS },
     dll(&["mswsock"], net::lookup),
     dll(&["mscoree"], mscoree::lookup),
     dll(&["winhttp"], net::http::lookup),
-    dll(&["iphlpapi"], |name| net::lookup_adapters(name).or_else(|| rare::lookup_routes(name))),
+    dll(&["iphlpapi"], |name| net::lookup_adapters(name).or_else(|| rare::lookup_routes(name)).or_else(|| browser::lookup_network(name))),
     dll(&["crypt32"], |name| crate::crypt32::lookup(name).or_else(|| rare::lookup_certificates(name))),
     dll(&["bcrypt"], |name| hashes::lookup(name).or_else(|| crate::ciphers::lookup(name))),
     dll(&["pdh"], rare::lookup_counters),
     dll(&["faultrep"], rare::lookup_reports),
+    dll(&["opengl32"], crate::opengl::lookup),
+    dll(&["userenv"], browser::lookup_userenv),
+    dll(&["oleacc"], browser::lookup_reading),
     dll(&["dwmapi"], small::lookup),
     dll(&["uxtheme"], small::lookup),
     dll(&["uiautomationcore"], small::lookup),
-    Builtin { names: &["shlwapi"], lookup: |name| small::lookup(name).or_else(|| registry::lookup(name)).or_else(|| rare::lookup_paths(name)), ordinals: small::SHLWAPI_ORDINALS },
+    Builtin { names: &["shlwapi"], lookup: |name| small::lookup(name).or_else(|| registry::lookup(name)).or_else(|| rare::lookup_paths(name)).or_else(|| browser::lookup_paths(name)), ordinals: small::SHLWAPI_ORDINALS },
     dll(&["dinput8"], user32::direct_input::lookup),
     dll(&["hid"], small::lookup),
     dll(&["propsys"], small::lookup),
     dll(&["dbghelp"], |name| small::lookup(name).or_else(|| rare::lookup_symbols(name))),
-    dll(&["secur32", "sspicli", "security"], crate::schannel::lookup),
+    dll(&["secur32", "sspicli", "security"], |name| crate::schannel::lookup(name).or_else(|| browser::lookup_names(name))),
     dll(&["wininet"], small::lookup),
     dll(&["avrt"], small::lookup),
     dll(&["mfplat"], media::lookup),
@@ -140,7 +151,7 @@ static BUILTINS: [Builtin; 66] = [
     dll(&["sensapi"], rare::lookup_system),
     dll(&["sfc", "sfc_os"], rare::lookup_system),
     dll(&["tbs"], rare::lookup_system),
-    dll(&["netapi32"], rare::lookup_network),
+    dll(&["netapi32"], |name| rare::lookup_network(name).or_else(|| browser::lookup_accounts(name))),
     dll(&["powrprof"], rare::lookup_power),
     dll(&["wevtapi"], rare::lookup_system),
     dll(&["wintrust"], crate::wintrust::lookup),

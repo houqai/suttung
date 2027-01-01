@@ -15,6 +15,7 @@ const ERROR_NOT_SUPPORTED: u32 = 50;
 api! {
     lookup_kernel: CreateActCtxW ActivateActCtx DeactivateActCtx ReleaseActCtx StartThreadpoolIo
     CreateJobObjectA CreateJobObjectW AssignProcessToJobObject SetInformationJobObject
+    PowerCreateRequest PowerSetRequest PowerClearRequest
     GetNumaNodeProcessorMask GetNumaNodeProcessorMaskEx GetNumaProcessorNode GetNumaProcessorNodeEx
     GetThreadIdealProcessorEx QueryUnbiasedInterruptTime GetProcessIoCounters QueryProcessCycleTime
     QueryIdleProcessorCycleTime GetCurrentThreadStackLimits GetThreadErrorMode FatalAppExitA GetSystemFirmwareTable
@@ -138,6 +139,21 @@ unsafe extern "win64" fn AssignProcessToJobObject(job: Handle, _process: Handle)
 }
 unsafe extern "win64" fn SetInformationJobObject(job: Handle, _kind: u32, _data: usize, _len: u32) -> Bool {
     job_answer(job)
+}
+
+/// Programs ask with these that the computer stays awake. Like with SetThreadExecutionState, macOS decides alone.
+struct PowerRequest;
+unsafe extern "win64" fn PowerCreateRequest(_reason: usize) -> Handle {
+    crate::sync::create(None, crate::sync::Kind::Other(std::sync::Arc::new(PowerRequest)))
+}
+unsafe extern "win64" fn PowerSetRequest(request: Handle, _kind: u32) -> Bool {
+    match crate::sync::other::<PowerRequest>(request) {
+        Some(_) => 1,
+        None => fail(ERROR_INVALID_HANDLE, 0),
+    }
+}
+unsafe extern "win64" fn PowerClearRequest(request: Handle, kind: u32) -> Bool {
+    PowerSetRequest(request, kind)
 }
 
 /// GROUP_AFFINITY. All processors are in one group and near all memory.
@@ -420,7 +436,7 @@ unsafe extern "win64" fn wsprintfW(_out: *mut u16, _format: *const u16) -> c_int
 
 api! {
     lookup_paths: PathCombineA PathCombineW PathCanonicalizeA PathCanonicalizeW PathRenameExtensionW PathStripPathA PathRemoveFileSpecA PathFindExtensionW PathRemoveExtensionW
-    PathStripToRootA PathStripToRootW PathIsUNCA PathIsUNCW SHStrDupW AssocQueryStringW
+    PathStripToRootA PathStripToRootW PathSkipRootA PathSkipRootW PathIsUNCA PathIsUNCW SHStrDupW AssocQueryStringW
 }
 unsafe extern "win64" fn PathIsUNCA(path: *const i8) -> Bool {
     (!path.is_null() && str_a(path).starts_with("\\\\")) as Bool
@@ -576,6 +592,25 @@ fn root_of(text: &str) -> Option<usize> {
     } else {
         return None;
     })
+}
+/// How much of a path comes before its first folder, with the slash. `C:` alone has no root to skip.
+fn skipped_by(text: &str) -> Option<usize> {
+    let end = root_of(text)?;
+    if text.starts_with("\\\\") {
+        return Some(if text[end..].starts_with('\\') { end + 1 } else { end });
+    }
+    (end == 3).then_some(end)
+}
+unsafe extern "win64" fn PathSkipRootA(path: *const u8) -> *const u8 {
+    let end = if path.is_null() { None } else { skipped_by(&str_a(path.cast())) };
+    end.map_or(std::ptr::null(), |end| path.add(end))
+}
+unsafe extern "win64" fn PathSkipRootW(path: *const u16) -> *const u16 {
+    if path.is_null() {
+        return path;
+    }
+    let text = str_w(path);
+    skipped_by(&text).map_or(std::ptr::null(), |end| path.add(text[..end].encode_utf16().count()))
 }
 unsafe extern "win64" fn PathStripToRootA(path: *mut u8) -> Bool {
     if path.is_null() {
@@ -737,7 +772,7 @@ unsafe extern "win64" fn EvtSubscribe(
 // --- crypt32 ---
 
 api! {
-    lookup_certificates: CertFindExtension CryptStringToBinaryA CryptStringToBinaryW CertFreeCRLContext CertFreeCTLContext
+    lookup_certificates: CertFindExtension CryptStringToBinaryA CryptStringToBinaryW CryptBinaryToStringA CryptBinaryToStringW CertFreeCRLContext CertFreeCTLContext
     CertFreeCertificateChainEngine CertCreateCertificateChainEngine CertGetNameStringA CertGetNameStringW PFXImportCertStore
 }
 /// CERT_EXTENSION: the name, whether it is critical, and the value.
@@ -832,6 +867,77 @@ unsafe extern "win64" fn CryptStringToBinaryW(
     };
     string_to_binary(&text, kind, out, size, skipped, used)
 }
+/// The opposite: text in lines, as base64 with 64 characters in each, or as hexadecimal numbers with 16.
+fn encode(data: &[u8], kind: u32) -> Option<String> {
+    const HEADER: u32 = 0;
+    const BASE64: u32 = 1;
+    const HEX: u32 = 4;
+    const HEX_RAW: u32 = 12;
+    const ONE_LINE: u32 = 0x4000_0000;
+    const ONLY_LF: u32 = 0x8000_0000;
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let end = if kind & ONE_LINE != 0 { "" } else if kind & ONLY_LF != 0 { "\n" } else { "\r\n" };
+    let kind = kind & !(ONE_LINE | ONLY_LF);
+    let lines: Vec<String> = match kind {
+        HEADER | BASE64 => data.chunks(48).map(|line| {
+            line.chunks(3).flat_map(|three| {
+                let at = |i: usize| u32::from(three.get(i).copied().unwrap_or(0));
+                let all = at(0) << 16 | at(1) << 8 | at(2);
+                let letter = move |i: usize| ALPHABET[(all >> (18 - 6 * i) & 63) as usize] as char;
+                let len = three.len();
+                (0..4).map(move |i| if i <= len { letter(i) } else { '=' })
+            }).collect()
+        }).collect(),
+        HEX => data.chunks(16).map(|line| {
+            let halves: Vec<String> = line.chunks(8).map(|half| {
+                half.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+            }).collect();
+            halves.join("  ")
+        }).collect(),
+        HEX_RAW => vec![data.iter().map(|b| format!("{b:02x}")).collect()],
+        _ => return None,
+    };
+    // Without ends of lines, numbers still need something between them.
+    let between = if kind == HEX && end.is_empty() { " " } else { end };
+    let body = lines.join(between) + end;
+    Some(if kind == HEADER {
+        format!("-----BEGIN CERTIFICATE-----{end}{body}-----END CERTIFICATE-----{end}")
+    } else {
+        body
+    })
+}
+/// The size counts the 0 at the end only if the text was not written.
+unsafe fn binary_to_string<T: Copy>(
+    data: *const u8, len: u32, kind: u32, out: *mut T, size: *mut u32, unit: impl Fn(u8) -> T,
+) -> Bool {
+    const ERROR_MORE_DATA: u32 = 234;
+    if data.is_null() || size.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let Some(text) = encode(std::slice::from_raw_parts(data, len as usize), kind) else {
+        once(format!("suttung: CryptBinaryToString cannot make the kind {kind:#x}"));
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    };
+    let needed = text.len() as u32 + 1;
+    let room = std::mem::replace(&mut *size, needed);
+    if out.is_null() {
+        return 1;
+    }
+    if room < needed {
+        return fail(ERROR_MORE_DATA, 0);
+    }
+    for (i, byte) in text.bytes().chain([0]).enumerate() {
+        *out.add(i) = unit(byte);
+    }
+    *size = needed - 1;
+    1
+}
+unsafe extern "win64" fn CryptBinaryToStringA(data: *const u8, len: u32, kind: u32, out: *mut u8, size: *mut u32) -> Bool {
+    binary_to_string(data, len, kind, out, size, |b| b)
+}
+unsafe extern "win64" fn CryptBinaryToStringW(data: *const u8, len: u32, kind: u32, out: *mut u16, size: *mut u32) -> Bool {
+    binary_to_string(data, len, kind, out, size, u16::from)
+}
 /// Nobody can have these objects.
 unsafe extern "win64" fn CertFreeCRLContext(_list: usize) -> Bool {
     1
@@ -884,7 +990,8 @@ unsafe extern "win64" fn NetShareGetInfo(_server: usize, _name: usize, _level: u
     }
     NERR_NET_NAME_NOT_FOUND
 }
-unsafe extern "win64" fn NetApiBufferFree(_buffer: usize) -> u32 {
+unsafe extern "win64" fn NetApiBufferFree(buffer: *mut c_void) -> u32 {
+    sys::free(buffer);
     0
 }
 api! { lookup_power: CallNtPowerInformation }

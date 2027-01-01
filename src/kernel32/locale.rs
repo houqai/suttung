@@ -19,7 +19,8 @@ api! {
     GetACP GetOEMCP GetCPInfo GetCPInfoExW IsValidCodePage AreFileApisANSI
     GetThreadLocale SetThreadLocale GetUserDefaultLCID GetSystemDefaultLCID GetUserDefaultLangID GetSystemDefaultLangID
     GetUserDefaultUILanguage GetSystemDefaultUILanguage GetUserDefaultLocaleName GetSystemDefaultLocaleName
-    GetUserPreferredUILanguages GetUserGeoID GetGeoInfoA GetGeoInfoW IsValidLocale IsValidLocaleName
+    GetUserPreferredUILanguages GetThreadPreferredUILanguages GetProcessPreferredUILanguages GetSystemPreferredUILanguages
+    GetUserGeoID GetGeoInfoA GetGeoInfoW IsValidLocale IsValidLocaleName
     EnumSystemLocalesA EnumSystemLocalesW EnumSystemLocalesEx
     LCIDToLocaleName LocaleNameToLCID ResolveLocaleName ConvertDefaultLocale GetLocaleInfoEx
     GetStringTypeA GetStringTypeW GetStringTypeExA GetStringTypeExW LCMapStringA LCMapStringW LCMapStringEx FoldStringW
@@ -492,6 +493,31 @@ unsafe extern "win64" fn GetUserPreferredUILanguages(flags: u32, count: *mut u32
     }
     std::ptr::copy_nonoverlapping(list.as_ptr(), out, list.len());
     1
+}
+/// Threads and processes have no list of their own. Those of the user and the system are added only on request.
+unsafe extern "win64" fn GetThreadPreferredUILanguages(flags: u32, count: *mut u32, out: *mut u16, room: *mut u32) -> Bool {
+    const MERGE_USER: u32 = 0x10;
+    const MERGE_SYSTEM: u32 = 0x20;
+    if flags & (MERGE_USER | MERGE_SYSTEM) != 0 {
+        return GetUserPreferredUILanguages(flags, count, out, room);
+    }
+    *count = 0;
+    let had = std::mem::replace(&mut *room, 2);
+    if out.is_null() {
+        return 1;
+    }
+    if had < 2 {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::write_bytes(out, 0, 2);
+    1
+}
+unsafe extern "win64" fn GetProcessPreferredUILanguages(flags: u32, count: *mut u32, out: *mut u16, room: *mut u32) -> Bool {
+    const WHICH: u32 = !0x30;
+    GetThreadPreferredUILanguages(flags & WHICH, count, out, room)
+}
+unsafe extern "win64" fn GetSystemPreferredUILanguages(flags: u32, count: *mut u32, out: *mut u16, room: *mut u32) -> Bool {
+    GetUserPreferredUILanguages(flags, count, out, room)
 }
 unsafe extern "win64" fn GetUserGeoID(_class: u32) -> i32 {
     244 // the United States

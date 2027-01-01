@@ -21,6 +21,7 @@ api! {
     SetSecurityDescriptorOwner SetSecurityDescriptorGroup
     ConvertStringSecurityDescriptorToSecurityDescriptorA ConvertStringSecurityDescriptorToSecurityDescriptorW
     BuildExplicitAccessWithNameW BuildSecurityDescriptorW
+    ConvertSidToStringSidA ConvertSidToStringSidW ConvertStringSidToSidA ConvertStringSidToSidW LookupAccountNameW
     GetNamedSecurityInfoA GetNamedSecurityInfoW GetFileSecurityA GetFileSecurityW
     ImpersonateSelf RevertToSelf MapGenericMask AccessCheck
 }
@@ -343,6 +344,70 @@ unsafe fn from_string(text: Option<String>, revision: u32, out: *mut *mut u8, si
         *size = found.as_ref().map_or(0, |d| d.len() as u32);
     }
     if found.is_some() { 1 } else { fail(ERROR_INVALID_PARAMETER, 0) }
+}
+/// As in `S-1-5-32-545`.
+unsafe fn sid_text(sid: *const u8) -> Option<String> {
+    if sid.is_null() || IsValidSid(sid) == 0 {
+        return fail(ERROR_INVALID_SID, None);
+    }
+    let bytes = std::slice::from_raw_parts(sid, sid_len(*sid.add(1)));
+    let authority = bytes[2..8].iter().fold(0u64, |all, b| all << 8 | u64::from(*b));
+    let numbers = bytes[8..].chunks(4).map(|n| format!("-{}", u32::from_le_bytes(n.try_into().unwrap())));
+    Some(format!("S-1-{authority}{}", numbers.collect::<String>()))
+}
+unsafe extern "win64" fn ConvertSidToStringSidA(sid: *const u8, out: *mut *mut u8) -> Bool {
+    let Some(text) = sid_text(sid) else { return 0 };
+    *out = allocated(&[text.as_bytes(), &[0]].concat());
+    1
+}
+unsafe extern "win64" fn ConvertSidToStringSidW(sid: *const u8, out: *mut *mut u8) -> Bool {
+    let Some(text) = sid_text(sid) else { return 0 };
+    *out = allocated(&text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>());
+    1
+}
+/// Knows the account that everything runs under, and the computer, whose identifier is the same without the last number.
+unsafe extern "win64" fn LookupAccountNameW(
+    _system: *const u16, name: *const u16, sid: *mut u8, sid_size: *mut u32, domain: *mut u16, room: *mut u32, kind: *mut u32,
+) -> Bool {
+    const ERROR_NONE_MAPPED: u32 = 1332;
+    const USER_KIND: u32 = 1;
+    const DOMAIN_KIND: u32 = 3;
+    if name.is_null() || sid_size.is_null() || room.is_null() || kind.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    let value = |name| crate::kernel32::system::variable(name).map(|(_, v)| v).unwrap_or_default();
+    let (computer, user) = (value("COMPUTERNAME"), value("USERNAME"));
+    let name = str_w(name);
+    let name = name.rsplit('\\').next().unwrap_or("");
+    let own = crate::kernel32::native::USER;
+    let (text, found) = if !user.is_empty() && name.eq_ignore_ascii_case(&user) {
+        (own, USER_KIND)
+    } else if !computer.is_empty() && name.eq_ignore_ascii_case(&computer) {
+        (own.rsplit_once('-').map_or(own, |(start, _)| start), DOMAIN_KIND)
+    } else {
+        return fail(ERROR_NONE_MAPPED, 0);
+    };
+    let Some(bytes) = strings::sid(text) else { return fail(ERROR_NONE_MAPPED, 0) };
+    let units: Vec<u16> = computer.encode_utf16().chain([0]).collect();
+    let had = (std::mem::replace(&mut *sid_size, bytes.len() as u32), std::mem::replace(&mut *room, units.len() as u32));
+    if sid.is_null() || domain.is_null() || (had.0 as usize) < bytes.len() || (had.1 as usize) < units.len() {
+        return fail(ERROR_INSUFFICIENT_BUFFER, 0);
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), sid, bytes.len());
+    std::ptr::copy_nonoverlapping(units.as_ptr(), domain, units.len());
+    (*room, *kind) = (units.len() as u32 - 1, found);
+    1
+}
+unsafe fn sid_from(text: &str, out: *mut *mut u8) -> Bool {
+    let Some(sid) = strings::sid(text) else { return fail(ERROR_INVALID_SID, 0) };
+    *out = allocated(&sid);
+    1
+}
+unsafe extern "win64" fn ConvertStringSidToSidA(text: *const i8, out: *mut *mut u8) -> Bool {
+    if text.is_null() || out.is_null() { fail(ERROR_INVALID_PARAMETER, 0) } else { sid_from(&str_a(text), out) }
+}
+unsafe extern "win64" fn ConvertStringSidToSidW(text: *const u16, out: *mut *mut u8) -> Bool {
+    if text.is_null() || out.is_null() { fail(ERROR_INVALID_PARAMETER, 0) } else { sid_from(&str_w(text), out) }
 }
 unsafe extern "win64" fn ConvertStringSecurityDescriptorToSecurityDescriptorA(
     text: *const i8, revision: u32, out: *mut *mut u8, size: *mut u32,

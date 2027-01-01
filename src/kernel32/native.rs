@@ -20,7 +20,7 @@ api! {
     CreateRemoteThread CheckRemoteDebuggerPresent GetProcessIdOfThread GetCurrentPackageId GetCurrentPackageFullName
     NtProtectVirtualMemory NtQuerySystemInformation NtQueryInformationProcess NtOpenSection NtClose
     NtGetContextThread NtSetContextThread NtSuspendThread NtResumeThread
-    NtRaiseHardError NtSetInformationProcess LdrGetProcedureAddress NtSetInformationThread NtQueryInformationThread
+    NtRaiseHardError NtSetInformationProcess LdrGetProcedureAddress NtSetInformationThread NtQueryInformationThread NtQueryObject NtQuerySection
     RtlInitializeBitMap RtlSetBits RtlClearBits RtlFindClearBitsAndSet DbgPrintEx DbgPrompt
     RtlInitUnicodeString RtlInitString RtlInitAnsiString RtlAnsiStringToUnicodeString RtlFreeUnicodeString RtlDosPathNameToNtPathName_U
     RtlFormatCurrentUserKeyPath RtlNtStatusToDosError
@@ -385,6 +385,75 @@ unsafe extern "win64" fn NtQueryInformationThread(
             STATUS_INVALID_INFO_CLASS
         }
     }
+}
+/// What Windows calls the kind of an object.
+fn type_of(handle: Handle) -> Option<&'static str> {
+    if let Some(kind) = sync::objects().get(handle).as_ref().map(|o| o.kind()) {
+        return Some(match &*kind {
+            Kind::Event { .. } | Kind::Memory { .. } => "Event",
+            Kind::Mutex { .. } => "Mutant",
+            Kind::Semaphore { .. } => "Semaphore",
+            Kind::Thread { .. } => "Thread",
+            Kind::Child { .. } => "Process",
+            Kind::Timer { .. } => "Timer",
+            Kind::Other(thing) if thing.is::<super::pipes::Pipe>() => "File",
+            Kind::Other(thing) if thing.is::<super::files::Section>() => "Section",
+            Kind::Other(_) => "Object",
+        });
+    }
+    if super::system::metadata(handle).is_some() { Some("File") } else { None }
+}
+unsafe extern "win64" fn NtQueryObject(handle: Handle, class: u32, out: *mut u8, room: u32, needed: *mut u32) -> u32 {
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    const BASIC: u32 = 0;
+    const TYPE: u32 = 2;
+    let is_process = handle == sync::CURRENT_PROCESS;
+    let Some(name) = (if is_process { Some("Process") } else { type_of(handle) }) else { return STATUS_INVALID_HANDLE };
+    match class {
+        BASIC => {
+            // No attributes, all rights, one handle and one pointer.
+            let mut data = [0u8; 56];
+            for (at, value) in [(4, 0x1f_ffff_u32), (8, 1), (12, 1)] {
+                data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            answer(&data, out, room, needed)
+        }
+        TYPE if !narrow::is_on() => {
+            // OBJECT_TYPE_INFORMATION starts with a UNICODE_STRING. Its text follows the structure.
+            const SIZE: usize = 0x68;
+            let text: Vec<u8> = name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+            let mut data = vec![0u8; SIZE];
+            data[..2].copy_from_slice(&(text.len() as u16 - 2).to_le_bytes());
+            data[2..4].copy_from_slice(&(text.len() as u16).to_le_bytes());
+            data[8..16].copy_from_slice(&(out as u64 + SIZE as u64).to_le_bytes());
+            data.extend(text);
+            answer(&data, out, room, needed)
+        }
+        _ => {
+            gunnlod::once(format!("NtQueryObject: class {class} is missing"));
+            STATUS_INVALID_INFO_CLASS
+        }
+    }
+}
+/// SECTION_BASIC_INFORMATION: no address, committed memory, and its size.
+unsafe extern "win64" fn NtQuerySection(handle: Handle, class: u32, out: *mut u8, room: usize, needed: *mut usize) -> u32 {
+    const STATUS_INVALID_HANDLE: u32 = 0xc000_0008;
+    const BASIC: u32 = 0;
+    const SEC_COMMIT: usize = 0x800_0000;
+    let Some(section) = sync::other::<super::files::Section>(handle) else { return STATUS_INVALID_HANDLE };
+    if class != BASIC || narrow::is_on() {
+        gunnlod::once(format!("NtQuerySection: class {class} is missing"));
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    let data = [0, SEC_COMMIT, section.size().next_multiple_of(0x1000)].map(usize::to_le_bytes).concat();
+    if room < data.len() {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+    if !needed.is_null() {
+        *needed = data.len();
+    }
+    STATUS_SUCCESS
 }
 unsafe extern "win64" fn NtOpenSection(_out: usize, _access: u32, _name: usize) -> u32 {
     STATUS_OBJECT_NAME_NOT_FOUND

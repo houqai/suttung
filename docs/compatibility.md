@@ -18,7 +18,8 @@ What Suttung can do, and what it cannot do yet. It changes quickly.
 - COM streams backed by global memory, per-thread error objects and apartment queries.
 - Local named pipes for bytes or messages, with one server instance per name, synchronous reads and
   writes, and synchronous or overlapped connections. Remote pipes are unsupported.
-- DirectWrite with the fonts of macOS: families, metrics of glyphs, and layouts of text that report their size.
+- DirectWrite with the fonts of macOS and those that a program brings along: families, metrics, pictures and outlines of
+  glyphs, and layouts of text that report their size.
 - The Windows Imaging Component: reading images with ImageIO, and converting, scaling, cutting and turning them.
 - Memory pressure notifications, shared executable sections and unwind callbacks for generated code.
   Runtimes can register Windows Error Reporting modules locally. Suttung does not submit reports.
@@ -28,6 +29,9 @@ What Suttung can do, and what it cannot do yet. It changes quickly.
   The caller can wait on the process handle, end the process and read the low byte of the exit code. URLs, documents,
   native applications and elevation are unsupported. Such a program can find the one that has started it,
   and read its memory.
+- Programs made with NW.js, which contains Chromium. Suttung adds the switches `--no-sandbox`, `--single-process`
+  and `--in-process-gpu`, since Chromium otherwise hands many kinds of handles to other processes. Without its sandbox,
+  only run those that you trust.
 - C++ exceptions of GCC and Visual C++, `__try`/`__except`/`__finally`, processor faults as Windows exceptions.
   A jump to an invalid address reaches Windows exception handlers even after the program clears its stack.
 - DLLs of the program, also through `LoadLibrary`. They stay loaded after `FreeLibrary`.
@@ -147,7 +151,7 @@ What Suttung can do, and what it cannot do yet. It changes quickly.
   not check most other misuse of the API.
 - In bcrypt: everything but hashes, random numbers, RSA, and AES in the modes CBC, ECB and GCM. Elliptic curves and
   secrets that two sides agree on are missing, and programs are told so. The older functions of advapi32 have no RSA.
-- OpenGL.
+- OpenGL. Programs are told that there is none, and some then go on to Direct3D.
 - Files of `mmio` have no procedures of the program.
 - In the compiler for HLSL: numbers of 64 bits, interfaces and namespaces, effects of Direct3D 9 and 11, showing the
   instructions of a shader as text, and values at other places of a pixel (`EvaluateAttribute...`). Shaders of model 6
@@ -159,7 +163,7 @@ What Suttung can do, and what it cannot do yet. It changes quickly.
 - In Direct3D 9Ex: shared vertex and index buffers, and textures around memory of the program.
 - In `SetThreadContext`: breakpoints of the processor for reads and writes. Those for instructions only work where a jump
   or a call leads to, such as the start of a function, because Rosetta ignores the others.
-- In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
+- In DirectWrite: drawing whole layouts, and different styles in one layout.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program
   itself and the one that has started it. Memory dumps.
 - In the Windows Imaging Component: writing images, palettes and metadata. Transparent parts of windows.

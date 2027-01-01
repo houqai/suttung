@@ -5,10 +5,14 @@ use gunnlod::com::{self, guid, Class, Guid, Interface, Ref, This, E_INVALIDARG, 
 use std::sync::{Mutex, OnceLock};
 use crate::kernel32::str_w;
 use com::{E_FAIL, E_NOTIMPL};
+mod files;
 mod fonts;
+mod glyphs;
 mod layout;
-use layout::{CreateTextFormat, CreateTextLayout, GdiLayout};
+use files::{CreateCustomFontCollection, CreateCustomFontFileReference, CreateFontFace};
 use fonts::GetSystemFontCollection;
+use glyphs::{CreateCustomRenderingParams, CreateGlyphRunAnalysis, CreateMonitorRenderingParams, CreateRenderingParams};
+use layout::{CreateTextFormat, CreateTextLayout, GdiLayout};
 
 const SMALL_BUFFER: u32 = 0x8007_007a;
 unsafe fn copy(text: &str, out: *mut u16, room: u32) -> u32 {
@@ -64,12 +68,12 @@ impl Class for Factory {
     fn interfaces(&self) -> &'static [Interface] {
         const FACTORY: Guid = guid(0xb859ee5a, 0xd838, 0x4b5b, 0xa2e8_1adc7d93db48);
         gunnlod::interfaces!(Factory, "IDWriteFactory"; [FACTORY] {
-            GetSystemFontCollection "CreateCustomFontCollection" RegisterCollection UnregisterCollection
-            "CreateFontFileReference" "CreateCustomFontFileReference" "CreateFontFace"
-            "CreateRenderingParams" "CreateMonitorRenderingParams" "CreateCustomRenderingParams"
+            GetSystemFontCollection CreateCustomFontCollection RegisterCollection UnregisterCollection
+            "CreateFontFileReference" CreateCustomFontFileReference CreateFontFace
+            CreateRenderingParams CreateMonitorRenderingParams CreateCustomRenderingParams
             RegisterFile UnregisterFile CreateTextFormat "CreateTypography" "GetGdiInterop" CreateTextLayout
             GdiLayout "CreateEllipsisTrimmingSign" "CreateTextAnalyzer"
-            "CreateNumberSubstitution" "CreateGlyphRunAnalysis"
+            "CreateNumberSubstitution" CreateGlyphRunAnalysis
         })
     }
 }

@@ -210,7 +210,7 @@ fn hashes() {
 
 #[test]
 fn rare_functions() {
-    let exe = build("rare", &["-static", "-lrpcrt4", "-lshlwapi", "-lole32"]);
+    let exe = build("rare", &["-static", "-lrpcrt4", "-lshlwapi", "-lole32", "-lgdi32"]);
     assert_eq!(run_ok(&exe, 42), "");
 }
 

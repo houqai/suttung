@@ -63,6 +63,10 @@ pub struct SignalStack {
 
 /// Handlers get (signal, siginfo_t, ucontext_t) and run on the alternate stack. 0 is the default action.
 pub fn set_signal_handler(signal: c_int, handler: usize) {
+    set_signal_handler_alone(signal, handler, 0)
+}
+/// The same with a mask of signals that wait until this handler has ended.
+pub fn set_signal_handler_alone(signal: c_int, handler: usize, mask: u32) {
     #[repr(C)]
     struct Action {
         handler: usize,
@@ -75,7 +79,7 @@ pub fn set_signal_handler(signal: c_int, handler: usize) {
     const SA_ONSTACK: c_int = 0x01;
     const SA_RESTART: c_int = 0x02;
     const SA_SIGINFO: c_int = 0x40;
-    let action = Action { handler, mask: 0, flags: SA_ONSTACK | SA_RESTART | SA_SIGINFO };
+    let action = Action { handler, mask, flags: SA_ONSTACK | SA_RESTART | SA_SIGINFO };
     unsafe { sigaction(signal, &action, std::ptr::null_mut()) };
 }
 

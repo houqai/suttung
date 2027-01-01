@@ -110,7 +110,9 @@ pub fn install_handlers() {
     for signal in [SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV] {
         sys::set_signal_handler(signal, on_fault as *const () as usize);
     }
-    sys::set_signal_handler(SIGUSR1, on_suspend as *const () as usize);
+    // Both may come at once, if a thread is suspended right at its system call. Without the mask, the handler of the
+    // system call then finds the start of the other handler in its context, and not the program.
+    sys::set_signal_handler_alone(SIGUSR1, on_suspend as *const () as usize, 1 << (SIGSYS - 1));
     sys::set_signal_handler(SIGSYS, on_system_call as *const () as usize);
 }
 
@@ -214,6 +216,7 @@ unsafe extern "C" fn on_fault(signal: c_int, _info: *const c_void, user: *mut Us
     if !is_program_code(machine.rip as usize) && !bad_transfer && !is_breakpoint {
         // A bug of ours, or a bad argument to one of our functions. Let macOS report it.
         eprintln!("suttung: signal {signal} in our own code at {:#x}, address {:#x}", machine.rip, machine.fault_address);
+        print_own_callers(machine);
         if narrow::is_on() {
             crate::x86::exceptions::print_callers(sp as usize);
         } else {
@@ -279,6 +282,19 @@ unsafe fn on_narrow_fault(signal: c_int, machine: &mut MachineContext) {
     machine.segments[0] = CODE_64;
 }
 /// Where the program may have come from: everything on the stack that looks like a return address.
+/// Our functions and those of macOS keep the address of the frame of their caller in rbp.
+unsafe fn print_own_callers(machine: &MachineContext) {
+    extern "C" {
+        fn backtrace_from_fp(frame: *const c_void, out: *mut *const c_void, count: c_int) -> c_int;
+        fn backtrace_symbols_fd(list: *const *const c_void, count: c_int, fd: c_int);
+    }
+    const RBP: usize = 5;
+    const MOST: usize = 24;
+    let mut list = [std::ptr::null(); MOST];
+    list[0] = machine.rip as *const c_void;
+    let found = backtrace_from_fp(machine.regs[ORDER[RBP]] as *const c_void, list[1..].as_mut_ptr(), MOST as c_int - 1);
+    backtrace_symbols_fd(list.as_ptr(), found + 1, 2);
+}
 unsafe fn print_callers(sp: usize, low: usize, high: usize) {
     if (low..high).contains(&sp) {
         let words = ((high - sp) / 8).min(256);

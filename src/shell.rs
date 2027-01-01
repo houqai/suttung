@@ -576,7 +576,37 @@ unsafe extern "win64" fn CryptEnumProvidersW(
 
 // --- version ---
 
-unsafe fn version_path(path: &str) -> Result<Vec<u8>, u32> {
+/// What the resources of a system DLL say: only the version of Windows that we answer to, in numbers.
+fn system_version() -> Vec<u8> {
+    const SIGNATURE: u32 = 0xfeef_04bd;
+    const WINDOWS_NT: u32 = 0x4_0004;
+    const DLL: u32 = 2;
+    let (major, minor, build) = crate::kernel32::system::VERSION;
+    let (high, low) = (major << 16 | minor, build << 16);
+    let fixed = [SIGNATURE, 0x1_0000, high, low, high, low, 0x3f, 0, WINDOWS_NT, DLL, 0, 0, 0];
+    let fixed: Vec<u16> = fixed.iter().flat_map(|n| [*n as u16, (*n >> 16) as u16]).collect();
+    // English in Unicode. Chromium does not accept a version without a language.
+    let language = version_node("Translation", false, &[0x409, 1200], &[]);
+    let about = version_node("VS_VERSION_INFO", false, &fixed, &version_node("VarFileInfo", true, &[], &language));
+    about.into_iter().flat_map(u16::to_le_bytes).collect()
+}
+/// A piece of a version: its length, that of the value, the kind, the key, the value, and the pieces in it.
+fn version_node(key: &str, is_text: bool, value: &[u16], inside: &[u16]) -> Vec<u16> {
+    let len = if is_text { value.len() } else { size_of_val(value) };
+    let mut words: Vec<u16> = [0, len as u16, is_text as u16].into_iter().chain(key.encode_utf16()).chain([0]).collect();
+    words.resize(words.len().next_multiple_of(2), 0);
+    words.extend(value);
+    words.extend(inside);
+    words[0] = size_of_val(&words[..]) as u16;
+    words
+}
+unsafe fn version_path(given: &str) -> Result<Vec<u8>, u32> {
+    // The system DLLs are no files, or ones of ours without resources. Chromium learns the version of Windows
+    // from kernel32.dll.
+    let is_ours = crate::modules::Module::by_name(given).is_some();
+    version_in_file(given).or_else(|e| if is_ours { Ok(system_version()) } else { Err(e) })
+}
+unsafe fn version_in_file(path: &str) -> Result<Vec<u8>, u32> {
     let path = crate::kernel32::unix_path(path).ok_or(ERROR_FILE_NOT_FOUND)?;
     let path = PathBuf::from(path.to_string_lossy().as_ref());
     let bytes = std::fs::read(&path).map_err(|_| ERROR_FILE_NOT_FOUND)?;

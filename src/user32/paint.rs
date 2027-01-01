@@ -326,7 +326,8 @@ unsafe extern "win64" fn ReleaseDC(_hwnd: Hwnd, dc: Handle) -> i32 {
     gdi32::delete_dc(dc) as i32
 }
 unsafe extern "win64" fn WindowFromDC(dc: Handle) -> Hwnd {
-    gdi32::window_of(dc).unwrap_or(0)
+    // ANGLE only takes a context that belongs to a window, and programs give it that of the screen.
+    gdi32::window_of(dc).unwrap_or(if gdi32::is_screen(dc) { DESKTOP } else { 0 })
 }
 
 #[repr(C)]

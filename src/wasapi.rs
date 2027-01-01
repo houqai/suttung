@@ -18,7 +18,7 @@ const IMM_DEVICE_ENUMERATOR: Guid = guid(0xa95664d2, 0x9614, 0x4f35, 0xa746_de8d
 const IMM_DEVICE_COLLECTION: Guid = guid(0x0bd7a1be, 0x7a1a, 0x44db, 0x8397_cc5392387b5e);
 const IMM_DEVICE: Guid = guid(0xd666063f, 0x1587, 0x4e43, 0x81f1_b948e807363f);
 const IMM_ENDPOINT: Guid = guid(0x1be09788, 0x6894, 0x4089, 0x8586_9a2a6c265ac5);
-const IPROPERTY_STORE: Guid = guid(0x886d8eeb, 0x8cf2, 0x4446, 0x8d02_cdba1dbdcf99);
+pub const IPROPERTY_STORE: Guid = guid(0x886d8eeb, 0x8cf2, 0x4446, 0x8d02_cdba1dbdcf99);
 const IAUDIO_CLIENT: Guid = guid(0x1cb9ad4c, 0xdbfa, 0x4c32, 0xb178_c2f568a703b2);
 const IAUDIO_CLIENT2: Guid = guid(0x726778cd, 0xf60a, 0x4eda, 0x82de_e47610cd78aa);
 const IAUDIO_CLIENT3: Guid = guid(0x7ed4ee07, 0x8e67, 0x4cd4, 0x8c1a_2b7a5987ad42);
@@ -173,8 +173,8 @@ impl Class for Properties {
     }
 }
 #[repr(C)]
-#[derive(PartialEq)]
-struct PropertyKey {
+#[derive(Clone, Copy, PartialEq)]
+pub struct PropertyKey {
     group: Guid,
     number: u32,
 }

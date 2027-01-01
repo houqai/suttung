@@ -188,7 +188,7 @@ unsafe extern "win64" fn SetFileTime(h: Handle, _created: *const u64, used: *con
     if futimes(fd, &times) == 0 { 1 } else { fail_errno(0) }
 }
 #[repr(C)]
-struct FileInformation {
+pub struct FileInformation {
     attributes_and_times: [u32; 7],
     volume: u32,
     size: [u32; 2],
@@ -196,7 +196,7 @@ struct FileInformation {
     index: [u32; 2],
 }
 narrow::same!(FileInformation);
-unsafe extern "win64" fn GetFileInformationByHandle(h: Handle, out: *mut FileInformation) -> Bool {
+pub unsafe extern "win64" fn GetFileInformationByHandle(h: Handle, out: *mut FileInformation) -> Bool {
     let Some(data) = super::system::metadata(h) else { return 0 };
     let p = properties(&data);
     out.write(FileInformation {
@@ -820,11 +820,29 @@ unsafe extern "win64" fn CreateDirectoryExW(_template: *const u16, path: *const 
 
 // --- Files in memory ---
 
-struct Section {
+pub struct Section {
     fd: c_int,
     pages: Option<usize>,
     size: usize,
     writable: bool,
+    /// The handle does not give the right to write, whatever the memory itself allows.
+    is_for_reading: bool,
+}
+impl Section {
+    pub fn size(&self) -> usize {
+        self.size
+    }
+    pub fn is_for_reading(&self) -> bool {
+        self.is_for_reading
+    }
+    /// The same memory without the right to write. None for memory that is not in a file, which has only one owner.
+    pub fn for_reading(&self) -> Option<Section> {
+        if self.pages.is_some() {
+            return None;
+        }
+        let fd = unsafe { dup(self.fd) };
+        (fd >= 0).then(|| Section { fd, pages: None, size: self.size, writable: self.writable, is_for_reading: true })
+    }
 }
 impl Drop for Section {
     fn drop(&mut self) {
@@ -873,7 +891,7 @@ pub fn create_mapping(file: Handle, protect: u32, size: usize, name: Option<Stri
             let Some(base) = sys::map_anon(0, size, sys::PROT_READ | sys::PROT_WRITE) else {
                 return fail(super::ERROR_NOT_ENOUGH_MEMORY, 0);
             };
-            let section = Section { fd: -1, pages: Some(base), size, writable };
+            let section = Section { fd: -1, pages: Some(base), size, writable, is_for_reading: false };
             return sync::create(name, Kind::Other(Arc::new(section)));
         }
         let Some(fd) = unnamed_file() else { return 0 };
@@ -883,7 +901,7 @@ pub fn create_mapping(file: Handle, protect: u32, size: usize, name: Option<Stri
         let fd = to_fd(file).map_or(-1, |fd| unsafe { dup(fd) });
         (fd, data.len() as usize)
     };
-    let section = Section { fd, pages: None, size: if size == 0 { old } else { size }, writable };
+    let section = Section { fd, pages: None, size: if size == 0 { old } else { size }, writable, is_for_reading: false };
     if section.size == 0 {
         return fail(ERROR_FILE_INVALID, 0);
     }
@@ -927,6 +945,9 @@ pub unsafe extern "win64" fn MapViewOfFileEx(h: Handle, access: u32, high: u32, 
     let len = if size == 0 { section.size - offset } else { size };
     // FILE_MAP_ALL_ACCESS has both bits, and means the memory itself.
     let copy = access & (FILE_MAP_COPY | FILE_MAP_WRITE) == FILE_MAP_COPY;
+    if section.is_for_reading && !copy && access & FILE_MAP_WRITE != 0 {
+        return fail(super::ERROR_ACCESS_DENIED, 0);
+    }
     let mut protection = sys::PROT_READ;
     if copy || access & FILE_MAP_WRITE != 0 && section.writable {
         protection |= sys::PROT_WRITE;

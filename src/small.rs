@@ -11,7 +11,7 @@ const E_NOTIMPL: u32 = 0x8000_4001;
 
 api! {
     DwmFlush DwmGetCompositionTimingInfo DwmIsCompositionEnabled DwmSetWindowAttribute DwmGetWindowAttribute
-    DwmExtendFrameIntoClientArea DwmEnableMMCSS
+    DwmExtendFrameIntoClientArea DwmEnableMMCSS DwmEnableBlurBehindWindow
     IsThemeActive IsAppThemed GetCurrentThemeName SetWindowTheme OpenThemeData CloseThemeData EnableThemeDialogTexture
     UiaClientsAreListening UiaHostProviderFromHwnd UiaRaiseAutomationEvent UiaRaiseAutomationPropertyChangedEvent
     UiaReturnRawElementProvider UiaDisconnectProvider
@@ -25,7 +25,7 @@ api! {
     HidD_GetManufacturerString HidD_GetProductString HidD_GetSerialNumberString HidD_GetPreparsedData
     HidP_GetCaps HidP_GetValueCaps HidP_GetButtonCaps
 }
-pub const SHLWAPI_ORDINALS: &[(u16, &str)] = &[(219, "QISearch")];
+pub const SHLWAPI_ORDINALS: &[(u16, &str)] = &[(12, "SHCreateMemStream"), (219, "QISearch"), (437, "IsOS")];
 
 // --- dwmapi ---
 
@@ -49,6 +49,10 @@ unsafe extern "win64" fn DwmGetWindowAttribute(_hwnd: usize, _what: u32, _out: u
     E_NOTIMPL
 }
 unsafe extern "win64" fn DwmExtendFrameIntoClientArea(_hwnd: usize, _margins: usize) -> u32 {
+    S_OK
+}
+/// Since Windows 8 this blurs nothing there either.
+unsafe extern "win64" fn DwmEnableBlurBehindWindow(_hwnd: usize, _how: usize) -> u32 {
     S_OK
 }
 unsafe extern "win64" fn DwmEnableMMCSS(_enable: Bool) -> u32 {

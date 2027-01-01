@@ -7,6 +7,7 @@
 #include <shlobj.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <propsys.h>
 
 static int failures;
 #define CHECK(x) ((x) ? (void)0 : (void)(failures++, printf("FAIL line %d: %s\n", __LINE__, #x)))
@@ -443,6 +444,46 @@ static void rights_of_files(void) {
     char drive[] = "C:\\a\\b", share[] = "\\\\server\\folder\\file", none[] = "a\\b";
     CHECK(PathStripToRootA(drive) && !strcmp(drive, "C:\\") && PathStripToRootA(share) && !strcmp(share, "\\\\server\\folder"));
     CHECK(!PathStripToRootA(none) && PathIsRelativeA(none) && !PathIsRelativeA(drive));
+    WCHAR deep[] = L"C:\\a\\b", far_away[] = L"\\\\server\\folder\\file";
+    CHECK(PathSkipRootW(deep) == deep + 3 && PathSkipRootW(far_away) == far_away + 16 && !PathSkipRootW(L"a\\b") && !PathSkipRootW(L"C:"));
+    // The command line names the program by its path of Windows.
+    const char *line = GetCommandLineA();
+    CHECK(strncmp(line + (*line == '"'), "Z:\\", 3) == 0);
+    REASON_CONTEXT reason = {POWER_REQUEST_CONTEXT_VERSION, POWER_REQUEST_CONTEXT_SIMPLE_STRING};
+    reason.Reason.SimpleReasonString = L"a test";
+    HANDLE request = PowerCreateRequest(&reason);
+    CHECK(request && request != INVALID_HANDLE_VALUE && PowerSetRequest(request, PowerRequestDisplayRequired));
+    CHECK(PowerClearRequest(request, PowerRequestDisplayRequired) && CloseHandle(request) && !PowerSetRequest(NULL, 0));
+    HDC screen = GetDC(NULL), memory = CreateCompatibleDC(screen);
+    CHECK(WindowFromDC(screen) == GetDesktopWindow() && !WindowFromDC(memory) && DeleteDC(memory) && ReleaseDC(NULL, screen));
+    // There is a DLL for OpenGL, which says that it can make no context.
+    HMODULE gl = LoadLibraryA("opengl32.dll");
+    HGLRC (WINAPI *create)(HDC) = (void *)GetProcAddress(gl, "wglCreateContext");
+    CHECK(gl && create && !create(NULL) && GetLastError() == ERROR_INVALID_PIXEL_FORMAT);
+    PSID sid = NULL;
+    char *text = NULL;
+    CHECK(ConvertStringSidToSidA("S-1-5-32-545", &sid) && ConvertSidToStringSidA(sid, &text) && !strcmp(text, "S-1-5-32-545"));
+    LocalFree(sid), LocalFree(text);
+    CHECK(PathMatchSpecW(L"Game.PAK", L"*.txt;*.pak") && !PathMatchSpecW(L"game.pak", L"*.pa") && PathMatchSpecW(L"a", L"?"));
+    // The properties of a window are kept for it.
+    HRESULT (WINAPI *store_of)(HWND, REFIID, void **) =
+        (void *)GetProcAddress(LoadLibraryA("shell32"), "SHGetPropertyStoreForWindow");
+    static const GUID STORE = {0x886d8eeb, 0x8cf2, 0x4446, {0x8d, 2, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}};
+    PROPERTYKEY key = {{1, 2, 3, {4}}, 5};
+    PROPVARIANT value = {.vt = VT_UI4}, found;
+    value.ulVal = 77;
+    HWND window = CreateWindowExA(0, "STATIC", "", 0, 0, 0, 9, 9, NULL, NULL, NULL, NULL);
+    IPropertyStore *store;
+    DWORD properties = 9;
+    CHECK(store_of && store_of(window, &STORE, (void **)&store) == S_OK);
+    CHECK(store->lpVtbl->SetValue(store, &key, &value) == S_OK && store->lpVtbl->Release(store) == 0);
+    CHECK(store_of(window, &STORE, (void **)&store) == S_OK && store->lpVtbl->GetCount(store, &properties) == S_OK);
+    CHECK(properties == 1 && store->lpVtbl->GetValue(store, &key, &found) == S_OK && found.vt == VT_UI4 && found.ulVal == 77);
+    store->lpVtbl->Release(store);
+    DestroyWindow(window);
+    CHECK(FAILED(store_of(window, &STORE, (void **)&store)));
+    BOOL is_off = TRUE;
+    CHECK(GetThreadPriorityBoost(GetCurrentThread(), &is_off) && !is_off);
     CHECK(GetProcAddress(LoadLibraryA("comctl32"), "_TrackMouseEvent") != NULL);
 }
 

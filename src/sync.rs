@@ -597,7 +597,7 @@ unsafe extern "win64" fn WaitForSingleObjectEx(handle: Handle, ms: u32, alertabl
 
 /// Works for the objects of this module and for files. Another process can only get shared resources of Direct3D.
 unsafe extern "win64" fn DuplicateHandle(
-    _from: Handle, handle: Handle, to: Handle, out: *mut Handle, _access: u32, _inherit: Bool, options: u32,
+    _from: Handle, handle: Handle, to: Handle, out: *mut Handle, access: u32, _inherit: Bool, options: u32,
 ) -> Bool {
     extern "C" {
         fn dup(fd: i32) -> i32;
@@ -612,6 +612,19 @@ unsafe extern "win64" fn DuplicateHandle(
                 *out = there;
             }
             return 1;
+        }
+    }
+    // Memory is the only object with rights. Programs give others a handle that can only read, and check that it does.
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    let mut less = None;
+    if options & DUPLICATE_SAME_ACCESS == 0 {
+        if let Some(section) = other::<crate::kernel32::files::Section>(handle) {
+            const ANY_WRITING: u32 = 0x1000_0000 | 0x4000_0000 | 0x0200_0000 | 2; // GENERIC_ALL and others
+            if access & ANY_WRITING == 0 {
+                less = section.for_reading();
+            } else if section.is_for_reading() {
+                return fail(5, 0); // ERROR_ACCESS_DENIED
+            }
         }
     }
     let mut objects = objects();
@@ -635,7 +648,7 @@ unsafe extern "win64" fn DuplicateHandle(
         objects.handles.remove(&(handle & !3));
     }
     if !out.is_null() {
-        *out = objects.add(object);
+        *out = objects.add(less.map_or(object, |section| Object::new(Kind::Other(Arc::new(section)))));
     }
     1
 }

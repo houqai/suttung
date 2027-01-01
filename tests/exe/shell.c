@@ -97,6 +97,18 @@ int main(int argc, char **argv) {
     BOOL (WINAPI *info_a)(LPCSTR, DWORD, DWORD, LPVOID) = (void *)GetProcAddress(version, "GetFileVersionInfoA");
     CHECK(size_a && !size_a("nonexistent-file.exe", NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
     CHECK(info_a && !info_a("nonexistent-file.exe", 0, 0, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    // The system DLLs have the version of Windows.
+    BYTE of_system[400];
+    VS_FIXEDFILEINFO *numbers;
+    UINT numbers_size;
+    CHECK(size_a("kernel32.dll", NULL) && size_a("C:\\Windows\\System32\\user32.dll", NULL) <= sizeof of_system);
+    CHECK(info_a("C:\\Windows\\System32\\kernel32.dll", 0, sizeof of_system, of_system));
+    CHECK(query_a(of_system, "\\", (void **)&numbers, &numbers_size) && numbers_size == sizeof *numbers);
+    CHECK(numbers->dwSignature == VS_FFI_SIGNATURE && numbers->dwFileVersionMS == 10 << 16);
+    CHECK(HIWORD(numbers->dwFileVersionLS) == 19045);
+    WORD *language;
+    CHECK(query_a(of_system, "\\VarFileInfo\\Translation", (void **)&language, &numbers_size) && numbers_size == 4);
+    CHECK(language[0] == 0x409 && language[1] == 1200);
     WORD block[] = { 32, 4, 0, 'v', 0, 0, 0x1234, 0x5678, 16, 2, 1, 'k', 0, 0, 'a', 0 };
     void *value;
     UINT length;

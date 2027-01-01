@@ -311,6 +311,16 @@ static int roots(void) {
     len = sizeof hash;
     CHECK(CryptStringToBinaryW(L"YWJj", 0, CRYPT_STRING_BASE64, hash, &len, NULL, NULL));
     CHECK(len == 3 && !memcmp(hash, "abc", 3));
+    char coded[80];
+    len = 0;
+    CHECK(CryptBinaryToStringA((const BYTE *)"abcd", 4, CRYPT_STRING_BASE64, NULL, &len) && len == 11);
+    CHECK(CryptBinaryToStringA((const BYTE *)"abcd", 4, CRYPT_STRING_BASE64, coded, &len) && len == 10 && !strcmp(coded, "YWJjZA==\r\n"));
+    len = 8;
+    CHECK(!CryptBinaryToStringA((const BYTE *)"abcd", 4, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, coded, &len));
+    CHECK(GetLastError() == ERROR_MORE_DATA && len == 9);
+    len = sizeof coded;
+    CHECK(CryptBinaryToStringA((const BYTE *)"abcdefghi", 9, CRYPT_STRING_HEX | CRYPT_STRING_NOCRLF, coded, &len));
+    CHECK(!strcmp(coded, "61 62 63 64 65 66 67 68  69"));
     DATA_BLOB plain = {3, hash}, sealed = {0};
     CHECK(!CryptProtectData(&plain, NULL, NULL, NULL, NULL, 0, &sealed) && !sealed.pbData);
     CHECK(!CryptUnprotectData(&plain, NULL, NULL, NULL, NULL, 0, &sealed) && !sealed.pbData);

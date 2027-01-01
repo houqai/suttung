@@ -33,6 +33,9 @@ mod old;
 mod ole32;
 mod pe;
 mod peb;
+mod browser;
+mod opengl;
+mod properties;
 mod rare;
 mod profile;
 mod directx;
@@ -65,6 +68,17 @@ pub const EXIT_LOADER_ERROR: i32 = 127;
 const USAGE: &str = "usage: suttung [--relocate] program.exe [args...]
        suttung steam [numbers or addresses of games]   starts Steam, which starts Windows games with Suttung
        suttung steam --remove                          takes this back";
+
+/// Games on NW.js run in Chromium, which spreads over many processes and gives them handles of shared memory and pipes.
+/// We cannot hand those over, but Chromium has switches to stay in one process. They are only for NW.js itself.
+fn one_process(program: &std::path::Path, args: &[String]) -> Vec<String> {
+    const SWITCHES: [&str; 3] = ["--no-sandbox", "--single-process", "--in-process-gpu"];
+    let is_browser = program.parent().is_some_and(|folder| folder.join("nw.dll").exists());
+    if !is_browser || args.iter().any(|a| a.starts_with("--type=")) {
+        return Vec::new();
+    }
+    SWITCHES.iter().filter(|s| !args.iter().any(|a| a == *s)).map(|s| s.to_string()).collect()
+}
 
 /// Only returns if the program could not be started.
 fn run() -> Result<std::convert::Infallible, String> {
@@ -120,8 +134,14 @@ fn run() -> Result<std::convert::Infallible, String> {
     }
 
     kernel32::parent::init();
-    kernel32::init(&args);
-    ucrt::init(&args);
+    // Python looks for its files next to the program of the command line, and does not take a path of macOS as a whole one.
+    let mut line = args.clone();
+    if line[0].starts_with('/') {
+        line[0] = kernel32::windows_path(std::path::Path::new(path));
+    }
+    line.extend(one_process(std::path::Path::new(path), &args));
+    kernel32::init(&line);
+    ucrt::init(&line);
     graphics::init();
     exceptions::signals::install_handlers();
     syscalls::share_page()?;

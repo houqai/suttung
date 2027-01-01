@@ -8,6 +8,7 @@ use std::sync::Mutex;
 api! {
     NtCreateFile NtOpenFile NtReadFile NtWriteFile NtFlushBuffersFile NtQueryInformationFile NtSetInformationFile
     NtQueryAttributesFile NtQueryFullAttributesFile NtDeleteFile NtQueryDirectoryFile NtQueryDirectoryFileEx
+    NtQueryVolumeInformationFile NtDeviceIoControlFile
 }
 
 /// OBJECT_ATTRIBUTES
@@ -162,6 +163,88 @@ unsafe extern "win64" fn NtFlushBuffersFile(file: Handle, io: *mut IoStatus) -> 
     finish(io, status, 0)
 }
 
+/// The start of BY_HANDLE_FILE_INFORMATION in numbers of 32 bits.
+unsafe fn identity(file: Handle) -> Option<[u32; 13]> {
+    let mut about = [0u32; 13];
+    (files::GetFileInformationByHandle(file, about.as_mut_ptr().cast()) != 0).then_some(about)
+}
+/// FILE_ALL_INFORMATION: everything in one structure, with the name at its end.
+unsafe fn all_about(file: Handle, io: *mut IoStatus, out: *mut u8, room: u32) -> u32 {
+    const BEFORE_NAME: usize = 100;
+    const INDEX: usize = 64;
+    const ACCESS: usize = 76;
+    const PLACE: usize = 80;
+    const ALL_RIGHTS: u32 = 0x1f_01ff;
+    const FROM_CURRENT: u32 = 1;
+    if (room as usize) < BEFORE_NAME + 4 {
+        return finish(io, STATUS_INFO_LENGTH_MISMATCH, 0);
+    }
+    let Some(about) = identity(file) else { return finish(io, last_status(), 0) };
+    let mut data = [0u8; BEFORE_NAME];
+    let basic = files::GetFileInformationByHandleEx(file, 0, data.as_mut_ptr(), 40) != 0;
+    if !basic || files::GetFileInformationByHandleEx(file, 1, data.as_mut_ptr().add(40), 24) == 0 {
+        return finish(io, last_status(), 0);
+    }
+    // The high half of the number comes first.
+    for (at, value) in [(INDEX, about[12]), (INDEX + 4, about[11]), (ACCESS, ALL_RIGHTS)] {
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut place = 0i64;
+    system::SetFilePointerEx(file, 0, &mut place, FROM_CURRENT);
+    data[PLACE..PLACE + 8].copy_from_slice(&place.to_le_bytes());
+    // Without the drive, as NtQueryInformationFile always tells it.
+    let name = files::path_of(file).map(|p| windows_path(&p)).unwrap_or_default();
+    let name: Vec<u8> = name.get(2..).unwrap_or("").encode_utf16().flat_map(u16::to_le_bytes).collect();
+    data[BEFORE_NAME - 4..].copy_from_slice(&(name.len() as u32).to_le_bytes());
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+    let fits = name.len().min(room as usize - BEFORE_NAME);
+    std::ptr::copy_nonoverlapping(name.as_ptr(), out.add(BEFORE_NAME), fits);
+    let status = if fits < name.len() { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS };
+    finish(io, status, BEFORE_NAME + fits)
+}
+unsafe extern "win64" fn NtQueryVolumeInformationFile(
+    file: Handle, io: *mut IoStatus, out: *mut u8, room: u32, class: u32,
+) -> u32 {
+    const VOLUME: u32 = 1;
+    const DEVICE: u32 = 4;
+    let data: Vec<u8> = match class {
+        VOLUME => {
+            let Some(about) = identity(file) else { return finish(io, last_status(), 0) };
+            // When it was made, its number, and a label of no letters.
+            [0, 0, about[7], 0, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect()
+        }
+        DEVICE => {
+            const DISK: u32 = 7;
+            const NAMED_PIPE: u32 = 0x11;
+            const CONSOLE: u32 = 0x50;
+            let kind = match system::GetFileType(file) {
+                0 => return finish(io, last_status(), 0),
+                2 => CONSOLE,
+                3 => NAMED_PIPE,
+                _ => DISK,
+            };
+            [kind, 0].into_iter().flat_map(u32::to_le_bytes).collect()
+        }
+        _ => {
+            gunnlod::once(format!("NtQueryVolumeInformationFile: class {class} is missing"));
+            return finish(io, STATUS_INVALID_INFO_CLASS, 0);
+        }
+    };
+    if (room as usize) < data.len() {
+        return finish(io, STATUS_INFO_LENGTH_MISMATCH, 0);
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
+    finish(io, STATUS_SUCCESS, data.len())
+}
+/// There are no devices, as for DeviceIoControl.
+unsafe extern "win64" fn NtDeviceIoControlFile(
+    _file: Handle, _event: Handle, _apc: usize, _argument: usize, io: *mut IoStatus, code: u32, _in: usize, _in_len: u32,
+    _out: usize, _out_len: u32,
+) -> u32 {
+    const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
+    gunnlod::once(format!("NtDeviceIoControlFile: code {code:#x} is missing"));
+    finish(io, STATUS_NOT_SUPPORTED, 0)
+}
 unsafe extern "win64" fn NtQueryInformationFile(
     file: Handle, io: *mut IoStatus, out: *mut u8, room: u32, class: u32,
 ) -> u32 {
@@ -169,6 +252,7 @@ unsafe extern "win64" fn NtQueryInformationFile(
     const STANDARD: u32 = 5;
     const NAME: u32 = 9;
     const POSITION: u32 = 14;
+    const ALL: u32 = 18;
     const ATTRIBUTE_TAG: u32 = 35;
     // The numbers and lengths of the same answers in kernel32.
     let (same, len) = match class {
@@ -176,6 +260,7 @@ unsafe extern "win64" fn NtQueryInformationFile(
         STANDARD => (1, 24),
         NAME => (2, room),
         ATTRIBUTE_TAG => (9, 8),
+        ALL => return all_about(file, io, out, room),
         POSITION => {
             if room < 8 {
                 return finish(io, STATUS_INFO_LENGTH_MISMATCH, 0);

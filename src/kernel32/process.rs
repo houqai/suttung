@@ -35,7 +35,7 @@ api! {
     WerRegisterRuntimeExceptionModule WerUnregisterRuntimeExceptionModule
     GetPriorityClass SetPriorityClass GetProcessWorkingSetSize SetProcessWorkingSetSize IsWow64Process IsWow64Process2
     GetThreadContext TerminateThread SetThreadErrorMode GetErrorMode CreateProcessA CreateProcessW
-    SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost
+    SetProcessShutdownParameters ProcessIdToSessionId SetThreadDescription SetThreadPriorityBoost GetThreadPriorityBoost
     EnumProcesses K32EnumProcesses K32EnumProcessModules K32EnumProcessModulesEx K32GetModuleFileNameExA K32GetModuleFileNameExW
     K32GetModuleBaseNameA K32GetModuleBaseNameW K32GetModuleInformation K32GetProcessMemoryInfo
     K32EnumPageFilesA K32EnumPageFilesW EnumPageFilesA EnumPageFilesW
@@ -879,6 +879,14 @@ unsafe extern "win64" fn SetThreadDescription(thread: Handle, name: *const u16) 
     0
 }
 unsafe extern "win64" fn SetThreadPriorityBoost(_thread: Handle, _disable: Bool) -> Bool {
+    1
+}
+/// Tells whether the boost is off. macOS decides about it alone.
+unsafe extern "win64" fn GetThreadPriorityBoost(_thread: Handle, is_off: *mut Bool) -> Bool {
+    if is_off.is_null() {
+        return fail(ERROR_INVALID_PARAMETER, 0);
+    }
+    *is_off = 0;
     1
 }
 

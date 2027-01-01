@@ -38,7 +38,8 @@ CRL information in the chain, without logging server names or certificate conten
 ## Programs that do not start
 
 `SUTTUNG_MISSING=1` prints functions that a program needs and that
-do not exist here. `SUTTUNG_TRACE=Sleep,TlsGetValue` prints all calls of our functions except the
+do not exist here. With `SUTTUNG_MISSING=survive` such a call returns 0 instead of ending the program.
+`SUTTUNG_TRACE=Sleep,TlsGetValue` prints all calls of our functions except the
 listed ones, with the thread, four arguments and the caller, and also system calls and exceptions.
 `SUTTUNG_TRACE=+GetCursorPos` prints only the listed ones.
 `SUTTUNG_WATCH=1` prints where a program reads the process environment block, the lists of modules

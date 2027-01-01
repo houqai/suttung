@@ -24,10 +24,10 @@ api! {
     _control87 _controlfp _controlfp_s _clearfp _statusfp
     _strtoi64_l _strtoui64_l scalbn scalbnf _ldsign __fpe_flt_rounds fegetround fesetround _wputenv_s
     __sys_nerr __sys_errlist __doserrno _c_exit _getpid _wassert terminate _invoke_watson _invalid_parameter_noinfo
-    _invalid_parameter_noinfo_noreturn _register_thread_local_exe_atexit_callback _seh_filter_exe _seh_filter_dll
+    _invalid_parameter_noinfo_noreturn _register_thread_local_exe_atexit_callback __std_type_info_destroy_list _seh_filter_exe _seh_filter_dll
     _XcptFilter _amsg_exit _purecall _crt_at_quick_exit quick_exit _set_new_handler _callnewh _get_heap_handle _heapchk
     _get_narrow_winmain_command_line _get_wide_winmain_command_line _calloc_base _malloc_base _free_base _recalloc
-    __stdio_common_vfprintf_s __stdio_common_vfwprintf_s __stdio_common_vswprintf_s __stdio_common_vsprintf_p __stdio_common_vswprintf_p _cputs _vsnprintf _vsnwprintf
+    __stdio_common_vfprintf_s __stdio_common_vfwprintf_s __stdio_common_vswprintf_s __stdio_common_vsprintf_p __stdio_common_vswprintf_p _cputs _vsnprintf _vsnwprintf _vscprintf _vscwprintf
     sprintf fprintf printf sscanf sprintf_s _snprintf _snwprintf swprintf_s _snwprintf_s sscanf_s vsprintf vfprintf vprintf
     _wfsopen _fsopen _wfopen_s _get_stream_buffer_pointers fgetpos fsetpos
     _dclass _fdclass _putenv _wputenv _wgetenv _wgetenv_s getenv_s _putenv_s _wdupenv_s _dupenv_s _getcwd _wgetcwd _chdir _wchdir _mkdir _wmkdir _rmdir _wrmdir
@@ -729,6 +729,8 @@ pub unsafe extern "win64" fn _invalid_parameter_noinfo_noreturn() {
     abort()
 }
 pub unsafe extern "win64" fn _register_thread_local_exe_atexit_callback(_f: usize) {}
+/// Names of types that a DLL has asked for. They stay until the process ends.
+pub unsafe extern "win64" fn __std_type_info_destroy_list(_list: usize) {}
 
 /// Exceptions go on to whoever handles them, such as a crash reporter.
 const EXCEPTION_CONTINUE_SEARCH: c_int = 0;
@@ -848,6 +850,15 @@ pub unsafe extern "win64" fn _vsnprintf(buf: *mut u8, size: usize, fmt: *const u
 }
 pub unsafe extern "win64" fn _vsnwprintf(buf: *mut u16, size: usize, fmt: *const u16, args: *const u64) -> c_int {
     __stdio_common_vswprintf(LEGACY | WIDE_SPECIFIERS, buf, size, fmt, 0, args)
+}
+/// Only count the letters.
+pub unsafe extern "win64" fn _vscprintf(fmt: *const u8, args: *const u64) -> c_int {
+    const STANDARD: u64 = 2; // the length is the answer even without room
+    __stdio_common_vsprintf(STANDARD, std::ptr::null_mut(), 0, fmt, 0, args)
+}
+pub unsafe extern "win64" fn _vscwprintf(fmt: *const u16, args: *const u64) -> c_int {
+    const STANDARD: u64 = 2;
+    __stdio_common_vswprintf(STANDARD | WIDE_SPECIFIERS, std::ptr::null_mut(), 0, fmt, 0, args)
 }
 /// Newer programs have these inside, and call the functions above. Those of msvcrt.dll look for them there.
 pub unsafe extern "win64" fn vsprintf(buf: *mut u8, fmt: *const u8, args: *const u64) -> c_int {

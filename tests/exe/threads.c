@@ -188,6 +188,17 @@ int main(void) {
     CHECK(!query_thread(s, 9, &start, sizeof start, NULL) && start == (void *)returns_id);
     CHECK(!query_thread(GetCurrentThread(), 9, &start, sizeof start, NULL) && start);
     CHECK(basic[1] && basic[3] == id && ((NT_TIB *)basic[1])->Self == (NT_TIB *)basic[1]);
+    // The kinds of objects have names.
+    LONG (WINAPI *query_object)(HANDLE, ULONG, void *, ULONG, ULONG *) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+    ULONG_PTR type[32];
+    ULONG need = 0;
+    CHECK(query_object && query_object(s, 2, type, 8, &need) == (LONG)0xc0000004 && need > 8 && need <= sizeof type);
+#ifdef _WIN64
+    CHECK(!query_object(s, 2, type, sizeof type, &need) && *(USHORT *)type == 12 && !wcscmp((WCHAR *)type[1], L"Thread"));
+    CHECK(!query_object(m, 2, type, sizeof type, &need) && !wcscmp((WCHAR *)type[1], L"Event"));
+#endif
+    CHECK(query_object((HANDLE)0x7ffffff0, 2, type, sizeof type, &need) == (LONG)0xc0000008);
     CHECK(WaitForSingleObject(s, 30) == WAIT_TIMEOUT && GetThreadId(s) == id && ResumeThread(s) == 1 && join(s) == id);
     int result = 0;
     CHECK(join((HANDLE)_beginthreadex(NULL, 0, crt_thread, &result, 0, NULL)) == 12 && result == 9);

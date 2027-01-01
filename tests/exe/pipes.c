@@ -91,6 +91,21 @@ int main(int argc, char **argv) {
     b = MapViewOfFile(same, FILE_MAP_WRITE, 0, 0, 0);
     CHECK(same && a && b && !*b && (*a = 42) == *b);
     CHECK((UINT_PTR)a % 0x10000 == 0 && (UINT_PTR)b % 0x10000 == 0);
+    // A copy of the handle may have less rights, and does not get them back.
+    HANDLE reader, writer;
+    CHECK(DuplicateHandle(GetCurrentProcess(), section, GetCurrentProcess(), &reader, FILE_MAP_READ, FALSE, 0));
+    CHECK(!DuplicateHandle(GetCurrentProcess(), reader, GetCurrentProcess(), &writer, FILE_MAP_WRITE, FALSE, 0));
+    CHECK(GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(!MapViewOfFile(reader, FILE_MAP_WRITE, 0, 0, 0) && GetLastError() == ERROR_ACCESS_DENIED);
+    int *seen = MapViewOfFile(reader, FILE_MAP_READ, 0, 0, 0);
+    CHECK(seen && *seen == 42 && UnmapViewOfFile(seen));
+#ifdef _WIN64
+    LONG (WINAPI *query_section)(HANDLE, int, void *, SIZE_T, SIZE_T *) =
+        (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySection");
+    LONGLONG about[3];
+    CHECK(query_section && !query_section(reader, 0, about, sizeof about, NULL) && about[2] == 0x1000);
+#endif
+    CHECK(CloseHandle(reader));
     HANDLE event = CreateEventA(NULL, FALSE, FALSE, "test event");
     CHECK(event && !OpenFileMappingA(FILE_MAP_WRITE, FALSE, "test event") && CloseHandle(event));
     CHECK(UnmapViewOfFile(a) && UnmapViewOfFile(b) && CloseHandle(section) && CloseHandle(same));
