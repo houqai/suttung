@@ -246,6 +246,27 @@ static void patches(void) {
     r.Basis = D3DBASIS_BSPLINE; clear(0); OK(IDirect3DDevice9_DrawRectPatch(d, 0, many, &r)); PIXEL(32, 32, 0x00ff00); PIXEL(22, 32, 0); PIXEL(42, 32, 0);
     OK(IDirect3DDevice9_LightEnable(d, 0, 0)); state(D3DRS_LIGHTING, 0); OK(IDirect3DDevice9_SetFVF(d, FLAT)); OK(IDirect3DDevice9_SetStreamSource(d, 0, 0, 0, 0)); IDirect3DVertexDeclaration9_Release(l); CHECK(IDirect3DVertexBuffer9_Release(vb) == 0);
 }
+// Triangles become round if they have normals. Those here lean outwards, so that the left edge swells to the left.
+typedef struct { float x, y, z, nx, ny, nz; DWORD color; } Leaning;
+static void round_triangles(void) {
+    const DWORD code = D3DFVF_XYZ | D3DFVF_NORMAL | D3DFVF_DIFFUSE; D3DCAPS9 caps; OK(IDirect3DDevice9_GetDeviceCaps(d, &caps)); CHECK(caps.DevCaps & D3DDEVCAPS_NPATCHES && caps.MaxNpatchTessellationLevel >= 1);
+    Leaning v[4] = {{0, 0.8f, 0.5f, -0.6f, 0.8f, 0, 0xffff0000}, {0, -0.8f, 0.5f, -0.6f, -0.8f, 0, 0xffff0000}, {0.5f, 0.8f, 0.5f, 0, 0, -1, 0xffff0000}, {0.5f, -0.8f, 0.5f, 0, 0, -1, 0xffff0000}};
+    WORD list[6] = {0, 2, 1, 1, 2, 3}; IDirect3DVertexBuffer9* vb; IDirect3DIndexBuffer9* ib; void* to;
+    OK(IDirect3DDevice9_CreateVertexBuffer(d, sizeof v, D3DUSAGE_NPATCHES, 0, D3DPOOL_MANAGED, &vb, 0)); OK(IDirect3DVertexBuffer9_Lock(vb, 0, 0, &to, 0)); memcpy(to, v, sizeof v); OK(IDirect3DVertexBuffer9_Unlock(vb));
+    OK(IDirect3DDevice9_CreateIndexBuffer(d, sizeof list, 0, D3DFMT_INDEX16, D3DPOOL_MANAGED, &ib, 0)); OK(IDirect3DIndexBuffer9_Lock(ib, 0, 0, &to, 0)); memcpy(to, list, sizeof list); OK(IDirect3DIndexBuffer9_Unlock(ib));
+    OK(IDirect3DDevice9_SetFVF(d, code)); OK(IDirect3DDevice9_SetStreamSource(d, 0, vb, 0, sizeof *v)); OK(IDirect3DDevice9_SetIndices(d, ib)); state(D3DRS_LIGHTING, 0); state(D3DRS_CULLMODE, D3DCULL_NONE);
+    for (int how = 0; how < 4; how++) for (int is_round = 0; is_round < 2; is_round++) {
+        OK(IDirect3DDevice9_SetNPatchMode(d, is_round ? 6 : 0)); CHECK(IDirect3DDevice9_GetNPatchMode(d) == (is_round ? 6 : 0)); clear(0);
+        if (how == 0) OK(IDirect3DDevice9_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, 0, 2));
+        if (how == 1) OK(IDirect3DDevice9_DrawIndexedPrimitive(d, D3DPT_TRIANGLELIST, 0, 0, 4, 0, 2));
+        if (how == 2) { OK(IDirect3DDevice9_DrawPrimitiveUP(d, D3DPT_TRIANGLESTRIP, 2, v, sizeof *v)); OK(IDirect3DDevice9_SetStreamSource(d, 0, vb, 0, sizeof *v)); }
+        if (how == 3) { state(172, 1); OK(IDirect3DDevice9_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, 0, 2)); state(172, 3); }
+        PIXEL(40, 32, 0xff0000); PIXEL(26, 32, is_round && how != 3 ? 0xff0000 : 0); PIXEL(4, 32, 0);
+    }
+    // Without normals nothing changes.
+    OK(IDirect3DDevice9_SetNPatchMode(d, 6)); OK(IDirect3DDevice9_SetFVF(d, D3DFVF_XYZ)); clear(0); OK(IDirect3DDevice9_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, 0, 2)); CHECK(pixel(40, 32)); PIXEL(26, 32, 0);
+    OK(IDirect3DDevice9_SetNPatchMode(d, 0)); OK(IDirect3DDevice9_SetFVF(d, FLAT)); OK(IDirect3DDevice9_SetStreamSource(d, 0, 0, 0, 0)); OK(IDirect3DDevice9_SetIndices(d, 0)); CHECK(IDirect3DVertexBuffer9_Release(vb) == 0 && IDirect3DIndexBuffer9_Release(ib) == 0);
+}
 static void blocks(void) {
     IDirect3DStateBlock9* b; DWORD v;
     OK(IDirect3DDevice9_BeginStateBlock(d)); state(D3DRS_ALPHAREF, 77); OK(IDirect3DDevice9_EndStateBlock(d, &b));
@@ -283,7 +304,7 @@ static void run(void) {
     OK(IDirect3DDevice9_CreateOffscreenPlainSurface(d, 64, 64, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, 0));
     OK(IDirect3DDevice9_BeginScene(d));
     clear(0xff8000); PIXEL(0, 0, 0xff8000);
-    clearing(); textures(); blending(); transforms(); buffers(); shaders(); processing(); patches(); blocks(); gdi();
+    clearing(); textures(); blending(); transforms(); buffers(); shaders(); processing(); patches(); round_triangles(); blocks(); gdi();
     OK(IDirect3DDevice9_EndScene(d));
     OK(IDirect3DDevice9_Present(d, 0, 0, 0, 0));
     // To a part of the window, and to another one

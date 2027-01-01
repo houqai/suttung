@@ -252,6 +252,19 @@ unsafe fn print_callers(sp: usize, low: usize, high: usize) {
         }
     }
 }
+/// Gives other registers to a thread that waits in `on_suspend`, with the address from `Registers::machine`.
+pub unsafe fn change(machine: usize, new: &Registers, floats: Option<&[u8; 512]>) {
+    let machine = &mut *(machine as *mut MachineContext);
+    for (value, to) in new.regs.iter().zip(ORDER) {
+        machine.regs[to] = *value;
+    }
+    (machine.rip, machine.rflags) = (new.rip, new.eflags.into());
+    machine.fx = floats.copied().unwrap_or(machine.fx);
+}
+/// The floating-point registers of such a thread, as `fxsave` stores them.
+pub unsafe fn floats(machine: usize) -> [u8; 512] {
+    (*(machine as *const MachineContext)).fx
+}
 /// Stops the thread here if it was in the program's code, else when it returns there.
 unsafe extern "C" fn on_suspend(_signal: c_int, _info: *const c_void, user: *mut UserContext) {
     let machine = &*(*user).machine;
@@ -260,6 +273,7 @@ unsafe extern "C" fn on_suspend(_signal: c_int, _info: *const c_void, user: *mut
         rip: machine.rip,
         eflags: machine.rflags as u32,
         is_program: machine.is_narrow() || !narrow::is_on() && is_program_code(machine.rip as usize),
+        machine: (*user).machine as usize,
     };
     if registers.is_program {
         thread::stop_here(registers);

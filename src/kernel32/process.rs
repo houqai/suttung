@@ -6,7 +6,7 @@ use super::system::{copy_or_size, wide};
 use super::{fail, heap, str_a, str_w, to_fd, Bool};
 use super::{ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER};
 use super::ERROR_NOT_SUPPORTED;
-use crate::exceptions::context::{Context, RtlCaptureContext, RSP};
+use crate::exceptions::context::{restore, Context, RtlCaptureContext, RSP};
 use crate::modules::{api, Handle};
 use crate::sync::{self, objects, Kind, CURRENT_PROCESS};
 use crate::{loader, sys, thread};
@@ -695,14 +695,15 @@ unsafe extern "win64" fn IsWow64Process2(process: Handle, other: *mut u16, nativ
     }
     1
 }
-/// Fills those parts that the flags in `out` ask for. Another thread must be suspended, and its
-/// floating-point registers are not known. The debug registers are not in use in any thread.
+// The parts of a context
+const CONTROL: u32 = 1;
+const INTEGER: u32 = 2;
+const SEGMENTS: u32 = 4;
+const FLOATING_POINT: u32 = 8;
+const DEBUG: u32 = 0x10;
+/// Fills those parts that the flags in `out` ask for. Another thread must be suspended, and its floating-point
+/// registers are only known if it was in the program's code. The debug registers are not in use in any thread.
 pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context) -> Bool {
-    const CONTROL: u32 = 1;
-    const INTEGER: u32 = 2;
-    const SEGMENTS: u32 = 4;
-    const FLOATING_POINT: u32 = 8;
-    const DEBUG: u32 = 0x10;
     let id = thread::GetThreadId(handle);
     if id == 0 {
         return 0;
@@ -717,9 +718,13 @@ pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context)
             return fail(ERROR_NOT_SUPPORTED, 0);
         };
         (now.regs, now.rip, now.eflags) = (registers.regs, registers.rip, registers.eflags);
+        // Empty registers, and the usual ways to round.
         now.mxcsr = 0x1f80;
-        if wanted & FLOATING_POINT != 0 {
-            gunnlod::once("GetThreadContext: the floating-point registers of another thread are missing".into());
+        now.fx[..2].copy_from_slice(&0x27f_u16.to_le_bytes());
+        now.fx[24..28].copy_from_slice(&now.mxcsr.to_le_bytes());
+        if let Some(floats) = thread::floats(handle).filter(|_| wanted & FLOATING_POINT != 0) {
+            now.fx = floats;
+            now.mxcsr = u32::from_le_bytes(floats[24..28].try_into().unwrap());
         }
     }
     if wanted & CONTROL != 0 {
@@ -741,8 +746,50 @@ pub unsafe extern "win64" fn GetThreadContext(handle: Handle, out: *mut Context)
     }
     1
 }
-unsafe extern "win64" fn SetThreadContext(_thread: Handle, _context: usize) -> Bool {
-    fail(ERROR_NOT_SUPPORTED, 0)
+/// Another thread must be suspended. In one of our functions, the registers that it shows are ours. So it can be sent
+/// somewhere else when that function ends, but it cannot come back to where it was.
+pub unsafe extern "win64" fn SetThreadContext(handle: Handle, from: *const Context) -> Bool {
+    let id = thread::GetThreadId(handle);
+    if id == 0 {
+        return 0;
+    }
+    let from = &*from;
+    let has = |part: u32| from.flags & part != 0;
+    if has(DEBUG) && from.debug != [0; 6] {
+        gunnlod::once("SetThreadContext: there are no breakpoints of the processor".into());
+        return fail(ERROR_NOT_SUPPORTED, 0);
+    }
+    if !has(CONTROL | INTEGER | FLOATING_POINT) {
+        return 1;
+    }
+    if id == thread::current_id() {
+        if !has(CONTROL) || !has(INTEGER) {
+            return fail(ERROR_NOT_SUPPORTED, 0);
+        }
+        let mut context = *from;
+        if !has(FLOATING_POINT) {
+            let mut now = Context::new();
+            RtlCaptureContext(&mut now);
+            context.fx = now.fx;
+        }
+        restore(&context);
+    }
+    let Some(old) = thread::registers(handle) else {
+        gunnlod::once("SetThreadContext: the thread is not suspended".into());
+        return fail(ERROR_NOT_SUPPORTED, 0);
+    };
+    let mut new = old;
+    if has(INTEGER) {
+        new.regs = from.regs;
+        new.regs[RSP] = old.regs[RSP];
+    }
+    if has(CONTROL) {
+        (new.rip, new.regs[RSP], new.eflags) = (from.rip, from.regs[RSP], from.eflags);
+    }
+    if !old.is_program && new.rip == old.rip {
+        return 1; // there is nothing of the program to change yet
+    }
+    thread::set_registers(handle, &new, has(FLOATING_POINT).then_some(&from.fx)) as Bool
 }
 unsafe extern "win64" fn TerminateThread(_thread: Handle, _code: u32) -> Bool {
     fail(ERROR_ACCESS_DENIED, 0)

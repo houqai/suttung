@@ -410,6 +410,32 @@ pub unsafe fn draw_over(from: &Picture, palette: &Palette, layer: &Layer, below:
         }
     }
 }
+/// A part of a picture, turned by 90 degrees. The memory belongs to the result. None for packed textures.
+pub unsafe fn turned(from: &Picture, part: [i32; 4], is_clockwise: bool, palette: &Palette) -> Option<(Vec<u32>, Picture)> {
+    if formats::of(from.format).is_some_and(|f| f.block > 1) {
+        return None;
+    }
+    let part = cut(part, from.whole());
+    let [width, height] = size_of_rect(part);
+    // Pairs of pixels in films cannot be taken apart. So these become usual colours.
+    let format = if is_video(from.format) { X8R8G8B8 } else { from.format };
+    let (size, row) = (bytes(format), row(format, height as u32));
+    let mut memory = vec![0u32; (row * width as usize).div_ceil(4)];
+    let to = Picture { at: memory.as_mut_ptr() as usize, row, width: height as u32, height: width as u32, format };
+    let mut colors = vec![0u32; width as usize];
+    for y in 0..height {
+        let from_y = (part[1] + y) as usize;
+        if format != from.format {
+            from.colors(part[0] as usize, from_y, palette, &mut colors);
+        }
+        for x in 0..width {
+            let pixel = if format != from.format { colors[x as usize] } else { from.pixel((part[0] + x) as usize, from_y, size) };
+            let (to_x, to_y) = if is_clockwise { (height - 1 - y, x) } else { (y, width - 1 - x) };
+            to.set_pixel(to_x as usize, to_y as usize, size, pixel);
+        }
+    }
+    Some((memory, to))
+}
 /// The source must be inside of its picture.
 pub unsafe fn copy(from: &Picture, to: &Picture, c: &Copy) {
     let part = cut(cut(c.clip, c.target), to.whole());

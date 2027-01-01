@@ -3,7 +3,7 @@ use crate::metal::{Id, Obj, Pool};
 use crate::HOST;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -22,6 +22,9 @@ pub struct Gpu {
     ring: Mutex<Ring>,
     /// For small buffers of programs of 32 bits, where a Metal buffer of its own would take 64 KB.
     small: Mutex<Ring>,
+    /// Devices that share resources with this one, and which of their command buffers this one has waited for.
+    pub partners: Mutex<Vec<(Arc<Gpu>, u64)>>,
+    pub has_partners: AtomicBool,
 }
 /// A chunk and how much of it is used.
 type Ring = Option<(Arc<Chunk>, usize)>;
@@ -195,7 +198,19 @@ impl Gpu {
             spare: Mutex::new(Spare::default()),
             ring: Mutex::new(None),
             small: Mutex::new(None),
+            partners: Mutex::new(Vec::new()),
+            has_partners: AtomicBool::new(false),
         }))
+    }
+    /// From now on, both devices wait for what the other one has sent off.
+    pub fn share(one: &Arc<Gpu>, other: &Arc<Gpu>) {
+        for (gpu, partner) in [(one, other), (other, one)] {
+            let mut partners = gpu.partners.lock().unwrap();
+            if !partners.iter().any(|(p, _)| Arc::ptr_eq(p, partner)) {
+                partners.push((partner.clone(), 0));
+            }
+            gpu.has_partners.store(true, SeqCst);
+        }
     }
     /// Sends off a command buffer. macOS needs a millisecond and more for that if the program uses
     /// a lot of memory, so it happens on a thread of its own, in the order of the calls.

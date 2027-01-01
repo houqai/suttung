@@ -6,8 +6,9 @@ use crate::format::{self, format, Format};
 use crate::memory::Memory;
 use crate::metal::{Id, Obj, Origin, Pool, Range, Size};
 use crate::dxgi;
+use crate::shared::{self, Shared};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const ID3D11_DEVICE_CHILD: Guid = guid(0x1841e5c8, 0x16b0, 0x489b, 0xbcc8_44cfb0d5deae);
 const ID3D11_RESOURCE: Guid = guid(0xdc8e63f3, 0xd12b, 0x4952, 0xb47b_5e45026a862d);
@@ -34,8 +35,11 @@ pub mod usage {
     pub const STAGING: u32 = 3;
 }
 pub mod misc {
+    pub const SHARED: u32 = 2;
     pub const TEXTURE_CUBE: u32 = 4;
     pub const STRUCTURED: u32 = 0x40;
+    pub const KEYED_MUTEX: u32 = 0x100;
+    pub const SHARED_NT_HANDLE: u32 = 0x800;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,11 +167,52 @@ pub struct Resource {
     /// Memory that the program fills at the moment, for each subresource of a dynamic texture.
     pub mapped: Mutex<Vec<(u32, Memory)>>,
     priority: AtomicU64,
+    /// What other devices can open.
+    pub shared: Option<Arc<Shared>>,
+}
+/// All resources are also resources of DXGI. The last interface is only for those that devices use in turn.
+macro_rules! resource_interfaces {
+    ($name:literal; $($own:tt)*) => {
+        interfaces!(Resource, $name; $($own)*
+            [shared::IDXGI_RESOURCE, shared::IDXGI_RESOURCE1, dxgi::IDXGI_DEVICE_SUB_OBJECT, dxgi::IDXGI_OBJECT] {
+                (set_private::<Resource>) (set_private_interface::<Resource>) (get_private::<Resource>) "GetParent"
+                (GetSubObjectDevice::<Resource>) (shared::GetSharedHandle) (shared::GetUsage) (shared::SetPriority)
+                (shared::GetPriority) "CreateSubresourceSurface" (shared::CreateSharedHandle)
+            }
+            [shared::IDXGI_KEYED_MUTEX] {
+                (set_private::<Resource>) (set_private_interface::<Resource>) (get_private::<Resource>) "GetParent"
+                (GetSubObjectDevice::<Resource>) (shared::AcquireSync) (shared::ReleaseSync)
+            })
+    };
 }
 impl Class for Resource {
     fn interfaces(&self) -> &'static [Interface] {
+        let all = self.all_interfaces();
+        let takes_turns = self.shared.is_some() && self.desc.misc & misc::KEYED_MUTEX != 0;
+        if takes_turns { all } else { &all[..all.len() - 1] }
+    }
+    fn used(&self, yes: bool) {
+        self.owner.used(yes);
+    }
+}
+impl Resource {
+    pub fn new(owner: Owner, desc: Desc, storage: Storage, shared: Option<Arc<Shared>>) -> Resource {
+        Resource {
+            owner,
+            desc,
+            storage,
+            last_use: AtomicU64::new(0),
+            drawn: Mutex::new((0, 0)),
+            last_write: AtomicU64::new(0),
+            stream_cursor: Mutex::new((0, 0)),
+            mapped: Mutex::new(Vec::new()),
+            priority: AtomicU64::new(0xa000_0000), // normal
+            shared,
+        }
+    }
+    fn all_interfaces(&self) -> &'static [Interface] {
         match self.desc.dimension {
-            Dimension::Buffer => interfaces!(Resource, "ID3D11Buffer";
+            Dimension::Buffer => resource_interfaces!("ID3D11Buffer";
                 [ID3D11_BUFFER, ID3D11_RESOURCE, ID3D11_DEVICE_CHILD] {
                     (get_device::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority GetBufferDesc
@@ -177,7 +222,7 @@ impl Class for Resource {
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority
                     (ten::MapBuffer10) (ten::UnmapBuffer10) (ten::GetBufferDesc10)
                 }),
-            Dimension::D1 => interfaces!(Resource, "ID3D11Texture1D";
+            Dimension::D1 => resource_interfaces!("ID3D11Texture1D";
                 [ID3D11_TEXTURE1D, ID3D11_RESOURCE, ID3D11_DEVICE_CHILD] {
                     (get_device::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority GetDesc1D
@@ -187,7 +232,7 @@ impl Class for Resource {
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority
                     (ten::MapTexture1D10) (ten::UnmapTexture10) (ten::GetDesc1D10)
                 }),
-            Dimension::D2 => interfaces!(Resource, "ID3D11Texture2D";
+            Dimension::D2 => resource_interfaces!("ID3D11Texture2D";
                 [ID3D11_TEXTURE2D, ID3D11_RESOURCE, ID3D11_DEVICE_CHILD] {
                     (get_device::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority GetDesc2D
@@ -201,7 +246,7 @@ impl Class for Resource {
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority
                     (ten::MapTexture2D10) (ten::UnmapTexture10) (ten::GetDesc2D10)
                 }),
-            Dimension::D3 => interfaces!(Resource, "ID3D11Texture3D";
+            Dimension::D3 => resource_interfaces!("ID3D11Texture3D";
                 [ID3D11_TEXTURE3D, ID3D11_RESOURCE, ID3D11_DEVICE_CHILD] {
                     (get_device::<Resource>) (get_private::<Resource>) (set_private::<Resource>)
                     (set_private_interface::<Resource>) GetType SetEvictionPriority GetEvictionPriority GetDesc3D
@@ -213,11 +258,6 @@ impl Class for Resource {
                 }),
         }
     }
-    fn used(&self, yes: bool) {
-        self.owner.used(yes);
-    }
-}
-impl Resource {
     /// The texture for a plane. None for buffers and staging textures.
     pub fn texture(&self, plane: usize) -> Option<Id> {
         match &self.storage {
@@ -498,18 +538,13 @@ pub unsafe fn create(device: &Ref<Device>, mut desc: Desc, data: narrow::List<Da
         }
         Storage::Texture(planes)
     };
-    Ref::new(Resource {
-        owner: Owner::new(device),
-        desc,
-        storage,
-        last_use: AtomicU64::new(0),
-        drawn: Mutex::new((0, 0)),
-        last_write: AtomicU64::new(0),
-        stream_cursor: Mutex::new((0, 0)),
-        mapped: Mutex::new(Vec::new()),
-        priority: AtomicU64::new(0xa000_0000), // normal
-    })
-    .give_to(out);
+    let shared = Shared::new(device, &desc, &storage);
+    if shared.is_some() && !is_buffer && !data.is_null() {
+        // Other devices wait for the commands of the context. So the filling has to be followed by some.
+        let _pool = Pool::new();
+        device.context().lock().commit();
+    }
+    Ref::new(Resource::new(Owner::new(device), desc, storage, shared)).give_to(out);
     S_OK
 }
 
@@ -537,10 +572,10 @@ pub unsafe extern "win64" fn GetSubObjectDevice<T: Class + HasOwner>(this: This<
 unsafe extern "win64" fn GetType(this: This<Resource>, out: *mut u32) {
     *out = this.desc.dimension as u32;
 }
-unsafe extern "win64" fn SetEvictionPriority(this: This<Resource>, priority: u32) {
+pub unsafe extern "win64" fn SetEvictionPriority(this: This<Resource>, priority: u32) {
     this.priority.store(priority.into(), SeqCst);
 }
-unsafe extern "win64" fn GetEvictionPriority(this: This<Resource>) -> u32 {
+pub unsafe extern "win64" fn GetEvictionPriority(this: This<Resource>) -> u32 {
     this.priority.load(SeqCst) as u32
 }
 unsafe extern "win64" fn GetBufferDesc(this: This<Resource>, out: *mut [u32; 6]) {

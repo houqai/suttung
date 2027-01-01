@@ -291,8 +291,8 @@ pub fn capabilities(is_eight: bool) -> [u32; 76] {
     let mut c = [0; 76];
     c[..53].copy_from_slice(&[
         1, 0, // real hardware, the first one
-        // The highest bits of the device are for curved surfaces.
-        0x2_0000, 0x7002_0000, 0x3a0, 0x8000_000f, 1, 0xfb_bff0, 0x1e_cff2,
+        // The highest bits of the device are for curved surfaces and round triangles.
+        0x2_0000, 0x7002_0000, 0x3a0, 0x8000_000f, 1, 0x1fb_bff0, 0x1e_cff2,
         if is_eight { 0x0073_6191 } else { 0x0f73_2191 },
         0xff, 0x3fff, 0x3fff, 0xff, 0x8_4208, 0x1_ecc5, FILTERS, FILTERS, FILTERS, 0x3f, 0x3f, 0x1f,
         SIZE, SIZE, 2048, 8192, SIZE, 16, f(1e10), f(-32768.0), f(-32768.0), f(32768.0), f(32768.0), 0, 0x1ff,
@@ -302,7 +302,7 @@ pub fn capabilities(is_eight: bool) -> [u32; 76] {
     if !is_eight {
         const PREDICATION: u32 = 1;
         c[53..].copy_from_slice(&[
-            0x51, 0, 0, 0, 0, 1, 0x3ff, 4, 0x0300_0300,
+            0x51, f(8.0), 0, 0, 0, 1, 0x3ff, 4, 0x0300_0300,
             PREDICATION, 24, 32, 4,
             0x1f, 24, 32, 4, 512,
             0x0300_0300, 65535, 65535, 32768, 32768,

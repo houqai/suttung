@@ -239,6 +239,60 @@ static void queries() {
     for (int i = 0; i < 5000 && (r = query->GetData(&samples, sizeof samples, 0)) == S_FALSE; i++) Sleep(1);
     CHECK(r == S_OK && samples == 32 * 32);
     query->Release();
+    d.Query = D3D10_QUERY_PIPELINE_STATISTICS;
+    OK(device->CreateQuery(&d, &query));
+    CHECK(query->GetDataSize() == sizeof(D3D10_QUERY_DATA_PIPELINE_STATISTICS));
+    query->Begin();
+    rect(-1, 1, 0, 0, 0, 0xffffffff);
+    query->End();
+    D3D10_QUERY_DATA_PIPELINE_STATISTICS s = {};
+    for (int i = 0; i < 5000 && (r = query->GetData(&s, sizeof s, 0)) == S_FALSE; i++) Sleep(1);
+    CHECK(r == S_OK && s.IAVertices == 4 && s.IAPrimitives == 2 && s.VSInvocations == 4 && s.GSInvocations == 0 && s.GSPrimitives == 0);
+    CHECK(s.CInvocations == 2 && s.CPrimitives == 2 && s.PSInvocations == 32 * 32);
+    query->Release();
+    // There are no counters, and programs are told so.
+    D3D10_COUNTER_INFO info = {D3D10_COUNTER_DEVICE_DEPENDENT_0, 9, 9};
+    device->CheckCounterInfo(&info);
+    CHECK(info.LastDeviceDependentCounter == 0 && info.NumSimultaneousCounters == 0);
+    D3D10_COUNTER_DESC idle = {D3D10_COUNTER_GPU_IDLE, 0}, wrong = {(D3D10_COUNTER)1000, 0};
+    ID3D10Counter *counter = nullptr;
+    D3D10_COUNTER_TYPE type;
+    UINT active = 0;
+    CHECK(device->CreateCounter(&idle, &counter) == DXGI_ERROR_UNSUPPORTED && device->CreateCounter(&wrong, &counter) == E_INVALIDARG);
+    CHECK(device->CheckCounter(&idle, &type, &active, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) == DXGI_ERROR_UNSUPPORTED);
+}
+
+/// A texture of this device that another one draws to
+static void sharing() {
+    ID3D10Device *other = nullptr;
+    OK(D3D10CreateDevice(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_SDK_VERSION, &other));
+    D3D10_TEXTURE2D_DESC d = {16, 16, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_DEFAULT,
+                              D3D10_BIND_RENDER_TARGET | D3D10_BIND_SHADER_RESOURCE, 0, D3D10_RESOURCE_MISC_SHARED_KEYEDMUTEX}, got;
+    ID3D10Texture2D *mine = nullptr, *yours = nullptr;
+    OK(device->CreateTexture2D(&d, nullptr, &mine));
+    IDXGIResource *resource = nullptr;
+    IDXGIKeyedMutex *my_turn = nullptr, *your_turn = nullptr;
+    HANDLE handle = nullptr;
+    OK(mine->QueryInterface(IID_IDXGIResource, (void **)&resource));
+    OK(resource->GetSharedHandle(&handle));
+    OK(other->OpenSharedResource(handle, IID_ID3D10Texture2D, (void **)&yours));
+    yours->GetDesc(&got);
+    CHECK(!memcmp(&d, &got, sizeof d));
+    OK(mine->QueryInterface(IID_IDXGIKeyedMutex, (void **)&my_turn));
+    OK(yours->QueryInterface(IID_IDXGIKeyedMutex, (void **)&your_turn));
+    ID3D10RenderTargetView *view = nullptr;
+    OK(other->CreateRenderTargetView(yours, nullptr, &view));
+    for (int i = 1; i < 20; i++) {
+        float color[4] = {i / 255.f, 0, 0, 1};
+        OK(your_turn->AcquireSync(0, 1000));
+        other->ClearRenderTargetView(view, color);
+        OK(your_turn->ReleaseSync(7));
+        OK(my_turn->AcquireSync(7, 1000));
+        CHECK(pixel(3, 3, mine) == (0xff000000 | i));
+        OK(my_turn->ReleaseSync(0));
+    }
+    view->Release(), my_turn->Release(), your_turn->Release(), resource->Release(), yours->Release(), mine->Release();
+    CHECK(other->Release() == 0);
 }
 
 static void stream_output() {
@@ -517,7 +571,7 @@ int main(int argc, char **argv) {
     HRESULT r = create(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_FEATURE_LEVEL_10_1, D3D10_1_SDK_VERSION, &device);
     if (r == DXGI_ERROR_UNSUPPORTED) return 43;
     OK(r);
-    setup(), drawing(), textures(), depth_and_blending(), queries(), stream_output(), device_itself(), swap_chain(), state_blocks();
+    setup(), drawing(), textures(), depth_and_blending(), queries(), sharing(), stream_output(), device_itself(), swap_chain(), state_blocks();
     if (argc > 1) folder = argv[1], effects();
     device->ClearState();
     target_view->Release(), target->Release(), vs->Release(), color_ps->Release(), texture_ps->Release(), layout->Release();

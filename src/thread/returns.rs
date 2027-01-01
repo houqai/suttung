@@ -75,10 +75,13 @@ unsafe extern "win64" fn trap() {
     )
 }
 extern "win64" fn returned(slot: usize) -> usize {
-    stop_if_suspended();
+    let change = stop_if_suspended();
     let mut list = REPLACED.get();
     let found = list.iter_mut().find(|(at, _)| *at == slot).expect("unknown return address");
     let original = std::mem::take(found).1;
     REPLACED.set(list);
+    if let Some(new) = change {
+        unsafe { super::continue_with(&new) };
+    }
     original
 }

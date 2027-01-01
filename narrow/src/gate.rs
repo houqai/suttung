@@ -233,7 +233,8 @@ pub unsafe fn callers_registers(from: usize, top: usize) -> Option<[u32; 10]> {
         // The stack pointer of the program is right above the frame, and the slot is one of ours.
         if sp.wrapping_sub(64) & !15 == frame && sp + 4 < top && is_slot(slot) {
             let [ebx, edi, esi, ebp] = saved_registers((sp + 4) as *const u32);
-            return Some([0, ebx, 0, 0, edi, esi, ebp, sp as u32 + 4, *(sp as *const u32), 0x202]);
+            let after = sp as u32 + 4 + (*(slot as *const Slot)).pop;
+            return Some([0, ebx, 0, 0, edi, esi, ebp, after, *(sp as *const u32), 0x202]);
         }
         frame += 16;
     }
@@ -248,7 +249,7 @@ fn is_slot(address: usize) -> bool {
 pub static WANTS_RETURN: AtomicU32 = AtomicU32::new(0);
 static ON_RETURN: AtomicUsize = AtomicUsize::new(0);
 /// Must be set before `WANTS_RETURN` is used.
-pub fn set_on_return(f: extern "sysv64" fn()) {
+pub fn set_on_return(f: extern "sysv64" fn(*const u64)) {
     ON_RETURN.store(f as usize, SeqCst);
 }
 
@@ -298,6 +299,7 @@ unsafe extern "sysv64" fn from_program() {
         "retfq",
         "4:",
         "mov [rsp + 48], rax",
+        "mov rdi, rsp",
         "call [rip + {on_return}]",
         "mov rax, [rsp + 48]",
         "jmp 2b",

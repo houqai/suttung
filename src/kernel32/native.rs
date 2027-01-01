@@ -1,7 +1,7 @@
 //! Functions of ntdll, those that name a process (only this one is visible), lists of processes,
 //! threads and modules, atoms, and what volumes are called.
 use super::native_files::last_status;
-use super::process::{all_processors, GetThreadContext};
+use super::process::{all_processors, GetThreadContext, SetThreadContext};
 use super::parent;
 use super::system::{copy_or_size, wide};
 use super::{fail, str_a, str_w, Bool, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery};
@@ -19,7 +19,7 @@ api! {
     FlushInstructionCache VirtualProtectEx VirtualAllocEx VirtualFreeEx VirtualQueryEx WriteProcessMemory
     CreateRemoteThread CheckRemoteDebuggerPresent GetProcessIdOfThread GetCurrentPackageId GetCurrentPackageFullName
     NtProtectVirtualMemory NtQuerySystemInformation NtQueryInformationProcess NtOpenSection NtClose
-    NtGetContextThread NtSuspendThread NtResumeThread
+    NtGetContextThread NtSetContextThread NtSuspendThread NtResumeThread
     NtRaiseHardError NtSetInformationProcess LdrGetProcedureAddress NtSetInformationThread NtQueryInformationThread
     RtlInitializeBitMap RtlSetBits RtlClearBits RtlFindClearBitsAndSet DbgPrintEx DbgPrompt
     RtlInitUnicodeString RtlInitString RtlInitAnsiString RtlAnsiStringToUnicodeString RtlFreeUnicodeString RtlDosPathNameToNtPathName_U
@@ -313,6 +313,9 @@ unsafe extern "win64" fn NtSetInformationProcess(process: Handle, class: u32, da
 }
 unsafe extern "win64" fn NtGetContextThread(handle: Handle, out: *mut Context) -> u32 {
     if GetThreadContext(handle, out) != 0 { STATUS_SUCCESS } else { last_status() }
+}
+unsafe extern "win64" fn NtSetContextThread(handle: Handle, from: *const Context) -> u32 {
+    if SetThreadContext(handle, from) != 0 { STATUS_SUCCESS } else { last_status() }
 }
 unsafe extern "win64" fn NtSuspendThread(handle: Handle, before: *mut u32) -> u32 {
     count_before(thread::SuspendThread(handle), before)

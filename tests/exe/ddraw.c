@@ -59,6 +59,14 @@ static void copies(void) {
     DDBLTFX fx; memset(&fx, 0, sizeof fx); fx.dwSize = sizeof fx; fx.dwDDFX = DDBLTFX_MIRRORLEFTRIGHT;
     OK(IDirectDrawSurface7_Blt(b, 0, a, 0, DDBLT_DDFX | DDBLT_WAIT, &fx));
     CHECK(raw(b, 15, 1) == 0x7e0 && raw(b, 0, 0) == 0xffff && raw(b, 5, 5) == 0xf800);
+    // Turned: two pixels of the upper row go to the right side, or to the left one. Then only a part, and with a key.
+    IDirectDrawSurface7 *c = surface(4, 2, DDSCAPS_OFFSCREENPLAIN, RGB16), *t = surface(2, 4, DDSCAPS_OFFSCREENPLAIN, RGB16);
+    fill(c, 0, 1); put(c, 0, 0, 5); put(c, 3, 0, 6); fx.dwDDFX = DDBLTFX_ROTATE90;
+    OK(IDirectDrawSurface7_Blt(t, 0, c, 0, DDBLT_DDFX | DDBLT_WAIT, &fx)); CHECK(raw(t, 1, 0) == 5 && raw(t, 1, 3) == 6 && raw(t, 0, 0) == 1 && raw(t, 0, 3) == 1);
+    fx.dwDDFX = DDBLTFX_ROTATE270; OK(IDirectDrawSurface7_Blt(t, 0, c, 0, DDBLT_DDFX | DDBLT_WAIT, &fx)); CHECK(raw(t, 0, 3) == 5 && raw(t, 0, 0) == 6 && raw(t, 1, 0) == 1);
+    RECT half = {2, 0, 4, 2}, two = {0, 0, 2, 2}; DDCOLORKEY one = {1, 1}; fill(t, 0, 9); OK(IDirectDrawSurface7_SetColorKey(c, DDCKEY_SRCBLT, &one));
+    OK(IDirectDrawSurface7_Blt(t, &two, c, &half, DDBLT_DDFX | DDBLT_KEYSRC | DDBLT_WAIT, &fx)); CHECK(raw(t, 0, 0) == 6 && raw(t, 1, 0) == 9 && raw(t, 0, 1) == 9 && raw(t, 0, 3) == 9);
+    IDirectDrawSurface7_Release(c); IDirectDrawSurface7_Release(t);
     // Inside of the same surface
     RECT from = {0, 0, 7, 8}, to = {1, 0, 8, 8};
     OK(IDirectDrawSurface7_Blt(a, &to, a, &from, DDBLT_WAIT, 0)); CHECK(raw(a, 0, 0) == 0x7e0 && raw(a, 1, 0) == 0x7e0 && raw(a, 2, 0) == 0xf800);
@@ -135,6 +143,12 @@ static void seventh(void) {
     OK(IDirect3DDevice7_EnumTextureFormats(d, formats, 0)); OK(IDirect3D7_EnumZBufferFormats(d3d, &IID_IDirect3DHALDevice, depths, 0)); CHECK(kinds == 15);
     DWORD on; OK(IDirect3DDevice7_GetRenderState(d, D3DRENDERSTATE_ZENABLE, &on)); CHECK(on == 1);
     D3DDEVICEDESC7 caps; OK(IDirect3DDevice7_GetCaps(d, &caps)); CHECK(caps.dwMaxTextureWidth >= 2048 && caps.wMaxTextureBlendStages == 8);
+    // Parts of depth buffers: on the graphics card, inside of one, and in another size
+    IDirectDrawSurface7* deep = surface(64, 64, DDSCAPS_ZBUFFER | DDSCAPS_VIDEOMEMORY, z); DDBLTFX far_away; memset(&far_away, 0, sizeof far_away); far_away.dwSize = sizeof far_away;
+    far_away.dwFillDepth = 0x8000; OK(IDirectDrawSurface7_Blt(deep, 0, 0, 0, DDBLT_DEPTHFILL | DDBLT_WAIT, &far_away)); far_away.dwFillDepth = 0x2000; OK(IDirectDrawSurface7_Blt(depth, 0, 0, 0, DDBLT_DEPTHFILL | DDBLT_WAIT, &far_away));
+    RECT some = {8, 8, 16, 16}, there = {32, 32, 40, 40}, wide = {0, 0, 16, 16}, tiny = {0, 0, 4, 4}; OK(IDirectDrawSurface7_Blt(depth, &there, deep, &some, DDBLT_WAIT, 0));
+    CHECK(raw(depth, 33, 33) == 0x8000 && raw(depth, 31, 33) == 0x2000 && raw(depth, 40, 39) == 0x2000); OK(IDirectDrawSurface7_Blt(depth, &some, depth, &there, DDBLT_WAIT, 0)); CHECK(raw(depth, 8, 15) == 0x8000 && raw(depth, 7, 8) == 0x2000);
+    OK(IDirectDrawSurface7_Blt(deep, &wide, depth, &some, DDBLT_WAIT, 0)); OK(IDirectDrawSurface7_Blt(deep, &there, depth, &tiny, DDBLT_WAIT, 0)); CHECK(raw(deep, 15, 15) == 0x8000 && raw(deep, 39, 39) == 0x2000); IDirectDrawSurface7_Release(deep);
     OK(IDirect3DDevice7_BeginScene(d)); OK(IDirect3DDevice7_Clear(d, 0, 0, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x204060, 1, 0)); PIXEL(5, 5, 0x204060);
     // In front of each other
     corners(v, 10, 10, 30, 30, 0.5f, 0xffff0000); OK(IDirect3DDevice7_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, v, 4, 0));
@@ -189,6 +203,13 @@ static void with_palette(void) {
     OK(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DRGBDevice, s, &d)); if (!d) return;
     OK(IDirect3DDevice7_BeginScene(d)); corners(v, 8, 8, 24, 24, 0, 0xfff00000); OK(IDirect3DDevice7_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, v, 4, 0)); OK(IDirect3DDevice7_EndScene(d));
     CHECK(raw(s, 10, 10) == 7 && raw(s, 2, 2) == 9 && raw(s, 24, 24) == 9); fill(s, 0, 7); CHECK(raw(s, 2, 2) == 7);
+    // What was drawn follows the palette, also when two entries trade their colours.
+    fill(s, 0, 9); OK(IDirect3DDevice7_BeginScene(d)); OK(IDirect3DDevice7_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, v, 4, 0)); OK(IDirect3DDevice7_EndScene(d));
+    PALETTEENTRY swapped = e[7]; e[7] = e[9]; e[9] = swapped; OK(IDirectDrawPalette_SetEntries(palette, 0, 0, 256, e));
+    IDirectDrawSurface7* shown = surface(32, 32, DDSCAPS_OFFSCREENPLAIN, RGB32); OK(IDirectDrawSurface7_Blt(shown, 0, s, 0, DDBLT_WAIT, 0));
+    CHECK((raw(shown, 10, 10) & 0xffffff) == 0x00c800 && (raw(shown, 2, 2) & 0xffffff) == 0xff0000); CHECK(raw(s, 10, 10) == 7 && raw(s, 2, 2) == 9); IDirectDrawSurface7_Release(shown);
+    RECT small = {0, 0, 4, 4}; OK(IDirect3DDevice7_BeginScene(d)); corners(v, 20, 20, 30, 30, 0, 0xfff00000); OK(IDirect3DDevice7_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, v, 4, 0)); OK(IDirect3DDevice7_EndScene(d));
+    fill(s, &small, 3); CHECK(raw(s, 1, 1) != 9 && raw(s, 10, 10) == 7 && raw(s, 27, 27) == 9 && raw(s, 5, 5) == 9);
     IDirect3DDevice7_Release(d); IDirectDrawPalette_Release(palette); IDirectDrawSurface7_Release(s); IDirect3D7_Release(d3d);
 }
 

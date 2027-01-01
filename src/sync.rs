@@ -291,12 +291,33 @@ pub fn other<T: Any + Send + Sync>(handle: Handle) -> Option<Arc<T>> {
     if handle < FIRST_HANDLE {
         return None;
     }
+    any(handle)?.downcast().ok()
+}
+pub fn any(handle: Handle) -> Option<Arc<dyn Any + Send + Sync>> {
     let object = objects().get(handle)?;
-    let found = match &*object.kind() {
-        Kind::Other(thing) => thing.clone().downcast().ok(),
+    thing_of(&object)
+}
+pub fn any_by_name(name: &str) -> Option<Arc<dyn Any + Send + Sync>> {
+    let object = objects().names.get(name).and_then(Weak::upgrade)?;
+    thing_of(&object)
+}
+fn thing_of(object: &Object) -> Option<Arc<dyn Any + Send + Sync>> {
+    match &*object.kind() {
+        Kind::Other(thing) => Some(thing.clone()),
         _ => None,
-    };
-    found
+    }
+}
+/// A new handle for something of another part. None if an object with that name exists.
+pub fn share(thing: Arc<dyn Any + Send + Sync>, name: Option<String>) -> Option<Handle> {
+    let mut objects = objects();
+    if name.as_ref().is_some_and(|name| objects.names.get(name).is_some_and(|o| o.strong_count() > 0)) {
+        return None;
+    }
+    let object = Object::new(Kind::Other(thing));
+    if let Some(name) = name {
+        objects.names.insert(name, Arc::downgrade(&object));
+    }
+    Some(objects.add(object))
 }
 unsafe fn name_a(p: *const i8) -> Option<String> {
     (!p.is_null()).then(|| str_a(p))

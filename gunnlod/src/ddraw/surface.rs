@@ -82,6 +82,8 @@ struct Content {
     version: u32,
     /// What the graphics card draws to. Only the first level has it.
     target: Option<Ref<Texture>>,
+    /// The palette that the colours there were made with, and its version.
+    drawn_with: Option<(u32, Box<Palette>)>,
 }
 struct Copied {
     texture: Ref<Texture>,
@@ -322,11 +324,13 @@ impl Surface {
     }
     /// The colours for the numbers of its pixels. Surfaces without a palette use that of the screen.
     pub fn colors(&self) -> Palette {
+        self.used_palette().map_or_else(usual, |p| p.entries())
+    }
+    fn used_palette(&self) -> Option<Ref<Colors>> {
         if self.format != P8 {
-            return usual();
+            return None;
         }
-        let own = self.palette().or_else(|| self.owner.stage.primary().and_then(|p| p.palette()));
-        own.map_or_else(usual, |p| p.entries())
+        self.palette().or_else(|| self.owner.stage.primary().and_then(|p| p.palette()))
     }
     pub fn clipper(&self) -> Option<Ref<Clipper>> {
         self.lock().clipper.clone()
@@ -397,7 +401,9 @@ impl Ref<Surface> {
         if is_outdated {
             let target = self.root().pixels().content.target.clone();
             if let Some(target) = target.filter(|_| reads) {
-                let colors = (self.format == P8).then(|| self.colors());
+                // The palette may have changed since then, but the numbers stay.
+                let drawn_with = self.pixels().content.drawn_with.as_ref().map(|(_, palette)| **palette);
+                let colors = (self.format == P8).then(|| drawn_with.unwrap_or_else(|| self.colors()));
                 target.read(self.sub, |from, from_row, _| {
                     if let Some(colors) = &colors {
                         let near = pixels::Nearest::new(colors);
@@ -479,8 +485,30 @@ impl Ref<Surface> {
                 new
             }
         };
+        self.follow_palette();
         self.bring_to(&texture);
         Some(Target { texture, sub: self.sub })
+    }
+    /// The graphics card only has colours. When the palette changes, they have to be made from the numbers again.
+    fn follow_palette(&self) {
+        if self.format != P8 {
+            return;
+        }
+        let version = self.used_palette().map_or(0, |p| p.version());
+        let old = self.pixels().content.drawn_with.as_ref().map(|(version, _)| *version);
+        if old == Some(version) {
+            return;
+        }
+        if old.is_some() {
+            self.in_memory(true);
+        }
+        let palette = Box::new(self.colors());
+        let mut inner = self.pixels();
+        inner.content.drawn_with = Some((version, palette));
+        // Without any pixels in memory there is nothing to convert.
+        if inner.content.at != 0 {
+            inner.content.newest = Newest::Memory;
+        }
     }
     /// Takes over what is newer in memory.
     fn bring_to(&self, texture: &Ref<Texture>) {
@@ -513,11 +541,7 @@ impl Ref<Surface> {
             return self.pixels().content.target.clone();
         }
         let changes = key.is_some() || self.format == P8 || pixels::is_video(self.format);
-        let palette = if self.format != P8 {
-            0
-        } else {
-            self.palette().or_else(|| self.owner.stage.primary().and_then(|p| p.palette())).map_or(0, |p| p.version())
-        };
+        let palette = self.used_palette().map_or(0, |p| p.version());
         let slot = key.is_some() as usize;
         let known = self.lock().copies[slot].take();
         let mut copied = match known {
@@ -630,7 +654,9 @@ impl Ref<Surface> {
     }
     fn fill_depth(&self, part: [i32; 4], value: u32) -> Option<()> {
         let bits = pixels::description(self.format)[5];
-        let depth = (f64::from(value & bits) / f64::from(bits)) as f32;
+        // The graphics card cuts numbers off when it stores 16 bits, so they have to be a little larger.
+        let more = if bits == 0xffff && value & bits != 0 { 0.25 } else { 0.0 };
+        let depth = ((f64::from(value & bits) + more) / f64::from(bits)).min(1.0) as f32;
         let device = self.owner.engine()?;
         let to = self.for_drawing()?;
         let _pool = Pool::new();
@@ -659,10 +685,12 @@ impl Ref<Surface> {
             return;
         }
         if self.is_depth() || from.is_depth() {
-            if self.copy_depth(from).is_none() {
-                once("copies of parts of a depth buffer are not supported".into());
+            if self.format != from.format {
+                return once("copies between different formats of depth are not supported".into());
             }
-            return;
+            if is_plain && how.mirrored == [false; 2] && from != self && self.copy_depth_parts(from, &how, &parts).is_some() {
+                return;
+            }
         }
         let source = from.in_memory(true);
         let target = self.in_memory(!is_whole);
@@ -670,6 +698,38 @@ impl Ref<Surface> {
             unsafe { pixels::copy(&source, &target, &Copy { clip: part, ..how }) };
             self.written(part);
         }
+    }
+    /// Turns the source by 90 degrees first. The rectangle of the source is that before.
+    fn copy_turned(&self, from: &Ref<Surface>, how: Copy, is_clockwise: bool) -> bool {
+        let source = from.in_memory(true);
+        let Some((_memory, source)) = (unsafe { pixels::turned(&source, how.source, is_clockwise, how.palettes[0]) }) else {
+            once("copies do not turn packed textures".into());
+            return false;
+        };
+        let target = self.in_memory(true);
+        for part in self.allowed(how.target) {
+            unsafe { pixels::copy(&source, &target, &Copy { clip: part, source: source.whole(), ..how }) };
+            self.written(part);
+        }
+        true
+    }
+    /// None if the parts have another size than in the source.
+    fn copy_depth_parts(&self, from: &Ref<Surface>, how: &Copy, parts: &[[i32; 4]]) -> Option<()> {
+        let ([a, b, c, d], [x, y, z, w]) = (how.source, how.target);
+        if (c - a, d - b) != (z - x, w - y) {
+            return None;
+        }
+        let device = self.owner.engine()?;
+        let (source, target) = (from.for_drawing()?, self.for_drawing()?);
+        for part in parts {
+            let old = [part[0] + a - x, part[1] + b - y, part[2] + a - x, part[3] + b - y];
+            let (old, new) = (Some(region(old)), Some(region(*part)));
+            if !blit::stretch(&device, &source.texture, source.sub, old, &target.texture, target.sub, new, false) {
+                return None;
+            }
+            self.drawn(*part);
+        }
+        Some(())
     }
     pub fn copy_depth(&self, from: &Ref<Surface>) -> Option<()> {
         if (self.format, self.width, self.height) != (from.format, from.width, from.height) {
@@ -769,10 +829,8 @@ unsafe extern "win64" fn Blt(this: S, target: usize, from: S, source: usize, fla
     const LEFT_TO_RIGHT: u32 = 2;
     const UPSIDE_DOWN: u32 = 4;
     const HALF_TURN: u32 = 0x10;
-    const QUARTER_TURNS: u32 = 0x60;
-    if effects & QUARTER_TURNS != 0 {
-        once("copies do not turn pictures by 90 degrees".into());
-    }
+    const COUNTERCLOCKWISE: u32 = 0x20;
+    const CLOCKWISE: u32 = 0x40;
     let turns = effects & HALF_TURN != 0;
     let colors = [from.colors(), this.colors()];
     let how = Copy {
@@ -780,6 +838,11 @@ unsafe extern "win64" fn Blt(this: S, target: usize, from: S, source: usize, fla
         mirrored: [(effects & LEFT_TO_RIGHT != 0) != turns, (effects & UPSIDE_DOWN != 0) != turns],
         palettes: [&colors[0], &colors[1]],
     };
+    if effects & (CLOCKWISE | COUNTERCLOCKWISE) != 0 {
+        const NO_ROTATION: Hresult = error(290);
+        let is_done = this.copy_turned(&from, how, effects & CLOCKWISE != 0);
+        return if is_done { S_OK } else { NO_ROTATION };
+    }
     this.copy_from(&from, how);
     S_OK
 }

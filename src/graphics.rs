@@ -135,6 +135,9 @@ pub fn init() {
         signal: |event| {
             sync::set_event(event, true);
         },
+        share: sync::share,
+        shared: sync::any,
+        shared_by_name: sync::any_by_name,
         clock: kernel32::performance_counter,
         allocation: kernel32::allocation,
         view: |mapping| {

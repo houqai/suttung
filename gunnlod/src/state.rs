@@ -10,7 +10,7 @@ use crate::metal::{self, Id, Obj, Pool};
 use crate::msl::Role;
 use crate::msl::{self, Binding, Translated};
 use crate::resource::{get_device, HasOwner, ID3D11_DEVICE_CHILD};
-use crate::{once, work};
+use crate::{once, statistics, work};
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -1108,6 +1108,7 @@ pub mod query_kind {
     pub const OCCLUSION: u32 = 1;
     pub const TIMESTAMP: u32 = 2;
     pub const TIMESTAMP_DISJOINT: u32 = 3;
+    pub const PIPELINE: u32 = 4;
     pub const OCCLUSION_PREDICATE: u32 = 5;
     pub const SO_STATISTICS: u32 = 6;
     pub const SO_OVERFLOW_PREDICATE: u32 = 7;
@@ -1136,6 +1137,9 @@ pub struct Answer {
     pub so_written: u64,
     pub so_needed: u64,
     pub so_overflow: bool,
+    /// The statistics of the pipeline: what is known, and what only the graphics card knows.
+    pub numbers: statistics::Numbers,
+    pub later: Vec<statistics::Later>,
 }
 pub struct Query {
     owner: Owner,
@@ -1167,11 +1171,13 @@ impl Query {
             TIMESTAMP_DISJOINT => 16,
             6 | 8 | 10 | 12 => 16,
             7 | 9 | 11 | 13 | 15 => 4,
+            // Direct3D 10 knows no hull, domain and compute shaders.
+            _ if self.owner.device().is_ten => 64,
             _ => 88,
         }
     }
     pub fn counts_samples(&self) -> bool {
-        matches!(self.kind, query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE)
+        matches!(self.kind, query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE | query_kind::PIPELINE)
     }
     pub fn tracks_stream(&self) -> bool {
         query_kind::is_stream(self.kind)
@@ -1188,9 +1194,9 @@ pub unsafe extern "win64" fn CreateQuery(this: This<Device>, desc: *const [u32; 
         return E_INVALIDARG;
     }
     let [kind, flags] = *desc;
-    if kind > 5 && !query_kind::is_stream(kind) || kind == 4 {
+    if kind > 5 && !query_kind::is_stream(kind) {
         once(format!("queries of the kind {kind} are not supported"));
-        return if kind > 15 { E_INVALIDARG } else { E_NOTIMPL };
+        return E_INVALIDARG;
     }
     if out.is_null() {
         return S_FALSE;

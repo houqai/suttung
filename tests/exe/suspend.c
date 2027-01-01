@@ -143,6 +143,80 @@ static void registers(void) {
     }
 }
 
+static volatile double sum;
+static volatile LONG arrived;
+static DWORD WINAPI elsewhere(void *arg) {
+    arrived = (LONG)(LONG_PTR)arg;
+    return 5;
+}
+static void leave(void) {
+    arrived = 7;
+    ExitThread(5);
+}
+/// Adds a number that only lies in a register.
+static DWORD WINAPI add(void *arg) {
+    register double step asm("xmm6") = 1;
+    while (!stop) {
+        asm volatile("" : "+x"(step));
+        sum = step;
+        counter++;
+    }
+    return 5;
+}
+static void changing_registers(void) {
+    CONTEXT c = {.ContextFlags = CONTEXT_FULL};
+    // A thread that has not started yet: another parameter, another function, and another place.
+    for (int k = 0; k < 3; k++) {
+        arrived = 0;
+        HANDLE h = CreateThread(NULL, 0, k == 1 ? spin : elsewhere, (void *)1, CREATE_SUSPENDED, NULL);
+        CHECK(GetThreadContext(h, &c) && c.Rdx == 1 && c.Rcx == (ULONG64)(k == 1 ? spin : elsewhere));
+        if (k == 0) c.Rdx = 3;
+        if (k == 1) c.Rcx = (ULONG64)elsewhere, c.Rdx = 4;
+        if (k == 2) c.Rip = (ULONG64)leave;
+        CHECK(SetThreadContext(h, &c) && ResumeThread(h) == 1);
+        finish(h);
+        CHECK(arrived == (k == 0 ? 3 : k == 1 ? 4 : 7));
+    }
+    // In the program, then in one of our functions
+    LPTHREAD_START_ROUTINE where[] = {spin, wait, allocate};
+    for (int k = 0; k < 3; k++) {
+        arrived = stop = 0;
+        counter = 0;
+        ResetEvent(event);
+        HANDLE h = CreateThread(NULL, 0, where[k], NULL, 0, NULL);
+        while (k != 1 && !counter) Sleep(1);
+        Sleep(5);
+        CHECK(!SetThreadContext(h, &c)); // it is running
+        CHECK(SuspendThread(h) == 0 && GetThreadContext(h, &c));
+        CONTEXT old = c;
+        c.Rip = (ULONG64)leave, c.Rsp = ((c.Rsp - 0x800) & ~15ull) - 8;
+        CHECK(SetThreadContext(h, &c) && GetThreadContext(h, &old) && old.Rip == (ULONG64)leave && old.Rsp == c.Rsp);
+        CHECK(ResumeThread(h) == 1);
+        if (k == 1) Sleep(5), CHECK(!arrived), SetEvent(event);
+        finish(h);
+        CHECK(arrived == 7);
+    }
+    // Floating-point registers
+    stop = 0, counter = 0;
+    HANDLE h = CreateThread(NULL, 0, add, NULL, 0, NULL);
+    while (!counter) Sleep(1);
+    CHECK(SuspendThread(h) == 0 && GetThreadContext(h, &c) && *(double *)&c.Xmm6 == 1);
+    *(double *)&c.Xmm6 = 2.5;
+    CHECK(SetThreadContext(h, &c) && ResumeThread(h) == 1);
+    for (int n = 0; n < 5000 && sum != 2.5; n++) Sleep(1);
+    CHECK(sum == 2.5);
+    stop = 1;
+    finish(h);
+    // The own thread, and a breakpoint of the processor
+    volatile int times = 0;
+    c.ContextFlags = CONTEXT_FULL;
+    RtlCaptureContext(&c);
+    if (!times++) SetThreadContext(GetCurrentThread(), &c), CHECK(!"unreachable");
+    CHECK(times == 2);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS, c.Dr0 = 0x1000, c.Dr7 = 1;
+    CHECK(!SetThreadContext(GetCurrentThread(), &c));
+}
+
 static void priorities(void) {
     HANDLE me = GetCurrentThread();
     CHECK(GetThreadPriority(me) == THREAD_PRIORITY_NORMAL);
@@ -188,6 +262,7 @@ static void files(void) {
 int main(void) {
     suspending();
     registers();
+    changing_registers();
     priorities();
     files();
     puts(failures ? "failed" : "done");

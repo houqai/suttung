@@ -77,6 +77,24 @@ static std::vector<uint32_t> read(ID3D11Texture2D *t, UINT sub = 0) {
     return v;
 }
 
+/// Counts what the pipeline does from here on.
+struct Statistics {
+    Ptr<ID3D11Query> query;
+    Statistics() {
+        D3D11_QUERY_DESC d = {D3D11_QUERY_PIPELINE_STATISTICS, 0};
+        CHECK(device->CreateQuery(&d, &query) == S_OK && query->GetDataSize() == sizeof(D3D11_QUERY_DATA_PIPELINE_STATISTICS));
+        context->Begin(query);
+    }
+    D3D11_QUERY_DATA_PIPELINE_STATISTICS end() {
+        D3D11_QUERY_DATA_PIPELINE_STATISTICS s = {};
+        HRESULT r = S_FALSE;
+        context->End(query);
+        for (int i = 0; i < 5000 && (r = context->GetData(query, &s, sizeof s, 0)) == S_FALSE; i++) Sleep(1);
+        CHECK(r == S_OK);
+        return s;
+    }
+};
+
 static Ptr<ID3D11UnorderedAccessView> raw_view(ID3D11Buffer *b, UINT size) {
     D3D11_UNORDERED_ACCESS_VIEW_DESC d = {DXGI_FORMAT_R32_TYPELESS, D3D11_UAV_DIMENSION_BUFFER};
     d.Buffer = {0, size / 4, D3D11_BUFFER_UAV_FLAG_RAW};
@@ -1786,7 +1804,12 @@ static void tessellation() {
     context->HSSetConstantBuffers(0, 1, &params.p);
     float zero[4] = {};
     context->ClearRenderTargetView(rtv, zero);
+    Statistics statistics;
     context->Draw(6, 0);
+    auto s = statistics.end();
+    CHECK(s.IAVertices == 6 && s.IAPrimitives == 2 && s.VSInvocations == 6 && s.HSInvocations == 2 && s.GSInvocations == 0);
+    // All factors are 2: each side has a point in its middle, and there is one inside.
+    CHECK(s.DSInvocations == 14 && s.CInvocations == 12 && s.PSInvocations > 0 && s.PSInvocations < 32);
     auto out = read(target);
     // The first patch is (0.25, 0.5, 0.25) and the second one is (0.25, 0.5, 0.5).
     auto color = [](uint32_t pixel, int green, int blue) {
@@ -2572,7 +2595,11 @@ static void geometry_shaders() {
     context->RSSetState(rs);
     float zero[4] = {};
     context->ClearRenderTargetView(rtv, zero);
+    Statistics statistics;
     context->Draw(2, 0);
+    auto s = statistics.end();
+    CHECK(s.IAVertices == 2 && s.IAPrimitives == 2 && s.VSInvocations == 2 && s.GSInvocations == 2 && s.GSPrimitives == 4);
+    CHECK(s.CInvocations == 4 && s.CPrimitives == 4 && s.PSInvocations == 8 && s.HSInvocations + s.DSInvocations + s.CSInvocations == 0);
     auto out = read(target);
     auto color = [](uint32_t pixel, int red, int green) {
         return abs((int)(pixel & 0xff) - red) <= 2 && abs((int)(pixel >> 8 & 0xff) - green) <= 2
@@ -3122,6 +3149,154 @@ static void adjacency_without_geometry_shader() {
     context->ClearState();
 }
 
+/// Calls whose arguments are in a buffer, which changes before the program asks for the numbers.
+static void statistics_of_indirect_calls() {
+    Texture target = texture(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    auto vs = vertex_shader(cover());
+    auto ps = pixel_shader(plain());
+    Buffer color = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    set_color(color, 1, 1, 1, 1);
+    context->VSSetShader(vs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, &color.p);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->OMSetRenderTargets(1, &rtv.p, nullptr);
+    set_viewport(8, 8);
+    uint32_t arguments[8] = {3, 2, 0, 0, 3, 4, 5}, zeros[8] = {};
+    Buffer indirect = buffer(32, 0, arguments, D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS);
+    Shader c{COMPUTE};
+    c.op(155, {}, {2, 3, 1}).op(RET);
+    auto cs = compute_shader(c);
+    context->CSSetShader(cs, nullptr, 0);
+    Statistics all;
+    context->DrawInstancedIndirect(indirect, 0);
+    context->Draw(3, 0);
+    // Without a pixel shader no pixels count.
+    context->PSSetShader(nullptr, nullptr, 0);
+    context->Draw(3, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->DispatchIndirect(indirect, 16);
+    context->Dispatch(2, 1, 1);
+    auto s = all.end();
+    context->UpdateSubresource(indirect, 0, nullptr, zeros, 0, 0);
+    CHECK(s.IAVertices == 12 && s.IAPrimitives == 4 && s.VSInvocations == 12 && s.CInvocations == 4 && s.GSInvocations == 0);
+    CHECK(s.PSInvocations == 3 * 64 && s.CSInvocations == 60 * 6 + 2 * 6);
+    // Nothing that comes after the end counts.
+    context->Draw(3, 0);
+    D3D11_QUERY_DATA_PIPELINE_STATISTICS same;
+    CHECK(context->GetData(all.query, &same, sizeof same, 0) == S_OK && !memcmp(&s, &same, sizeof s));
+    context->ClearState();
+}
+
+/// Runs something with another device in place of the usual one.
+template <class F> static void with(ID3D11Device *other, ID3D11DeviceContext *its, F f) {
+    std::swap(device, other), std::swap(context, its);
+    f();
+    std::swap(device, other), std::swap(context, its);
+}
+static void fill_target(ID3D11Texture2D *t, float red) {
+    Ptr<ID3D11RenderTargetView> rtv;
+    CHECK(device->CreateRenderTargetView(t, nullptr, &rtv) == S_OK);
+    float color[4] = {red, 0, 0, 1};
+    context->ClearRenderTargetView(rtv, color);
+}
+struct Turns { IDXGIKeyedMutex *mutex; ID3D11Device *device; ID3D11DeviceContext *context; ID3D11Texture2D *texture; HRESULT result; };
+static DWORD WINAPI take_turn(void *p) {
+    Turns &t = *(Turns *)p;
+    t.result = t.mutex->AcquireSync(1, 10000);
+    Ptr<ID3D11RenderTargetView> rtv;
+    t.device->CreateRenderTargetView(t.texture, nullptr, &rtv);
+    float blue[4] = {0, 0, 1, 1};
+    t.context->ClearRenderTargetView(rtv, blue);
+    return t.mutex->ReleaseSync(2);
+}
+static void shared_resources() {
+    Ptr<ID3D11Device> other;
+    Ptr<ID3D11DeviceContext> its;
+    CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &other, nullptr, &its) == S_OK);
+    {
+        // The old kind of handles. Both devices write and read in turn.
+        std::vector<uint32_t> first(64 * 64, 0xff00ff00);
+        Texture mine = texture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, first.data(), 256, 1, 1, 1, D3D11_RESOURCE_MISC_SHARED);
+        Texture yours, usual = texture(4, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+        Ptr<IDXGIResource> resource, not_shared;
+        HANDLE handle = nullptr;
+        CHECK(mine->QueryInterface(__uuidof(IDXGIResource), (void **)&resource) == S_OK && resource->GetSharedHandle(&handle) == S_OK && handle);
+        DXGI_USAGE usage = 0;
+        CHECK(resource->GetUsage(&usage) == S_OK && usage == (DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT));
+        HANDLE none = nullptr;
+        CHECK(usual->QueryInterface(__uuidof(IDXGIResource), (void **)&not_shared) == S_OK && not_shared->GetSharedHandle(&none) == E_INVALIDARG);
+        void *mutex = nullptr;
+        CHECK(mine->QueryInterface(__uuidof(IDXGIKeyedMutex), &mutex) == E_NOINTERFACE);
+        CHECK(other->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void **)&yours) == S_OK && yours.p != mine.p);
+        D3D11_TEXTURE2D_DESC d = {};
+        yours->GetDesc(&d);
+        CHECK(d.Width == 64 && d.MiscFlags == D3D11_RESOURCE_MISC_SHARED);
+        with(other, its, [&] { CHECK(read(yours)[5] == 0xff00ff00); });
+        int wrong = 0;
+        for (int i = 1; i <= 60; i++) {
+            fill_target(mine, i / 255.f);
+            context->Flush();
+            with(other, its, [&] { wrong += read(yours)[64 * 63 + 63] != (0xff000000 | i); fill_target(yours, (i + 100) / 255.f); });
+            its->Flush();
+            wrong += read(mine)[64 * 31 + 7] != (0xff000000u | (i + 100));
+        }
+        CHECK(wrong == 0);
+        void *bad = nullptr;
+        CHECK(other->OpenSharedResource((HANDLE)(uintptr_t)0x1234, __uuidof(ID3D11Texture2D), &bad) == E_INVALIDARG && !bad);
+        // A buffer
+        uint32_t numbers[4] = {1, 2, 3, 4}, more[4] = {5, 6, 7, 8};
+        Buffer b = buffer(16, D3D11_BIND_VERTEX_BUFFER, numbers, D3D11_RESOURCE_MISC_SHARED), its_buffer;
+        Ptr<IDXGIResource> r;
+        CHECK(b->QueryInterface(__uuidof(IDXGIResource), (void **)&r) == S_OK && r->GetSharedHandle(&handle) == S_OK);
+        CHECK(other->OpenSharedResource(handle, __uuidof(ID3D11Buffer), (void **)&its_buffer) == S_OK);
+        with(other, its, [&] { CHECK(read(its_buffer)[2] == 3); });
+        context->UpdateSubresource(b, 0, nullptr, more, 0, 0);
+        context->Flush();
+        with(other, its, [&] { CHECK(read(its_buffer)[2] == 7); });
+    }
+    {
+        // Handles that programs close, with a name, and devices that take turns on two threads.
+        UINT misc = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        Texture mine = texture(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET, nullptr, 0, 1, 1, 1, misc), yours, named;
+        Ptr<ID3D11Device1> newer;
+        CHECK(other->QueryInterface(__uuidof(ID3D11Device1), (void **)&newer) == S_OK);
+        Ptr<IDXGIResource1> resource;
+        HANDLE handle = nullptr, second = nullptr;
+        CHECK(mine->QueryInterface(__uuidof(IDXGIResource1), (void **)&resource) == S_OK && resource->GetSharedHandle(&handle) == E_INVALIDARG);
+        const DWORD access = DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE;
+        CHECK(resource->CreateSharedHandle(nullptr, access, L"Suttung picture", &handle) == S_OK);
+        CHECK(resource->CreateSharedHandle(nullptr, access, L"Suttung picture", &second) == DXGI_ERROR_NAME_ALREADY_EXISTS);
+        CHECK(newer->OpenSharedResource1(handle, __uuidof(ID3D11Texture2D), (void **)&yours) == S_OK);
+        CHECK(newer->OpenSharedResourceByName(L"Suttung picture", access, __uuidof(ID3D11Texture2D), (void **)&named) == S_OK);
+        CHECK(CloseHandle(handle) && !CloseHandle(handle));
+        Ptr<IDXGIKeyedMutex> my_turn, your_turn;
+        CHECK(mine->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)&my_turn) == S_OK);
+        CHECK(yours->QueryInterface(__uuidof(IDXGIKeyedMutex), (void **)&your_turn) == S_OK);
+        CHECK(my_turn->AcquireSync(5, 10) == (HRESULT)WAIT_TIMEOUT && my_turn->ReleaseSync(0) == DXGI_ERROR_INVALID_CALL);
+        CHECK(my_turn->AcquireSync(0, INFINITE) == S_OK && your_turn->AcquireSync(0, 10) == (HRESULT)WAIT_TIMEOUT);
+        fill_target(mine, 1);
+        Turns turns = {your_turn, other, its, yours, E_FAIL};
+        HANDLE thread = CreateThread(nullptr, 0, take_turn, &turns, 0, nullptr);
+        Sleep(20);
+        CHECK(my_turn->ReleaseSync(1) == S_OK && my_turn->AcquireSync(2, 10000) == S_OK);
+        CHECK(read(mine)[100] == 0xffff0000);
+        WaitForSingleObject(thread, INFINITE);
+        CloseHandle(thread);
+        CHECK(turns.result == S_OK && my_turn->ReleaseSync(0) == S_OK);
+    }
+    // No counters, and no errors because of that.
+    D3D11_COUNTER_INFO info = {D3D11_COUNTER_DEVICE_DEPENDENT_0, 9, 9};
+    D3D11_COUNTER_DESC wanted = {D3D11_COUNTER_DEVICE_DEPENDENT_0, 0};
+    ID3D11Counter *counter = nullptr;
+    device->CheckCounterInfo(&info);
+    CHECK(info.LastDeviceDependentCounter == 0 && info.NumSimultaneousCounters == 0);
+    CHECK(device->CreateCounter(&wanted, &counter) == DXGI_ERROR_UNSUPPORTED && !counter);
+    its->ClearState();
+}
+
 int main(int argc, char **argv) {
     folder = argc > 1 ? argv[1] : ".";
     D3D_FEATURE_LEVEL level, wanted[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -3159,6 +3334,8 @@ int main(int argc, char **argv) {
     objects();
     deferred();
     predicates();
+    statistics_of_indirect_calls();
+    shared_resources();
     swap_chain();
     hdr_swap_chain();
     tessellation();

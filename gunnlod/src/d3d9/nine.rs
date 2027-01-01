@@ -289,11 +289,12 @@ unsafe extern "win64" fn SetSoftwareVertexProcessing(_this: D, _on: i32) -> Hres
 unsafe extern "win64" fn GetSoftwareVertexProcessing(_this: D) -> i32 {
     0
 }
-unsafe extern "win64" fn SetNPatchMode(_this: D, _segments: f32) -> Hresult {
+unsafe extern "win64" fn SetNPatchMode(this: D, segments: f32) -> Hresult {
+    this.lock().round_segments = segments;
     S_OK
 }
-unsafe extern "win64" fn GetNPatchMode(_this: D) -> f32 {
-    0.0
+unsafe extern "win64" fn GetNPatchMode(this: D) -> f32 {
+    this.lock().round_segments
 }
 
 // --- Vertices, shaders and drawing ---

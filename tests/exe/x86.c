@@ -33,6 +33,20 @@ static void test_contexts(void){
    if(ok)for(DWORD*p=(DWORD*)c.Esp,*end=(DWORD*)((char*)m.BaseAddress+m.RegionSize);p<end&&!found;p++)found=*p==MARK; CHECK(found); CHECK(ResumeThread(h)==1); Sleep(0);}
   stop=1; SetEvent(gate); CHECK(WaitForSingleObject(h,5000)==0); CloseHandle(h);}
  c.ContextFlags=CONTEXT_FULL; CHECK(GetThreadContext(GetCurrentThread(),&c)&&(DWORD)&c-c.Esp<0x10000&&c.SegCs&&c.SegDs);}
+// Threads go somewhere else, or through a function and back to where they were.
+volatile LONG visits; volatile DWORD back_to;
+static void leave(void){visits+=100; ExitThread(5);}
+__attribute__((naked)) static void visit(void){__asm__("pushal\n pushfl\n lock incl _visits\n popfl\n popal\n jmp *_back_to");}
+static DWORD WINAPI waits(void*p){return WaitForSingleObject(gate,INFINITE)==WAIT_OBJECT_0?5:6;}
+static DWORD WINAPI times_out(void*p){return WaitForSingleObject(gate,30)==WAIT_TIMEOUT?5:6;}
+static void test_changed_contexts(void){
+ LPTHREAD_START_ROUTINE all[]={marked,waits,times_out}; CONTEXT c; DWORD code;
+ for(int k=0;k<6;k++){ stop=turns=visits=0; ResetEvent(gate); HANDLE h=CreateThread(0,0,all[k/2],spin,0,0); while(k<2&&!turns)Sleep(1); Sleep(5);
+  c.ContextFlags=CONTEXT_FULL; CHECK(SuspendThread(h)==0&&GetThreadContext(h,&c)); back_to=c.Eip; c.Eip=(DWORD)(k&1?leave:visit); CHECK(SetThreadContext(h,&c));
+  c.Eip=0; CHECK(GetThreadContext(h,&c)&&c.Eip==(DWORD)(k&1?leave:visit)); CHECK(ResumeThread(h)==1); if(k<2)Sleep(5); stop=1; if(k/2==1)SetEvent(gate);
+  CHECK(WaitForSingleObject(h,5000)==0&&GetExitCodeThread(h,&code)&&code==5); CHECK(visits==(k&1?100:1)); CloseHandle(h);}
+ HANDLE h=CreateThread(0,0,marked,0,CREATE_SUSPENDED,0); CHECK(GetThreadContext(h,&c)&&c.Eax==(DWORD)marked&&c.Ebx==0); c.Eax=(DWORD)waits; SetEvent(gate);
+ CHECK(SetThreadContext(h,&c)&&ResumeThread(h)==1&&WaitForSingleObject(h,5000)==0&&GetExitCodeThread(h,&code)&&code==5); CloseHandle(h);}
 // What belongs to a thread, and what comes from macOS, must lie where the program can reach it.
 static void test_addresses(void){
  HMODULE c=LoadLibraryA("msvcrt.dll"); int*(__cdecl*err)(void)=(void*)GetProcAddress(c,"_errno"); char*(__cdecl*text)(int)=(void*)GetProcAddress(c,"strerror");
@@ -41,7 +55,7 @@ static void test_addresses(void){
  long noon=43200+86400*200; int*t=local(&noon); CHECK(t[5]==70&&t[4]==6); CHECK(as(t)[24]=='\n');
  char*(WINAPI*ip)(DWORD)=(void*)GetProcAddress(LoadLibraryA("ws2_32.dll"),"inet_ntoa"); CHECK(!lstrcmpA(ip(0x0100007f),"127.0.0.1"));}
 void start(void){
- test_addresses(); test_menus(); test_ole_arrays(); test_contexts();
+ test_addresses(); test_menus(); test_ole_arrays(); test_contexts(); test_changed_contexts();
  tls=TlsAlloc(); HANDLE t[4]; for(int i=0;i<4;i++)t[i]=CreateThread(0,0,work,(void*)(i+1),0,0);
  CHECK(WaitForMultipleObjects(4,t,TRUE,5000)==0); CHECK(order==4); DWORD c; CHECK(GetExitCodeThread(t[2],&c)&&c==6);
  char*p=VirtualAlloc(0,100000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE); CHECK(p&&(DWORD)p<0x80000000); p[99999]=1;

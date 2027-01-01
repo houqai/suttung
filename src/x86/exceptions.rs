@@ -96,7 +96,9 @@ impl Context {
 }
 /// Leaves our code for good, and continues the program.
 pub unsafe fn resume(context: &Context) -> ! {
-    thread::stop_if_suspended();
+    if let Some(new) = thread::stop_if_suspended() {
+        thread::continue_with(&new);
+    }
     if context.flags & EXTENDED == EXTENDED {
         let extended = Extended(context.extended);
         std::arch::asm!("fxrstor [{}]", in(reg) &extended, options(nostack));
@@ -113,6 +115,7 @@ pub fn slot(name: &str) -> Option<Slot> {
         "RtlUnwind" => (unwind, 4),
         "RtlCaptureContext" => (capture, 1),
         "GetThreadContext" => (of_thread, 2),
+        "SetThreadContext" => (set_of_thread, 2),
         "SetUnhandledExceptionFilter" => (set_filter, 1),
         "UnhandledExceptionFilter" => (unhandled, 1),
         "AddVectoredExceptionHandler" | "RtlAddVectoredExceptionHandler" => (add_vectored, 2),
@@ -154,13 +157,64 @@ unsafe extern "sysv64" fn capture(_: usize, parameters: *const u32) -> u64 {
     (*parameters as *mut Context).write_unaligned(context);
     0
 }
-/// `GetThreadContext`. Another thread must be suspended, and its floating-point registers are not known.
+const PARTS: u32 = 0xffff;
+const SEGMENTS: u32 = 4;
+const FLOATING_POINT: u32 = 8;
+const DEBUG: u32 = 0x10;
+const ERROR_NOT_SUPPORTED: u32 = 50;
+/// `SetThreadContext`. Another thread must be suspended.
+unsafe extern "sysv64" fn set_of_thread(_: usize, parameters: *const u32) -> u64 {
+    let handle = *parameters as i32 as isize as usize;
+    let id = thread::GetThreadId(handle);
+    if id == 0 {
+        return 0;
+    }
+    let from = *parameters.add(1) as *const Context;
+    let wanted = std::ptr::addr_of!((*from).flags).read_unaligned() & PARTS;
+    let has = |part: u32| wanted & part & PARTS != 0;
+    macro_rules! get {
+        ($field:ident) => { std::ptr::addr_of!((*from).$field).read_unaligned() };
+    }
+    if has(DEBUG) && get!(debug) != [0; 6] {
+        gunnlod::once("SetThreadContext: there are no breakpoints of the processor".into());
+        return crate::kernel32::fail(ERROR_NOT_SUPPORTED, 0);
+    }
+    let is_self = id == thread::current_id();
+    let mut new = if is_self {
+        Context { eax: 1, ..Context::of_caller(parameters, 8) }
+    } else if let Some(old) = thread::narrow_registers(handle) {
+        Context::new(&old, [0; 512])
+    } else {
+        gunnlod::once("SetThreadContext: the thread is not suspended".into());
+        return crate::kernel32::fail(ERROR_NOT_SUPPORTED, 0);
+    };
+    let old = new.registers();
+    macro_rules! take {
+        ($($field:ident)*) => { $( new.$field = get!($field); )* };
+    }
+    if has(CONTROL) {
+        take!(ebp eip eflags esp);
+    }
+    if has(INTEGER) {
+        take!(edi esi ebx edx ecx eax);
+    }
+    let extended = has(EXTENDED).then(|| get!(extended));
+    if has(FLOATING_POINT) && extended.is_none() {
+        gunnlod::once("SetThreadContext: only the longer form of floating-point registers is supported".into());
+    }
+    if is_self {
+        new.flags = if extended.is_some() { EXTENDED } else { CONTROL };
+        new.extended = extended.unwrap_or(new.extended);
+        resume(&new);
+    }
+    if new.registers() == old && extended.is_none() {
+        return 1;
+    }
+    thread::set_registers(handle, &thread::widened(&new.registers()), extended.as_ref()) as u64
+}
+/// `GetThreadContext`. Another thread must be suspended, and its floating-point registers are only known if it was in
+/// the program's code.
 unsafe extern "sysv64" fn of_thread(_: usize, parameters: *const u32) -> u64 {
-    const PARTS: u32 = 0xffff;
-    const SEGMENTS: u32 = 4;
-    const FLOATING_POINT: u32 = 8;
-    const DEBUG: u32 = 0x10;
-    const ERROR_NOT_SUPPORTED: u32 = 50;
     // Handles of 32 bits have a sign, like that for the current thread.
     let handle = *parameters as i32 as isize as usize;
     let id = thread::GetThreadId(handle);
@@ -177,14 +231,11 @@ unsafe extern "sysv64" fn of_thread(_: usize, parameters: *const u32) -> u64 {
             gunnlod::once("GetThreadContext: the thread is not suspended, or has not started".into());
             return crate::kernel32::fail(ERROR_NOT_SUPPORTED, 0);
         };
-        if has(FLOATING_POINT | EXTENDED) {
-            gunnlod::once("GetThreadContext: the floating-point registers of another thread are missing".into());
-        }
         // Empty registers, and the usual ways to round.
         let mut extended = [0; 512];
         extended[..2].copy_from_slice(&0x27f_u16.to_le_bytes());
         extended[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
-        Context::new(&registers, extended)
+        Context::new(&registers, thread::floats(handle).unwrap_or(extended))
     };
     // The structure is shorter for programs that do not ask for the last part.
     macro_rules! give {

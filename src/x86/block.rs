@@ -1,5 +1,6 @@
 //! The thread environment block that programs of 32 bits find through FS. That for 64 bits, see `thread`, is there
 //! too, for our own functions.
+use crate::exceptions::context::{RAX, RDX};
 use crate::thread;
 use narrow::gate;
 use std::cell::{Cell, RefCell};
@@ -72,6 +73,17 @@ pub fn set_handlers(first: u32) {
 }
 
 /// Runs before one of our functions returns to the program, if some thread has to stop there.
-pub extern "sysv64" fn on_return() {
-    thread::stop_if_suspended();
+/// `frame` is that of `from_program` in the gate, and has the result of the function.
+pub extern "sysv64" fn on_return(frame: *const u64) {
+    const RESULT: usize = 6;
+    if let Some(mut new) = thread::stop_if_suspended() {
+        // Nobody knew the result before. If the program has not chosen another one, its code still wants to see it.
+        let result = unsafe { *frame.add(RESULT) };
+        for (register, value) in [(RAX, result as u32), (RDX, (result >> 32) as u32)] {
+            if new.regs[register] == 0 {
+                new.regs[register] = value.into();
+            }
+        }
+        unsafe { thread::continue_with(&new) };
+    }
 }

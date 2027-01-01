@@ -1,4 +1,4 @@
-//! Curved surfaces: `DrawRectPatch` and `DrawTriPatch`.
+//! Curved surfaces: `DrawRectPatch` and `DrawTriPatch`, and triangles that `SetNPatchMode` makes round.
 //!
 //! The vertices of the program are only points that pull at a surface. The processor calculates vertices that lie on it,
 //! and they are drawn like those of `DrawIndexedPrimitiveUP`, with a description of their own.
@@ -174,7 +174,11 @@ mod method {
     pub const NORMAL: u8 = 3;
     pub const PLACE: u8 = 4;
 }
-fn finish(streams: &[Stream], from: &[VertexElement], numbers: &[usize], mixes: &[Mix], indices: Vec<u32>) -> Option<Patch> {
+/// Vertices from the memory of the program take the place of the first stream, with the size of one.
+type Given<'a> = Option<(&'a [u8], u32)>;
+fn finish(
+    streams: &[Stream], given: Given, from: &[VertexElement], numbers: &[usize], mixes: &[Mix], indices: Vec<u32>,
+) -> Option<Patch> {
     const BYTES: u8 = 5;
     let mut elements = Vec::new();
     let mut columns: Vec<(u8, u8, Vec<Four>)> = Vec::new();
@@ -193,11 +197,17 @@ fn finish(streams: &[Stream], from: &[VertexElement], numbers: &[usize], mixes: 
         let points = if e.method == method::PLACE { Vec::new() } else {
             let stream = streams.get(usize::from(e.stream))?;
             let size = e.format()?.1 as usize;
+            let given = given.filter(|_| e.stream == 0);
+            let (start, stride) = given.map_or((stream.offset, stream.stride), |(_, stride)| (0, stride));
             let point = |bytes: &[u8], n: &usize| {
-                let first = stream.offset as usize + n * stream.stride as usize + usize::from(e.offset);
+                let first = start as usize + n * stride as usize + usize::from(e.offset);
                 Some(read(e.kind, bytes.get(first..first + size)?))
             };
-            stream.buffer.as_ref()?.bytes(|bytes| numbers.iter().map(|n| point(bytes, n)).collect::<Option<Vec<_>>>())??
+            let all = |bytes: &[u8]| numbers.iter().map(|n| point(bytes, n)).collect::<Option<Vec<_>>>();
+            match given {
+                Some((bytes, _)) => all(bytes)?,
+                None => stream.buffer.as_ref()?.bytes(all)??,
+            }
         };
         elements.push(VertexElement { stream: 0, offset: stride, kind, method: 0, ..*e });
         columns.push((e.method, kind, points));
@@ -338,7 +348,159 @@ fn triangle_points(degree: u32, a: f32, b: f32, c: f32) -> Vec<(usize, [f32; 3])
     points
 }
 
+// --- Round triangles ---
+
+type Three = [f32; 3];
+fn mixed(parts: &[(Three, f32)]) -> Three {
+    std::array::from_fn(|i| parts.iter().map(|(v, factor)| v[i] * factor).sum())
+}
+fn dot(a: Three, b: Three) -> f32 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+fn unit(v: Three) -> Three {
+    let length = dot(v, v).sqrt();
+    if length > 0.0 { v.map(|n| n / length) } else { v }
+}
+/// The surface over a triangle that is at a right angle to the normals in its corners. This is the "curved PN triangle"
+/// of Vlachos, Peters, Boyd and Mitchell, which Direct3D describes as N-patch.
+struct Round {
+    corners: [Three; 3],
+    normals: [Three; 3],
+    /// Two points for each edge, the nearer one to its first corner first. The edges begin at corners 0, 1 and 2.
+    edges: [[Three; 2]; 3],
+    middle: Three,
+    /// The normals in the middle of the edges.
+    between: [Three; 3],
+}
+impl Round {
+    fn new(corners: [Three; 3], normals: [Three; 3]) -> Round {
+        let next = |i: usize| (i + 1) % 3;
+        // A third of the way to the other corner, moved to the plane that the normal stands on.
+        let point = |from: usize, to: usize| {
+            let way = mixed(&[(corners[to], 1.0), (corners[from], -1.0)]);
+            mixed(&[(corners[from], 2.0 / 3.0), (corners[to], 1.0 / 3.0), (normals[from], -dot(way, normals[from]) / 3.0)])
+        };
+        let edges = [0, 1, 2].map(|i| [point(i, next(i)), point(next(i), i)]);
+        let center = mixed(&corners.map(|c| (c, 1.0 / 3.0)));
+        let around = mixed(&[0, 1, 2].map(|i| (mixed(&[(edges[i][0], 1.0), (edges[i][1], 1.0)]), 1.0 / 6.0)));
+        let between = [0, 1, 2].map(|i| {
+            let way = mixed(&[(corners[next(i)], 1.0), (corners[i], -1.0)]);
+            let both = mixed(&[(normals[i], 1.0), (normals[next(i)], 1.0)]);
+            let length = dot(way, way);
+            let factor = if length > 0.0 { 2.0 * dot(way, both) / length } else { 0.0 };
+            unit(mixed(&[(both, 1.0), (way, -factor)]))
+        });
+        Round { corners, normals, edges, middle: mixed(&[(around, 1.5), (center, -0.5)]), between }
+    }
+    /// At a place that is given by how near each corner is.
+    fn position(&self, near: Three) -> Three {
+        let mut parts = vec![(self.middle, 6.0 * near[0] * near[1] * near[2])];
+        for i in 0..3 {
+            let (a, b) = (near[i], near[(i + 1) % 3]);
+            parts.extend([(self.corners[i], a.powi(3)), (self.edges[i][0], 3.0 * a * a * b), (self.edges[i][1], 3.0 * a * b * b)]);
+        }
+        mixed(&parts)
+    }
+    fn normal(&self, near: Three) -> Three {
+        let mut parts = Vec::with_capacity(6);
+        for i in 0..3 {
+            parts.extend([(self.normals[i], near[i].powi(2)), (self.between[i], 2.0 * near[i] * near[(i + 1) % 3])]);
+        }
+        unit(mixed(&parts))
+    }
+}
+/// Cuts all triangles into `parts` for each edge. `corners` are three numbers of vertices for each of them.
+fn rounded(
+    streams: &[Stream], given: Given, from: &[VertexElement], corners: &[usize], parts: u32, is_linear: [bool; 2],
+) -> Option<Patch> {
+    const POSITION: u8 = 0;
+    const NORMAL: u8 = 3;
+    const THREE_FLOATS: u8 = 2;
+    let of = |usage: u8| move |e: &&VertexElement| (e.usage, e.index) == (usage, 0);
+    if from.iter().find(of(POSITION))?.kind != THREE_FLOATS {
+        return None;
+    }
+    from.iter().find(of(NORMAL))?;
+    let places: Vec<Three> = (0..=parts).flat_map(|y| (0..=y).map(move |x| {
+        let n = parts as f32;
+        [1.0 - y as f32 / n, (y - x) as f32 / n, x as f32 / n]
+    })).collect();
+    let mut mixes = Vec::with_capacity(corners.len() / 3 * places.len());
+    let mut indices = Vec::with_capacity(corners.len() * (parts * parts) as usize);
+    for triangle in 0..corners.len() / 3 {
+        let first = mixes.len() as u32;
+        mixes.extend(places.iter().map(|near| Mix {
+            points: (0..3).map(|i| (triangle * 3 + i, [near[i], 0.0, 0.0])).collect(), at: [near[2], near[1] + near[2]],
+        }));
+        for y in 0..parts {
+            for x in 0..=y {
+                let (above, below) = (first + y * (y + 1) / 2 + x, first + (y + 1) * (y + 2) / 2 + x);
+                indices.extend([above, below, below + 1]);
+                if x < y {
+                    indices.extend([above, below + 1, above + 1]);
+                }
+            }
+        }
+    }
+    // All that is not a place or a normal changes evenly. Those come from the corners, whose vertices are there already.
+    let plain: Vec<VertexElement> = from.iter().map(|e| VertexElement { method: method::SAME, ..*e }).collect();
+    let mut patch = finish(streams, given, &plain, corners, &mixes, indices)?;
+    let offset = |usage| patch.elements.iter().find(of(usage)).map(|e| usize::from(e.offset));
+    let (position, normal, stride) = (offset(POSITION)?, offset(NORMAL)?, patch.stride as usize);
+    let last_row = places.len() - 1 - parts as usize;
+    for vertices in patch.vertices.chunks_exact_mut(stride * places.len()) {
+        let at = |vertex: usize, offset: usize| {
+            let bytes = &vertices[vertex * stride + offset..];
+            std::array::from_fn(|i| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()))
+        };
+        let tips = [0, last_row, places.len() - 1];
+        let round = Round::new(tips.map(|v| at(v, position)), tips.map(|v| at(v, normal)).map(unit));
+        for (vertex, near) in vertices.chunks_exact_mut(stride).zip(&places) {
+            let mut put = |offset: usize, v: Three| {
+                vertex[offset..offset + 12].as_chunks_mut().0.iter_mut().zip(v).for_each(|(to, n)| *to = n.to_le_bytes());
+            };
+            if !is_linear[0] {
+                put(position, round.position(*near));
+            }
+            if !is_linear[1] {
+                put(normal, round.normal(*near));
+            }
+        }
+    }
+    Some(patch)
+}
+
 impl Inner {
+    /// Into how many parts the edges of usual triangles are cut. Direct3D 8 has a render state for that.
+    fn roundness(&self, device: &Device) -> u32 {
+        if self.is_finished { 1 } else { parts(if device.is_eight { self.segments() } else { self.round_segments }) }
+    }
+    pub(super) fn is_round(&self, device: &Device, primitive: u32) -> bool {
+        const TRIANGLES: std::ops::RangeInclusive<u32> = 4..=6;
+        TRIANGLES.contains(&primitive) && self.roundness(device) > 1 && self.instances() == 1
+    }
+    /// Draws triangles that are cut into smaller ones. `vertices` are the numbers of their vertices, in the order of the
+    /// primitive. Returns false if they have no normals, so that they stay as they are.
+    pub(super) fn draw_round(&mut self, device: &Ref<Device>, primitive: u32, vertices: &[usize], given: Given) -> bool {
+        const STRIP: u32 = 5;
+        const FAN: u32 = 6;
+        const POSITION_DEGREE: usize = 172;
+        const NORMAL_DEGREE: usize = 173;
+        const LINEAR: u32 = 1;
+        let corners: Vec<usize> = match primitive {
+            STRIP => vertices.windows(3).enumerate().flat_map(|(i, v)| if i % 2 == 0 { [v[0], v[1], v[2]] } else { [v[0], v[2], v[1]] })
+                .collect(),
+            FAN => vertices.get(1..).unwrap_or(&[]).windows(2).flat_map(|v| [v[0], v[1], vertices[0]]).collect(),
+            _ => vertices.to_vec(),
+        };
+        let from = self.current_declaration(device);
+        let is_linear = [POSITION_DEGREE, NORMAL_DEGREE].map(|state| self.now.render[state] == LINEAR);
+        let patch = rounded(&self.now.streams, given, &from.elements, &corners, self.roundness(device), is_linear);
+        patch.is_some_and(|patch| {
+            self.draw_finished(device, &patch);
+            true
+        })
+    }
     /// Without a description, the surface that the program has kept under the number is drawn.
     fn draw_patch(&mut self, device: &Ref<Device>, number: u32, new: Option<Option<Patch>>) -> Hresult {
         let patch = match new {
@@ -354,6 +516,10 @@ impl Inner {
             },
             Some(None) => return INVALID_CALL,
         };
+        self.draw_finished(device, &patch);
+        S_OK
+    }
+    fn draw_finished(&mut self, device: &Ref<Device>, patch: &Patch) {
         const LIST: u32 = 4;
         const INDEX: usize = 4;
         let known = self.patch_declarations.iter().find(|d| d.elements == patch.elements).cloned();
@@ -365,10 +531,12 @@ impl Inner {
         let before = self.now.declaration.replace(declaration);
         self.dirty = dirty::ALL;
         let count = patch.indices.len() / INDEX / 3;
+        // These triangles are small enough.
+        self.is_finished = true;
         self.draw_given(device, LIST, &patch.vertices, patch.stride, Some((&patch.indices, true)), count as u32);
+        self.is_finished = false;
         self.now.declaration = before;
         self.dirty = dirty::ALL;
-        S_OK
     }
     fn segments(&self) -> f32 {
         const PATCH_SEGMENTS: usize = 164;
@@ -383,7 +551,7 @@ pub unsafe extern "win64" fn DrawRectPatch(this: D, number: u32, segments: *cons
         let edges = segments.as_ref().copied().unwrap_or([inner.segments(); 4]).map(parts);
         let (numbers, mixes, indices) = rectangle(info, edges)?;
         let from = inner.current_declaration(&device);
-        finish(&inner.now.streams, &from.elements, &numbers, &mixes, indices)
+        finish(&inner.now.streams, None, &from.elements, &numbers, &mixes, indices)
     });
     inner.draw_patch(&device, number, new)
 }
@@ -398,7 +566,7 @@ pub unsafe extern "win64" fn DrawTriPatch(this: D, number: u32, segments: *const
         if from.elements.iter().any(|e| matches!(e.method, method::ALONG_U | method::ALONG_V)) {
             return None;
         }
-        finish(&inner.now.streams, &from.elements, &numbers, &mixes, indices)
+        finish(&inner.now.streams, None, &from.elements, &numbers, &mixes, indices)
     });
     inner.draw_patch(&device, number, new)
 }
@@ -429,6 +597,29 @@ mod tests {
         near(weights(SPLINE, 3, 0.0)[1], 2.0 / 3.0);
         near(weights(THROUGH_POINTS, 3, 1.0)[2], 1.0);
         assert_eq!((curves(BEZIER, 3, 7), curves(BEZIER, 3, 6), curves(SPLINE, 3, 6)), (Some(2), None, Some(3)));
+    }
+    #[test]
+    fn round_triangles_follow_a_ball() {
+        // Over an eighth of a ball the surface is flatter than the ball. The middle of an edge is at 5/8 by the formula.
+        let corners = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        assert_eq!(Round::new(corners, corners).position([0.5, 0.5, 0.0]), [0.625, 0.625, 0.0]);
+        // Over a smaller part, all places are nearly as far from the centre as the corners. Flat ones would be at 0.96.
+        let corners = [[1.0, 0.3, 0.3], [0.3, 1.0, 0.3], [0.3, 0.3, 1.0]].map(|c| unit(mixed(&[(c, 1.0), ([1.0; 3], 0.3)])));
+        let round = Round::new(corners, corners);
+        for (i, corner) in corners.into_iter().enumerate() {
+            let near = std::array::from_fn(|n| if n == i { 1.0 } else { 0.0 });
+            let (position, normal) = (round.position(near), round.normal(near));
+            assert!(dot(position, corner) > 0.9999 && dot(normal, corner) > 0.9999, "{position:?} {normal:?}");
+        }
+        for near in [[0.5, 0.5, 0.0], [0.25, 0.25, 0.5], [0.4, 0.3, 0.3]] {
+            let (position, normal) = (round.position(near), round.normal(near));
+            assert!((dot(position, position).sqrt() - 1.0).abs() < 0.01, "{position:?}");
+            assert!(dot(unit(position), normal) > 0.99, "{normal:?}");
+        }
+        // With equal normals it stays flat.
+        let flat = Round::new([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0; 3]], [[0.0, 0.0, 1.0]; 3]);
+        near(flat.position([0.2, 0.5, 0.3])[0], 0.2);
+        near(flat.position([0.2, 0.5, 0.3])[2], 0.0);
     }
     #[test]
     fn triangles_have_their_corners() {

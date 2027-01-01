@@ -572,8 +572,8 @@ fn capabilities() -> [(usize, u32); 30] {
     const CAPS_2: u32 = 0x800 | 0x1000 | 0x8000 | 0x2_0000 | 0x8_0000 | 0x40_0000 | 0x80_0000;
     // For copies and for overlays, for the target and for the source.
     const KEYS: u32 = 1 | 0x10 | 0x200 | 0x2000;
-    // Sizes of all kinds, and mirrors. The high ones are for overlays.
-    const EFFECTS: u32 = 0x3_fcf0 | 0x1ff8_0000;
+    // Sizes of all kinds, mirrors, and turns by 90 degrees. The high ones are for overlays.
+    const EFFECTS: u32 = 0x3_fef0 | 0x1ff8_0000;
     const PALETTES: u32 = 4 | 0x40;
     const SURFACES: u32 = caps::BACK_BUFFER | caps::COMPLEX | caps::FLIP | caps::FRONT_BUFFER | caps::PLAIN | caps::PRIMARY
         | caps::SYSTEM_MEMORY | caps::TEXTURE | caps::TARGET | caps::VIDEO_MEMORY | caps::DEPTH | caps::MIPS | caps::LOCAL_MEMORY

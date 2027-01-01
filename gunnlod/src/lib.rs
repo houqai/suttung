@@ -1,8 +1,9 @@
 //! Gunnlod: Direct3D 11 and 12 on top of Metal, and the COM objects that Suttung uses elsewhere too.
 #![allow(clippy::missing_safety_doc, non_snake_case)]
+use std::any::Any;
 use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[macro_use]
 pub mod com;
@@ -30,7 +31,9 @@ mod op;
 mod reflect;
 mod resource;
 mod screen;
+mod shared;
 mod state;
+mod statistics;
 mod tessellation;
 mod watch;
 mod work;
@@ -99,6 +102,10 @@ pub struct Host {
     pub set_event: fn() -> usize,
     /// Sets an event object of the program. May be called on any thread.
     pub signal: fn(event: usize),
+    /// Makes a handle for something that other parts of the program may open, maybe with a name. None if the name is taken.
+    pub share: fn(Arc<dyn Any + Send + Sync>, name: Option<String>) -> Option<usize>,
+    pub shared: fn(handle: usize) -> Option<Arc<dyn Any + Send + Sync>>,
+    pub shared_by_name: fn(name: &str) -> Option<Arc<dyn Any + Send + Sync>>,
     /// The clock of the program, which counts units of 100 ns.
     pub clock: fn() -> u64,
     /// The start and the size of the memory that the program has allocated around an address.

@@ -10,13 +10,14 @@ pub mod fls;
 pub mod returns;
 mod stack;
 
-use crate::exceptions::context::{Registers, RSP};
+use crate::exceptions::context::{restore, Context, Registers, RAX, RBX, RCX, RDX, RSP};
 use crate::exceptions::signals::{self, SIGUSR1};
 use crate::kernel32::{command_line, fail, str_w, system::current_directory, Bool};
 use crate::loader::{self, Tls};
 use crate::modules::{api, Handle, Module};
 use crate::sync::{self, objects, Kind, Object};
 use crate::{peb, sys, watch, x86};
+use narrow::types::Callback;
 use std::arch::asm;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -181,7 +182,7 @@ fn new_object(suspended: bool) -> (u32, Arc<Object>, Arc<Control>) {
 
 /// Prepares the current macOS thread to run Windows code.
 /// Waits until nothing suspends it.
-fn attach(id: u32, object: Arc<Object>, control: Arc<Control>, start: usize) {
+fn attach(id: u32, object: Arc<Object>, control: Arc<Control>, start: usize, registers: Registers) {
     ID.set(id);
     OBJECT.set(Some(object));
     CONTROL.set(Some(control.clone()));
@@ -218,7 +219,7 @@ fn attach(id: u32, object: Arc<Object>, control: Arc<Control>, start: usize) {
         let at = x86::block::attach(id, STACK.get(), tls, program().peb);
         BLOCKS.lock().unwrap().insert(id, (at, false, start));
     }
-    control.start();
+    control.start(registers);
 }
 
 /// `localtime` of macOS writes to the address in the place where Windows code looks for the PEB.
@@ -346,13 +347,49 @@ pub fn spawn(stack_size: usize, start: Start, argument: usize, flags: u32) -> Op
 }
 
 extern "C" fn run(new: *mut c_void) -> *mut c_void {
-    let NewThread { id, object, control, start, argument } = *unsafe { Box::from_raw(new as *mut NewThread) };
-    attach(id, object, control, start as usize);
+    let NewThread { id, object, control, mut start, mut argument } = *unsafe { Box::from_raw(new as *mut NewThread) };
+    let registers = first_registers(start, argument);
+    attach(id, object, control.clone(), start as usize, registers);
+    if let Some(new) = control.take_change() {
+        if new.rip != registers.rip {
+            unsafe { continue_with(&new) };
+        }
+        let [function, value] = first_places().map(|r| new.regs[r] as usize);
+        (start, argument) = (unsafe { narrow::function_at(function) }, value);
+    }
+    drop(control);
     if id != MAIN_THREAD {
         loader::notify_thread(loader::THREAD_ATTACH);
         crate::sync::make_calls();
     }
     exit(unsafe { start(argument) })
+}
+
+/// Where a new thread has its function and the parameter of that.
+fn first_places() -> [usize; 2] {
+    if narrow::is_on() { [RAX, RBX] } else { [RCX, RDX] }
+}
+/// The registers of a thread that has not run any code of the program yet.
+fn first_registers(start: Start, argument: usize) -> Registers {
+    // Programs may push something there. Our own functions need less until the thread starts.
+    const ROOM: u64 = 0x4000;
+    let sp = ((Registers::here().regs[RSP] - ROOM) & !15) - 8;
+    let (function, first) = if narrow::is_on() {
+        let function = Some(start).address();
+        (function, function)
+    } else {
+        (start as usize as u64, begin as *const () as u64)
+    };
+    let mut registers = Registers { rip: first, eflags: 0x202, is_program: true, ..Registers::default() };
+    registers.regs[RSP] = sp;
+    for (register, value) in first_places().into_iter().zip([function, argument as u64]) {
+        registers.regs[register] = value;
+    }
+    registers
+}
+/// Windows begins all threads in a function like this. Ours only get here if a program sends them.
+unsafe extern "win64" fn begin(start: Start, argument: usize) {
+    exit(start(argument))
 }
 
 /// Ends the current thread, and the process if it was the last one.
@@ -462,6 +499,8 @@ struct ControlState {
     pthread: usize,
     /// From the last time when it stopped, or was about to.
     registers: Option<Registers>,
+    /// What the thread continues with when it comes back from our code, see `SetThreadContext`.
+    change: Option<Registers>,
 }
 #[derive(PartialEq)]
 enum Place {
@@ -474,16 +513,22 @@ enum Place {
 impl Control {
     fn new(suspended: bool) -> Arc<Control> {
         let suspend_count = suspended as u32;
-        let state = ControlState { suspend_count, priority: 0, in_class: true, place: Place::Held, pthread: 0, registers: None };
+        let state = ControlState {
+            suspend_count, priority: 0, in_class: true, place: Place::Held, pthread: 0, registers: None, change: None,
+        };
         Arc::new(Control { armed: AtomicBool::new(false), state: Mutex::new(state), changed: Condvar::new() })
     }
-    /// Called by the thread itself. Returns once nothing suspends it.
-    fn leave_hold(&self) {
+    /// Called by the thread itself. Returns once nothing suspends it, and whether it has to continue elsewhere.
+    fn leave_hold(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         while state.suspend_count > 0 {
             state = self.changed.wait(state).unwrap();
         }
         state.place = Place::Running;
+        state.change.is_some()
+    }
+    fn take_change(&self) -> Option<Registers> {
+        self.state.lock().unwrap().change.take()
     }
     fn hold(&self, registers: Registers) {
         let mut state = self.state.lock().unwrap();
@@ -491,8 +536,9 @@ impl Control {
         drop(state);
         self.changed.notify_all();
     }
-    fn start(&self) {
+    fn start(&self, registers: Registers) {
         let mut state = self.state.lock().unwrap();
+        state.registers = Some(registers);
         state.pthread = unsafe { sys::pthread_self() } as usize;
         // A picture waits for nearly all threads of a game, so they belong on the fast cores.
         const USER_INTERACTIVE: u32 = 0x21;
@@ -590,18 +636,51 @@ impl Blocking {
 impl Drop for Blocking {
     fn drop(&mut self) {
         if let Some(control) = &self.0 {
-            control.leave_hold();
+            if control.leave_hold() {
+                change_on_return(control);
+            }
         }
     }
 }
-/// Call it right before the program continues.
-pub fn stop_if_suspended() {
-    CONTROL.with_borrow(|c| {
-        if c.as_ref().is_some_and(|c| c.armed.swap(false, SeqCst)) && narrow::is_on() {
-            narrow::gate::WANTS_RETURN.fetch_sub(1, SeqCst);
+/// Call it right before the program continues. If there is a result, it has to continue with that.
+#[must_use]
+pub fn stop_if_suspended() -> Option<Registers> {
+    let control = CONTROL.with_borrow(Clone::clone)?;
+    if control.armed.swap(false, SeqCst) && narrow::is_on() {
+        narrow::gate::WANTS_RETURN.fetch_sub(1, SeqCst);
+    }
+    control.hold(Registers::here());
+    if control.leave_hold() { control.take_change() } else { None }
+}
+/// The thread is still in one of our functions, which has to end first.
+fn change_on_return(control: &Control) {
+    if narrow::is_on() {
+        if !control.armed.swap(true, SeqCst) {
+            narrow::gate::WANTS_RETURN.fetch_add(1, SeqCst);
         }
-    });
-    drop(Blocking::enter());
+    } else if returns::arm(Registers::here().regs[RSP] as usize) {
+        control.armed.store(true, SeqCst);
+    } else {
+        gunnlod::once("SetThreadContext: the thread is in a function that it cannot leave".into());
+        control.take_change();
+    }
+}
+/// Leaves our code for good, and continues the program with other registers.
+pub unsafe fn continue_with(new: &Registers) -> ! {
+    if narrow::is_on() {
+        narrow::gate::resume(&narrowed(new));
+    }
+    thread_local! {
+        // Not on the stack, since the program may continue right here.
+        static NEXT: Cell<*mut Context> = const { Cell::new(std::ptr::null_mut()) };
+    }
+    if NEXT.get().is_null() {
+        NEXT.set(Box::into_raw(Box::new(Context::new())));
+    }
+    let context = NEXT.get();
+    ((*context).regs, (*context).rip, (*context).eflags) = (new.regs, new.rip, new.eflags);
+    asm!("fxsave [{}]", in(reg) &raw mut (*context).fx, options(nostack));
+    restore(context)
 }
 /// For the signal handler, after it has interrupted the program.
 pub fn stop_here(registers: Registers) {
@@ -655,13 +734,55 @@ pub fn registers(handle: Handle) -> Option<Registers> {
     None
 }
 
+/// Its floating-point registers, if it was in the program's code.
+pub fn floats(handle: Handle) -> Option<[u8; 512]> {
+    let control = control(handle)?;
+    let state = control.state.lock().unwrap();
+    let machine = state.registers.filter(|_| state.place == Place::Held)?.machine;
+    (machine != 0).then(|| unsafe { signals::floats(machine) })
+}
+/// Gives other registers to a thread that is suspended. In our code it has no floating-point registers of its own.
+pub fn set_registers(handle: Handle, new: &Registers, floats: Option<&[u8; 512]>) -> bool {
+    /// The flags that programs may change, and those that are always set.
+    const FLAGS: u32 = 0xfd5;
+    const ALWAYS: u32 = 0x202;
+    let Some(control) = control(handle) else { return false };
+    let mut state = control.state.lock().unwrap();
+    let Some(old) = state.registers else { return fail(ERROR_ACCESS_DENIED, false) };
+    let is_held = state.place == Place::Held;
+    if state.suspend_count == 0 || !is_held && !control.armed.load(SeqCst) {
+        return fail(ERROR_ACCESS_DENIED, false);
+    }
+    let machine = if is_held && old.is_program { old.machine } else { 0 };
+    let new = Registers { eflags: new.eflags & FLAGS | ALWAYS, is_program: true, machine, ..*new };
+    if machine != 0 {
+        unsafe { signals::change(machine, &new, floats) };
+    } else {
+        state.change = Some(new);
+    }
+    state.registers = Some(new);
+    true
+}
+
+/// In the order of `gate::resume`.
+fn narrowed(from: &Registers) -> [u32; 10] {
+    let r = from.regs.map(|r| r as u32); // RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI
+    [r[0], r[3], r[1], r[2], r[7], r[6], r[5], r[4], from.rip as u32, from.eflags]
+}
+/// The other way round.
+pub fn widened(r: &[u32; 10]) -> Registers {
+    let mut regs = [0; 16];
+    for (to, from) in regs.iter_mut().zip([r[0], r[2], r[3], r[1], r[7], r[6], r[5], r[4]]) {
+        *to = from.into();
+    }
+    Registers { regs, rip: r[8].into(), eflags: r[9], is_program: true, machine: 0 }
+}
 /// The same for programs of 32 bits, in the order of `gate::resume`. For a thread in one of our functions, these are
 /// the registers that it continues with.
 pub fn narrow_registers(handle: Handle) -> Option<[u32; 10]> {
     let found = registers(handle)?;
-    let r = found.regs.map(|r| r as u32); // RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI
     if found.is_program {
-        return Some([r[0], r[3], r[1], r[2], r[7], r[6], r[5], r[4], found.rip as u32, found.eflags]);
+        return Some(narrowed(&found));
     }
     let pthread = control(handle)?.state.lock().unwrap().pthread as *mut c_void;
     let top = unsafe { sys::pthread_get_stackaddr_np(pthread) } as usize;

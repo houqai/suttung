@@ -7,6 +7,7 @@ use crate::format::{self, format};
 use crate::memory::Gpu;
 use crate::metal::{self, Id, Pool};
 use crate::resource::{self, create, Data, Desc, Dimension};
+use crate::shared;
 use crate::state::*;
 use crate::once;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -22,7 +23,7 @@ pub struct Device {
     pub gpu: Arc<Gpu>,
     level: u32,
     flags: u32,
-    is_ten: bool,
+    pub is_ten: bool,
     context: OnceLock<Ref<Context>>,
     pub adapter: Ref<Adapter>,
     /// How many frames the program may be ahead of the screen.
@@ -55,12 +56,12 @@ impl Class for Device {
                 CreateInputLayout CreateVertexShader CreateGeometryShader CreateGeometryShaderWithStreamOutput
                 CreatePixelShader CreateHullShader CreateDomainShader CreateComputeShader "CreateClassLinkage"
                 CreateBlendState CreateDepthStencilState CreateRasterizerState CreateSamplerState
-                CreateQuery CreatePredicate "CreateCounter" CreateDeferredContext "OpenSharedResource"
-                CheckFormatSupport CheckMultisampleQualityLevels CheckCounterInfo "CheckCounter" CheckFeatureSupport
+                CreateQuery CreatePredicate CreateCounter CreateDeferredContext (shared::OpenSharedResource)
+                CheckFormatSupport CheckMultisampleQualityLevels CheckCounterInfo CheckCounter CheckFeatureSupport
                 (get_private::<Device>) (set_private::<Device>) (set_private_interface::<Device>)
                 GetFeatureLevel GetCreationFlags GetDeviceRemovedReason GetImmediateContext SetExceptionMode GetExceptionMode
                 (GetImmediateContext) CreateDeferredContext1 CreateBlendState1 CreateRasterizerState1
-                "CreateDeviceContextState" "OpenSharedResource1" "OpenSharedResourceByName"
+                "CreateDeviceContextState" (shared::OpenSharedResource1) (shared::OpenSharedResourceByName)
             }
             [dxgi::IDXGI_DEVICE, dxgi::IDXGI_DEVICE1, dxgi::IDXGI_DEVICE2, dxgi::IDXGI_DEVICE3, dxgi::IDXGI_OBJECT] {
                 (set_private::<Device>) (set_private_interface::<Device>) (get_private::<Device>) GetParent GetAdapter
@@ -96,9 +97,9 @@ impl Class for Device {
                 (ten::CreateDepthStencilView10) (ten::CreateInputLayout10) (ten::CreateVertexShader10)
                 (ten::CreateGeometryShader10) (ten::CreateGeometryShaderWithStreamOutput10) (ten::CreatePixelShader10)
                 (ten::CreateBlendState10) (ten::CreateDepthStencilState10) (ten::CreateRasterizerState10)
-                (ten::CreateSamplerState10) (ten::CreateQuery10) (ten::CreateQuery10) "CreateCounter@12"
-                (ten::CheckFormatSupport10) CheckMultisampleQualityLevels CheckCounterInfo "CheckCounter@40"
-                GetCreationFlags "OpenSharedResource@16" (ten::SetTextFilterSize) (ten::GetTextFilterSize)
+                (ten::CreateSamplerState10) (ten::CreateQuery10) (ten::CreateQuery10) CreateCounter
+                (ten::CheckFormatSupport10) CheckMultisampleQualityLevels CheckCounterInfo CheckCounter
+                GetCreationFlags (shared::OpenSharedResource) (ten::SetTextFilterSize) (ten::GetTextFilterSize)
                 (ten::CreateShaderResourceView10) (ten::CreateBlendState101) GetFeatureLevel
             });
         if self.is_ten { all } else { &all[..all.len() - 1] }
@@ -303,8 +304,32 @@ pub fn supports_samples(device: Id, dxgi: u32, samples: u32) -> bool {
     let can = || support(device, dxgi).0 & MULTI != 0 || is_depth();
     samples == 1 || (samples <= 32 && can() && has_samples(device, samples))
 }
+// Counters depend on the graphics card, and programs must do without them if there are none. Here is none: what Metal
+// counts has no fixed meaning that could be given to a program.
 unsafe extern "win64" fn CheckCounterInfo(_this: This<Device>, out: *mut [u32; 3]) {
     *out = [0; 3];
+}
+/// D3D10_COUNTER knows some counters by number. All others belong to the graphics card and begin here.
+const FIRST_OF_THE_CARD: u32 = 0x4000_0000;
+const KNOWN_COUNTERS: u32 = 19;
+unsafe extern "win64" fn CreateCounter(this: This<Device>, desc: *const [u32; 2], out: *mut usize) -> Hresult {
+    if !out.is_null() {
+        *out = 0;
+    }
+    match desc.as_ref() {
+        Some([counter, _]) => no_counter(this, *counter),
+        None => E_INVALIDARG,
+    }
+}
+fn no_counter(this: This<Device>, counter: u32) -> Hresult {
+    let is_known = counter >= FIRST_OF_THE_CARD || (this.is_ten && counter < KNOWN_COUNTERS);
+    if is_known { DXGI_ERROR_UNSUPPORTED } else { E_INVALIDARG }
+}
+unsafe extern "win64" fn CheckCounter(
+    this: This<Device>, desc: *const [u32; 2], _kind: *mut u32, _active: *mut u32, _name: *mut u8, _name_len: *mut u32,
+    _units: *mut u8, _units_len: *mut u32, _about: *mut u8, _about_len: *mut u32,
+) -> Hresult {
+    desc.as_ref().map_or(E_INVALIDARG, |[counter, _]| no_counter(this, *counter))
 }
 unsafe extern "win64" fn CheckFeatureSupport(this: This<Device>, feature: u32, out: *mut u32, len: u32) -> Hresult {
     if feature == 2 || feature == 3 {

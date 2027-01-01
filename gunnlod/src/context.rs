@@ -14,7 +14,8 @@ use crate::once;
 use crate::resource::*;
 use crate::screen::Screen;
 use crate::state::{query_kind, *};
-use crate::work::Later;
+use crate::statistics::{self, Later};
+use crate::work;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -408,7 +409,7 @@ pub struct State {
     pub changed: u32,
     targets_changed: bool,
     told: Told,
-    pipelines: HashMap<PipelineKey, Later<Option<Obj>>>,
+    pipelines: HashMap<PipelineKey, work::Later<Option<Obj>>>,
     /// Compute pipelines for vertex capture, by shader, layout, strides and index kind.
     capture_states: HashMap<(u64, u64, [u32; VERTEX_BUFFERS], Option<usize>), Option<Obj>>,
     /// Render pipelines that capture tessellated points, by domain and hull shader.
@@ -434,6 +435,8 @@ pub struct State {
     stream_queries: Vec<Ref<Query>>,
     counts: Option<(Memory, usize)>,
     pass_counts: bool,
+    /// Whether there was a pixel shader when the counting into the current place began.
+    counts_pixels: bool,
     clear_shaders: HashMap<(usize, u8), Option<Obj>>,
     /// Passes whose result was resolved, and the last frame where it was: by the address of the
     /// target, and which of its passes in the frame it is.
@@ -536,6 +539,7 @@ impl Context {
             stream_queries: Vec::new(),
             counts: None,
             pass_counts: false,
+            counts_pixels: false,
             clear_shaders: HashMap::new(),
             resolves: HashMap::new(),
             spares: HashMap::new(),
@@ -659,8 +663,9 @@ impl Context {
             }
             let len = (end - start) as usize;
             let is_idle = || self.gpu.is_finished(r.last_use.load(SeqCst));
-            if !is_idle() {
-                if len == desc.width as usize {
+            // Other devices keep the memory of a shared buffer, and may still need what is in it.
+            if !is_idle() || r.shared.is_some() {
+                if len == desc.width as usize && r.shared.is_none() {
                     let Some(new) = self.gpu.allocate(len) else { return };
                     std::ptr::copy_nonoverlapping(data, new.contents(), len);
                     *memory.lock().unwrap() = new;
@@ -835,7 +840,10 @@ impl Context {
                 out[1] = answer.so_needed;
             }
             kind if query_kind::is_stream_overflow(kind) => out[0] = answer.so_overflow as u64,
-            _ => once("the statistics of the pipeline are always zero".into()),
+            _ => {
+                out = answer.numbers;
+                answer.later.iter().for_each(|later| later.add_to(&mut out));
+            }
         }
         Some(out)
     }
@@ -845,6 +853,11 @@ impl Drop for Context {
         let _pool = Pool::new();
         if let Ok(state) = self.state.get_mut() {
             state.commit();
+            if !state.is_deferred() {
+                // Partners keep each other alive. This one has no more work.
+                let partners = std::mem::take(&mut *self.gpu.partners.lock().unwrap());
+                drop(partners);
+            }
         }
     }
 }
@@ -920,6 +933,7 @@ impl State {
     /// to draw only when samples passed. Some predicates are only hints in Direct3D; here they
     /// are followed.
     fn allowed(&mut self) -> bool {
+        self.meet_partners();
         let Some(query) = self.bound.predicate.clone() else { return true };
         let asked = self.bound.predicate_value != 0;
         let data = match query.kind {
@@ -950,6 +964,24 @@ impl State {
         }
         self.commands.as_ref().expect("Metal makes no command buffer").0
     }
+    /// Lets the next commands wait for everything that devices with shared resources have sent off.
+    fn meet_partners(&mut self) {
+        if !self.gpu.has_partners.load(SeqCst) || self.is_deferred() {
+            return;
+        }
+        let gpu = self.gpu.clone();
+        for (partner, met) in gpu.partners.lock().unwrap().iter_mut() {
+            let sent = partner.open.load(SeqCst) - 1;
+            if sent <= *met {
+                continue;
+            }
+            *met = sent;
+            if !partner.is_finished(sent) {
+                self.end_encoder();
+                msg!(self.commands(), "encodeWaitForEvent:value:", partner.event.0 => Id, sent => u64; ());
+            }
+        }
+    }
     fn end_encoder(&mut self) {
         match std::mem::replace(&mut self.encoder, Encoder::None) {
             Encoder::None => {}
@@ -966,6 +998,9 @@ impl State {
             return;
         }
         self.end_encoder();
+        if !self.clears.is_empty() {
+            self.meet_partners();
+        }
         self.finish_clears();
         let serial = self.gpu.open.load(SeqCst);
         let commands = self.commands();
@@ -985,6 +1020,7 @@ impl State {
         self.targets_changed = true;
     }
     fn blit(&mut self) -> Id {
+        self.meet_partners();
         // Clears that still wait belong before what comes next.
         if let (Encoder::Blit(e), true) = (&self.encoder, self.clears.is_empty()) {
             return e.0;
@@ -998,6 +1034,7 @@ impl State {
         id
     }
     fn compute(&mut self) -> Id {
+        self.meet_partners();
         if let (Encoder::Compute(e), true) = (&self.encoder, self.clears.is_empty()) {
             return e.0;
         }
@@ -1479,13 +1516,52 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 msg!(e.0, "setVisibilityResultMode:offset:", COUNTING => usize, *used => usize; ());
                 let slot = memory.at(*used);
                 *used += 8;
+                let per_pixel = self.bound.samples();
+                self.counts_pixels = self.bound.stages[PIXEL].shader.is_some();
                 for q in &self.counting {
-                    q.answer.lock().unwrap().counts.push(slot.clone());
+                    let mut answer = q.answer.lock().unwrap();
+                    if q.kind != query_kind::PIPELINE {
+                        answer.counts.push(slot.clone());
+                    } else if self.counts_pixels {
+                        answer.later.push(Later::Samples { memory: slot.clone(), per_pixel });
+                    }
                 }
             }
             // The pass has no memory for it. The next one gets some.
             _ => self.end_encoder(),
         }
+    }
+    fn counts_pipeline(&self) -> bool {
+        self.counting.iter().any(|q| q.kind == query_kind::PIPELINE)
+    }
+    /// Changes the answers of all queries for the statistics of the pipeline.
+    fn note_work(&self, mut change: impl FnMut(&mut Answer)) {
+        for q in self.counting.iter().filter(|q| q.kind == query_kind::PIPELINE) {
+            change(&mut q.answer.lock().unwrap());
+        }
+    }
+    /// Whether what comes out of the vertex or the geometry shader is drawn, and does not only go to buffers.
+    fn is_drawn(&self) -> bool {
+        self.bound.stages[GEOMETRY].shader.as_ref().and_then(|s| s.streams.as_ref()).is_none_or(|s| s.draws)
+    }
+    /// Whether a shader makes other primitives than those of the draw call.
+    fn changes_primitives(&self) -> bool {
+        self.bound.topology > 32 || self.bound.stages[GEOMETRY].shader.as_ref().is_some_and(|s| s.code.geometry().is_some())
+    }
+    fn note_draw(&self, count: u32, instances: u32) {
+        let is_drawn = self.is_drawn() && !self.changes_primitives();
+        self.note_work(|answer| statistics::add_draw(&mut answer.numbers, self.bound.topology, count, instances, is_drawn));
+    }
+    /// The program may change the arguments of an indirect call before it asks for the statistics.
+    fn kept_arguments(&mut self, arguments: &Ref<Resource>, at: u32) -> Option<Memory> {
+        const SIZE: usize = 12;
+        if !self.counts_pipeline() {
+            return None;
+        }
+        let copy = self.gpu.allocate_short(SIZE)?;
+        self.copy_bytes(&arguments.memory()?, at as usize, &copy, 0, SIZE);
+        arguments.note_use(self.gpu.open.load(SeqCst), false);
+        Some(copy)
     }
     fn memory_for_counts(&mut self, pass: Id) {
         const ROOM: usize = 65536;
@@ -1624,6 +1700,9 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if self.bound.viewports.is_empty() || self.bound.sample_mask & u32::MAX >> (32 - self.bound.samples()) == 0 {
             return None;
         }
+        if self.counts_pipeline() && self.counts_pixels != self.bound.stages[PIXEL].shader.is_some() {
+            self.count_samples();
+        }
         let e = match &self.encoder {
             Encoder::Render(e) if !self.targets_changed => e.0,
             _ => self.begin_pass()?,
@@ -1756,7 +1835,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 generated,
             };
             let make = move || crate::timed("a pipeline", || new_pipeline(&recipe).map_err(once).ok());
-            self.pipelines.insert(key.clone(), Later::new(true, make));
+            self.pipelines.insert(key.clone(), work::Later::new(true, make));
         }
         // Objects of a scene are drawn again and again, so they may be missing from a few frames
         // until the pipeline is ready. That needs a depth buffer that is in constant use:
@@ -2376,6 +2455,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             patches.contents().write_bytes(0, patches_size);
             factors.contents().write_bytes(0, factors_size);
         }
+        let is_drawn = geometry_shader.is_none();
+        self.note_work(|answer| {
+            answer.numbers[statistics::HULL_RUNS] += u64::from(total_patches);
+            let (factors, tess) = (factors.clone(), hull.tess);
+            answer.later.push(Later::Patches { factors, patches: total_patches, factors_each: factor_count, tess, is_drawn });
+        });
         let info = [capture_stride, count, 0, patches_per_instance, input_count, output_count, control_stride, patch_stride];
         self.tess = Some(TessState {
             info, capture: capture.clone(), points, patches, factors, output: None, coordinates: None, counts: None,
@@ -2907,6 +2992,13 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             source: None,
         });
         self.dispatch_geometry(geometry_shader, pipeline, primitives, instances, gs.instances);
+        if self.counts_pipeline() {
+            let (counts, corners, is_drawn) = (self.gs.as_ref()?.counts.clone(), gs.output_vertices().unwrap_or(1), self.is_drawn());
+            self.note_work(|answer| {
+                answer.numbers[statistics::GEOMETRY_RUNS] += u64::from(total);
+                answer.later.push(Later::Geometry { counts: counts.clone(), runs: total, corners, is_drawn });
+            });
+        }
         if let Some(streams) = geometry_shader.streams.as_ref() {
             let stream0 = self.gs.clone()?;
             self.write_geometry_streams(geometry_shader, total, region, registers, 0)?;
@@ -3118,6 +3210,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if !self.allowed() {
             return;
         }
+        self.note_draw(count, instances);
         if self.bound.topology > 32 {
             self.gs = None;
             let _ = self.draw_patches(count, first, 0, instances, first_instance, false);
@@ -3181,6 +3274,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if !self.allowed() {
             return;
         }
+        self.note_draw(count, instances);
         if self.bound.topology > 32 {
             self.gs = None;
             let _ = self.draw_patches(count, first, base, instances, first_instance, true);
@@ -3247,6 +3341,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         self.tess = None;
         self.gs = None;
         let Some(source) = arguments.memory() else { return };
+        if let Some(copy) = self.kept_arguments(arguments, at) {
+            let (topology, is_drawn) = (self.bound.topology, self.is_drawn());
+            self.note_work(|answer| answer.later.push(Later::Draw { arguments: copy.clone(), topology, is_drawn }));
+        }
         let Some((e, primitive)) = self.prepare() else { return };
         arguments.note_use(self.gpu.open.load(SeqCst), false);
         let at = source.offset + at as usize;
@@ -3280,6 +3378,8 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return;
         }
         let Some((e, threads)) = self.prepare_compute() else { return };
+        let all = [x as usize, y as usize, z as usize, threads.width, threads.height, threads.depth];
+        self.note_work(|answer| answer.numbers[statistics::COMPUTE_RUNS] += all.iter().map(|n| *n as u64).product::<u64>());
         msg!(e, "dispatchThreadgroups:threadsPerThreadgroup:",
             Size { width: x as usize, height: y as usize, depth: z as usize } => Size, threads => Size; ());
     }
@@ -3293,7 +3393,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return;
         }
         let Some(source) = arguments.memory() else { return };
+        let copy = self.kept_arguments(arguments, at);
         let Some((e, threads)) = self.prepare_compute() else { return };
+        if let Some(copy) = copy {
+            let threads = (threads.width * threads.height * threads.depth) as u64;
+            self.note_work(|answer| answer.later.push(Later::Dispatch { arguments: copy.clone(), threads }));
+        }
         arguments.note_use(self.gpu.open.load(SeqCst), false);
         msg!(e, "dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:",
             source.buffer() => Id, source.offset + at as usize => usize, threads => Size; ());

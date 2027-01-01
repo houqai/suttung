@@ -25,6 +25,8 @@ const _: () = assert!(std::mem::offset_of!(Context, rip) == 0xf8);
 
 pub const RAX: usize = 0;
 pub const RCX: usize = 1;
+pub const RDX: usize = 2;
+pub const RBX: usize = 3;
 pub const RSP: usize = 4;
 const XMM: usize = 160; // offset of xmm0 in `fx`
 
@@ -87,6 +89,8 @@ pub struct Registers {
     pub eflags: u32,
     /// They are those of the program itself. Otherwise the thread was in one of our functions.
     pub is_program: bool,
+    /// Where macOS will take the registers from when the thread continues, or 0. See `signals::change`.
+    pub machine: usize,
 }
 impl Registers {
     /// The registers here. Values of the program may be in them, or in the stack above, where
@@ -101,7 +105,7 @@ impl Registers {
 }
 impl From<&Context> for Registers {
     fn from(context: &Context) -> Registers {
-        Registers { regs: context.regs, rip: context.rip, eflags: context.eflags, is_program: true }
+        Registers { regs: context.regs, rip: context.rip, eflags: context.eflags, is_program: true, machine: 0 }
     }
 }
 #[unsafe(naked)]

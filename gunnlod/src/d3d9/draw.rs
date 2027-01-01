@@ -112,6 +112,9 @@ pub struct Inner {
     /// Curved surfaces that the program has given a number, and what their vertices contain.
     pub(super) patches: HashMap<u32, super::patches::Patch>,
     pub(super) patch_declarations: Vec<Ref<Declaration>>,
+    /// Of `SetNPatchMode`, and whether the triangles that are drawn at the moment come from a curved surface.
+    pub(super) round_segments: f32,
+    pub(super) is_finished: bool,
 }
 
 /// Almost half a pixel. With all of it, edges would go right through the centres, and rounding would decide.
@@ -220,6 +223,7 @@ impl Inner {
             fixed_vertex: HashMap::new(), fixed_pixel: HashMap::new(), layouts: HashMap::new(), fvfs: HashMap::new(),
             blends: HashMap::new(), depths: HashMap::new(), rasters: Vec::new(), samplers: HashMap::new(),
             black: Default::default(), writer: None, patches: HashMap::new(), patch_declarations: Vec::new(),
+            round_segments: 0.0, is_finished: false,
         }
     }
     /// The declaration for a code of vertex contents.
@@ -231,6 +235,12 @@ impl Inner {
 
     pub fn draw(&mut self, device: &Ref<Device>, primitive: u32, start: u32, count: u32) {
         let Some(vertices) = vertex_count(primitive, count).filter(|_| count > 0) else { return };
+        if self.is_round(device, primitive) {
+            let numbers: Vec<usize> = (start as usize..).take(vertices as usize).collect();
+            if self.draw_round(device, primitive, &numbers, None) {
+                return;
+            }
+        }
         match primitive {
             FAN => {
                 let corners = (0..count).flat_map(|i| [start + i + 1, start + i + 2, start]);
@@ -261,7 +271,7 @@ impl Inner {
             device.eleven.context().lock().draw_indexed(corners.len() as u32, 0, base, instances, 0);
         }
     }
-    fn instances(&self) -> u32 {
+    pub(super) fn instances(&self) -> u32 {
         match self.now.frequencies[0] {
             f if f & INSTANCES != 0 => f & 0x3fff_ffff,
             _ => 1,
@@ -269,12 +279,21 @@ impl Inner {
     }
     pub fn draw_indexed(&mut self, device: &Ref<Device>, primitive: u32, base: i32, start: u32, count: u32) {
         let Some(vertices) = vertex_count(primitive, count).filter(|_| count > 0) else { return };
-        if matches!(primitive, FAN | POINTS) {
+        let is_round = self.is_round(device, primitive);
+        if matches!(primitive, FAN | POINTS) || is_round {
             let Some(indices) = self.now.indices.clone() else { return };
             let is_wide = indices.format == formats::INDEX32;
             let list = indices.bytes(|bytes| read_indices(bytes, is_wide, start as usize, vertices as usize)).flatten();
             let Some(list) = list else { return };
-            return self.draw_list(device, primitive, &list, base, None);
+            if is_round {
+                let numbers: Vec<usize> = list.iter().map(|i| i.wrapping_add_signed(base) as usize).collect();
+                if self.draw_round(device, primitive, &numbers, None) {
+                    return;
+                }
+            }
+            if matches!(primitive, FAN | POINTS) {
+                return self.draw_list(device, primitive, &list, base, None);
+            }
         }
         let _pool = Pool::new();
         if self.prepare(device, primitive, None, true).is_some() {
@@ -300,6 +319,16 @@ impl Inner {
         &mut self, device: &Ref<Device>, primitive: u32, vertices: &[u8], stride: u32, indices: Option<(&[u8], bool)>, count: u32,
     ) {
         let Some(number) = vertex_count(primitive, count).filter(|_| count > 0) else { return };
+        if self.is_round(device, primitive) {
+            let numbers: Option<Vec<usize>> = match indices {
+                Some((bytes, is_wide)) => read_indices(bytes, is_wide, 0, number as usize)
+                    .map(|list| list.into_iter().map(|i| i as usize).collect()),
+                None => Some((0..number as usize).collect()),
+            };
+            if numbers.is_some_and(|numbers| self.draw_round(device, primitive, &numbers, Some((vertices, stride)))) {
+                return;
+            }
+        }
         let Some((buffer, at)) = self.vertices.put(device, vertices) else { return };
         let vertices = Some((buffer, at as u32, stride));
         // The data must be the first stream, whatever the program has set there.
