@@ -1840,8 +1840,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         // Objects of a scene are drawn again and again, so they may be missing from a few frames
         // until the pipeline is ready. That needs a depth buffer that is in constant use:
         // shadows that do not move, for example, are drawn once and kept. Without depth it is
-        // likely an effect on the whole picture, which would be broken.
-        let can_wait = b.depth_target.as_ref().is_some_and(|t| t.resource.is_always_drawn());
+        // likely an effect on the whole picture, which would be broken, or a part of the interface,
+        // which would flicker. Programs often leave the depth buffer bound for those and turn it off.
+        let can_wait = b.depth_target.as_ref().is_some_and(|t| t.resource.is_always_drawn())
+            && b.depth.as_ref().is_none_or(|d| d.is_for_objects());
         let patience = if can_wait { Some(&mut self.patience) } else { None };
         let later = &self.pipelines[&key];
         let name = match (can_wait, key.depth) {

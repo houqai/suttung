@@ -1284,6 +1284,67 @@ static void objects() {
     CHECK(device->GetFeatureLevel() == D3D_FEATURE_LEVEL_11_0);
 }
 
+/// Nothing may be missing while new pipelines are made. The first frames use the depth buffer all the time.
+/// Then each pixel gets a drawing of its own: first with a blend state that is new, but equal to the last one,
+/// and then with a new shader, but without depth, like an interface.
+static void nothing_is_missing(IDXGISwapChain1 *chain) {
+    const int COUNT = 64;
+    auto vs = vertex_shader(cover());
+    auto ps = pixel_shader(plain());
+    Buffer place = buffer(16, D3D11_BIND_CONSTANT_BUFFER), color = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    Texture target = texture(COUNT, 1, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET);
+    Texture depth = texture(COUNT, 1, DXGI_FORMAT_D32_FLOAT, D3D11_BIND_DEPTH_STENCIL);
+    Ptr<ID3D11RenderTargetView> rtv;
+    Ptr<ID3D11DepthStencilView> dsv;
+    CHECK(device->CreateRenderTargetView(target, nullptr, &rtv) == S_OK);
+    CHECK(device->CreateDepthStencilView(depth, nullptr, &dsv) == S_OK);
+    D3D11_DEPTH_STENCIL_DESC off = {FALSE, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_COMPARISON_LESS};
+    Ptr<ID3D11DepthStencilState> no_depth;
+    CHECK(device->CreateDepthStencilState(&off, &no_depth) == S_OK);
+    auto draw = [&](int i) {
+        D3D11_BLEND_DESC bd = {};
+        bd.RenderTarget[0] = {TRUE, D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, 15};
+        bd.RenderTarget[1 + i % 7].DestBlend = (D3D11_BLEND)i; // means nothing
+        Ptr<ID3D11BlendState> blend;
+        CHECK(device->CreateBlendState(&bd, &blend) == S_OK);
+        context->OMSetBlendState(blend, nullptr, ~0u);
+        D3D11_VIEWPORT v = {(float)i, 0, 1, 1, 0, 1};
+        context->RSSetViewports(1, &v);
+        context->Draw(3, 0);
+    };
+    auto missing = [&] {
+        int n = 0;
+        for (uint32_t pixel : read(target)) n += pixel != 0xff0000ff;
+        return n;
+    };
+    const int WARM = 12;
+    for (int frame = 0; frame < WARM + 2; frame++) {
+        context->VSSetShader(vs, nullptr, 0), context->PSSetShader(ps, nullptr, 0);
+        context->VSSetConstantBuffers(0, 1, &place.p), context->PSSetConstantBuffers(0, 1, &color.p);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->OMSetRenderTargets(1, &rtv.p, dsv);
+        context->OMSetDepthStencilState(frame == WARM + 1 ? no_depth.p : nullptr, 0);
+        float black[4] = {0, 0, 0, 1};
+        context->ClearRenderTargetView(rtv, black);
+        context->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH, 1, 0);
+        set_color(color, 1, 0, 0, 1);
+        for (int i = 0; i < (frame < WARM ? 1 : COUNT); i++) {
+            if (frame <= WARM) {
+                draw(i);
+                continue;
+            }
+            Shader red{PIXEL, {}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+            red.op(101, {to(OUTPUT, 0)}).op(MOV, {to(OUTPUT, 0), flt(1, i / 65536.f, 0, 1)}).op(RET);
+            auto own = pixel_shader(red);
+            context->PSSetShader(own, nullptr, 0);
+            draw(i);
+        }
+        if (frame >= WARM) CHECK(missing() == 0);
+        CHECK(chain->Present(0, 0) == S_OK);
+    }
+    context->ClearState();
+}
+
 /// The same drawing in each frame, which is resolved in the middle and at the end. One frame leaves
 /// something out, and one more adds something.
 static void resolve_in_frames(IDXGISwapChain1 *chain) {
@@ -1384,6 +1445,7 @@ static void swap_chain() {
         CHECK(chain->GetLastPresentCount(&presents) == S_OK && presents == frame);
     }
     resolve_in_frames(chain);
+    nothing_is_missing(chain);
     for (int i = 0; i < 2; i++) {
         Texture back;
         Ptr<ID3D11RenderTargetView> rtv;

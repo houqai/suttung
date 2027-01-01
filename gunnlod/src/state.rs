@@ -752,7 +752,7 @@ impl Class for Blend {
 }
 impl Blend {
     fn new(owner: Option<Owner>, desc: BlendDesc<TargetBlend>) -> Blend {
-        Blend { owner, id: new_id(), desc, dual_source: desc.is_dual_source() }
+        Blend { owner, id: desc.id(), desc, dual_source: desc.is_dual_source() }
     }
     /// What counts if the program has set none.
     pub fn default() -> &'static Blend {
@@ -763,6 +763,20 @@ impl Blend {
     }
 }
 impl BlendDesc<TargetBlend> {
+    /// Equal states have equal numbers. Some programs (those with OGRE, for example) make the same state
+    /// again for nearly every drawing, and each new number would mean a new pipeline to wait for.
+    fn id(&self) -> u64 {
+        static KNOWN: OnceLock<Mutex<HashMap<BlendDesc<TargetBlend>, u64>>> = OnceLock::new();
+        let mut same = *self;
+        same.independent = (self.independent != 0) as i32;
+        same.alpha_to_coverage = (self.alpha_to_coverage != 0) as i32;
+        // What is not used may be uninitialized.
+        same.targets = std::array::from_fn(|i| match *self.target(i) {
+            t if t.enabled == 0 => TargetBlend { mask: t.mask, ..TargetBlend::DEFAULT },
+            t => TargetBlend { enabled: 1, logic: 0, logic_op: TargetBlend::DEFAULT.logic_op, ..t },
+        });
+        *KNOWN.get_or_init(Default::default).lock().unwrap().entry(same).or_insert_with(new_id)
+    }
     pub fn is_dual_source(&self) -> bool {
         const SECOND_SOURCE: std::ops::RangeInclusive<u32> = 16..=19;
         let first = &self.targets[0];
@@ -853,6 +867,14 @@ impl Class for Depth {
     }
     fn used(&self, yes: bool) {
         self.owner.used(yes);
+    }
+}
+impl Depth {
+    /// Whether what is drawn can be behind something, or can hide something itself. Objects of a scene
+    /// do. What covers the picture, like an interface or an effect, does not.
+    pub fn is_for_objects(&self) -> bool {
+        const ALWAYS: u32 = 8;
+        self.desc.enabled != 0 && (self.desc.compare != ALWAYS || self.desc.writes != 0)
     }
 }
 unsafe extern "win64" fn GetDepthDesc(this: This<Depth>, out: *mut DepthDesc) {
@@ -1203,4 +1225,24 @@ pub unsafe extern "win64" fn CreateQuery(this: This<Device>, desc: *const [u32; 
     }
     Ref::new(Query { owner: Owner::new(&this.object()), kind, flags, answer: Mutex::default() }).give_to(out);
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a blend state does not use makes no difference, and everything else does.
+    #[test]
+    fn equal_blend_states_have_equal_numbers() {
+        let on = TargetBlend { enabled: 1, color: [5, 6, 1], ..TargetBlend::DEFAULT };
+        let desc = BlendDesc { alpha_to_coverage: 0, independent: 0, targets: [on; 8] };
+        let mut other = desc;
+        other.targets[3] = TargetBlend { color: [77, 0, 9], ..on };
+        assert_eq!(desc.id(), other.id());
+        other.independent = 1;
+        assert_ne!(desc.id(), other.id());
+        other = desc;
+        other.targets[0].mask = 7;
+        assert_ne!(desc.id(), other.id());
+    }
 }
