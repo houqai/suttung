@@ -338,10 +338,10 @@ pub(super) unsafe fn default(hwnd: Hwnd, message: u32, w: usize, l: isize, unico
         _ => 0,
     }
 }
-unsafe extern "win64" fn DefWindowProcA(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
+pub unsafe extern "win64" fn DefWindowProcA(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
     default(hwnd, message, w, l, false)
 }
-unsafe extern "win64" fn DefWindowProcW(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
+pub unsafe extern "win64" fn DefWindowProcW(hwnd: Hwnd, message: u32, w: usize, l: isize) -> isize {
     default(hwnd, message, w, l, true)
 }
 pub(super) fn def_dlg_proc_w_addr() -> usize {

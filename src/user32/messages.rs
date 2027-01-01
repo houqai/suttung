@@ -21,7 +21,7 @@ api! {
     MsgWaitForMultipleObjects MsgWaitForMultipleObjectsEx GetQueueStatus GetInputState
     GetMessageTime GetMessagePos GetMessageExtraInfo SetMessageExtraInfo InSendMessage InSendMessageEx ReplyMessage
     SetTimer KillTimer RegisterWindowMessageA RegisterWindowMessageW RegisterClipboardFormatA RegisterClipboardFormatW
-    TranslateAcceleratorA TranslateAcceleratorW
+   
     WaitForInputIdle AttachThreadInput
 }
 
@@ -602,12 +602,6 @@ pub(super) unsafe fn get_for_dialog(out: *mut Msg) -> Bool {
 }
 // --- Without an effect ---
 
-unsafe extern "win64" fn TranslateAcceleratorA(_hwnd: Hwnd, _table: Handle, _m: *const Msg) -> i32 {
-    0
-}
-unsafe extern "win64" fn TranslateAcceleratorW(_hwnd: Hwnd, _table: Handle, _m: *const Msg) -> i32 {
-    0
-}
 unsafe extern "win64" fn WaitForInputIdle(_process: Handle, _ms: u32) -> u32 {
     0
 }

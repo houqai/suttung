@@ -22,10 +22,12 @@ mod modules;
 mod mscoree;
 mod net;
 mod notices;
+mod old;
 mod ole32;
 mod pe;
 mod peb;
 mod rare;
+mod profile;
 mod redist;
 mod registry;
 mod schannel;
@@ -105,6 +107,7 @@ fn run() -> Result<std::convert::Infallible, String> {
     exceptions::signals::install_handlers();
     syscalls::share_page()?;
     let (entry, stack_size) = loader::load_program(path, relocate)?;
+    profile::start();
     thread::start_main(entry, stack_size)?;
     // macOS wants all window functions on the first thread of the process, so the program
     // gets a thread of its own. It ends the process.

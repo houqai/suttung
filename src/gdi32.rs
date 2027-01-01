@@ -51,8 +51,9 @@ api! {
     GetCharWidth32A GetCharWidth32W GetCharWidthA GetCharWidthW
     SetTextColor GetTextColor SetBkColor GetBkColor SetBkMode GetBkMode SetTextAlign GetTextAlign
     SetTextCharacterExtra SetDCBrushColor SetDCPenColor
-    MoveToEx LineTo Polyline Polygon Rectangle Ellipse RoundRect SetPixel SetPixelV GetPixel GetCurrentPositionEx
-    SetROP2 GetROP2 SetPolyFillMode SetStretchBltMode GetStretchBltMode SetBrushOrgEx SetGraphicsMode
+    MoveToEx LineTo Polyline PolyPolyline Polygon Rectangle Ellipse RoundRect SetPixel SetPixelV GetPixel GetCurrentPositionEx
+    SetROP2 GetROP2 SetPolyFillMode SetStretchBltMode GetStretchBltMode
+    SetBrushOrgEx GetBrushOrgEx GetDCOrgEx MaskBlt CreateICA SetGraphicsMode
     SetMapMode GetMapMode SetViewportOrgEx GetViewportOrgEx SetWindowOrgEx GetWindowOrgEx OffsetViewportOrgEx
     SetViewportExtEx SetWindowExtEx DPtoLP LPtoDP
     CreateRectRgn CreateRoundRectRgn CreateRectRgnIndirect SetRectRgn CombineRgn OffsetRgn EqualRgn GetRgnBox PtInRegion FillRgn
@@ -514,6 +515,9 @@ unsafe extern "win64" fn CreateDCW(_driver: usize, _device: usize, _port: usize,
     screen_dc()
 }
 /// For information only, but the screen is not drawn to in any case.
+unsafe extern "win64" fn CreateICA(_driver: usize, _device: usize, _port: usize, _mode: usize) -> Handle {
+    screen_dc()
+}
 unsafe extern "win64" fn CreateICW(_driver: usize, _device: usize, _port: usize, _mode: usize) -> Handle {
     screen_dc()
 }
@@ -1003,6 +1007,16 @@ unsafe fn replace_point(dc: Handle, new: Point, old: *mut Point, field: fn(&mut 
         1
     })
 }
+unsafe extern "win64" fn GetBrushOrgEx(dc: Handle, out: *mut Point) -> Bool {
+    let Some(at) = with(dc, None, |dc| Some(dc.state.brush_origin)) else { return 0 };
+    *out = at;
+    1
+}
+/// Where the drawing of a device context begins on the screen.
+unsafe extern "win64" fn GetDCOrgEx(dc: Handle, out: *mut Point) -> Bool {
+    *out = window_of(dc).map_or((0, 0), crate::user32::place_on_screen);
+    1
+}
 unsafe extern "win64" fn SetBrushOrgEx(dc: Handle, x: i32, y: i32, old: *mut Point) -> Bool {
     replace_point(dc, (x, y), old, |s| &mut s.brush_origin)
 }
@@ -1096,6 +1110,17 @@ unsafe extern "win64" fn Polyline(dc: Handle, points: *const Point, n: i32) -> B
             c.line(dc, c.point(pair[0].0, pair[0].1), c.point(pair[1].0, pair[1].1));
         }
     })
+}
+unsafe extern "win64" fn PolyPolyline(dc: Handle, points: *const Point, counts: *const u32, lines: u32) -> Bool {
+    let mut first = 0;
+    for i in 0..lines as usize {
+        let n = *counts.add(i);
+        if Polyline(dc, points.add(first), n as i32) == 0 {
+            return 0;
+        }
+        first += n as usize;
+    }
+    1
 }
 unsafe extern "win64" fn Polygon(dc: Handle, points: *const Point, n: i32) -> Bool {
     const WINDING: i32 = 2;
@@ -1459,6 +1484,40 @@ unsafe extern "win64" fn BitBlt(
     dc: Handle, x: i32, y: i32, w: i32, h: i32, from: Handle, from_x: i32, from_y: i32, rop: u32,
 ) -> Bool {
     StretchBlt(dc, x, y, w, h, from, from_x, from_y, w, h, rop)
+}
+/// Copies through a mask with one bit for each pixel. Where it is black, another operation counts, mostly "nothing".
+unsafe extern "win64" fn MaskBlt(
+    dc: Handle, x: i32, y: i32, w: i32, h: i32, from: Handle, from_x: i32, from_y: i32, mask: Handle, mask_x: i32,
+    mask_y: i32, rop: u32,
+) -> Bool {
+    const WHITE: u32 = 0xff_ffff;
+    const NOTHING: u32 = 0xaa;
+    let front = rop & 0xff_ffff;
+    if mask == 0 {
+        return BitBlt(dc, x, y, w, h, from, from_x, from_y, front);
+    }
+    if rop >> 24 != NOTHING {
+        gunnlod::once("suttung: MaskBlt only leaves out what the mask hides".into());
+    }
+    let mask_dc = CreateCompatibleDC(dc);
+    let old = SelectObject(mask_dc, mask);
+    let mut result = 1;
+    // Neighbours with the same colour in the mask are copied together.
+    for row in 0..h.max(0) {
+        let mut start = 0;
+        while start < w {
+            let is_shown = GetPixel(mask_dc, mask_x + start, mask_y + row) & WHITE == WHITE;
+            let same = |x: &i32| (GetPixel(mask_dc, mask_x + x, mask_y + row) & WHITE == WHITE) == is_shown;
+            let end = start + (start..w).take_while(same).count().max(1) as i32;
+            if is_shown {
+                result &= BitBlt(dc, x + start, y + row, end - start, 1, from, from_x + start, from_y + row, front);
+            }
+            start = end;
+        }
+    }
+    SelectObject(mask_dc, old);
+    DeleteDC(mask_dc);
+    result
 }
 unsafe extern "win64" fn StretchBlt(
     dc: Handle, x: i32, y: i32, w: i32, h: i32, from: Handle, from_x: i32, from_y: i32, from_w: i32, from_h: i32, rop: u32,

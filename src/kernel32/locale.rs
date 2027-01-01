@@ -21,7 +21,7 @@ api! {
     GetUserPreferredUILanguages GetUserGeoID GetGeoInfoW IsValidLocale IsValidLocaleName
     EnumSystemLocalesA EnumSystemLocalesW EnumSystemLocalesEx
     LCIDToLocaleName LocaleNameToLCID ResolveLocaleName ConvertDefaultLocale GetLocaleInfoEx
-    GetStringTypeA GetStringTypeW GetStringTypeExW LCMapStringA LCMapStringW LCMapStringEx FoldStringW
+    GetStringTypeA GetStringTypeW GetStringTypeExA GetStringTypeExW LCMapStringA LCMapStringW LCMapStringEx FoldStringW
     CompareStringOrdinal CompareStringEx FindStringOrdinal
     FindNLSStringEx lstrcmpA lstrcmpiA lstrcmpiW lstrcpyA lstrcpyW lstrcpynA lstrcpynW lstrcatA lstrcatW
 }
@@ -588,6 +588,9 @@ unsafe extern "win64" fn GetStringTypeA(_locale: u32, what: u32, text: *const u8
     let Some(text) = input(text, len) else { return fail(ERROR_INVALID_PARAMETER, 0) };
     let units: Vec<u16> = text.iter().map(|b| if b.is_ascii() { u16::from(*b) } else { 0xfffd }).collect();
     GetStringTypeW(what, units.as_ptr(), units.len() as i32, out)
+}
+unsafe extern "win64" fn GetStringTypeExA(locale: u32, what: u32, text: *const u8, len: i32, out: *mut u16) -> Bool {
+    GetStringTypeA(locale, what, text, len, out)
 }
 unsafe extern "win64" fn GetStringTypeExW(_locale: u32, what: u32, text: *const u16, len: i32, out: *mut u16) -> Bool {
     GetStringTypeW(what, text, len, out)

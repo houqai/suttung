@@ -304,7 +304,10 @@ static void more(void) {
     CHECK(AssignProcessToJobObject(job, GetCurrentProcess()) && CloseHandle(job));
     CHECK(!AssignProcessToJobObject(NULL, GetCurrentProcess()) && GetLastError() == ERROR_INVALID_HANDLE);
 }
+#include "menus.h"
 int main(void) {
+    test_menus();
+    test_ole_arrays();
     more_functions();
     test_profiles_atoms_paths();
     WCHAR wide[1024];

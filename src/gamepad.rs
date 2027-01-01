@@ -627,6 +627,20 @@ fn can_vibrate(controller: Id) -> bool {
     !msg!(controller, "haptics"; Id).is_null()
 }
 
+/// What a controller does at the moment. The sticks are left and right, each with x and y.
+pub struct Pad {
+    pub buttons: u16,
+    pub triggers: [u8; 2],
+    pub sticks: [i16; 4],
+}
+pub fn pad(user: u32) -> Option<Pad> {
+    let slots = sample();
+    let slot = slots.get(user as usize).filter(|s| s.connected)?;
+    let pad = slot.gamepad;
+    let (triggers, sticks) = ([pad.left_trigger, pad.right_trigger], [pad.left_x, pad.left_y, pad.right_x, pad.right_y]);
+    Some(Pad { buttons: pad.buttons & !GUIDE, triggers, sticks })
+}
+
 fn get_state(user: u32, out: *mut u8, has_guide: bool) -> u32 {
     if user >= 4 || out.is_null() {
         return ERROR_BAD_ARGUMENTS;

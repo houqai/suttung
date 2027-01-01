@@ -147,15 +147,12 @@ unsafe extern "win64" fn QueryIdleProcessorCycleTime(len: *mut u32, out: *mut u6
 
 // --- user32 ---
 
-api! { lookup_user: wsprintfA wsprintfW LoadAcceleratorsW DestroyAcceleratorTable AddClipboardFormatListener
+api! { lookup_user: wsprintfA wsprintfW LoadAcceleratorsW AddClipboardFormatListener
     RemoveClipboardFormatListener ActivateKeyboardLayout }
-/// Keys for menus, which do not exist here.
+/// Tables of keys in the resources of a program.
 unsafe extern "win64" fn LoadAcceleratorsW(_module: Handle, _name: usize) -> Handle {
     const ERROR_RESOURCE_NAME_NOT_FOUND: u32 = 1814;
     fail(ERROR_RESOURCE_NAME_NOT_FOUND, 0)
-}
-unsafe extern "win64" fn DestroyAcceleratorTable(_table: Handle) -> Bool {
-    0
 }
 unsafe extern "win64" fn AddClipboardFormatListener(_hwnd: usize) -> Bool {
     once("suttung: programs are not told about changes of the clipboard".into());

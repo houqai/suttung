@@ -28,6 +28,9 @@ api! {
     ImmSetCompositionWindow ImmSetCandidateWindow ImmGetCandidateListW ImmNotifyIME ImmGetIMEFileNameA
     InitCommonControls InitCommonControlsEx InitNetworkAddressControl TaskDialogIndirect DllGetVersion
     ImageList_Create ImageList_Destroy ImageList_GetIconSize ImageList_GetImageCount
+    ImageList_Add ImageList_Replace ImageList_Draw ImageList_SetIconSize ImageList_SetBkColor ImageList_GetBkColor
+    ImageList_Read ImageList_Write ImageList_SetDragCursorImage ImageList_GetDragImage ImageList_BeginDrag
+    ImageList_EndDrag ImageList_DragEnter ImageList_DragLeave ImageList_DragMove ImageList_DragShowNolock
     ImageList_AddMasked ImageList_ReplaceIcon ImageList_Remove ImageList_GetIcon ImageList_DrawEx
     SHGetSpecialFolderLocation SHGetFolderLocation SHGetPathFromIDListA SHGetPathFromIDListW ILFree
     SHGetSpecialFolderPathA SHGetKnownFolderPath SHGetSpecialFolderPathW ShellExecuteExW
@@ -889,10 +892,13 @@ unsafe extern "win64" fn DllGetVersion(info: *mut u32) -> u32 {
     0
 }
 
+/// The background of a list whose pictures are drawn with holes.
+const NO_COLOR: u32 = u32::MAX;
 struct ImageList {
     width: i32,
     height: i32,
     images: Vec<Handle>,
+    background: u32,
 }
 static IMAGE_LISTS: std::sync::LazyLock<std::sync::Mutex<(std::collections::HashMap<Handle, ImageList>, usize)>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new((std::collections::HashMap::new(), 0x5ec0_0000)));
@@ -901,7 +907,7 @@ unsafe extern "win64" fn ImageList_Create(cx: i32, cy: i32, _flags: u32, _initia
     let mut table = IMAGE_LISTS.lock().unwrap();
     table.1 += 1;
     let handle = table.1;
-    table.0.insert(handle, ImageList { width: cx.max(1), height: cy.max(1), images: Vec::new() });
+    table.0.insert(handle, ImageList { width: cx.max(1), height: cy.max(1), images: Vec::new(), background: NO_COLOR });
     handle
 }
 unsafe extern "win64" fn ImageList_Destroy(handle: Handle) -> Bool {
@@ -970,6 +976,119 @@ unsafe extern "win64" fn ImageList_DrawEx(
     };
     let r = crate::gdi32::region::Rect::new(x, y, x + w, y + h);
     let _ = crate::gdi32::draw_bitmap(dc, item, r);
+    1
+}
+
+unsafe extern "win64" fn ImageList_Draw(handle: Handle, index: i32, dc: Handle, x: i32, y: i32, style: u32) -> Bool {
+    ImageList_DrawEx(handle, index, dc, x, y, 0, 0, NO_COLOR, NO_COLOR, style)
+}
+unsafe extern "win64" fn ImageList_Add(handle: Handle, bitmap: Handle, _mask: Handle) -> i32 {
+    ImageList_AddMasked(handle, bitmap, NO_COLOR)
+}
+unsafe extern "win64" fn ImageList_Replace(handle: Handle, index: i32, bitmap: Handle, _mask: Handle) -> Bool {
+    (index >= 0 && ImageList_ReplaceIcon(handle, index, bitmap) >= 0) as Bool
+}
+/// Also removes all pictures.
+unsafe extern "win64" fn ImageList_SetIconSize(handle: Handle, cx: i32, cy: i32) -> Bool {
+    let mut table = IMAGE_LISTS.lock().unwrap();
+    let Some(list) = table.0.get_mut(&handle) else { return 0 };
+    (list.width, list.height) = (cx.max(1), cy.max(1));
+    list.images.clear();
+    1
+}
+unsafe extern "win64" fn ImageList_GetBkColor(handle: Handle) -> u32 {
+    IMAGE_LISTS.lock().unwrap().0.get(&handle).map_or(NO_COLOR, |l| l.background)
+}
+unsafe extern "win64" fn ImageList_SetBkColor(handle: Handle, color: u32) -> u32 {
+    let mut table = IMAGE_LISTS.lock().unwrap();
+    table.0.get_mut(&handle).map_or(NO_COLOR, |l| std::mem::replace(&mut l.background, color))
+}
+/// Reads from an IStream of the program until there are enough bytes.
+unsafe fn read_stream(stream: usize, len: usize) -> Option<Vec<u8>> {
+    const READ: usize = 3; // the first method after those of IUnknown
+    let mut data = vec![0u8; len];
+    let mut at = 0;
+    while at < len {
+        let mut count = 0u32;
+        let (to, left) = (data.as_mut_ptr().add(at), (len - at) as u32);
+        let result = if narrow::is_on() {
+            let methods = *(stream as *const u32) as usize as *const u32;
+            narrow::call(*methods.add(READ) as usize, &[stream as u32, to as u32, left, &raw mut count as u32]) as u32
+        } else {
+            let methods = *(stream as *const *const usize);
+            let read: unsafe extern "win64" fn(usize, *mut u8, u32, *mut u32) -> u32 =
+                std::mem::transmute(*methods.add(READ));
+            read(stream, to, left, &mut count)
+        };
+        if result as i32 <= -1 || count == 0 || count > left {
+            return None;
+        }
+        at += count as usize;
+    }
+    Some(data)
+}
+/// Goes past a picture as it would be in a .bmp file.
+unsafe fn skip_picture(stream: usize) -> Option<()> {
+    let head = read_stream(stream, 14 + 40)?;
+    let number = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap());
+    let bits = number(14 + 12) >> 16;
+    if head[..2] != *b"BM" || number(14) != 40 || bits > 32 {
+        return None;
+    }
+    let (width, height) = (number(18), (number(22) as i32).unsigned_abs());
+    let colors = if bits <= 8 && number(14 + 32) == 0 { 1 << bits } else { number(14 + 32).min(256) };
+    let row = u64::from(width).checked_mul(bits.into())?.div_ceil(32) * 4;
+    let size = row.checked_mul(height.into())? + u64::from(colors) * 4;
+    const MOST: u64 = 64 << 20;
+    (size <= MOST).then_some(())?;
+    read_stream(stream, size as usize).map(|_| ())
+}
+/// Reads a list that a program has saved, for example into its own resources. The number and the size of its
+/// pictures are right, but the pictures are not drawn.
+unsafe extern "win64" fn ImageList_Read(stream: usize) -> Handle {
+    const HAS_MASK: u16 = 1;
+    let Some(head) = read_stream(stream, 28) else { return 0 };
+    let short = |at: usize| u16::from_le_bytes([head[at], head[at + 1]]);
+    let (count, cx, cy, flags) = (short(4), short(10), short(12), short(18));
+    if head[..2] != *b"IL" || skip_picture(stream).is_none() {
+        return 0;
+    }
+    if flags & HAS_MASK != 0 && skip_picture(stream).is_none() {
+        return 0;
+    }
+    gunnlod::once("suttung: lists of pictures that come from streams are not drawn".into());
+    let handle = ImageList_Create(cx.into(), cy.into(), flags.into(), count.into(), 0);
+    let mut table = IMAGE_LISTS.lock().unwrap();
+    let list = table.0.get_mut(&handle).unwrap();
+    list.images = vec![0; count.into()];
+    list.background = u32::from_le_bytes(head[14..18].try_into().unwrap());
+    handle
+}
+unsafe extern "win64" fn ImageList_Write(_handle: Handle, _stream: usize) -> Bool {
+    gunnlod::once("suttung: lists of pictures cannot be saved".into());
+    0
+}
+// Pictures do not follow the mouse.
+unsafe extern "win64" fn ImageList_SetDragCursorImage(_handle: Handle, _index: i32, _x: i32, _y: i32) -> Bool {
+    1
+}
+unsafe extern "win64" fn ImageList_GetDragImage(_at: usize, _hot: usize) -> Handle {
+    0
+}
+unsafe extern "win64" fn ImageList_BeginDrag(_handle: Handle, _index: i32, _x: i32, _y: i32) -> Bool {
+    1
+}
+unsafe extern "win64" fn ImageList_EndDrag() {}
+unsafe extern "win64" fn ImageList_DragEnter(_hwnd: usize, _x: i32, _y: i32) -> Bool {
+    1
+}
+unsafe extern "win64" fn ImageList_DragLeave(_hwnd: usize) -> Bool {
+    1
+}
+unsafe extern "win64" fn ImageList_DragMove(_x: i32, _y: i32) -> Bool {
+    1
+}
+unsafe extern "win64" fn ImageList_DragShowNolock(_shows: Bool) -> Bool {
     1
 }
 

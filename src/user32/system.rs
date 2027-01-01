@@ -15,17 +15,16 @@ api! {
     RegisterPowerSettingNotification UnregisterPowerSettingNotification
     ChangeWindowMessageFilter ChangeWindowMessageFilterEx
     MessageBoxA MessageBoxW MessageBoxExA MessageBoxExW MessageBeep
-    LoadIconA LoadIconW LoadImageA LoadImageW DestroyIcon CreateIconIndirect CreateIconFromResourceEx CopyIcon
+    LoadIconA LoadIconW LoadImageA LoadImageW DestroyIcon CreateIcon CreateIconIndirect CreateIconFromResourceEx CopyIcon
     DrawIcon DrawIconEx GetIconInfo
     CopyImage CreateIconFromResource GetDialogBaseUnits
     GetMenuCheckMarkDimensions
     CreateCaret DestroyCaret ShowCaret HideCaret SetCaretPos GetCaretPos GetCaretBlinkTime
-    GetSystemMenu GetMenu SetMenu DrawMenuBar DeleteMenu RemoveMenu EnableMenuItem DestroyMenu
     RegisterDeviceNotificationA RegisterDeviceNotificationW UnregisterDeviceNotification
     SetRect SetRectEmpty CopyRect IsRectEmpty PtInRect OffsetRect InflateRect IntersectRect UnionRect EqualRect
     SubtractRect SetProcessDefaultLayout NotifyWinEvent
     CharUpperA CharUpperW CharLowerA CharLowerW CharUpperBuffW CharLowerBuffW CharNextA CharNextW CharPrevW
-    IsCharAlphaW IsCharAlphaNumericW IsCharUpperW IsCharLowerW CharUpperBuffA CharLowerBuffA CharToOemA OemToCharA
+    IsCharAlphaA IsCharAlphaNumericA IsCharAlphaW IsCharAlphaNumericW IsCharUpperW IsCharLowerW CharUpperBuffA CharLowerBuffA CharToOemA OemToCharA
 }
 
 // Functions of shcore.dll.
@@ -592,6 +591,11 @@ unsafe extern "win64" fn CreateIconIndirect(info: *const Bool) -> Handle {
     const IDC_ARROW: usize = 32512;
     if *info != 0 { ICON } else { input::load_cursor(IDC_ARROW) }
 }
+unsafe extern "win64" fn CreateIcon(
+    _instance: usize, _w: i32, _h: i32, _planes: u8, _bits: u8, _mask: *const u8, _color: *const u8,
+) -> Handle {
+    ICON
+}
 unsafe extern "win64" fn CreateIconFromResourceEx(
     _data: usize, _size: u32, _icon: Bool, _version: u32, _w: i32, _h: i32, _flags: u32,
 ) -> Handle {
@@ -653,7 +657,7 @@ unsafe extern "win64" fn GetIconInfo(icon: Handle, out: *mut IconInfo) -> Bool {
     1
 }
 
-// --- Carets and menus ---
+// --- Carets ---
 
 unsafe extern "win64" fn GetDialogBaseUnits() -> u32 {
     16 << 16 | 8
@@ -683,30 +687,6 @@ unsafe extern "win64" fn GetCaretPos(out: *mut Point) -> Bool {
 }
 unsafe extern "win64" fn GetCaretBlinkTime() -> u32 {
     530
-}
-unsafe extern "win64" fn GetSystemMenu(_hwnd: Hwnd, _reset: Bool) -> Handle {
-    0
-}
-unsafe extern "win64" fn GetMenu(_hwnd: Hwnd) -> Handle {
-    0
-}
-unsafe extern "win64" fn SetMenu(_hwnd: Hwnd, menu: Handle) -> Bool {
-    (menu == 0) as Bool
-}
-unsafe extern "win64" fn DrawMenuBar(_hwnd: Hwnd) -> Bool {
-    1
-}
-unsafe extern "win64" fn DeleteMenu(_menu: Handle, _item: u32, _flags: u32) -> Bool {
-    0
-}
-unsafe extern "win64" fn RemoveMenu(_menu: Handle, _item: u32, _flags: u32) -> Bool {
-    0
-}
-unsafe extern "win64" fn EnableMenuItem(_menu: Handle, _item: u32, _flags: u32) -> Bool {
-    -1
-}
-unsafe extern "win64" fn DestroyMenu(_menu: Handle) -> Bool {
-    1
 }
 unsafe extern "win64" fn RegisterDeviceNotificationA(_target: Handle, _filter: usize, _flags: u32) -> Handle {
     1 // devices never change
@@ -871,6 +851,12 @@ unsafe extern "win64" fn CharPrevW(start: *const u16, p: *const u16) -> *const u
 }
 fn character(unit: u16) -> char {
     char::from_u32(unit.into()).unwrap_or('\0')
+}
+unsafe extern "win64" fn IsCharAlphaA(c: u8) -> Bool {
+    c.is_ascii_alphabetic() as Bool
+}
+unsafe extern "win64" fn IsCharAlphaNumericA(c: u8) -> Bool {
+    c.is_ascii_alphanumeric() as Bool
 }
 unsafe extern "win64" fn IsCharAlphaW(c: u16) -> Bool {
     character(c).is_alphabetic() as Bool

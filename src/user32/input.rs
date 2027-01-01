@@ -626,6 +626,10 @@ unsafe extern "win64" fn GetKeyState(code: i32) -> i16 {
     let key = own_queue(&mut state()).keys[code as u8 as usize];
     ((key & DOWN) as i8 as i16) << 8 | i16::from(key & TOGGLED)
 }
+/// Whether a key is down for the messages that this thread has taken.
+pub(super) fn is_held(code: i32) -> bool {
+    own_queue(&mut state()).keys[code as u8 as usize] & DOWN != 0
+}
 unsafe extern "win64" fn GetAsyncKeyState(code: i32) -> i16 {
     let key = state().input.keys[code as u8 as usize];
     if key & DOWN != 0 { 0x8000u16 as i16 } else { 0 }

@@ -37,6 +37,23 @@ pub const OLEAUT32_ORDINALS: &[(u16, &str)] = &[
     (9, "VariantClear"),
     (10, "VariantCopy"),
     (149, "SysStringByteLen"),
+    (11, "VariantCopyInd"),
+    (12, "VariantChangeType"),
+    (15, "SafeArrayCreate"),
+    (16, "SafeArrayDestroy"),
+    (17, "SafeArrayGetDim"),
+    (18, "SafeArrayGetElemsize"),
+    (19, "SafeArrayGetUBound"),
+    (20, "SafeArrayGetLBound"),
+    (21, "SafeArrayLock"),
+    (22, "SafeArrayUnlock"),
+    (23, "SafeArrayAccessData"),
+    (24, "SafeArrayUnaccessData"),
+    (25, "SafeArrayGetElement"),
+    (26, "SafeArrayPutElement"),
+    (147, "VariantChangeTypeEx"),
+    (148, "SafeArrayPtrOfIndex"),
+    (411, "SafeArrayCreateVector"),
     (200, "GetErrorInfo"),
     (201, "SetErrorInfo"),
 ];
@@ -45,6 +62,7 @@ type Guid = [u8; 16];
 
 // Kinds of values in a PROPVARIANT that own something.
 const VT_BSTR: u16 = 8;
+const VT_DISPATCH: u16 = 9;
 const VT_UNKNOWN: u16 = 13;
 const VT_LPSTR: u16 = 30;
 const VT_LPWSTR: u16 = 31;
@@ -209,7 +227,7 @@ impl narrow::Shape for Value {
         let is_pair = kind == VT_BLOB || kind & 0xf000 == VT_BYTES & 0xf000;
         let (a, b) = if is_pair { (low, high) } else { (low | high << 32, 0) };
         // The other half next to an address may be anything.
-        let is_address = matches!(kind, VT_BSTR | VT_UNKNOWN | VT_LPSTR | VT_LPWSTR | VT_CLSID);
+        let is_address = matches!(kind, VT_BSTR | VT_DISPATCH | VT_UNKNOWN | VT_LPSTR | VT_LPWSTR | VT_CLSID);
         Value([from[0] as usize | (from[1] as usize) << 32, if is_address { low } else { a }, b])
     }
     unsafe fn narrow(&self) -> [u32; 4] {
@@ -245,11 +263,27 @@ unsafe extern "win64" fn PropVariantClear(value: *mut Value) -> u32 {
         VT_LPSTR | VT_LPWSTR => CoTaskMemFree((*value).0[1] as *mut c_void),
         VT_CLSID => CoTaskMemFree((*value).0[1] as *mut c_void),
         VT_BLOB | VT_BYTES => CoTaskMemFree((*value).0[2] as *mut c_void), // the size is in front of it
-        VT_UNKNOWN if (*value).0[1] != 0 => drop(com::Unknown((*value).0[1])),
+        VT_DISPATCH | VT_UNKNOWN if (*value).0[1] != 0 => drop(com::Unknown((*value).0[1])),
         _ => {}
     }
     *value = Value([0; 3]);
     S_OK
+}
+/// Puts a copy of a value in the place of another one.
+pub unsafe fn replace(out: *mut Value, value: *const Value) -> u32 {
+    VariantCopy(out, value)
+}
+/// The content of a BSTR, which may be null.
+pub unsafe fn text_of(text: usize) -> String {
+    let len = SysStringLen(text as *const u16) as usize;
+    if len == 0 { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(text as *const u16, len)) }
+}
+pub unsafe fn new_text(text: &str) -> usize {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    SysAllocStringLen(units.as_ptr(), units.len() as u32) as usize
+}
+pub unsafe fn malloc(out: *mut usize) -> u32 {
+    CoGetMalloc(1, out)
 }
 pub unsafe fn clear(value: *mut Value) {
     PropVariantClear(value);
@@ -271,7 +305,7 @@ unsafe extern "win64" fn PropVariantCopy(out: *mut Value, value: *const Value) -
         VT_LPWSTR => new[1] = copy(new[1], ((0..).take_while(|&i| *(new[1] as *const u16).add(i) != 0).count() + 1) * 2),
         VT_CLSID => new[1] = copy(new[1], size_of::<Guid>()),
         VT_BLOB | VT_BYTES => new[2] = copy(new[2], new[1] as u32 as usize),
-        VT_UNKNOWN => std::mem::forget(com::Unknown::new(new[1])),
+        VT_DISPATCH | VT_UNKNOWN => std::mem::forget(com::Unknown::new(new[1])),
         _ => {}
     }
     *out = Value(new);

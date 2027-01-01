@@ -7,7 +7,7 @@
 //! input, so it must never be held while waiting for that thread (`on_main_sync` in
 //! `cocoa`) or while the program's code runs.
 //!
-//! Not supported: menus, dialogs from resources, the standard controls, hooks, and custom
+//! Not supported: drawing menus, dialogs from resources, the standard controls, hooks, and custom
 //! title bars. The title bar of macOS is the only frame that windows have.
 #![allow(non_snake_case)]
 mod clipboard;
@@ -17,6 +17,7 @@ mod dialogs;
 pub mod direct_input;
 pub mod graphics;
 pub mod input;
+mod menus;
 pub mod messages;
 mod more;
 pub mod paint;
@@ -121,6 +122,7 @@ pub fn lookup(name: &str) -> Option<usize> {
         .or_else(|| procedure::lookup(name))
         .or_else(|| paint::lookup(name))
         .or_else(|| input::lookup(name))
+        .or_else(|| menus::lookup(name))
         .or_else(|| system::lookup(name))
         .or_else(|| clipboard::lookup(name))
         .or_else(|| pointer::lookup(name))
@@ -652,6 +654,9 @@ unsafe fn create(mut c: CreateStruct, unicode: bool) -> Hwnd {
         layout_changed();
         hwnd
     };
+    if !is_child {
+        menus::give_to_window(hwnd, c.menu);
+    }
 
     if !dialogs::cbt_create(hwnd, &mut c) {
         let mut state = state();
@@ -771,6 +776,7 @@ fn destroy(hwnd: Hwnd) {
             layout_changed();
             state.windows.remove(h).and_then(|w| w.native)
         };
+        menus::window_is_gone(*h);
         if let Some(native) = native {
             cocoa::destroy(native);
         }
@@ -1259,6 +1265,10 @@ unsafe extern "win64" fn MapWindowPoints(from: Hwnd, to: Hwnd, points: *mut Poin
         *p = (p.0 + x, p.1 + y);
     }
     pack(x, y) as i32
+}
+/// The left top corner of a client area on the screen.
+pub fn place_on_screen(hwnd: Hwnd) -> Point {
+    origins(hwnd, 0).unwrap_or((0, 0))
 }
 unsafe extern "win64" fn ClientToScreen(hwnd: Hwnd, p: *mut Point) -> Bool {
     let Some((x, y)) = origins(hwnd, 0) else { return 0 };

@@ -17,7 +17,9 @@ static int __cdecl handler(EXCEPTION_RECORD*r,void*f,CONTEXT*c,void*d){
  __asm__ volatile("movl %0,%%fs:0"::"r"(&g):"memory"); stmt; __asm__ volatile("1:":::"eax","ebx","ecx","edx","esi","edi","memory");\
  __asm__ volatile("movl %0,%%fs:0"::"r"(g.next):"memory");}while(0)
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){ if(m==WM_CREATE){CREATESTRUCTA*c=(void*)l; CHECK(c->cx==200&&c->lpCreateParams==(void*)0x1234);order+=100;} if(m==WM_USER) return w+l; return DefWindowProcA(h,m,w,l);}
+#include "menus.h"
 void start(void){
+ test_menus(); test_ole_arrays();
  tls=TlsAlloc(); HANDLE t[4]; for(int i=0;i<4;i++)t[i]=CreateThread(0,0,work,(void*)(i+1),0,0);
  CHECK(WaitForMultipleObjects(4,t,TRUE,5000)==0); CHECK(order==4); DWORD c; CHECK(GetExitCodeThread(t[2],&c)&&c==6);
  char*p=VirtualAlloc(0,100000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE); CHECK(p&&(DWORD)p<0x80000000); p[99999]=1;

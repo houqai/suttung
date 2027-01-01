@@ -2,6 +2,7 @@
 use crate::metal::{Id, Obj, Pool};
 use crate::HOST;
 use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,8 +19,12 @@ pub struct Gpu {
     pub open: AtomicU64,
     sender: OnceLock<Mutex<Sender<Obj>>>,
     spare: Mutex<Spare>,
-    ring: Mutex<Option<(Arc<Chunk>, usize)>>,
+    ring: Mutex<Ring>,
+    /// For small buffers of programs of 32 bits, where a Metal buffer of its own would take 64 KB.
+    small: Mutex<Ring>,
 }
+/// A chunk and how much of it is used.
+type Ring = Option<(Arc<Chunk>, usize)>;
 unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
@@ -119,6 +124,49 @@ impl Memory {
     }
 }
 
+/// A buffer whose contents have an address that fits into 32 bits, for programs that cannot use others.
+fn new_low_buffer(device: Id, size: usize) -> Id {
+    use narrow::low::{give_back, take, Place};
+    const SHARED: usize = 0;
+    const PAGE: usize = 0x4000; // of the processor, not of Rosetta
+    const READ_AND_WRITE: i32 = 3;
+    /// What a block of Objective-C looks like that needs nothing but its parameters.
+    #[repr(C)]
+    struct Block {
+        class: *const c_void,
+        flags: i32,
+        reserved: i32,
+        function: unsafe extern "C" fn(*const Block, usize, usize),
+        about: *const [usize; 2],
+    }
+    extern "C" {
+        static _NSConcreteGlobalBlock: c_void;
+    }
+    unsafe extern "C" fn free(_block: *const Block, at: usize, len: usize) {
+        give_back(at, len);
+    }
+    static ABOUT: [usize; 2] = [0, size_of::<Block>()];
+    const IS_GLOBAL: i32 = 1 << 28;
+    static BLOCK: OnceLock<usize> = OnceLock::new();
+    let block = *BLOCK.get_or_init(|| {
+        let class = std::ptr::addr_of!(_NSConcreteGlobalBlock);
+        let block = Block { class, flags: IS_GLOBAL, reserved: 0, function: free, about: &ABOUT };
+        Box::leak(Box::new(block)) as *const Block as usize
+    });
+
+    let len = size.next_multiple_of(PAGE);
+    let Some(at) = take(Place::Last(PAGE), len, READ_AND_WRITE) else {
+        crate::once("there is no room below 2 GB for memory of the graphics card".into());
+        return std::ptr::null_mut();
+    };
+    let buffer = msg!(device, "newBufferWithBytesNoCopy:length:options:deallocator:",
+        at => usize, len => usize, SHARED => usize, block => usize; Id);
+    if buffer.is_null() {
+        give_back(at, len);
+    }
+    buffer
+}
+
 const CHUNK: usize = 1 << 20;
 /// Offsets of constants have to be a multiple of this.
 const ALIGNMENT: usize = 256;
@@ -146,6 +194,7 @@ impl Gpu {
             sender: OnceLock::new(),
             spare: Mutex::new(Spare::default()),
             ring: Mutex::new(None),
+            small: Mutex::new(None),
         }))
     }
     /// Sends off a command buffer. macOS needs a millisecond and more for that if the program uses
@@ -203,7 +252,12 @@ impl Gpu {
             }
         }
         const SHARED: usize = 0;
-        let new = || msg!(self.device, "newBufferWithLength:options:", size => usize, SHARED => usize; Id);
+        let new = || {
+            if narrow::is_on() {
+                return new_low_buffer(self.device, size);
+            }
+            msg!(self.device, "newBufferWithLength:options:", size => usize, SHARED => usize; Id)
+        };
         let buffer = Obj::owned(crate::timed("new memory", new))?;
         let contents = msg!(buffer.0, "contents"; usize);
         let allocated = msg!(buffer.0, "allocatedSize"; usize).max(size);
@@ -211,17 +265,25 @@ impl Gpu {
     }
     /// Memory for a buffer that stays alive beyond the current command.
     pub fn allocate(self: &Arc<Gpu>, size: usize) -> Option<Memory> {
+        const SMALL: usize = 16 << 10;
+        if narrow::is_on() && size <= SMALL {
+            return self.part(&self.small, size);
+        }
         let size = bucket(size);
         Some(Memory { chunk: Arc::new(Chunk { buffer: Some(self.buffer(size)?), gpu: self.clone() }), offset: 0 })
     }
     /// Memory for a temporary staging copy that is dropped as soon as the command is recorded.
     /// Keeping a slice across frames would pin the whole chunk in memory.
     pub fn allocate_short(self: &Arc<Gpu>, size: usize) -> Option<Memory> {
-        let size = size.max(1).next_multiple_of(ALIGNMENT);
         if size > CHUNK / 4 {
             return self.allocate(size);
         }
-        let mut ring = self.ring.lock().unwrap();
+        self.part(&self.ring, size)
+    }
+    /// The next part of a chunk, which lives as long as any of its parts.
+    fn part(self: &Arc<Gpu>, ring: &Mutex<Ring>, size: usize) -> Option<Memory> {
+        let size = size.max(1).next_multiple_of(ALIGNMENT);
+        let mut ring = ring.lock().unwrap();
         if ring.as_ref().is_none_or(|(_, used)| used + size > CHUNK) {
             let chunk = Arc::new(Chunk { buffer: Some(self.buffer(CHUNK)?), gpu: self.clone() });
             *ring = Some((chunk, 0));

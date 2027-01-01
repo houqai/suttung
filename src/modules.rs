@@ -1,6 +1,6 @@
 //! Built-in replacements for Windows DLLs and lookup of their functions.
 use crate::facade::Facade;
-use crate::{exceptions, gdi32, graphics, kernel32, locks, media, mscoree, net, ole32, registry, security, shell, small, steam, sync, thread, ucrt, user32, winmm};
+use crate::{exceptions, gdi32, graphics, kernel32, locks, media, mscoree, net, old, ole32, registry, security, shell, small, steam, sync, thread, ucrt, user32, winmm};
 use crate::{gamepad, hashes, notices, peb, rare, trace};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -75,18 +75,21 @@ fn lookup_system(name: &str) -> Option<usize> {
         .or_else(|| crate::x86::lookup(name))
 }
 const NTDLL: usize = 2;
-static BUILTINS: [Builtin; 57] = [
+static BUILTINS: [Builtin; 60] = [
     // Few know that kernel32 has the functions for the registry too.
     dll(&["kernel32", "kernelbase", "psapi"], |name| lookup_system(name).or_else(|| registry::lookup(name))),
     dll(&["ucrtbase", "msvcrt"], |name| ucrt::lookup(name).or_else(|| exceptions::lookup(name))),
     dll(&["ntdll"], lookup_system),
-    dll(&["user32"], |name| user32::lookup(name).or_else(|| rare::lookup_user(name))),
-    dll(&["gdi32", "gdi32full", "msimg32"], gdi32::lookup),
-    dll(&["winmm"], winmm::lookup),
-    dll(&["ole32", "combase"], ole32::lookup),
-    Builtin { names: &["oleaut32"], lookup: ole32::lookup, ordinals: ole32::OLEAUT32_ORDINALS },
-    dll(&["shell32"], shell::lookup),
+    dll(&["user32"], |name| user32::lookup(name).or_else(|| rare::lookup_user(name)).or_else(|| old::lookup_user(name))),
+    dll(&["gdi32", "gdi32full", "msimg32"], |name| gdi32::lookup(name).or_else(|| old::lookup_gdi(name))),
+    dll(&["winmm"], |name| winmm::lookup(name).or_else(|| old::lookup_media(name))),
+    dll(&["ole32", "combase"], |name| ole32::lookup(name).or_else(|| old::lookup_ole(name))),
+    Builtin { names: &["oleaut32"], lookup: |name| ole32::lookup(name).or_else(|| old::lookup_ole(name)), ordinals: ole32::OLEAUT32_ORDINALS },
+    dll(&["shell32"], |name| shell::lookup(name).or_else(|| old::lookup_shell(name))),
     dll(&["advapi32"], |name| shell::lookup(name).or_else(|| registry::lookup(name)).or_else(|| hashes::lookup_old(name)).or_else(|| rare::lookup_keys(name)).or_else(|| security::lookup(name))),
+    dll(&["mpr"], old::lookup_network_drives),
+    dll(&["winspool.drv", "winspool"], old::lookup_printers),
+    dll(&["comdlg32", "oledlg"], old::lookup_dialogs),
     dll(&["version"], shell::lookup),
     dll(&["setupapi", "cfgmgr32"], shell::lookup),
     dll(&["imm32"], shell::lookup),
@@ -267,7 +270,8 @@ impl Module {
         self.0 == UCRT
     }
     pub fn file_name(self) -> String {
-        format!("{}.dll", BUILTINS[self.0].names[0])
+        let name = BUILTINS[self.0].names[0];
+        if name.contains('.') { name.into() } else { format!("{name}.dll") }
     }
     pub fn lookup(self, symbol: &str) -> Option<usize> {
         if symbol == "*" {
