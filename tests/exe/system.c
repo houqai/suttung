@@ -294,6 +294,20 @@ static void other(void) {
     CHECK(CoCreateInstance(&id, NULL, CLSCTX_ALL, &IID_IUnknown, &object) == REGDB_E_CLASSNOTREG && !object);
     CoUninitialize(), CoUninitialize();
 
+    // Unity sets these flags at its start.
+    HMODULE errors = LoadLibraryA("api-ms-win-core-winrt-error-l1-1-0.dll");
+    HRESULT (WINAPI *set_flags)(UINT32) = (void *)GetProcAddress(errors, "RoSetErrorReportingFlags");
+    HRESULT (WINAPI *get_flags)(UINT32 *) = (void *)GetProcAddress(errors, "RoGetErrorReportingFlags");
+    HRESULT (WINAPI *last_error)(void **) = (void *)GetProcAddress(errors, "GetRestrictedErrorInfo");
+    UINT32 flags = 0;
+    CHECK(set_flags && get_flags && last_error);
+    if (set_flags && get_flags && last_error) {
+        CHECK(get_flags(&flags) == S_OK && flags == 1);
+        CHECK(set_flags(4) == S_OK && get_flags(&flags) == S_OK && flags == 4);
+        object = &id;
+        CHECK(last_error(&object) == S_FALSE && !object);
+    }
+
     int n;
     WCHAR **words = CommandLineToArgvW(L"\"a b\" c\\\"d \"e f\"", &n), folder[MAX_PATH];
     CHECK(n == 3 && !wcscmp(words[0], L"a b") && !wcscmp(words[1], L"c\"d") && !wcscmp(words[2], L"e f"));

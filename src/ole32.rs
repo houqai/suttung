@@ -24,6 +24,8 @@ api! {
     PropVariantCopy VariantInit VariantClear VariantCopy
     RegisterDragDrop RevokeDragDrop ReleaseStgMedium CreateStreamOnHGlobal GetHGlobalFromStream
     CoInitializeSecurity CoSetProxyBlanket RoInitialize RoUninitialize RoGetActivationFactory RoActivateInstance
+    RoSetErrorReportingFlags RoGetErrorReportingFlags RoOriginateError RoOriginateErrorW RoTransformError RoTransformErrorW
+    RoClearError GetRestrictedErrorInfo SetRestrictedErrorInfo
     WindowsDuplicateString WindowsCompareStringOrdinal
     WindowsCreateString WindowsCreateStringReference WindowsDeleteString WindowsGetStringRawBuffer WindowsGetStringLen
 }
@@ -500,6 +502,43 @@ unsafe extern "win64" fn RoGetActivationFactory(_class: *const RuntimeText, _id:
 unsafe extern "win64" fn RoActivateInstance(_class: *const RuntimeText, out: *mut usize) -> u32 {
     *out = 0;
     REGDB_E_CLASSNOTREG
+}
+// Errors of the Windows Runtime can carry a text for debuggers. There is no debugger, so nothing is kept. The flags
+// only say how errors are reported.
+static ERROR_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1); // RO_ERROR_REPORTING_USESETERRORINFO
+unsafe extern "win64" fn RoSetErrorReportingFlags(flags: u32) -> u32 {
+    ERROR_FLAGS.store(flags, std::sync::atomic::Ordering::Relaxed);
+    S_OK
+}
+unsafe extern "win64" fn RoGetErrorReportingFlags(out: *mut u32) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = ERROR_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    S_OK
+}
+unsafe extern "win64" fn RoOriginateError(_error: u32, _message: *const RuntimeText) -> Bool {
+    0
+}
+unsafe extern "win64" fn RoOriginateErrorW(_error: u32, _len: u32, _message: *const u16) -> Bool {
+    0
+}
+unsafe extern "win64" fn RoTransformError(_old: u32, _new: u32, _message: *const RuntimeText) -> Bool {
+    0
+}
+unsafe extern "win64" fn RoTransformErrorW(_old: u32, _new: u32, _len: u32, _message: *const u16) -> Bool {
+    0
+}
+unsafe extern "win64" fn RoClearError() {}
+unsafe extern "win64" fn GetRestrictedErrorInfo(out: *mut usize) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    *out = 0;
+    S_FALSE
+}
+unsafe extern "win64" fn SetRestrictedErrorInfo(_info: usize) -> u32 {
+    S_OK
 }
 /// The program provides the memory and keeps the text alive.
 unsafe extern "win64" fn WindowsCreateStringReference(
