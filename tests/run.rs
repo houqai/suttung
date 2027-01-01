@@ -261,6 +261,17 @@ fn dlls() {
 }
 
 #[test]
+fn exit_while_a_dll_is_busy() {
+    let dir = &Path::new(env!("CARGO_TARGET_TMPDIR")).join("busy_exit");
+    std::fs::create_dir_all(dir).unwrap();
+    compile(dir, "busy_exit.c", &["-DLIBRARY"], "busy.o");
+    compile(dir, "busy_exit.c", &[], "program.o");
+    link(dir, &["-shared", "busy.o", "-o", "busy.dll", "-Wl,--out-implib,libbusy.a"]);
+    link(dir, &["program.o", "libbusy.a", "-o", "busy_exit.exe"]);
+    assert_eq!(run_ok(&dir.join("busy_exit.exe"), 42), "detached\n");
+}
+
+#[test]
 fn directwrite() {
     let exe = build("dwrite.cpp", &["-static", "-std=c++17", "-ldwrite"]);
     assert_eq!(run_ok(&exe, 42), "done\n");

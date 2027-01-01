@@ -10,6 +10,7 @@ use crate::{notices, pe, pe::Pe, peb, redist, steam, trace};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
@@ -103,20 +104,25 @@ impl LoaderLock {
         Some(Locked)
     }
     fn enter(&self) -> Locked {
-        self.wait(|| false).unwrap()
+        self.wait(Duration::MAX, || false).unwrap()
     }
-    /// Waits for the lock, or until there is a reason to give up.
-    fn wait(&self, gives_up: impl Fn() -> bool) -> Option<Locked> {
+    /// Waits for the lock for some time, or until there is a reason to give up.
+    fn wait(&self, longest: Duration, gives_up: impl Fn() -> bool) -> Option<Locked> {
         if let Some(locked) = self.try_enter() {
             return Some(locked);
         }
         let _blocking = Blocking::enter();
         let mut owner = self.owner.lock().unwrap();
+        let end = Instant::now().checked_add(longest); // none is for ever
         while owner.1 > 0 {
-            if gives_up() {
+            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+            if gives_up() || left == Some(Duration::ZERO) {
                 return None;
             }
-            owner = self.free.wait(owner).unwrap();
+            owner = match left {
+                Some(left) => self.free.wait_timeout(owner, left).unwrap().0,
+                None => self.free.wait(owner).unwrap(),
+            };
         }
         *owner = (thread::current_id(), 1);
         peb::show_loader_lock(owner.0, owner.1);
@@ -432,7 +438,7 @@ pub fn initialize() -> bool {
 pub fn notify_thread(reason: u32) {
     // Windows ends all other threads before it tells the DLLs that the process ends, and some of these wait for
     // their threads then. So a thread that ends now does not wait for them in turn.
-    let Some(_locked) = LOCK.wait(|| reason == THREAD_DETACH && IS_ENDING.load(SeqCst)) else { return };
+    let Some(_locked) = LOCK.wait(Duration::MAX, || reason == THREAD_DETACH && IS_ENDING.load(SeqCst)) else { return };
     let mut list = ORDER.lock().unwrap().clone();
     if reason == THREAD_DETACH {
         list.reverse();
@@ -444,8 +450,10 @@ pub fn notify_thread(reason: u32) {
 }
 /// Tells all DLLs that the process ends. Happens only once.
 pub fn finish() {
-    // If another thread is busy loading, it may never get done.
-    let Some(_locked) = LOCK.try_enter() else { return };
+    // Another thread is often just telling the DLLs that it starts or ends, which is done soon. But if it is busy
+    // loading, it may never get done.
+    const LONGEST: Duration = Duration::from_secs(2);
+    let Some(_locked) = LOCK.wait(LONGEST, || false) else { return };
     {
         let _owner = LOCK.owner.lock().unwrap(); // so that no thread misses it before it starts to wait
         IS_ENDING.store(true, SeqCst);
