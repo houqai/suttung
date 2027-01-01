@@ -103,6 +103,7 @@ impl Block {
         let make = || msg!(device, "newBufferWithLength:options:", size => usize, SHARED => usize; Id);
         let buffer = Obj::owned(crate::timed("new memory", make))?;
         let contents = msg!(buffer.0, "contents"; usize);
+        crate::usage::note(buffer.0, size, || format!("blocks up to {} KB", size.next_power_of_two() >> 10));
         Some(Arc::new(Block { reached: OnceLock::new(), buffer, contents }))
     }
     /// One that shaders can reach with addresses.
@@ -455,6 +456,7 @@ impl Heap {
             msg!(d.0, "setHazardTrackingMode:", TRACKED => usize; ());
             msg!(d.0, "setMaxCompatiblePlacementSparsePageSize:", metal::PAGE_64_KB => usize; ());
             let heap = Obj::owned(msg!(device, "newHeapWithDescriptor:", d.0 => Id; Id))?;
+            crate::usage::note(heap.0, size, || format!("heaps up to {} MB", rounded.next_power_of_two() >> 20));
             let buffer = Obj::owned(msg!(heap.0, "newBufferWithLength:options:offset:",
                 rounded => usize, SHARED => usize, 0 => usize; Id))?;
             let block = Block::from_buffer(buffer)?;

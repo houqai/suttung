@@ -37,6 +37,7 @@ mod shared;
 mod state;
 mod statistics;
 mod tessellation;
+mod usage;
 mod watch;
 mod work;
 

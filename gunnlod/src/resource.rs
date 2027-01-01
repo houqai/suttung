@@ -366,7 +366,14 @@ fn new_texture_with(device: Id, desc: &Desc, is_sparse: bool, heap: Option<(Id, 
         }
         None => msg!(device, "newTextureWithDescriptor:", d.0 => Id; Id),
     });
-    descriptors(desc, is_sparse, heap.is_some())?.into_iter().map(make).collect()
+    let planes: Vec<Obj> = descriptors(desc, is_sparse, heap.is_some())?.into_iter().map(make).collect::<Option<_>>()?;
+    for plane in planes.iter().filter(|_| heap.is_none() && !is_sparse) {
+        crate::usage::note(plane.0, desc.linear_size() / planes.len() * desc.samples as usize, || {
+            let size = if desc.width.max(desc.height) >= 1024 { format!("{}x{}", desc.width, desc.height) } else { "small".into() };
+            format!("textures, {size}, format {}, bind {:#x}, mips {}, samples {}", desc.format, desc.bind, (desc.mips > 1) as u32, desc.samples)
+        });
+    }
+    Some(planes)
 }
 /// MTLSizeAndAlign
 #[repr(C)]

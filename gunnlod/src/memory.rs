@@ -281,6 +281,7 @@ impl Gpu {
         let buffer = Obj::owned(crate::timed("new memory", new))?;
         let contents = msg!(buffer.0, "contents"; usize);
         let allocated = msg!(buffer.0, "allocatedSize"; usize).max(size);
+        crate::usage::note(buffer.0, size, || format!("buffers up to {} KB", size.next_power_of_two() >> 10));
         Some(Buffer { buffer, contents, size, allocated })
     }
     /// Memory for a buffer that stays alive beyond the current command.
