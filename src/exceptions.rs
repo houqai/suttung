@@ -363,7 +363,14 @@ unsafe fn ask(list: &Handlers, pointers: &mut ExceptionPointers) -> bool {
     for i in 0.. {
         // They may add and remove handlers.
         let Some(f) = list.lock().unwrap().get(i).map(|(_, f)| *f) else { break };
-        if f(pointers) == -1 {
+        let before = (*pointers.context).rip;
+        let answer = f(pointers);
+        trace::event(|| {
+            let after = (*pointers.context).rip;
+            let moved = if after == before { String::new() } else { format!(", now at {}", loader::describe(after as usize)) };
+            format!("handler {} for {:#x} answers {answer}{moved}", loader::describe(f as usize), (*pointers.record).code)
+        });
+        if answer == -1 {
             return true;
         }
     }
