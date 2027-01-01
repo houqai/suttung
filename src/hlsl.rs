@@ -54,7 +54,14 @@ api! {
 // parameters: 3 D3DWriteBlobToFile
 api! {
     lookup_compiler: D3DCompile D3DCompile2 D3DCompileFromFile D3DPreprocess D3DGetBlobPart D3DStripShader D3DReadFileToBlob
-    D3DWriteBlobToFile
+    D3DWriteBlobToFile D3DDisassemble
+}
+unsafe extern "win64" fn D3DDisassemble(_code: usize, _len: usize, _flags: u32, _comments: usize, out: *mut usize) -> Hresult {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    *out = 0;
+    no_text("D3DDisassemble")
 }
 
 // --- Parameters ---

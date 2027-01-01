@@ -299,6 +299,9 @@ static void around() {
     code->Release();
 
     const char plain[] = "#define A(x) x + 1\n#if 0\nno\n#endif\nA(2);";
+    // Nobody writes shaders as text here. Programs are told so.
+    ID3DBlob *listing = (ID3DBlob *)1;
+    CHECK(FAILED(function<decltype(&D3DDisassemble)>("D3DDisassemble")(plain, sizeof plain, 0, nullptr, &listing)) && !listing);
     OK(function<decltype(&D3DPreprocess)>("D3DPreprocess")(plain, sizeof plain - 1, nullptr, nullptr, nullptr, &code, nullptr));
     if (code) CHECK(strstr((const char *)code->GetBufferPointer(), "2 + 1") && !strstr((const char *)code->GetBufferPointer(), "no")), code->Release();
 }

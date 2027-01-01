@@ -573,7 +573,7 @@ impl Bytes {
     unsafe fn code(&self, device: &Device, stage: Stage) -> Result<Arc<Code>, Hresult> {
         let bytes = self.get().ok_or(E_INVALIDARG)?;
         device.code(bytes, || match Program::read(bytes) {
-            Ok(shader) if shader.stage() == stage => Ok(Code::new(stage, Some(shader))),
+            Ok(shader) if shader.stage() == stage => Ok(Code::from_bytes(stage, shader, bytes)),
             Ok(_) => Err(E_INVALIDARG),
             Err(e) => {
                 once(format!("a {stage:?} shader cannot be read: {e}"));

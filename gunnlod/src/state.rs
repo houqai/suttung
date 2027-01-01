@@ -137,6 +137,50 @@ impl Program {
         }
     }
 }
+/// What a program says. In this form it takes about a hundred times the memory of its bytes, and big games bring
+/// thousands of shaders. So it is only read for compiling, and again if something still needs it after that.
+pub struct Source {
+    /// None if Gunnlod has written it itself. Then it stays.
+    bytes: Option<Vec<u8>>,
+    parsed: Mutex<Option<Arc<Program>>>,
+}
+impl Source {
+    fn program(&self) -> Option<Arc<Program>> {
+        let mut parsed = self.parsed.lock().unwrap();
+        if parsed.is_none() {
+            *parsed = Program::read(self.bytes.as_ref()?).ok().map(Arc::new);
+        }
+        parsed.clone()
+    }
+    fn forget(&self) {
+        if self.bytes.is_some() {
+            *self.parsed.lock().unwrap() = None;
+        }
+    }
+}
+/// What drawing asks for again and again, so that it does not need the whole program.
+#[derive(Clone, Default)]
+struct Facts {
+    slots: dxbc::Registers,
+    geometry: Option<dxbc::Gs>,
+    patch: Option<dxil::Patch>,
+    /// How many registers of 16 bytes come in and go out in memory.
+    registers: [u32; 2],
+}
+impl Facts {
+    fn of(program: &Program) -> Facts {
+        let count = |list: &[Element]| list.iter().map(|e| e.register).filter(|r| *r != u32::MAX).max().map_or(0, |r| r + 1);
+        match program {
+            Program::Tokens(shader) => Facts {
+                slots: shader.registers.clone(), geometry: shader.gs, patch: None,
+                registers: [count(&shader.inputs), count(&shader.outputs)],
+            },
+            Program::Bitcode(shader) => Facts {
+                slots: Default::default(), geometry: shader.gs, patch: shader.patch, registers: dxil::registers(shader),
+            },
+        }
+    }
+}
 /// The samples that the sample mask of a pipeline leaves out, as bits.
 pub fn hidden_samples(mask: u32, samples: u32) -> u32 {
     !mask & (u32::MAX >> (32 - samples.clamp(1, 32)))
@@ -144,7 +188,8 @@ pub fn hidden_samples(mask: u32, samples: u32) -> u32 {
 /// The part of a shader that background threads work on.
 pub struct Code {
     stage: Stage,
-    parsed: Option<Arc<Program>>,
+    source: Option<Arc<Source>>,
+    facts: Facts,
     /// The registers of a vertex shader whose vertices have `PACKED_UINT`, as bits. For a pixel shader these are the
     /// samples that it must not draw.
     packed: u32,
@@ -193,7 +238,8 @@ impl Class for Shader {
 impl Code {
     /// Splits a hull shader before model 6 into its control point and patch constant phases.
     pub fn hull_parts(self: &Arc<Code>) -> Option<HullParts> {
-        let Program::Tokens(shader) = &**self.parsed.as_ref()? else { return None };
+        let program = self.program()?;
+        let Program::Tokens(shader) = &*program else { return None };
         if shader.stage != Stage::Hull {
             return None;
         }
@@ -214,7 +260,7 @@ impl Code {
     }
     /// Where one component of a named output is in captured memory.
     pub fn place_component(&self, name: &str, index: u32, component: u32) -> Option<u32> {
-        match &**self.parsed.as_ref()? {
+        match &*self.program()? {
             Program::Tokens(shader) => {
                 let output = shader.outputs.iter().find(|o| o.name.eq_ignore_ascii_case(name) && o.index == index)?;
                 if output.register == u32::MAX {
@@ -231,14 +277,28 @@ impl Code {
     }
     /// How a hull shader divides surfaces.
     pub fn patch(&self) -> Option<dxil::Patch> {
-        self.parsed.as_ref()?.patch().copied()
+        self.facts.patch
+    }
+    fn program(&self) -> Option<Arc<Program>> {
+        self.source.as_ref()?.program()
+    }
+    /// A shader of the program, whose bytes say the same as `parsed`.
+    pub fn from_bytes(stage: Stage, parsed: Program, bytes: &[u8]) -> Code {
+        Code::with(stage, Some(parsed), Some(bytes.to_vec()))
     }
     pub fn new(stage: Stage, parsed: Option<Program>) -> Code {
+        Code::with(stage, parsed, None)
+    }
+    fn with(stage: Stage, parsed: Option<Program>, bytes: Option<Vec<u8>>) -> Code {
         Code {
             stage,
             inputs: parsed.as_ref().map_or(Vec::new(), |p| p.inputs().to_vec()),
             outputs: parsed.as_ref().map_or(Vec::new(), |p| p.outputs().to_vec()),
-            parsed: parsed.map(Arc::new),
+            facts: parsed.as_ref().map_or_else(Facts::default, Facts::of),
+            // Thousands of shaders can wait until they are compiled, so those with bytes are read again then.
+            source: parsed.map(|p| Arc::new(Source {
+                parsed: Mutex::new(bytes.is_none().then(|| Arc::new(p))), bytes,
+            })),
             packed: 0,
             others: Mutex::default(),
             compiled: Default::default(),
@@ -260,7 +320,7 @@ impl Code {
             return self.clone();
         }
         let make = || Arc::new(Code {
-            stage: self.stage, parsed: self.parsed.clone(), packed, others: Mutex::default(), compiled: Default::default(),
+            stage: self.stage, source: self.source.clone(), facts: self.facts.clone(), packed, others: Mutex::default(), compiled: Default::default(),
             inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
         });
@@ -268,16 +328,12 @@ impl Code {
     }
     /// The register and the space that a slot of the bindings stands for.
     pub fn register(&self, compiled: &Compiled, slot: u32) -> (u32, u32) {
-        match (&compiled.registers, self.parsed.as_deref()) {
-            (Some(registers), _) => registers[slot as usize],
-            (None, Some(Program::Tokens(shader))) => shader.registers.of(slot),
-            _ => (slot, 0),
-        }
+        compiled.registers.as_ref().map_or_else(|| self.facts.slots.of(slot), |registers| registers[slot as usize])
     }
     /// The function of a vertex shader together with the geometry shader after it. It needs the
     /// same resources as the vertex shader alone.
     pub fn joined(&self, geometry: &Code)-> Result<Obj, String> {
-        let Translated { source, .. } = match (self.parsed.as_deref(), geometry.parsed.as_deref()) {
+        let Translated { source, .. } = match (self.program().as_deref(), geometry.program().as_deref()) {
             (Some(Program::Tokens(own)), Some(Program::Tokens(other))) => {
                 msl::translate(&dxbc::join(own, other)?, Role::Usual, self.packed)?
             }
@@ -294,15 +350,11 @@ impl Code {
     }
     /// The declarations of a geometry shader, if this is one.
     pub fn geometry(&self) -> Option<dxbc::Gs> {
-        match self.parsed.as_deref() {
-            Some(Program::Tokens(shader)) => shader.gs,
-            Some(Program::Bitcode(shader)) => shader.gs,
-            None => None,
-        }
+        self.facts.geometry
     }
     /// Whether a geometry shader only copies triangles, so that `joined` can do without it.
     pub fn joins(&self, geometry: &Code) -> bool {
-        match (self.parsed.as_deref(), geometry.parsed.as_deref()) {
+        match (self.program().as_deref(), geometry.program().as_deref()) {
             (Some(Program::Tokens(own)), Some(Program::Tokens(other))) => dxbc::join(own, other).is_ok(),
             (Some(Program::Bitcode(own)), Some(Program::Bitcode(other))) => dxil::join(own, other).is_ok(),
             _ => false,
@@ -310,12 +362,7 @@ impl Code {
     }
     /// How many registers of 16 bytes come in and go out in memory.
     pub fn registers(&self) -> [u32; 2] {
-        let count = |list: &[Element]| list.iter().map(|e| e.register).filter(|r| *r != u32::MAX).max().map_or(0, |r| r + 1);
-        match self.parsed.as_deref() {
-            Some(Program::Tokens(shader)) => [count(&shader.inputs), count(&shader.outputs)],
-            Some(Program::Bitcode(shader)) => dxil::registers(shader),
-            None => [0; 2],
-        }
+        self.facts.registers
     }
     /// For each component of the registers that come in: where another shader puts it in captured memory, or u32::MAX.
     pub fn mapping(&self, before: &Code) -> Vec<u32> {
@@ -333,7 +380,7 @@ impl Code {
     }
     /// The vertex function that reads a shader's output registers from a captured buffer.
     pub fn output_vertex(&self, vertices_per_instance: Option<u32>) -> Result<String, String> {
-        match self.parsed.as_deref() {
+        match self.program().as_deref() {
             Some(Program::Tokens(shader)) => msl::output_vertex(shader, vertices_per_instance),
             Some(Program::Bitcode(shader)) => dxil::output_vertex(shader, vertices_per_instance),
             _ => Err("a shader could not be read".into()),
@@ -342,7 +389,7 @@ impl Code {
     /// Compiles it, or waits for another thread that does so already.
     pub fn compiled(&self, role: Role) -> Option<&Compiled> {
         let compile = || crate::timed("a shader", || {
-            let parsed = self.parsed.as_ref()?;
+            let parsed = self.program()?;
             let result = parsed.translate(role, self.packed).and_then(|Translated { source, bindings, threads, registers, stride }| {
                 if std::env::var_os("GUNNLOD_DUMP").is_some() {
                     eprintln!("{source}");
@@ -361,6 +408,9 @@ impl Code {
                 }
                 Ok(Compiled { function, bindings, threads, registers, pipeline, stride })
             });
+            if let Some(source) = &self.source {
+                source.forget();
+            }
             result.map_err(|e| once(format!("a {:?} shader cannot be used: {e}", self.stage))).ok()
         });
         self.compiled[role as usize].get_or_init(compile).as_ref()
@@ -435,7 +485,10 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
             }
         }
     }
-    let code = code_object.unwrap_or_else(|| Arc::new(Code::new(stage, parsed.map(Program::Tokens))));
+    let code = code_object.unwrap_or_else(|| Arc::new(match parsed {
+        Some(shader) => Code::from_bytes(stage, Program::Tokens(shader), code),
+        None => Code::new(stage, None),
+    }));
     let shader = Ref::new(Shader {
         owner: Owner::new(&this.object()),
         id: new_id(),
@@ -455,7 +508,7 @@ unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usi
             code.compiled(Role::Usual);
         });
     } else {
-        if let (Some(Program::Tokens(p)), true) = (shader.code.parsed.as_deref(), std::env::var_os("GUNNLOD_DUMP").is_some()) {
+        if let (Some(Program::Tokens(p)), true) = (shader.code.program().as_deref(), std::env::var_os("GUNNLOD_DUMP").is_some()) {
             eprintln!("{stage:?} shader {}: {:?} -> {:?}", shader.id, p.inputs, p.outputs);
             for i in &p.code {
                 let operands: Vec<String> = i.operands.iter()
@@ -1244,5 +1297,22 @@ mod tests {
         other = desc;
         other.targets[0].mask = 7;
         assert_ne!(desc.id(), other.id());
+    }
+
+    /// Thousands of shaders would otherwise fill the memory. What needs the program later still gets it.
+    #[test]
+    fn compiled_shaders_keep_only_their_bytes() {
+        let text = b"float4 main(float4 p : POSITION) : SV_Position { return p * 2; }";
+        let request = crate::hlsl::Request {
+            text, name: "test.hlsl", macros: Vec::new(), entry: "main", target: "vs_5_0", flags: 0, effect_flags: 0,
+        };
+        let bytes = crate::hlsl::compile(&request, &mut |_, _, _| None).unwrap();
+        let code = Code::from_bytes(Stage::Vertex, Program::read(&bytes).unwrap(), &bytes);
+        let is_parsed = || code.source.as_ref().unwrap().parsed.lock().unwrap().is_some();
+        assert!(!is_parsed());
+        assert!(code.compiled(Role::Usual).is_some());
+        assert!(!is_parsed());
+        assert_eq!((code.registers(), code.place_component("sv_position", 0, 2)), ([1, 1], Some(2)));
+        assert!(is_parsed());
     }
 }
