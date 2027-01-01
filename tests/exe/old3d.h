@@ -19,6 +19,8 @@ __attribute__((unused)) static int near_color(unsigned a, unsigned b) {
     }
     return 1;
 }
+/// Numbers that the graphics card has calculated.
+#define CLOSE_TO(a, b) ((a) - (b) < 0.01f && (b) - (a) < 0.01f)
 #define PIXEL(x, y, wanted) do { unsigned c_ = pixel(x, y); if (!near_color(c_, wanted)) show("pixel " #x ", " #y, __LINE__, c_, wanted); } while (0)
 
 static HWND window(int width, int height) {

@@ -63,6 +63,15 @@ static void run(void) {
     clear(0); OK(IDirect3DDevice8_DrawIndexedPrimitive(d, D3DPT_TRIANGLELIST, 0, 3, 0, 1)); PIXEL(30, 30, 0xff80ff);
     OK(IDirect3DDevice8_SetPixelShader(d, 0)); OK(IDirect3DDevice8_DeletePixelShader(d, ps)); CHECK(IDirect3DDevice8_SetPixelShader(d, ps) == D3DERR_INVALIDCALL);
 
+    // Vertices that are moved to memory, and a curved surface with a place on it
+    IDirect3DVertexBuffer8* moved; struct { float x, y, z, w; DWORD c; }* m; OK(IDirect3DDevice8_SetVertexShader(d, D3DFVF_XYZ)); OK(IDirect3DDevice8_SetRenderState(d, D3DRS_LIGHTING, 0));
+    OK(IDirect3DDevice8_CreateVertexBuffer(d, 2 * sizeof *m, 0, D3DFVF_XYZRHW | D3DFVF_DIFFUSE, D3DPOOL_SYSTEMMEM, &moved)); OK(IDirect3DDevice8_ProcessVertices(d, 1, 0, 2, moved, 0));
+    OK(IDirect3DVertexBuffer8_Lock(moved, 0, 0, (BYTE**)&m, 0)); CHECK(CLOSE_TO(m[0].x, 0) && CLOSE_TO(m[0].y, 0) && CLOSE_TO(m[1].x, 128) && CLOSE_TO(m[1].w, 1)); IDirect3DVertexBuffer8_Unlock(moved); IDirect3DVertexBuffer8_Release(moved);
+    DWORD curved[] = {D3DVSD_STREAM(0), D3DVSD_REG(0, D3DVSDT_FLOAT3), D3DVSD_TESSNORMAL(0, 3), D3DVSD_TESSUV(5), D3DVSD_END()}, curved_vs; float parts[3] = {2, 2, 2};
+    D3DTRIPATCH_INFO t3 = {1, 3, D3DBASIS_BEZIER, D3DORDER_LINEAR}; clear(0x0000ff); OK(IDirect3DDevice8_CreateVertexShader(d, curved, code, &curved_vs, 0)); OK(IDirect3DDevice8_SetVertexShader(d, curved_vs)); OK(IDirect3DDevice8_SetRenderState(d, D3DRS_CULLMODE, D3DCULL_NONE));
+    float all[4] = {1, 1, 1, 1}; OK(IDirect3DDevice8_SetVertexShaderConstant(d, 4, all, 1)); OK(IDirect3DDevice8_DrawTriPatch(d, 0, parts, &t3)); PIXEL(0, 0, 0x000000); unsigned low = pixel(1, 60); CHECK((low >> 8 & 255) > 90 && (low >> 8 & 255) < 140 && !(low & 255));
+    OK(IDirect3DDevice8_SetVertexShader(d, vs)); OK(IDirect3DDevice8_DeleteVertexShader(d, curved_vs));
+
     DWORD block;
     OK(IDirect3DDevice8_CreateStateBlock(d, D3DSBT_ALL, &block)); OK(IDirect3DDevice8_SetRenderState(d, D3DRS_ALPHAREF, 9));
     OK(IDirect3DDevice8_ApplyStateBlock(d, block)); OK(IDirect3DDevice8_GetRenderState(d, D3DRS_ALPHAREF, &v)); CHECK(v == 0); OK(IDirect3DDevice8_DeleteStateBlock(d, block));

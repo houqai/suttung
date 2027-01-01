@@ -83,6 +83,10 @@ pub fn description(format: u32) -> [u32; 8] {
         None => [SIZE, flag::FOURCC, format, 0, 0, 0, 0, 0],
     }
 }
+/// Formats of films, with brightness and colour apart.
+pub fn is_video(format: u32) -> bool {
+    format == code(b"YUY2") || format == code(b"UYVY")
+}
 pub fn is_depth(format: u32) -> bool {
     matches!(format, D16 | D24X8 | D24S8 | D32)
 }
@@ -166,6 +170,26 @@ fn nearest(palette: &Palette, color: u32) -> u8 {
     (0..256).min_by_key(|i| distance(&palette[*i])).unwrap_or(0) as u8
 }
 
+/// Finds the entries for many colours. It looks once for each of 32768 groups of similar ones.
+pub struct Nearest<'a> {
+    palette: &'a Palette,
+    known: Vec<std::cell::Cell<u16>>,
+}
+impl Nearest<'_> {
+    const UNKNOWN: u16 = 256;
+    pub fn new(palette: &Palette) -> Nearest<'_> {
+        Nearest { palette, known: vec![std::cell::Cell::new(Self::UNKNOWN); 1 << 15] }
+    }
+    pub fn of(&self, color: u32) -> u8 {
+        let [_, r, g, b] = color.to_be_bytes().map(|n| usize::from(n >> 3));
+        let place = &self.known[r << 10 | g << 5 | b];
+        if place.get() == Self::UNKNOWN {
+            place.set(nearest(self.palette, color).into());
+        }
+        place.get() as u8
+    }
+}
+
 /// A picture in memory.
 #[derive(Clone, Copy)]
 pub struct Picture {
@@ -213,6 +237,19 @@ impl Picture {
             X8R8G8B8 => {
                 let line = (self.line(y) as *const u32).add(left);
                 out.iter_mut().enumerate().for_each(|(x, to)| *to = line.add(x).read_unaligned() | 0xff00_0000);
+            }
+            format if is_video(format) => {
+                // Two pixels share their colour. The brightness comes first in one format and second in the other.
+                let bright = usize::from(format == code(b"UYVY"));
+                let line = self.line(y);
+                for (i, to) in out.iter_mut().enumerate() {
+                    let (x, pair) = (left + i, (left + i) / 2 * 4);
+                    let n = |at: usize| f32::from(*line.add(at));
+                    let y = 1.164 * (n(x * 2 + bright) - 16.0);
+                    let (u, v) = (n(pair + 1 - bright) - 128.0, n(pair + 3 - bright) - 128.0);
+                    let rgb = [y + 1.596 * v, y - 0.391 * u - 0.813 * v, y + 2.018 * u].map(|n| n.round().clamp(0.0, 255.0) as u8);
+                    *to = u32::from_be_bytes([255, rgb[0], rgb[1], rgb[2]]);
+                }
             }
             format => {
                 let Some(parts) = Parts::of(format) else { return out.fill(0xff00_0000) };
@@ -313,6 +350,11 @@ pub fn is_empty(r: [i32; 4]) -> bool {
 fn size_of_rect(r: [i32; 4]) -> [i32; 2] {
     [r[2] - r[0], r[3] - r[1]]
 }
+/// Which of `count` pixels belongs to a place in a picture with `new` ones.
+fn place(n: i32, count: i32, new: i32, is_mirrored: bool) -> i32 {
+    let n = if is_mirrored { new - 1 - n } else { n };
+    (i64::from(n) * i64::from(count) / i64::from(new)) as i32
+}
 
 /// How pixels are copied.
 #[derive(Clone, Copy)]
@@ -329,6 +371,44 @@ pub struct Copy<'a> {
     pub mirrored: [bool; 2],
     /// Of the source, and of the target.
     pub palettes: [&'a Palette; 2],
+}
+/// How a picture lies over another one that does not change.
+#[derive(Clone, Copy, Debug)]
+pub struct Layer {
+    pub source: [i32; 4],
+    pub target: [i32; 4],
+    /// The first and the last colour of the source that is left out.
+    pub source_key: Option<[u32; 2]>,
+    /// It only shows where the picture below has one of these colours.
+    pub target_key: Option<[u32; 2]>,
+    pub mirrored: [bool; 2],
+}
+/// Draws the part of a layer that lies in `area` of the picture below. `to` has the size of `area` and the format X8R8G8B8.
+pub unsafe fn draw_over(from: &Picture, palette: &Palette, layer: &Layer, below: &Picture, area: [i32; 4], to: &Picture) {
+    let part = cut(cut(layer.target, area), below.whole());
+    let source = cut(layer.source, from.whole());
+    if is_empty(part) || is_empty(source) {
+        return;
+    }
+    let ([from_w, from_h], [to_w, to_h]) = (size_of_rect(source), size_of_rect(layer.target));
+    let (size, size_below) = (bytes(from.format), bytes(below.format));
+    let (bits, bits_below) = (color_bits(from.format), color_bits(below.format));
+    let is_in = |key: Option<[u32; 2]>, pixel: u32| key.map(|[first, last]| (first..=last.max(first)).contains(&pixel));
+    // Pairs of pixels in films have no colour that could be compared with a key.
+    let source_key = layer.source_key.filter(|_| !is_video(from.format));
+    let mut row = vec![0u32; from_w as usize];
+    for y in part[1]..part[3] {
+        let from_y = (source[1] + place(y - layer.target[1], from_h, to_h, layer.mirrored[1])) as usize;
+        from.colors(source[0] as usize, from_y, palette, &mut row);
+        for x in part[0]..part[2] {
+            let i = place(x - layer.target[0], from_w, to_w, layer.mirrored[0]);
+            let is_seen = is_in(layer.target_key, below.pixel(x as usize, y as usize, size_below) & bits_below) != Some(false)
+                && (source_key.is_none() || is_in(source_key, from.pixel((source[0] + i) as usize, from_y, size) & bits) != Some(true));
+            if is_seen {
+                to.set_pixel((x - area[0]) as usize, (y - area[1]) as usize, 4, row[i as usize]);
+            }
+        }
+    }
 }
 /// The source must be inside of its picture.
 pub unsafe fn copy(from: &Picture, to: &Picture, c: &Copy) {
@@ -356,6 +436,15 @@ pub unsafe fn copy(from: &Picture, to: &Picture, c: &Copy) {
         }
         return;
     }
+    if is_video(from.format) && from.format != to.format {
+        let width = from.width as usize;
+        let mut all = vec![0u32; width * from.height as usize];
+        for y in c.source[1]..c.source[3] {
+            from.colors(0, y as usize, c.palettes[0], &mut all[y as usize * width..][..width]);
+        }
+        let other = Picture { at: all.as_ptr() as usize, row: width * 4, format: X8R8G8B8, ..*from };
+        return copy_pixels(&other, to, c, part);
+    }
     if from.at == to.at {
         // The source would change while it is read.
         let end = from.row * rows(from.format, from.height);
@@ -367,10 +456,6 @@ pub unsafe fn copy(from: &Picture, to: &Picture, c: &Copy) {
 }
 unsafe fn copy_pixels(from: &Picture, to: &Picture, c: &Copy, part: [i32; 4]) {
     let ([from_w, from_h], [to_w, to_h]) = (size_of_rect(c.source), size_of_rect(c.target));
-    let place = |n: i32, count: i32, new: i32, is_mirrored: bool| {
-        let n = if is_mirrored { new - 1 - n } else { n };
-        (i64::from(n) * i64::from(count) / i64::from(new)) as i32
-    };
     let columns: Vec<usize> =
         (part[0]..part[2]).map(|x| (c.source[0] + place(x - c.target[0], from_w, to_w, c.mirrored[0])) as usize).collect();
     let (size, to_size) = (bytes(from.format), bytes(to.format));
@@ -465,6 +550,32 @@ mod tests {
         let (from, to) = (picture(&mut a, P8, 2, 2), picture(&mut b, P8, 4, 4));
         unsafe { copy(&from, &to, &Copy { source_key: Some(2), mirrored: [true, false], ..whole(&from, &to) }) };
         assert_eq!(b, [9, 9, 1, 1, 9, 9, 1, 1, 4, 4, 3, 3, 4, 4, 3, 3]);
+    }
+    #[test]
+    fn layers_lie_over_pictures() {
+        // A picture of 4 by 2 pixels whose right half has the key, and a layer of 2 pixels that is stretched over it.
+        let (mut below, mut above, mut out) = (vec![1u8, 1, 7, 7, 1, 1, 7, 7], vec![0u8; 4], vec![0u8; 3 * 4]);
+        above[..2].copy_from_slice(&0xf800u16.to_le_bytes());
+        above[2..].copy_from_slice(&0x001fu16.to_le_bytes());
+        let (below, above) = (picture(&mut below, P8, 4, 2), picture(&mut above, R5G6B5, 2, 1));
+        let to = picture(&mut out, X8R8G8B8, 3, 1);
+        let layer = Layer { source: above.whole(), target: [1, 0, 5, 2], source_key: None, target_key: Some([7, 8]), mirrored: [false; 2] };
+        // Only the last three pixels of the second row are wanted.
+        let draw = |layer: &Layer| unsafe { draw_over(&above, &GRAY, layer, &below, [1, 1, 4, 2], &to) };
+        draw(&layer);
+        let pixels = || [0, 1, 2].map(|x| unsafe { to.pixel(x, 0, 4) } & 0xff_ffff);
+        assert_eq!(pixels(), [0, 0xff0000, 0x0000ff]);
+        draw(&Layer { target_key: None, source_key: Some([0x1f, 0x1f]), mirrored: [true, false], ..layer });
+        assert_eq!(pixels(), [0, 0xff0000, 0xff0000]);
+    }
+    #[test]
+    fn films_have_colors() {
+        // White and black, and then red.
+        let (mut a, mut b) = (vec![235u8, 128, 16, 128, 81, 90, 81, 240], vec![0u8; 16]);
+        let (from, to) = (picture(&mut a, code(b"YUY2"), 4, 1), picture(&mut b, X8R8G8B8, 4, 1));
+        unsafe { copy(&from, &to, &whole(&from, &to)) };
+        assert_eq!((&b[..3], &b[4..7]), (&[255, 255, 255][..], &[0, 0, 0][..]));
+        assert!(b[8] < 4 && b[9] < 4 && b[10] > 250, "{b:?}");
     }
     #[test]
     fn colors_change_their_format() {

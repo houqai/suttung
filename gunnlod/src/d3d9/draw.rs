@@ -107,8 +107,15 @@ pub struct Inner {
     samplers: HashMap<[u32; 10], Option<Ref<Sampler>>>,
     /// Black textures for samplers without one, by shape.
     black: [Option<Ref<Texture>>; 3],
+    /// For `ProcessVertices`.
+    pub(super) writer: Option<Ref<Shader>>,
+    /// Curved surfaces that the program has given a number, and what their vertices contain.
+    pub(super) patches: HashMap<u32, super::patches::Patch>,
+    pub(super) patch_declarations: Vec<Ref<Declaration>>,
 }
 
+/// Almost half a pixel. With all of it, edges would go right through the centres, and rounding would decide.
+pub(super) const HALF: f32 = 1.0 - 1.0 / 64.0;
 /// For vertices that a shader wants and the program does not have. Nothing is ever bound here.
 const NOTHING: u32 = 31;
 const INSTANCES: u32 = 0x4000_0000;
@@ -212,7 +219,7 @@ impl Inner {
             vertices: ring(), constants: ring(), vertex_shaders: HashMap::new(), pixel_shaders: HashMap::new(),
             fixed_vertex: HashMap::new(), fixed_pixel: HashMap::new(), layouts: HashMap::new(), fvfs: HashMap::new(),
             blends: HashMap::new(), depths: HashMap::new(), rasters: Vec::new(), samplers: HashMap::new(),
-            black: Default::default(),
+            black: Default::default(), writer: None, patches: HashMap::new(), patch_declarations: Vec::new(),
         }
     }
     /// The declaration for a code of vertex contents.
@@ -440,11 +447,7 @@ impl Inner {
         }
     }
     fn set_shaders(&mut self, device: &Ref<Device>, is_points: bool) {
-        let declaration = match &self.now.declaration {
-            Some(d) => d.clone(),
-            None => self.declaration_of(device, self.now.fvf),
-        };
-        self.is_on_screen = declaration.find(usage::POSITION_T, 0).is_some();
+        self.is_on_screen = self.current_declaration(device).find(usage::POSITION_T, 0).is_some();
         let program = self.now.vertex.clone().filter(|_| !self.is_on_screen);
         let pixel = self.now.pixel.clone();
         let r = &self.now.render;
@@ -502,14 +505,25 @@ impl Inner {
         self.pixel = shader;
 
         let r = &self.now.render;
-        let mut base = VertexKey {
+        let base = VertexKey {
             whole: [0; 2],
             needed,
             planes: if r[rs::CLIPPING] != 0 || program.is_some() { r[rs::CLIP_PLANES] as u8 & 0x3f } else { 0 },
             is_points,
             has_sprites: is_points && r[rs::POINT_SPRITES] != 0,
         };
-        self.vertex = match &program {
+        self.choose_vertex_shader(device, base);
+        let (Some(vertex), Some(pixel)) = (&self.vertex, &self.pixel) else { return };
+        let what = changed::PIPELINE | changed::VERTICES | changed::stage(VERTEX) | changed::stage(PIXEL);
+        let mut state = device.eleven.context().change_only(what);
+        state.bound.stages[VERTEX].shader = Some(vertex.clone());
+        state.bound.stages[PIXEL].shader = Some(pixel.clone());
+    }
+    /// The program's shader, or one for what it has set.
+    pub(super) fn choose_vertex_shader(&mut self, device: &Ref<Device>, mut base: VertexKey) -> Option<Ref<Shader>> {
+        let declaration = self.current_declaration(device);
+        self.is_on_screen = declaration.find(usage::POSITION_T, 0).is_some();
+        self.vertex = match self.now.vertex.clone().filter(|_| !self.is_on_screen) {
             Some(program) => {
                 for (register, (usage, index)) in program.code.vertex_inputs() {
                     for (bits, is_whole) in base.whole.iter_mut().zip(declaration.find(usage, index).map_or([false; 2], |e| e.is_whole())) {
@@ -525,11 +539,17 @@ impl Inner {
                 cached(&mut self.fixed_vertex, &key, || finished(device, fixed::vertex(&key)))
             }
         };
-        let (Some(vertex), Some(pixel)) = (&self.vertex, &self.pixel) else { return };
-        let what = changed::PIPELINE | changed::VERTICES | changed::stage(VERTEX) | changed::stage(PIXEL);
-        let mut state = device.eleven.context().change_only(what);
-        state.bound.stages[VERTEX].shader = Some(vertex.clone());
-        state.bound.stages[PIXEL].shader = Some(pixel.clone());
+        self.vertex.clone()
+    }
+    /// What vertices contain at the moment.
+    pub(super) fn current_declaration(&mut self, device: &Ref<Device>) -> Ref<Declaration> {
+        match &self.now.declaration {
+            Some(d) => d.clone(),
+            None => self.declaration_of(device, self.now.fvf),
+        }
+    }
+    pub(super) fn put_vertices(&mut self, device: &Device, bytes: &[u8]) -> Option<(Ref<Resource>, usize)> {
+        self.vertices.put(device, bytes)
     }
     /// What the texture stages do, up to the first one that is off.
     fn combines(&self) -> Vec<Combine> {
@@ -610,12 +630,9 @@ impl Inner {
         self.now.lights.values().filter(|(light, is_on)| *is_on && (1..=3).contains(&light.kind)).map(|(l, _)| l).take(8)
     }
 
-    fn set_vertices(&mut self, device: &Ref<Device>, given: Option<&(Ref<Resource>, u32, u32)>, is_points: bool) {
+    pub(super) fn set_vertices(&mut self, device: &Ref<Device>, given: Option<&(Ref<Resource>, u32, u32)>, is_points: bool) {
         let Some(shader) = self.vertex.clone() else { return };
-        let declaration = match &self.now.declaration {
-            Some(d) => d.clone(),
-            None => self.declaration_of(device, self.now.fvf),
-        };
+        let declaration = self.current_declaration(device);
         let frequencies = self.now.frequencies;
         let key = (declaration.id, shader.id, frequencies, is_points);
         let layout = cached(&mut self.layouts, &key, || {
@@ -687,7 +704,7 @@ impl Inner {
         }
         self.give_constants(device, stage, INTEGERS, bytes_of(&numbers));
     }
-    fn set_vertex_constants(&mut self, device: &Device) {
+    pub(super) fn set_vertex_constants(&mut self, device: &Device) {
         if let Some(program) = self.now.vertex.clone().filter(|_| !self.is_on_screen) {
             return self.give_program_constants(device, &program, VERTEX);
         }
@@ -750,11 +767,9 @@ impl Inner {
         let scale = if start == end { f32::MAX } else { 1.0 / (end - start) };
         [start, end, scale, now.float(rs::FOG_DENSITY)]
     }
-    fn set_state_constants(&mut self, device: &Device) {
+    pub(super) fn set_state_constants(&mut self, device: &Device) {
         let now = &self.now;
         let (w, h) = (now.viewport.width.max(1) as f32, now.viewport.height.max(1) as f32);
-        // Almost half a pixel. With all of it, edges would go right through the centres, and rounding would decide.
-        const HALF: f32 = 1.0 - 1.0 / 64.0;
         let mut c = [[0f32; 4]; 9];
         c[0] = [HALF / w, -HALF / h, 2.0 / w, -2.0 / h];
         let is_fixed = now.vertex.is_none();

@@ -152,6 +152,11 @@ impl Drop for Thread {
 /// Takes the parameters from the stack of the program, calls the target, and returns the bits of the result.
 pub type Adapter = unsafe extern "sysv64" fn(target: usize, parameters: *const u32) -> u64;
 
+const STUB_SIZE: usize = 16;
+/// How many slots are made at once, and where they are.
+const SLOTS: usize = low::UNIT / STUB_SIZE;
+static SLOT_BLOCKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
 /// A function that programs of 32 bits can call.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -172,11 +177,12 @@ impl Slot {
     /// Returns the address for the program. It stays forever.
     pub fn publish(self) -> usize {
         static FREE: Mutex<(usize, usize, usize)> = Mutex::new((0, 0, 0));
-        const SIZE: usize = 16;
-        const COUNT: usize = low::UNIT / SIZE;
+        const SIZE: usize = STUB_SIZE;
+        const COUNT: usize = SLOTS;
         let mut free = FREE.lock().unwrap();
         if free.2 == 0 {
             let slots = low::take(low::Place::Last(0), COUNT * size_of::<Slot>(), 3).expect("no memory for functions");
+            SLOT_BLOCKS.lock().unwrap().push(slots);
             let code = code_page(|_| {
                 let enter = ENTER.load(SeqCst) as u32;
                 (0..COUNT).flat_map(|i| {
@@ -215,6 +221,27 @@ pub unsafe fn saved_registers(parameters: *const u32) -> [u32; 4] {
     // As `from_program` has put them there.
     let frame = (parameters as usize - 4 - 64) & !15;
     [32, 24, 16, 40].map(|at| *((frame + at) as *const u32))
+}
+
+/// The registers of the program in the frame that `from_program` has made last on a stack that stands still.
+/// They are in the order of `resume`. Our functions may lose the values of EAX, ECX and EDX, which are 0 here.
+pub unsafe fn callers_registers(from: usize, top: usize) -> Option<[u32; 10]> {
+    let mut frame = from.next_multiple_of(16);
+    while frame + 64 + 8 < top {
+        let word = |offset: usize| *((frame + offset) as *const u64);
+        let (sp, slot) = (word(0) as usize, word(8) as usize);
+        // The stack pointer of the program is right above the frame, and the slot is one of ours.
+        if sp.wrapping_sub(64) & !15 == frame && sp + 4 < top && is_slot(slot) {
+            let [ebx, edi, esi, ebp] = saved_registers((sp + 4) as *const u32);
+            return Some([0, ebx, 0, 0, edi, esi, ebp, sp as u32 + 4, *(sp as *const u32), 0x202]);
+        }
+        frame += 16;
+    }
+    None
+}
+fn is_slot(address: usize) -> bool {
+    let in_block = |start: &usize| (*start..*start + SLOTS * size_of::<Slot>()).contains(&address);
+    SLOT_BLOCKS.lock().unwrap().iter().any(in_block)
 }
 
 /// Something wants the current thread to call `on_return` before it goes on with the program.

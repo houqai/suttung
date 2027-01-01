@@ -9,6 +9,7 @@ use crate::resource::*;
 use crate::state::*;
 use narrow::List;
 
+pub mod blocks;
 pub mod ten;
 
 const ID3D11_DEVICE_CONTEXT: Guid = guid(0xc0bfa96c, 0xe089, 0x44fb, 0x8eaf_26f8796190da);
@@ -372,7 +373,7 @@ const KEEP: u32 = u32::MAX;
 
 impl State {
     /// Returns the old ones, which must be let go without the lock.
-    fn set_targets(&mut self, targets: Vec<Option<Ref<View>>>, depth: Option<Ref<View>>) -> Vec<Option<Ref<View>>> {
+    pub(crate) fn set_targets(&mut self, targets: Vec<Option<Ref<View>>>, depth: Option<Ref<View>>) -> Vec<Option<Ref<View>>> {
         let mut old: Vec<Option<Ref<View>>> = Vec::new();
         let mut targets = targets.into_iter();
         let mut changed = false;

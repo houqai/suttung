@@ -1,6 +1,6 @@
 //! Functions of the C runtime that few programs use.
 use super::files::{stat, Stat};
-use super::{c, copy_errno, parse_mode, set_errno, Ptr, Str, EINVAL, ERRNO};
+use super::{c, copy_errno, errno, parse_mode, set_errno, Ptr, Str, EINVAL};
 use crate::kernel32::{str_a, unix_path};
 use crate::modules::api;
 use gunnlod::once;
@@ -67,7 +67,7 @@ unsafe extern "win64" fn _get_errno(out: *mut c_int) -> c_int {
     if out.is_null() {
         return EINVAL;
     }
-    *out = ERRNO.get();
+    *out = errno();
     0
 }
 unsafe extern "win64" fn _set_errno(code: c_int) -> c_int {

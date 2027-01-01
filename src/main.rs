@@ -15,6 +15,7 @@ mod gamepad;
 mod gdi32;
 mod graphics;
 mod hashes;
+mod hlsl;
 mod image;
 mod kernel32;
 mod loader;

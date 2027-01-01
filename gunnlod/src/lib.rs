@@ -22,6 +22,7 @@ mod dxgi;
 mod dxil;
 mod format;
 mod heat;
+mod effects;
 mod hud;
 mod memory;
 mod msl;
@@ -39,10 +40,16 @@ pub use d3d12::{
 };
 
 pub use calls::ten::{D3D10CreateDevice, D3D10CreateDevice1, D3D10CreateDeviceAndSwapChain, D3D10CreateDeviceAndSwapChain1};
+pub use calls::blocks::{
+    D3D10CreateStateBlock, D3D10StateBlockMaskDifference, D3D10StateBlockMaskDisableAll, D3D10StateBlockMaskDisableCapture,
+    D3D10StateBlockMaskEnableAll, D3D10StateBlockMaskEnableCapture, D3D10StateBlockMaskGetSetting, D3D10StateBlockMaskIntersect,
+    D3D10StateBlockMaskUnion,
+};
+pub use effects::{D3D10CreateEffectFromMemory, D3D10CreateEffectPoolFromMemory};
 pub use device::{D3D11CreateDevice, D3D11CreateDeviceAndSwapChain};
 pub use dxgi::{CreateDXGIFactory, CreateDXGIFactory2, LUID};
 pub use reflect::{
-    D3DCreateBlob, D3DGetInputAndOutputSignatureBlob, D3DGetInputSignatureBlob, D3DGetOutputSignatureBlob, D3DReflect,
+    D3D10ReflectShader, D3DCreateBlob, D3DGetInputAndOutputSignatureBlob, D3DGetInputSignatureBlob, D3DGetOutputSignatureBlob, D3DReflect,
 };
 pub use hud::{frame_time, toggle_hud};
 

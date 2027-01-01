@@ -1,4 +1,4 @@
-// Direct3D 10 and 10.1: drawing, textures, states, queries and stream output.
+// Direct3D 10 and 10.1: drawing, textures, states, queries, stream output, state blocks and effects.
 #include <windows.h>
 #include <initguid.h>
 #include <d3d10_1.h>
@@ -272,6 +272,195 @@ static void stream_output() {
     copy->Release(), out->Release(), vertices->Release(), gs->Release();
 }
 
+static void state_blocks() {
+    D3D10_STATE_BLOCK_MASK mask, other;
+    OK(D3D10StateBlockMaskDisableAll(&mask));
+    OK(D3D10StateBlockMaskEnableCapture(&mask, D3D10_DST_PS_SHADER_RESOURCES, 9, 2));
+    CHECK(D3D10StateBlockMaskGetSetting(&mask, D3D10_DST_PS_SHADER_RESOURCES, 10) && !D3D10StateBlockMaskGetSetting(&mask, D3D10_DST_PS_SHADER_RESOURCES, 11));
+    CHECK(mask.PSShaderResources[1] == 6 && D3D10StateBlockMaskEnableCapture(&mask, D3D10_DST_PS_SAMPLERS, 15, 2) == E_INVALIDARG);
+    OK(D3D10StateBlockMaskDisableCapture(&mask, D3D10_DST_PS_SHADER_RESOURCES, 9, 2));
+    OK(D3D10StateBlockMaskEnableCapture(&mask, D3D10_DST_PS, 0, 1)), OK(D3D10StateBlockMaskEnableCapture(&mask, D3D10_DST_RS_VIEWPORTS, 0, 1));
+    OK(D3D10StateBlockMaskEnableAll(&other)), OK(D3D10StateBlockMaskDifference(&mask, &other, &other));
+    CHECK(other.PS == 0xfe && other.VS == 0xff && other.RSViewports == 0xfe);
+    OK(D3D10StateBlockMaskIntersect(&mask, &other, &other)), CHECK(other.PS == 0);
+    OK(D3D10StateBlockMaskUnion(&mask, &other, &other)), CHECK(other.PS == 1);
+    ID3D10StateBlock *block = nullptr;
+    ID3D10Device *same = nullptr;
+    OK(D3D10CreateStateBlock(device, &mask, &block));
+    OK(block->GetDevice(&same)), CHECK(same == device), same->Release();
+    device->PSSetShader(color_ps), OK(block->Capture());
+    D3D10_VIEWPORT small = {0, 0, 7, 7, 0, 1}, now = {};
+    UINT one = 1;
+    device->RSSetViewports(1, &small), device->PSSetShader(nullptr), device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_LINELIST);
+    OK(block->Apply());
+    ID3D10PixelShader *shader = nullptr;
+    D3D10_PRIMITIVE_TOPOLOGY topology;
+    device->PSGetShader(&shader), device->RSGetViewports(&one, &now), device->IAGetPrimitiveTopology(&topology);
+    CHECK(shader == color_ps && now.Width == 64 && topology == D3D10_PRIMITIVE_TOPOLOGY_LINELIST);
+    shader->Release(), OK(block->ReleaseAllDeviceObjects()), CHECK(block->Release() == 0);
+}
+
+static std::string folder;
+static std::string file(const char *name) {
+    std::string bytes;
+    FILE *f = fopen((folder + "/" + name).c_str(), "rb");
+    for (int c; f && (c = fgetc(f)) != EOF;) bytes += char(c);
+    if (f) fclose(f);
+    CHECK(bytes.size() > 100);
+    return bytes;
+}
+static ID3D10ShaderResourceView *plain_texture(uint32_t color) {
+    D3D10_TEXTURE2D_DESC d = {1, 1, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0}, D3D10_USAGE_DEFAULT, D3D10_BIND_SHADER_RESOURCE};
+    D3D10_SUBRESOURCE_DATA init = {&color, 4};
+    ID3D10Texture2D *t = nullptr;
+    ID3D10ShaderResourceView *view = nullptr;
+    OK(device->CreateTexture2D(&d, &init, &t)), OK(device->CreateShaderResourceView(t, nullptr, &view));
+    t->Release();
+    return view;
+}
+static bool close_to(uint32_t got, int r, int g, int b) {
+    return abs(int(got & 255) - r) < 3 && abs(int(got >> 8 & 255) - g) < 3 && abs(int(got >> 16 & 255) - b) < 3;
+}
+/// What the tables of a compiled effect say. The source is effect.fx.
+static void effect_contents(ID3D10Effect *e) {
+    D3D10_EFFECT_DESC d;
+    OK(e->GetDesc(&d));
+    CHECK(!d.IsChildEffect && d.ConstantBuffers == 4 && d.GlobalVariables == 23 && d.Techniques == 2 && !e->IsPool());
+    auto *power = e->GetVariableByName("Power"), *world = e->GetVariableBySemantic("world");
+    D3D10_EFFECT_VARIABLE_DESC v;
+    D3D10_EFFECT_TYPE_DESC t;
+    OK(power->GetDesc(&v)), CHECK(!strcmp(v.Name, "Power") && v.Annotations == 2 && v.BufferOffset == 80);
+    OK(world->GetType()->GetDesc(&t)), CHECK(t.Class == D3D10_SVC_MATRIX_COLUMNS && t.Type == D3D10_SVT_FLOAT && t.Rows == 4 && t.PackedSize == 64 && !strcmp(t.TypeName, "float4x4"));
+    const char *text = nullptr;
+    OK(power->GetAnnotationByName("UIName")->AsString()->GetString(&text)), CHECK(!strcmp(text, "power"));
+    OK(e->GetVariableByName("Title")->AsString()->GetString(&text)), CHECK(!strcmp(text, "hello"));
+    float f = 0;
+    OK(power->GetAnnotationByIndex(1)->AsScalar()->GetFloat(&f)), CHECK(f == 0.5f);
+    OK(power->AsScalar()->GetFloat(&f)), CHECK(f == 2);
+    int counts[3] = {};
+    OK(e->GetVariableByName("Count")->AsScalar()->GetIntArray(counts, 1, 2)), CHECK(counts[0] == 2 && counts[1] == 3 && counts[2] == 0);
+    OK(e->GetVariableByName("Count")->GetElement(2)->AsScalar()->GetFloat(&f)), CHECK(f == 3);
+    BOOL on = 7;
+    OK(e->GetVariableByName("On")->AsScalar()->GetBool(&on)), CHECK(on == TRUE);
+    // Things that are not there, or are something else, have methods all the same.
+    CHECK(!e->GetVariableByName("None")->IsValid() && !power->AsMatrix()->IsValid() && power->AsScalar()->IsValid() && !e->GetTechniqueByName("None")->IsValid());
+    CHECK(FAILED(e->GetVariableByName("None")->AsScalar()->SetFloat(1)) && FAILED(power->AsShader()->GetVertexShader(0, nullptr)) && !power->GetMemberByIndex(0)->IsValid());
+    CHECK(!e->GetTechniqueByIndex(0)->GetPassByIndex(9)->IsValid() && power->GetParentConstantBuffer() == e->GetConstantBufferByName("Globals"));
+    // Parts of structures, and matrices in both directions
+    auto *color = e->GetVariableByName("Lights")->GetElement(1)->GetMemberByName("colors")->GetElement(1)->AsVector();
+    float set[4] = {0.1f, 0, 0, 0}, got[20] = {};
+    OK(color->SetFloatVector(set)), OK(e->GetConstantBufferByName("Lit")->GetRawValue(got, 48 + 32, 16)), CHECK(got[0] == 0.1f && color->GetParentConstantBuffer()->IsValid());
+    float m[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    OK(world->AsMatrix()->SetMatrix(m)), OK(world->GetRawValue(got, 0, 64)), CHECK(got[1] == 5 && got[4] == 2);
+    OK(world->AsMatrix()->GetMatrixTranspose(got)), CHECK(got[1] == 5 && got[15] == 16);
+    OK(e->GetVariableByName("Small")->AsMatrix()->SetMatrix(m)), OK(e->GetVariableByName("Small")->GetRawValue(got, 0, 40)), CHECK(got[1] == 2 && got[4] == 5 && got[9] == 10);
+    CHECK(FAILED(world->SetRawValue(m, 8, 64)));
+    OK(e->GetVariableByName("Turned")->GetRawValue(got, 0, 28)), CHECK(got[0] == 1 && got[1] == 3 && got[2] == 5 && got[4] == 2 && got[6] == 6);
+    // States
+    D3D10_BLEND_DESC blend;
+    D3D10_DEPTH_STENCIL_DESC depth;
+    D3D10_RASTERIZER_DESC raster;
+    D3D10_SAMPLER_DESC sampler;
+    OK(e->GetVariableByName("Add")->AsBlend()->GetBackingStore(0, &blend)), CHECK(blend.BlendEnable[0] && !blend.BlendEnable[1] && blend.DestBlend == D3D10_BLEND_ONE && blend.RenderTargetWriteMask[0] == 7 && blend.RenderTargetWriteMask[1] == 15);
+    OK(e->GetVariableByName("NoDepth")->AsDepthStencil()->GetBackingStore(0, &depth)), CHECK(!depth.DepthEnable && depth.StencilReadMask == 15 && depth.BackFace.StencilPassOp == D3D10_STENCIL_OP_INCR && depth.FrontFace.StencilPassOp == D3D10_STENCIL_OP_KEEP);
+    OK(e->GetVariableByName("Both")->AsRasterizer()->GetBackingStore(1, &raster)), CHECK(raster.FillMode == D3D10_FILL_WIREFRAME && raster.CullMode == D3D10_CULL_NONE && raster.DepthClipEnable);
+    OK(e->GetVariableByName("Point")->AsSampler()->GetBackingStore(0, &sampler)), CHECK(sampler.Filter == D3D10_FILTER_MIN_MAG_MIP_POINT && sampler.AddressU == D3D10_TEXTURE_ADDRESS_WRAP && sampler.AddressV == D3D10_TEXTURE_ADDRESS_CLAMP && sampler.MaxLOD == 5);
+    D3D10_EFFECT_SHADER_DESC shader;
+    ID3D10PixelShader *ps = nullptr;
+    OK(e->GetVariableByName("All")->AsShader()->GetShaderDesc(1, &shader)), CHECK(!shader.IsInline && shader.NumInputSignatureEntries == 2 && shader.NumOutputSignatureEntries == 1);
+    OK(e->GetVariableByName("All")->AsShader()->GetPixelShader(1, &ps)), CHECK(ps), ps->Release();
+    D3D10_SIGNATURE_PARAMETER_DESC parameter;
+    OK(e->GetVariableByName("Usual")->AsShader()->GetInputSignatureElementDesc(0, 1, &parameter)), CHECK(!strcmp(parameter.SemanticName, "TEXCOORD") && parameter.Mask == 3);
+    // What the shader says about itself
+    ID3D10ShaderReflection *about = nullptr;
+    D3D10_SHADER_DESC sd;
+    D3D10_SHADER_INPUT_BIND_DESC need;
+    D3D10_SHADER_VARIABLE_DESC vd;
+    D3D10_SHADER_TYPE_DESC td;
+    OK(D3D10ReflectShader(shader.pBytecode, shader.BytecodeLength, &about)), OK(about->GetDesc(&sd)), CHECK(sd.BoundResources == 3 && sd.InputParameters == 2 && sd.OutputParameters == 1);
+    OK(about->GetResourceBindingDesc(0, &need)), CHECK(!strcmp(need.Name, "Point") && need.Type == D3D10_SIT_SAMPLER);
+    about->Release();
+    OK(e->GetVariableByName("All")->AsShader()->GetShaderDesc(0, &shader)), OK(D3D10ReflectShader(shader.pBytecode, shader.BytecodeLength, &about));
+    auto *tint = about->GetConstantBufferByName("Globals")->GetVariableByName("Tint");
+    OK(tint->GetDesc(&vd)), OK(tint->GetType()->GetDesc(&td)), CHECK(vd.StartOffset == 64 && vd.Size == 16 && vd.DefaultValue && td.Class == D3D10_SVC_VECTOR && td.Columns == 4);
+    about->Release();
+}
+static void effects() {
+    std::string code = file("effect.fxo"), child_code = file("effect_child.fxo");
+    ID3D10Effect *e = nullptr, *child = nullptr;
+    ID3D10EffectPool *pool = nullptr;
+    CHECK(FAILED(D3D10CreateEffectFromMemory(&code[0], 200, 0, device, nullptr, &e)) && !e);
+    OK(D3D10CreateEffectFromMemory(&code[0], code.size(), 0, device, nullptr, &e));
+    if (!e) return;
+    effect_contents(e);
+    float one[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    OK(e->GetVariableByName("World")->AsMatrix()->SetMatrix(one));
+    auto *first = e->GetTechniqueByName("First"), *second = e->GetTechniqueByIndex(1);
+    auto *plain = first->GetPassByName("Plain"), *chosen = first->GetPassByIndex(1);
+    D3D10_PASS_DESC pd;
+    OK(plain->GetDesc(&pd)), CHECK(!strcmp(pd.Name, "Plain") && pd.Annotations == 1 && pd.StencilRef == 5 && pd.SampleMask == ~0u && pd.BlendFactor[1] == 0.2f);
+    D3D10_INPUT_ELEMENT_DESC elements[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D10_INPUT_PER_VERTEX_DATA, 0}, {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 12, D3D10_INPUT_PER_VERTEX_DATA, 0}};
+    ID3D10InputLayout *own = nullptr;
+    OK(device->CreateInputLayout(elements, 2, pd.pIAInputSignature, pd.IAInputSignatureSize, &own));
+    device->IASetInputLayout(own);
+    clear(0, 0, 0), OK(plain->Apply(0)), rect(-1, 1, 1, -1, 0, 0);
+    CHECK(close_to(pixel(20, 20), 128, 64, 32) && close_to(pixel(10, 10), 0, 0, 0));
+    OK(e->GetVariableByName("Power")->AsScalar()->SetInt(4)), OK(plain->Apply(0)), rect(-1, 1, 1, -1, 0, 0);
+    CHECK(close_to(pixel(20, 20), 255, 128, 64));
+    D3D10_STATE_BLOCK_MASK mask;
+    OK(plain->ComputeStateBlockMask(&mask)), CHECK(mask.VS == 1 && mask.VSConstantBuffers[0] && mask.GS == 1 && mask.OMBlendState == 1 && mask.OMRenderTargets == 0 && mask.RSRasterizerState == 1);
+
+    // Shaders, states and numbers that depend on a variable
+    ID3D10ShaderResourceView *red = plain_texture(0xff0000ff), *green = plain_texture(0xff00ff00), *views[3] = {nullptr, nullptr, green}, *got = nullptr;
+    OK(e->GetVariableByName("Diffuse")->AsShaderResource()->SetResource(red)), OK(e->GetVariableByName("Many")->AsShaderResource()->SetResourceArray(views, 0, 3));
+    OK(e->GetVariableByName("Many")->GetElement(2)->AsShaderResource()->GetResource(&got)), CHECK(got == green), got->Release();
+    clear(0, 0, 1), OK(chosen->Apply(0)), rect(-1, 1, 1, -1, 0, 0);
+    CHECK(close_to(pixel(3, 3), 128, 128, 255));
+    OK(chosen->GetDesc(&pd)), CHECK(pd.StencilRef == 1 && pd.BlendFactor[0] == 2 && pd.BlendFactor[2] == 0.5f);
+    float table[4] = {0, 0.2f, 0, 0}, common[4] = {0, 0, 0.4f, 0}, small[16] = {};
+    OK(e->GetVariableByName("Which")->AsScalar()->SetInt(1)), OK(e->GetVariableByName("Rows")->GetElement(2)->AsVector()->SetFloatVector(table));
+    OK(e->GetVariableByName("Common")->AsVector()->SetFloatVector(common)), OK(e->GetVariableByName("Small")->AsMatrix()->SetMatrix(small));
+    clear(0, 0, 0), OK(chosen->Apply(0)), rect(-1, 1, 1, -1, 0, 0);
+    CHECK(close_to(pixel(3, 3), 102, 128, 179)); // 0.3 + 0.1, 0.3 + 0.2, 0.3 + 0.4
+    D3D10_PASS_SHADER_DESC which;
+    OK(chosen->GetPixelShaderDesc(&which)), CHECK(which.ShaderIndex == 2 && which.pShaderVariable == e->GetVariableByName("All"));
+
+    // Outputs to a buffer
+    ID3D10Buffer *out = buffer(24 * 4, D3D10_BIND_STREAM_OUTPUT, nullptr), *none = nullptr;
+    UINT offset = 0;
+    device->SOSetTargets(1, &out, &offset), OK(second->GetPassByName("Streams")->Apply(0)), rect(-1, 1, 1, -1, 0, 0), device->SOSetTargets(1, &none, &offset);
+    D3D10_BUFFER_DESC cd = {24 * 4, D3D10_USAGE_STAGING, 0, D3D10_CPU_ACCESS_READ, 0};
+    ID3D10Buffer *copy = nullptr;
+    float *f = nullptr;
+    OK(device->CreateBuffer(&cd, nullptr, &copy)), device->CopyResource(copy, out), OK(copy->Map(D3D10_MAP_READ, 0, (void **)&f));
+    CHECK(f[0] == -1 && f[1] == 1 && f[3] == 1 && f[6] == 1 && f[10] == 1);
+    copy->Unmap(), copy->Release(), out->Release();
+
+    // An effect whose shared variables are those of a pool
+    CHECK(FAILED(D3D10CreateEffectFromMemory(&child_code[0], child_code.size(), 0, device, nullptr, &child)));
+    OK(D3D10CreateEffectPoolFromMemory(&code[0], code.size(), 0, device, &pool));
+    OK(D3D10CreateEffectFromMemory(&child_code[0], child_code.size(), 0, device, pool, &child));
+    D3D10_EFFECT_DESC ed;
+    OK(child->GetDesc(&ed)), CHECK(ed.IsChildEffect && ed.SharedConstantBuffers == 1 && ed.SharedGlobalVariables == 2 && pool->AsEffect()->IsPool());
+    CHECK(child->GetVariableByName("Shared") == pool->AsEffect()->GetVariableByName("Shared"));
+    OK(pool->AsEffect()->GetVariableByName("Shared")->AsShaderResource()->SetResource(green)), OK(child->GetVariableByName("Common")->AsVector()->SetFloatVector(common));
+    OK(child->GetVariableByName("World")->AsMatrix()->SetMatrix(one)), OK(child->GetVariableByName("Target")->AsRenderTargetView()->SetRenderTarget(target_view));
+    device->OMSetRenderTargets(0, nullptr, nullptr), device->OMSetBlendState(nullptr, nullptr, ~0u), clear(0, 0, 0);
+    OK(child->GetTechniqueByName("Second")->GetPassByIndex(0)->Apply(0)), rect(-1, 1, 1, -1, 0, 0);
+    CHECK(close_to(pixel(3, 3), 0, 255, 102));
+    CHECK(child->Release() == 0 && pool->Release() == 0);
+    device->ClearState();
+    red->Release(), green->Release(), own->Release();
+    CHECK(e->Release() == 0);
+    // No compiler here
+    ID3D10Blob *blob = nullptr;
+    auto compile = (HRESULT(WINAPI *)(const char *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, ID3D10Blob **, ID3D10Blob **))(void *)GetProcAddress(GetModuleHandleA("d3d10.dll"), "D3D10CompileShader");
+    const char source[] = "float4 main() : SV_Target { return 0.5; }";
+    HRESULT r = compile(source, sizeof source - 1, "a", nullptr, nullptr, "main", "ps_4_0", 0, &blob, nullptr);
+    if (blob) OK(r), blob->Release(), puts("compiled"); else CHECK(FAILED(r));
+}
+
 static void device_itself() {
     ID3D10Device *same = nullptr;
     target->GetDevice(&same);
@@ -322,13 +511,14 @@ static void swap_chain() {
     DestroyWindow(window);
 }
 
-int main() {
+int main(int argc, char **argv) {
     // There is no import library for this one.
     auto create = (decltype(&D3D10CreateDevice1))(void *)GetProcAddress(LoadLibraryA("d3d10_1.dll"), "D3D10CreateDevice1");
     HRESULT r = create(nullptr, D3D10_DRIVER_TYPE_HARDWARE, nullptr, 0, D3D10_FEATURE_LEVEL_10_1, D3D10_1_SDK_VERSION, &device);
     if (r == DXGI_ERROR_UNSUPPORTED) return 43;
     OK(r);
-    setup(), drawing(), textures(), depth_and_blending(), queries(), stream_output(), device_itself(), swap_chain();
+    setup(), drawing(), textures(), depth_and_blending(), queries(), stream_output(), device_itself(), swap_chain(), state_blocks();
+    if (argc > 1) folder = argv[1], effects();
     device->ClearState();
     target_view->Release(), target->Release(), vs->Release(), color_ps->Release(), texture_ps->Release(), layout->Release();
     CHECK(device->Release() == 0);

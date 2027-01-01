@@ -170,6 +170,8 @@ struct View {
     lights: Vec<Ref<LightObject>>,
     /// The number of the material whose colour fills the background.
     background: u32,
+    /// What `Clear` copies to the depth buffer.
+    background_depth: Option<Ref<Surface>>,
     /// Devices take their name away before they go.
     scene: Option<Back<Scene>>,
 }
@@ -251,6 +253,11 @@ impl Viewport {
         });
         self.apply(&scene);
         let result = scene.clear(&rects, flags, color, depth, stencil);
+        const DEPTH: u32 = 2;
+        let background = self.state.lock().unwrap().background_depth.clone().filter(|_| flags & DEPTH != 0);
+        if let Some(background) = background {
+            scene.copy_background_depth(&background);
+        }
         let current = scene.state().current.clone();
         if let Some(current) = current {
             current.apply(&scene);
@@ -313,8 +320,31 @@ unsafe extern "win64" fn TransformVertices(this: V, count: u32, data: usize, fla
     }
     S_OK
 }
-unsafe extern "win64" fn LightElements(_this: V, _count: u32, _data: usize) -> Hresult {
-    UNSUPPORTED
+/// Calculates the two colours of vertices. D3DLIGHTDATA has the address and the size of positions with normals, and the same
+/// for D3DTLVERTEX.
+unsafe extern "win64" fn LightElements(this: V, count: u32, data: usize) -> Hresult {
+    const POSITION_AND_NORMAL: u32 = 0x12;
+    const MOVED_WITH_COLORS: u32 = 0xc4;
+    const COLORS: usize = 16;
+    let Some(scene) = this.scene().filter(|_| data != 0) else { return INVALID_PARAMETERS };
+    let wide = if narrow::is_on() { 1 } else { 2 };
+    let (from, step) = (get_address(data, 4 * wide), get(data, 8 * wide) as usize);
+    let (to, to_step) = (get_address(data, 12 * wide), get(data, 16 * wide) as usize);
+    if from == 0 || to == 0 {
+        return INVALID_PARAMETERS;
+    }
+    this.apply(&scene);
+    let count = count as usize;
+    let elements: Vec<u8> = (0..count).flat_map(|i| ((from + i * step) as *const [u8; 24]).read_unaligned()).collect();
+    let mut made = vec![[0u32; 6]; count];
+    let result = scene.process(&elements, POSITION_AND_NORMAL, made.as_mut_ptr() as usize, MOVED_WITH_COLORS, count, true);
+    if result == S_OK {
+        for (i, vertex) in made.iter().enumerate() {
+            put(to + i * to_step, COLORS, vertex[4]);
+            put(to + i * to_step, COLORS + 4, vertex[5]);
+        }
+    }
+    result
 }
 unsafe extern "win64" fn SetBackground(this: V, material: u32) -> Hresult {
     this.state.lock().unwrap().background = material;
@@ -330,16 +360,18 @@ unsafe extern "win64" fn GetBackground(this: V, material: *mut u32, is_set: *mut
     }
     S_OK
 }
-unsafe extern "win64" fn SetBackgroundDepth(_this: V, _surface: This<Surface>) -> Hresult {
-    once("backgrounds with a depth are not supported".into());
+unsafe extern "win64" fn SetBackgroundDepth(this: V, surface: This<Surface>) -> Hresult {
+    let old = std::mem::replace(&mut this.state.lock().unwrap().background_depth, surface.get());
+    drop(old);
     S_OK
 }
-unsafe extern "win64" fn GetBackgroundDepth(_this: V, out: *mut usize, is_set: *mut i32) -> Hresult {
-    if !out.is_null() {
-        *out = 0;
-    }
+unsafe extern "win64" fn GetBackgroundDepth(this: V, out: *mut usize, is_set: *mut i32) -> Hresult {
+    let surface = this.state.lock().unwrap().background_depth.clone();
     if !is_set.is_null() {
-        *is_set = 0;
+        *is_set = surface.is_some() as i32;
+    }
+    if !out.is_null() {
+        *out = surface.map_or(0, |s| s.give());
     }
     S_OK
 }
@@ -417,8 +449,14 @@ impl Commands {
         let at = if memory == 0 { own.as_ptr() as usize } else { memory };
         Ref::new(Commands { size, at, _own: own, data: Mutex::new([0; 12]) })
     }
-    /// Commands have a number, the size of each part that follows, and how many there are.
-    pub unsafe fn run(&self, scene: &Ref<Scene>) {
+    /// Commands have a number, the size of each part that follows, and how many there are. With a place on the target, it
+    /// draws nothing and returns the triangles there.
+    pub unsafe fn run(&self, scene: &Ref<Scene>, picks: Option<[f32; 2]>) -> Vec<[u32; 3]> {
+        let mut found = Vec::new();
+        self.follow(scene, picks.map(|place| (place, &mut found)));
+        found
+    }
+    unsafe fn follow(&self, scene: &Ref<Scene>, mut picks: Option<([f32; 2], &mut Vec<[u32; 3]>)>) {
         let data = *self.data.lock().unwrap();
         let (vertices, first, len) = (self.at + data[1] as usize, self.at + data[3] as usize, data[4] as usize);
         let end = first + len;
@@ -433,9 +471,22 @@ impl Commands {
             let half = |at: usize, i: usize| ((at + i * 2) as *const u16).read_unaligned();
             let mut next = at + 4 + count * size;
             match number {
-                op::TRIANGLES => draw(scene, 4, &parts.flat_map(|p| [half(p, 0), half(p, 1), half(p, 2)]).collect::<Vec<_>>(), &made, &kinds),
+                op::TRIANGLES => match &mut picks {
+                    Some((place, found)) => parts.for_each(|p| {
+                        let corners = [0, 1, 2].map(|i| on_target(scene, &made, &kinds, half(p, i).into()));
+                        if let Some(depth) = depth_at(corners, *place) {
+                            found.push([op::TRIANGLES.into(), (p - self.at) as u32, depth.to_bits()]);
+                        }
+                    }),
+                    None => {
+                        let all: Vec<u16> = parts.flat_map(|p| [half(p, 0), half(p, 1), half(p, 2)]).collect();
+                        draw(scene, 4, &all, &made, &kinds);
+                    }
+                },
+                op::LINES | op::POINTS | op::SPANS if picks.is_some() => {}
                 op::LINES => draw(scene, 2, &parts.flat_map(|p| [half(p, 0), half(p, 1)]).collect::<Vec<_>>(), &made, &kinds),
-                op::POINTS => {
+                // A span is a row of points that lie next to each other.
+                op::POINTS | op::SPANS => {
                     let all = parts.flat_map(|p| (0..half(p, 0)).map(move |i| half(p, 1).wrapping_add(i)));
                     draw(scene, 1, &all.collect::<Vec<_>>(), &made, &kinds);
                 }
@@ -497,7 +548,6 @@ impl Commands {
                     }
                 }
                 op::EXIT => return,
-                op::SPANS => once("spans in buffers with commands are not supported".into()),
                 other => return once(format!("a buffer with commands has the unknown command {other}")),
             }
             if next <= at {
@@ -506,6 +556,31 @@ impl Commands {
             at = next;
         }
     }
+}
+/// Where a vertex is on the target: pixels and the depth. None for those behind the eye.
+fn on_target(scene: &Scene, made: &[[u8; VERTEX]], kinds: &[u32], i: usize) -> Option<[f32; 3]> {
+    const ON_SCREEN: u32 = 4;
+    let (vertex, kind) = (made.get(i)?, kinds.get(i)?);
+    let f = |i: usize| f32::from_le_bytes(vertex[i * 4..][..4].try_into().unwrap());
+    let position = [f(0), f(1), f(2)];
+    if kind & 0x400e == ON_SCREEN {
+        return Some(position);
+    }
+    let (screen, clip) = scene.place(position);
+    (clip[3] > 0.0).then_some([screen[0], screen[1], screen[2]])
+}
+/// The depth of a triangle at a place, if it is inside.
+fn depth_at(corners: [Option<[f32; 3]>; 3], [x, y]: [f32; 2]) -> Option<f32> {
+    let [Some(a), Some(b), Some(c)] = corners else { return None };
+    let area = |a: [f32; 2], b: [f32; 2], c: [f32; 2]| (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let flat = |p: [f32; 3]| [p[0], p[1]];
+    let all = area(flat(a), flat(b), flat(c));
+    if all == 0.0 {
+        return None;
+    }
+    // How near the place is to each of the corners. Together they are 1.
+    let parts = [area([x, y], flat(b), flat(c)), area(flat(a), [x, y], flat(c)), area(flat(a), flat(b), [x, y])].map(|n| n / all);
+    parts.iter().all(|n| *n >= 0.0).then(|| parts[0] * a[2] + parts[1] * b[2] + parts[2] * c[2])
 }
 /// Draws vertices of the same kind, and only gives those away that the indices reach.
 fn draw(scene: &Ref<Scene>, primitive: u32, indices: &[u16], made: &[[u8; VERTEX]], kinds: &[u32]) {

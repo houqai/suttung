@@ -167,6 +167,10 @@ static void seventh(void) {
     IDirect3DVertexBuffer7* vb; D3DVERTEXBUFFERDESC bd = {sizeof bd, 0, D3DFVF_VERTEX, 4}; void* to; DWORD size;
     OK(IDirect3D7_CreateVertexBuffer(d3d, &bd, &vb, 0)); OK(IDirect3DVertexBuffer7_Lock(vb, 0, &to, &size)); CHECK(size == sizeof solid); memcpy(to, solid, sizeof solid); OK(IDirect3DVertexBuffer7_Unlock(vb));
     OK(IDirect3DDevice7_DrawPrimitiveVB(d, D3DPT_TRIANGLESTRIP, vb, 0, 4, 0)); PIXEL(32, 32, 0xff8000); PIXEL(17, 17, 0xff8000); PIXEL(47, 47, 0xff8000); PIXEL(50, 50, 0xffffff);
+    // The same vertices in memory, moved to their place and lit
+    IDirect3DVertexBuffer7* moved; D3DTLVERTEX* tl; bd.dwFVF = D3DFVF_TLVERTEX; OK(IDirect3D7_CreateVertexBuffer(d3d, &bd, &moved, 0)); OK(IDirect3DVertexBuffer7_ProcessVertices(moved, D3DVOP_TRANSFORM | D3DVOP_LIGHT, 0, 4, vb, 0, d, 0));
+    OK(IDirect3DVertexBuffer7_Lock(moved, 0, (void**)&tl, 0)); CHECK(CLOSE_TO(tl[0].sx, 16) && CLOSE_TO(tl[0].sy, 16) && CLOSE_TO(tl[3].sx, 48) && CLOSE_TO(tl[3].sy, 48) && CLOSE_TO(tl[3].sz, 0.5f) && CLOSE_TO(tl[3].rhw, 1) && (tl[0].color & 0xffffff) == 0xff8000); OK(IDirect3DVertexBuffer7_Unlock(moved));
+    OK(IDirect3DVertexBuffer7_ProcessVertices(moved, D3DVOP_TRANSFORM, 0, 4, vb, 0, d, 0)); OK(IDirect3DVertexBuffer7_Lock(moved, 0, (void**)&tl, 0)); CHECK((tl[0].color & 0xffffff) == 0xffffff); OK(IDirect3DVertexBuffer7_Unlock(moved)); IDirect3DVertexBuffer7_Release(moved);
     // Parts of vertices in different places
     float places[4][3]; DWORD colors[4]; D3DDRAWPRIMITIVESTRIDEDDATA parts; memset(&parts, 0, sizeof parts);
     for (int i = 0; i < 4; i++) { places[i][0] = solid[i].x; places[i][1] = solid[i].y; places[i][2] = 0.5f; colors[i] = 0xff0080ff; }
@@ -175,6 +179,17 @@ static void seventh(void) {
     OK(IDirect3DDevice7_EndScene(d));
     IDirect3DVertexBuffer7_Release(vb); IDirectDrawSurface7_Release(icon); IDirectDrawSurface7_Release(t); CHECK(IDirect3DDevice7_Release(d) == 0);
     OK(IDirectDrawSurface7_DeleteAttachedSurface(look, 0, depth)); IDirectDrawSurface7_Release(depth); IDirect3D7_Release(d3d); IDirectDrawSurface7_Release(look);
+}
+
+// A picture whose pixels are numbers of a palette
+static void with_palette(void) {
+    IDirect3D7* d3d; IDirect3DDevice7* d = 0; IDirectDrawPalette* palette; PALETTEENTRY e[256]; Flat v[4]; memset(e, 0, sizeof e); e[7].peRed = 255; e[9].peGreen = 200;
+    OK(IDirectDraw7_QueryInterface(dd, &IID_IDirect3D7, (void**)&d3d)); IDirectDrawSurface7* s = surface(32, 32, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE, rgb(8, 0, 0, 0, 0));
+    OK(IDirectDraw7_CreatePalette(dd, DDPCAPS_8BIT | DDPCAPS_ALLOW256, e, &palette, 0)); OK(IDirectDrawSurface7_SetPalette(s, palette)); fill(s, 0, 9);
+    OK(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DRGBDevice, s, &d)); if (!d) return;
+    OK(IDirect3DDevice7_BeginScene(d)); corners(v, 8, 8, 24, 24, 0, 0xfff00000); OK(IDirect3DDevice7_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, D3DFVF_TLVERTEX, v, 4, 0)); OK(IDirect3DDevice7_EndScene(d));
+    CHECK(raw(s, 10, 10) == 7 && raw(s, 2, 2) == 9 && raw(s, 24, 24) == 9); fill(s, 0, 7); CHECK(raw(s, 2, 2) == 7);
+    IDirect3DDevice7_Release(d); IDirectDrawPalette_Release(palette); IDirectDrawSurface7_Release(s); IDirect3D7_Release(d3d);
 }
 
 // The versions before: viewports, lights and materials are objects.
@@ -194,6 +209,8 @@ static void third(void) {
     for (int i = 0; i < 4; i++) { solid[i].x = i & 1 ? 1 : -1; solid[i].y = i & 2 ? -1 : 1; solid[i].z = 0.5f; solid[i].nz = -1; }
     OK(IDirect3DDevice3_BeginScene(d)); OK(IDirect3DDevice3_DrawPrimitive(d, D3DPT_TRIANGLESTRIP, D3DFVF_VERTEX, solid, 4, 0)); OK(IDirect3DDevice3_EndScene(d));
     PIXEL(32, 32, 0xff0080); PIXEL(17, 17, 0xff0080); PIXEL(14, 14, 0x102030); PIXEL(50, 50, 0x102030);
+    D3DLIGHTINGELEMENT in[2] = {{{{0}, {0}, {0.5f}}, {{0}, {0}, {-1}}}, {{{0}, {0}, {0.5f}}, {{0}, {0}, {1}}}}; D3DTLVERTEX out[2]; memset(out, 0, sizeof out); D3DLIGHTDATA lights = {sizeof lights, in, sizeof *in, out, sizeof *out};
+    OK(IDirect3DViewport3_LightElements(view, 2, &lights)); CHECK((out[0].color & 0xffffff) == 0xff0080 && (out[1].color & 0xffffff) == 0x000080 && out[0].sx == 0);
     OK(IDirect3DDevice3_Begin(d, D3DPT_TRIANGLEFAN, D3DFVF_TLVERTEX, 0)); Flat f[4]; corners(f, 0, 0, 8, 8, 0, 0xffffff00);
     OK(IDirect3DDevice3_Vertex(d, &f[0])); OK(IDirect3DDevice3_Vertex(d, &f[1])); OK(IDirect3DDevice3_Vertex(d, &f[3])); OK(IDirect3DDevice3_Vertex(d, &f[2])); OK(IDirect3DDevice3_End(d, 0)); PIXEL(4, 4, 0xffff00);
     IDirect3DLight_Release(light); IDirect3DMaterial3_Release(m); IDirect3DDevice3_Release(d); IDirect3DViewport3_Release(view); IDirectDrawSurface4_Release(target); IDirectDrawSurface7_Release(look); IDirect3D3_Release(d3d);
@@ -220,8 +237,42 @@ static void first(void) {
     D3DEXECUTEDATA data; memset(&data, 0, sizeof data); data.dwSize = sizeof data; data.dwVertexCount = 4; data.dwInstructionOffset = start - (char*)lit; data.dwInstructionLength = p - start; OK(IDirect3DExecuteBuffer_SetExecuteData(b, &data));
     OK(IDirect3DDevice_BeginScene(d)); OK(IDirect3DDevice_Execute(d, b, view, D3DEXECUTE_CLIPPED)); OK(IDirect3DDevice_EndScene(d));
     PIXEL(32, 32, 0x00ff00); PIXEL(17, 17, 0x00ff00); PIXEL(47, 47, 0x00ff00); PIXEL(10, 10, 0x404040);
+    // Which triangles are at a place, without drawing
+    D3DRECT place = {{20}, {20}, {0}, {0}}; D3DPICKRECORD found[2]; DWORD picks = 2; fill(look, 0, 0x404040); OK(IDirect3DDevice_Pick(d, b, view, 0, &place)); PIXEL(32, 32, 0x404040);
+    OK(IDirect3DDevice_GetPickRecords(d, &picks, found)); CHECK(picks == 1 && found[0].bOpcode == D3DOP_TRIANGLE && found[0].dwOffset == (char*)p - 4 - 16 - (char*)lit && CLOSE_TO(found[0].dvZ, 0.5f));
+    place.x1 = 5; OK(IDirect3DDevice_Pick(d, b, view, 0, &place)); OK(IDirect3DDevice_GetPickRecords(d, &picks, 0)); CHECK(picks == 0);
     IDirect3DExecuteBuffer_Release(b); IDirect3DTexture_Release(texture); IDirectDrawSurface7_Release(t); IDirect3DDevice_Release(d); IDirect3DViewport_Release(view);
     IDirectDrawSurface_Release(target); IDirectDrawSurface7_Release(look); IDirect3D_Release(d3d);
+}
+
+static IDirectDrawSurface7* found[16]; static int listed;
+static HRESULT WINAPI note(IDirectDrawSurface7* s, DDSURFACEDESC2* d, void* context) { if (listed < 16) found[listed++] = s; if (s) IDirectDrawSurface7_Release(s); CHECK(d->dwSize == sizeof *d && context == &listed); return DDENUMRET_OK; }
+// Lists of surfaces, two surfaces with the same pixels, and pictures over the screen.
+static void overlays(HWND w) {
+    IDirectDrawSurface7 *a = surface(16, 8, DDSCAPS_OFFSCREENPLAIN, RGB32), *b = surface(20, 8, DDSCAPS_OFFSCREENPLAIN, RGB16), *twin;
+    DDSURFACEDESC2 d; memset(&d, 0, sizeof d); d.dwSize = sizeof d; d.dwFlags = DDSD_WIDTH; d.dwWidth = 20;
+    listed = 0; OK(IDirectDraw7_EnumSurfaces(dd, DDENUMSURFACES_DOESEXIST | DDENUMSURFACES_ALL, 0, &listed, note)); CHECK(listed == 2);
+    listed = 0; OK(IDirectDraw7_EnumSurfaces(dd, DDENUMSURFACES_DOESEXIST | DDENUMSURFACES_MATCH, &d, &listed, note)); CHECK(listed == 1 && found[0] == b);
+    listed = 0; OK(IDirectDraw7_EnumSurfaces(dd, DDENUMSURFACES_DOESEXIST | DDENUMSURFACES_NOMATCH, &d, &listed, note)); CHECK(listed == 1 && found[0] == a);
+    DDCOLORKEY key = {0x123456, 0x123456}, other; fill(a, 0, 0); OK(IDirectDraw7_DuplicateSurface(dd, a, &twin)); put(a, 3, 3, 0xabcdef); CHECK((raw(twin, 3, 3) & 0xffffff) == 0xabcdef);
+    OK(IDirectDrawSurface7_SetColorKey(twin, DDCKEY_SRCBLT, &key)); CHECK(IDirectDrawSurface7_GetColorKey(a, DDCKEY_SRCBLT, &other) == DDERR_NOCOLORKEY);
+    IDirectDrawSurface7_Release(a); CHECK((raw(twin, 3, 3) & 0xffffff) == 0xabcdef); IDirectDrawSurface7_Release(twin);
+
+    DDCAPS caps; memset(&caps, 0, sizeof caps); caps.dwSize = sizeof caps; OK(IDirectDraw7_GetCaps(dd, &caps, 0)); CHECK(caps.dwCaps & DDCAPS_OVERLAY && caps.dwMaxVisibleOverlays > 1);
+    IDirectDrawSurface7 *front, *over, *film, *back; DDSCAPS2 wanted = {DDSCAPS_BACKBUFFER}; LONG x, y;
+    memset(&d, 0, sizeof d); d.dwSize = sizeof d; d.dwFlags = DDSD_CAPS; d.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE; OK(IDirectDraw7_CreateSurface(dd, &d, &front, 0));
+    DDPIXELFORMAT yuv; memset(&yuv, 0, sizeof yuv); yuv.dwSize = sizeof yuv; yuv.dwFlags = DDPF_FOURCC; yuv.dwFourCC = MAKEFOURCC('Y', 'U', 'Y', '2'); film = surface(32, 16, DDSCAPS_OVERLAY, yuv);
+    d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_BACKBUFFERCOUNT; d.dwWidth = d.dwHeight = 16; d.dwBackBufferCount = 1; d.ddsCaps.dwCaps = DDSCAPS_OVERLAY | DDSCAPS_FLIP | DDSCAPS_COMPLEX; d.ddpfPixelFormat = RGB16;
+    OK(IDirectDraw7_CreateSurface(dd, &d, &over, 0)); OK(IDirectDrawSurface7_GetAttachedSurface(over, &wanted, &back)); fill(over, 0, 0xf800); fill(back, 0, 0x7e0); OK(IDirectDrawSurface7_Flip(over, 0, DDFLIP_WAIT)); CHECK(raw(over, 1, 1) == 0x7e0);
+    RECT to = {100, 50, 132, 82}, wide = {0, 0, 1 << 20, 10}; DDOVERLAYFX fx; memset(&fx, 0, sizeof fx); fx.dwSize = sizeof fx; fx.dckDestColorkey = key;
+    CHECK(IDirectDrawSurface7_UpdateOverlay(b, 0, front, &to, DDOVER_SHOW, 0) == DDERR_NOTAOVERLAYSURFACE && IDirectDrawSurface7_GetOverlayPosition(over, &x, &y) == DDERR_OVERLAYNOTVISIBLE);
+    CHECK(IDirectDrawSurface7_UpdateOverlay(over, 0, front, &wide, DDOVER_SHOW, 0) == DDERR_INVALIDRECT && IDirectDrawSurface7_UpdateOverlay(over, 0, front, &to, DDOVER_SHOW | DDOVER_KEYDEST, 0) == DDERR_NOCOLORKEY);
+    OK(IDirectDrawSurface7_UpdateOverlay(over, 0, front, &to, DDOVER_SHOW | DDOVER_KEYDESTOVERRIDE, &fx)); OK(IDirectDrawSurface7_UpdateOverlay(film, 0, front, &to, DDOVER_SHOW, 0));
+    OK(IDirectDrawSurface7_SetOverlayPosition(over, 10, 20)); OK(IDirectDrawSurface7_GetOverlayPosition(over, &x, &y)); CHECK(x == 10 && y == 20 && IDirectDrawSurface7_SetOverlayPosition(over, -1, 0) == DDERR_INVALIDPOSITION);
+    listed = 0; OK(IDirectDrawSurface7_EnumOverlayZOrders(front, 0, &listed, note)); CHECK(listed == 2 && found[0] == over && found[1] == film);
+    OK(IDirectDrawSurface7_UpdateOverlayZOrder(over, 4, film)); listed = 0; OK(IDirectDrawSurface7_EnumOverlayZOrders(front, 1, &listed, note)); CHECK(listed == 2 && found[0] == over);
+    Sleep(50); OK(IDirectDrawSurface7_UpdateOverlay(over, 0, front, 0, DDOVER_HIDE, 0)); CHECK(IDirectDrawSurface7_GetOverlayPosition(over, &x, &y) == DDERR_OVERLAYNOTVISIBLE);
+    IDirectDrawSurface7_Release(back); IDirectDrawSurface7_Release(over); IDirectDrawSurface7_Release(film); IDirectDrawSurface7_Release(b); IDirectDrawSurface7_Release(front);
 }
 
 // What programs of that time used next to DirectDraw: small modes without it, files with sounds, and shapes of fonts.
@@ -253,6 +304,7 @@ static void run(void) {
     OK(IDirectDraw7_CreateSurface(dd, &d, &front, 0)); OK(IDirectDraw7_CreateClipper(dd, 0, &clipper, 0)); OK(IDirectDrawClipper_SetHWnd(clipper, 0, w)); OK(IDirectDrawSurface7_SetClipper(front, clipper));
     POINT origin = {0, 0}; ClientToScreen(w, &origin); SetRect(&r, origin.x - 10, origin.y, origin.x + 64, origin.y + 64); fill(front, &r, 0x336699); CHECK((raw(front, origin.x + 5, origin.y + 5) & 0xffffff) == 0x336699);
     IDirectDrawClipper_Release(clipper); IDirectDrawSurface7_Release(front);
-    seventh(); third(); first();
+    overlays(w);
+    seventh(); with_palette(); third(); first();
     CHECK(IDirectDraw7_Release(dd) == 0);
 }

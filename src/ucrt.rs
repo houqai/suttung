@@ -282,11 +282,19 @@ fn wide_units(text: &[u8]) -> Vec<u16> {
 
 // Like the other hidden state of the runtime, errno belongs to the thread.
 thread_local! {
-    static ERRNO: Cell<c_int> = const { Cell::new(0) };
+    static ERRNO: &'static Cell<c_int> = lasting(Cell::new(0));
+}
+/// For state of threads that programs get the address of. macOS keeps its own memory for threads where programs of
+/// 32 bits cannot reach it, unlike our heap. The few bytes stay when the thread ends.
+pub fn lasting<T>(value: T) -> &'static T {
+    Box::leak(Box::new(value))
 }
 
+fn errno() -> c_int {
+    ERRNO.with(|code| code.get())
+}
 fn set_errno(code: c_int) {
-    ERRNO.set(code)
+    ERRNO.with(|own| own.set(code))
 }
 /// Error numbers up to 34 match, except for EDEADLK. Some later ones differ.
 fn copy_errno() {
@@ -301,13 +309,17 @@ fn copy_errno() {
     })
 }
 unsafe extern "win64" fn _errno() -> *mut c_int {
-    ERRNO.with(Cell::as_ptr)
+    ERRNO.with(|code| code.as_ptr())
 }
 unsafe extern "win64" fn strerror(code: c_int) -> *mut c_char {
+    // The texts of macOS are out of reach for programs of 32 bits.
+    thread_local! {
+        static TEXT: &'static RefCell<Vec<u8>> = lasting(RefCell::new(Vec::new()));
+    }
     if code == 0 {
         return c"No error".as_ptr() as *mut c_char;
     }
-    c::strerror(match code {
+    let text = c::strerror(match code {
         36 => 11,
         11 => 35,
         38 => 63,
@@ -315,10 +327,16 @@ unsafe extern "win64" fn strerror(code: c_int) -> *mut c_char {
         40 => 78,
         42 => 92,
         code => code,
+    });
+    TEXT.with(|own| {
+        let mut own = own.borrow_mut();
+        own.clear();
+        own.extend_from_slice(CStr::from_ptr(text).to_bytes_with_nul());
+        own.as_mut_ptr().cast()
     })
 }
 unsafe extern "win64" fn perror(prefix: Str) {
-    let text = CStr::from_ptr(strerror(ERRNO.get())).to_string_lossy();
+    let text = CStr::from_ptr(strerror(errno())).to_string_lossy();
     if prefix.is_null() || *prefix == 0 {
         eprintln!("{text}");
     } else {
@@ -905,7 +923,7 @@ unsafe extern "win64" fn fopen_s(out: *mut File, path: Str, mode: Str) -> c_int 
         return EINVAL;
     }
     *out = fopen(path, mode);
-    if (*out).is_null() { ERRNO.get() } else { 0 }
+    if (*out).is_null() { errno() } else { 0 }
 }
 
 unsafe extern "win64" fn _fseeki64(f: File, offset: i64, whence: c_int) -> c_int {
@@ -1500,7 +1518,7 @@ unsafe extern "win64" fn clock() -> i32 {
 type Convert = unsafe extern "C" fn(*const i64, *mut Tm) -> *mut Tm;
 unsafe fn broken_down(t: *const i64, convert: Convert) -> *mut Tm {
     thread_local! {
-        static RESULT: RefCell<Tm> = const { RefCell::new(Tm { fields: [0; 9], gmtoff: 0, zone: std::ptr::null() }) };
+        static RESULT: &'static RefCell<Tm> = lasting(RefCell::new(Tm { fields: [0; 9], gmtoff: 0, zone: std::ptr::null() }));
     }
     RESULT.with(|result| convert(t, result.as_ptr()))
 }

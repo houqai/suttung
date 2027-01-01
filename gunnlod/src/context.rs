@@ -3314,7 +3314,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
 /// Shows textures on the screen, with a shader for each kind of texture.
 #[derive(Default)]
 pub struct Show {
-    pipelines: HashMap<(bool, bool, usize), Option<Obj>>,
+    pipelines: HashMap<(bool, bool, bool, usize), Option<Obj>>,
     cursor: crate::hud::Pointer,
 }
 impl Show {
@@ -3323,8 +3323,10 @@ impl Show {
         let is_multi = msg!(texture, "sampleCount"; usize) > 1;
         let target = layer_format(format);
         let encode_linear = format == format::R16G16B16A16_FLOAT && color_space == COLOR_SPACE_SRGB;
-        let make = || present_pipeline(metal::device().ok_or("no graphics card")?, is_multi, encode_linear, target);
-        let pipeline = self.pipelines.entry((is_multi, encode_linear, target))
+        // Programs that use the whole range of an HDR screen do not expect a ramp.
+        let ramp = frame.ramp.as_ref().filter(|_| target != HDR_LAYER_FORMAT);
+        let make = || present_pipeline(metal::device().ok_or("no graphics card")?, is_multi, encode_linear, ramp.is_some(), target);
+        let pipeline = self.pipelines.entry((is_multi, encode_linear, ramp.is_some(), target))
             .or_insert_with(|| make().map_err(once).ok());
         let Some(pipeline) = pipeline else { return };
         // The numbers go to the screen as they are, so they must not be decoded.
@@ -3345,6 +3347,9 @@ impl Show {
         let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
         msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
         msg!(e, "setFragmentTexture:atIndex:", raw.0 => Id, 0 => usize; ());
+        if let Some(ramp) = ramp {
+            msg!(e, "setFragmentBytes:length:atIndex:", ramp.as_ptr() => *const [u16; 4], size_of_val(&**ramp) => usize, 0 => usize; ());
+        }
         msg!(e, "drawPrimitives:vertexStart:vertexCount:", 3 => usize, 0 => usize, 3 => usize; ());
         let shown = msg!(drawable, "texture"; Id);
         let (w, h) = (msg!(shown, "width"; usize), msg!(shown, "height"; usize));
@@ -3476,7 +3481,7 @@ pub fn layer_format(format: u32) -> usize {
         LAYER_FORMAT
     }
 }
-fn present_pipeline(device: Id, is_multi: bool, encode_linear: bool, target: usize) -> Result<Obj, String> {
+fn present_pipeline(device: Id, is_multi: bool, encode_linear: bool, has_ramp: bool, target: usize) -> Result<Obj, String> {
     let texture = if is_multi { "texture2d_ms" } else { "texture2d" };
     let read = if is_multi {
         "float4 c = 0; for (uint i = 0; i < t.get_num_samples(); i++) c += t.read(uint2(at.xy), i); c /= t.get_num_samples();"
@@ -3488,10 +3493,18 @@ fn present_pipeline(device: Id, is_multi: bool, encode_linear: bool, target: usi
     } else {
         ""
     };
+    let (ramp, change) = if has_ramp {
+        let change = "uint3 i = uint3(saturate(c.rgb) * 255 + 0.5); c.rgb = float3(ramp[i.r].r, ramp[i.g].g, ramp[i.b].b) / 65535;";
+        (", constant ushort4* ramp [[buffer(0)]]", change)
+    } else {
+        ("", "")
+    };
     let source = format!(
         "#include <metal_stdlib>\nusing namespace metal;\n\
          vertex float4 corner(uint i [[vertex_id]]) {{ return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }}\n\
-         fragment float4 color({texture}<float> t [[texture(0)]], float4 at [[position]]) {{ {read} {encode} return float4(c.rgb, 1); }}"
+         fragment float4 color({texture}<float> t [[texture(0)]], float4 at [[position]]{ramp}) {{
+             {read} {encode} {change} return float4(c.rgb, 1);
+         }}"
     );
     let d = metal::new(c"MTLRenderPipelineDescriptor");
     msg!(d.0, "setVertexFunction:", metal::compile(&source, "corner")?.0 => Id; ());
@@ -4036,8 +4049,54 @@ mod tests {
     #[test]
     fn presents_to_an_hdr_layer() {
         let Some(device) = metal::device() else { return };
-        assert!(present_pipeline(device, false, false, HDR_LAYER_FORMAT).is_ok());
-        assert!(present_pipeline(device, true, false, HDR_LAYER_FORMAT).is_ok());
+        assert!(present_pipeline(device, false, false, false, HDR_LAYER_FORMAT).is_ok());
+        assert!(present_pipeline(device, true, false, false, HDR_LAYER_FORMAT).is_ok());
+    }
+
+    #[test]
+    fn ramps_change_the_brightness() {
+        let Some(device) = metal::device() else { return };
+        let _pool = Pool::new();
+        const BGRA: usize = 80;
+        let texture = || {
+            let d = metal::new(c"MTLTextureDescriptor");
+            msg!(d.0, "setPixelFormat:", BGRA => usize; ());
+            msg!(d.0, "setUsage:", 1 | 4 => usize; ());
+            Obj::owned(msg!(device, "newTextureWithDescriptor:", d.0 => Id; Id)).unwrap()
+        };
+        let (from, to) = (texture(), texture());
+        /// MTLRegion
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Region3 {
+            origin: [usize; 3],
+            size: [usize; 3],
+        }
+        let one = Region3 { origin: [0; 3], size: [1; 3] };
+        // Blue, green, red: 10, 20, 30
+        let pixel = [10u8, 20, 30, 255];
+        msg!(from.0, "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", one => Region3, 0 => usize, pixel.as_ptr() => *const u8, 4 => usize; ());
+        let mut ramp = crate::screen::usual_ramp();
+        (ramp[0][30], ramp[1][20]) = (0xffff, 0);
+        let ramp = crate::screen::for_shader(&ramp);
+        let pipeline = present_pipeline(device, false, false, true, BGRA).unwrap();
+        let queue = Obj::owned(msg!(device, "newCommandQueue"; Id)).unwrap();
+        let commands = msg!(queue.0, "commandBuffer"; Id);
+        let pass = msg!(metal::class(c"MTLRenderPassDescriptor"), "renderPassDescriptor"; Id);
+        let c = msg!(msg!(pass, "colorAttachments"; Id), "objectAtIndexedSubscript:", 0 => usize; Id);
+        msg!(c, "setTexture:", to.0 => Id; ());
+        msg!(c, "setStoreAction:", 1 => usize; ());
+        let e = msg!(commands, "renderCommandEncoderWithDescriptor:", pass => Id; Id);
+        msg!(e, "setRenderPipelineState:", pipeline.0 => Id; ());
+        msg!(e, "setFragmentTexture:atIndex:", from.0 => Id, 0 => usize; ());
+        msg!(e, "setFragmentBytes:length:atIndex:", ramp.as_ptr() => *const [u16; 4], size_of_val(&*ramp) => usize, 0 => usize; ());
+        msg!(e, "drawPrimitives:vertexStart:vertexCount:", 3 => usize, 0 => usize, 3 => usize; ());
+        msg!(e, "endEncoding"; ());
+        msg!(commands, "commit"; ());
+        msg!(commands, "waitUntilCompleted"; ());
+        let mut shown = [0u8; 4];
+        msg!(to.0, "getBytes:bytesPerRow:fromRegion:mipmapLevel:", shown.as_mut_ptr() => *mut u8, 4 => usize, one => Region3, 0 => usize; ());
+        assert_eq!(shown, [10, 0, 255, 255]);
     }
 
     #[test]

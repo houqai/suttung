@@ -5,12 +5,15 @@ use super::common::*;
 use super::device::Device;
 use super::draw::dirty;
 use super::objects::{give_code, Declaration, Program, VertexElement};
+use super::patches::*;
+use super::process::process_to_buffer;
 use super::resource::*;
 use super::settings::*;
 use super::shader::{usage as meaning, Usage};
 use super::swap::{self, samples, Parameters8, SwapChain};
 use crate::com::*;
 use crate::once;
+use crate::screen::Ramp;
 
 const DEVICE8: Guid = guid(0x7385e5df, 0x8fe8, 0x41d5, 0x86b6_d7b48547b6cf);
 
@@ -121,9 +124,15 @@ unsafe extern "win64" fn GetBackBuffer(this: D, index: u32, kind: u32, out: *mut
 unsafe extern "win64" fn GetRasterStatus(_this: D, out: *mut [u32; 2]) -> Hresult {
     swap::raster_status(out)
 }
-unsafe extern "win64" fn SetGammaRamp(_this: D, _flags: u32, _ramp: usize) {}
-unsafe extern "win64" fn GetGammaRamp(_this: D, out: *mut [[u16; 256]; 3]) {
-    usual_ramp(out);
+unsafe extern "win64" fn SetGammaRamp(this: D, _flags: u32, ramp: *const Ramp) {
+    if let (Some(chain), Some(ramp)) = (this.chain(0), ramp.as_ref()) {
+        chain.set_ramp(ramp);
+    }
+}
+unsafe extern "win64" fn GetGammaRamp(this: D, out: *mut Ramp) {
+    if let (Some(chain), Some(out)) = (this.chain(0), out.as_mut()) {
+        *out = chain.ramp();
+    }
 }
 
 // --- New objects ---
@@ -271,9 +280,9 @@ unsafe extern "win64" fn DrawIndexedPrimitive(this: D, primitive: u32, _first: u
     let base = this.now(|s| s.base);
     this.object().draw_indexed(primitive, base as i32, start, count)
 }
-unsafe extern "win64" fn ProcessVertices(_this: D, _start: u32, _to: u32, _count: u32, _buffer: usize, _flags: u32) -> Hresult {
-    once("ProcessVertices is not supported".into());
-    INVALID_CALL
+unsafe extern "win64" fn ProcessVertices(this: D, start: u32, to: u32, count: u32, buffer: This<Buffer>, flags: u32) -> Hresult {
+    let Some(buffer) = buffer.get() else { return INVALID_CALL };
+    process_to_buffer(&this.object(), start, to, count, &buffer, None, flags)
 }
 /// The meaning of the registers of vertex shaders without declarations.
 fn meaning_of(register: u32) -> Option<Usage> {
@@ -294,6 +303,7 @@ fn meaning_of(register: u32) -> Option<Usage> {
 unsafe fn read_declaration(tokens: *const u32) -> Option<(Vec<VertexElement>, Vec<(u32, [f32; 4])>, usize)> {
     const STREAM: u32 = 1;
     const DATA: u32 = 2;
+    const TESSELLATOR: u32 = 3;
     const CONSTANTS: u32 = 4;
     const EXTENSION: u32 = 5;
     const END: u32 = 7;
@@ -312,6 +322,20 @@ unsafe fn read_declaration(tokens: *const u32) -> Option<(Vec<VertexElement>, Ve
                 let e = VertexElement { stream, offset, kind, method: 0, usage: usage as u8, index: index as u8 };
                 offset += e.format()?.1 as u16;
                 elements.push(e);
+            }
+            // For curved surfaces: the place on them, or the normal, which comes from the positions.
+            TESSELLATOR => {
+                let (usage, index) = meaning_of(token & 31)?;
+                let result = VertexElement { stream, offset: 0, kind: 1, method: 4, usage: usage as u8, index: index as u8 };
+                if token & 1 << 28 != 0 {
+                    elements.push(result);
+                } else {
+                    let (from, from_index) = meaning_of(token >> 20 & 15)?;
+                    let is_source = |e: &&VertexElement| (u32::from(e.usage), u32::from(e.index)) == (from, from_index);
+                    if let Some(source) = elements.iter().find(is_source).copied() {
+                        elements.push(VertexElement { method: 3, usage: result.usage, index: result.index, ..source });
+                    }
+                }
             }
             CONSTANTS => {
                 let (first, count) = (token & 127, token >> 25 & 15);

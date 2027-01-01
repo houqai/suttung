@@ -4,6 +4,32 @@
 //! pictures of the screen, and at once without one. If all pictures of the layer are taken, the program waits.
 use crate::metal::{self, Id, Obj, Pool};
 use std::ffi::c_void;
+use std::sync::Mutex;
+
+/// What becomes of each value of red, green and blue. Programs call it gamma, and make dark places brighter with it.
+pub type Ramp = [[u16; 256]; 3];
+/// The same in the order that the shader reads.
+pub type RampForShader = Box<[[u16; 4]; 256]>;
+/// Each part of a colour stays as it is.
+pub fn usual_ramp() -> Ramp {
+    [std::array::from_fn(|i| i as u16 * 0x101); 3]
+}
+/// On Windows it belongs to the whole screen. Here only the window that fills the screen gets it, by its handle.
+static RAMPS: Mutex<Vec<(usize, Ramp)>> = Mutex::new(Vec::new());
+pub fn set_ramp(window: usize, ramp: Option<&Ramp>) {
+    let mut all = RAMPS.lock().unwrap();
+    all.retain(|(w, _)| *w != window);
+    if let Some(ramp) = ramp.filter(|r| **r != usual_ramp()) {
+        all.push((window, *ramp));
+    }
+}
+fn ramp_of(window: usize) -> Option<RampForShader> {
+    let all = RAMPS.lock().unwrap();
+    all.iter().find(|(w, _)| *w == window).map(|(_, ramp)| for_shader(ramp))
+}
+pub fn for_shader([red, green, blue]: &Ramp) -> RampForShader {
+    Box::new(std::array::from_fn(|i| [red[i], green[i], blue[i], 0]))
+}
 
 pub struct Screen {
     pub layer: Obj,
@@ -12,6 +38,7 @@ pub struct Screen {
 pub struct Frame {
     pub picture: Obj,
     pub cursor: Option<crate::Cursor>,
+    pub ramp: Option<RampForShader>,
 }
 /// Waits until the screen has given a picture back.
 fn take(layer: &Obj) -> Option<Obj> {
@@ -67,6 +94,6 @@ impl Screen {
         let picture = picture?;
         let can_draw = interval == 0 && crate::hud::CAN_DRAW_POINTER.load(std::sync::atomic::Ordering::Relaxed);
         let cursor = (crate::HOST.get().unwrap().cursor)(self.window, layer as usize, can_draw);
-        Some(Frame { picture, cursor })
+        Some(Frame { picture, cursor, ramp: ramp_of(self.window) })
     }
 }

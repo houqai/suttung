@@ -2,7 +2,7 @@
 //!
 //! `Flip` shows a frame at once. Programs can also write to the primary surface whenever they like, and change its
 //! palette. So a thread looks up to 60 times in a second whether there is something new.
-use super::pixels::{self, Picture};
+use super::pixels::{self, Layer, Picture};
 use super::small::{client_area, usual};
 use super::surface::{Newest, Surface};
 use crate::com::*;
@@ -24,7 +24,25 @@ pub struct Stage {
     is_dirty: AtomicBool,
     /// The version of the palette that was shown.
     palette: AtomicU32,
+    /// From the one at the back to the one in front.
+    overlays: Mutex<Vec<Overlay>>,
     shown: Mutex<Shown>,
+}
+/// A surface that lies over the primary one and never changes it.
+#[derive(Clone)]
+pub struct Overlay {
+    pub surface: Ref<Surface>,
+    pub layer: Layer,
+    pub is_visible: bool,
+}
+/// Where `UpdateOverlayZOrder` puts an overlay.
+pub enum Order {
+    Front,
+    Back,
+    Forward,
+    Backward,
+    Above(Ref<Surface>),
+    Below(Ref<Surface>),
 }
 #[derive(Default)]
 struct Shown {
@@ -63,6 +81,62 @@ impl Stage {
     pub fn remove_primary(&self) {
         let old = self.primary.lock().unwrap().take();
         drop(old);
+    }
+
+    // --- Overlays ---
+
+    pub fn overlays(&self) -> Vec<Overlay> {
+        self.overlays.lock().unwrap().clone()
+    }
+    pub fn overlay(&self, surface: &Ref<Surface>) -> Option<Overlay> {
+        self.overlays.lock().unwrap().iter().find(|o| o.surface == *surface).cloned()
+    }
+    /// A new one lies in front of all others.
+    pub fn set_overlay(&self, new: Overlay) {
+        let old = {
+            let mut all = self.overlays.lock().unwrap();
+            match all.iter_mut().find(|o| o.surface == new.surface) {
+                Some(place) => Some(std::mem::replace(place, new)),
+                None => {
+                    all.push(new);
+                    None
+                }
+            }
+        };
+        drop(old);
+        self.overlay_changed();
+    }
+    pub fn remove_overlay(&self, surface: &Ref<Surface>) {
+        // Letting go of a surface may end up here again, so that must happen without the lock.
+        let old: Vec<Overlay> = self.overlays.lock().unwrap().extract_if(.., |o| o.surface == *surface).collect();
+        if !old.is_empty() {
+            self.overlay_changed();
+        }
+    }
+    /// Returns false if one of the surfaces is no overlay that the program has shown.
+    pub fn order_overlay(&self, surface: &Ref<Surface>, order: Order) -> bool {
+        let is_done = {
+            let mut all = self.overlays.lock().unwrap();
+            let Some(from) = all.iter().position(|o| o.surface == *surface) else { return false };
+            let overlay = all.remove(from);
+            let place = |other: &Ref<Surface>| all.iter().position(|o| o.surface == *other);
+            let to = match &order {
+                Order::Front => Some(all.len()),
+                Order::Back => Some(0),
+                Order::Forward => Some((from + 1).min(all.len())),
+                Order::Backward => Some(from.saturating_sub(1)),
+                Order::Above(other) => place(other).map(|i| i + 1),
+                Order::Below(other) => place(other),
+            };
+            all.insert(to.unwrap_or(from), overlay);
+            to.is_some()
+        };
+        self.overlay_changed();
+        is_done
+    }
+    /// The thread shows it with the next picture of the screen.
+    pub fn overlay_changed(&self) {
+        self.is_dirty.store(true, SeqCst);
     }
     fn look(&self) {
         let Some(primary) = self.primary() else { return };
@@ -114,7 +188,9 @@ impl Stage {
             shown.chain = Some((window, dxgi::new_plain_chain(&device.eleven, window).ok()?));
         }
         let chain = shown.chain.as_ref()?.1.clone();
-        let is_texture = primary.newest() == Newest::Texture;
+        let overlays: Vec<Overlay> = self.overlays().into_iter().filter(|o| o.is_visible).collect();
+        // Overlays are put together in memory, where their keys can be compared with the pixels below.
+        let is_texture = primary.newest() == Newest::Texture && overlays.is_empty();
         if is_texture && area == whole {
             chain.show(&primary.for_drawing()?.texture.ready(None)?, wait);
             return Some(());
@@ -141,6 +217,10 @@ impl Stage {
                     let row = std::slice::from_raw_parts_mut((to.at + y * to.row as usize) as *mut u32, width as usize);
                     from.colors(area[0] as usize, area[1] as usize + y, &palette, row);
                 }
+            }
+            let shown = Picture { at: to.at, row: to.row as usize, width, height, format: X8R8G8B8 };
+            for Overlay { surface, layer, .. } in &overlays {
+                unsafe { pixels::draw_over(&surface.in_memory(true), &surface.colors(), layer, &from, area, &shown) };
             }
             picture.unlock(0);
         }

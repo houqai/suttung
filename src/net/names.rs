@@ -271,7 +271,7 @@ unsafe extern "win64" fn GetHostNameW(out: *mut u16, room: i32) -> i32 {
 
 thread_local! {
     static ANSWER: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
-    static TEXT: RefCell<[u8; 16]> = const { RefCell::new([0; 16]) };
+    static TEXT: &'static RefCell<[u8; 16]> = crate::ucrt::lasting(RefCell::new([0; 16]));
 }
 /// HOSTENT, SERVENT or PROTOENT: a name, no other names, and two more words. Lists and texts follow them.
 fn answer(name: &str, more: impl FnOnce(usize, &mut Vec<u64>) -> [u64; 2]) -> usize {
@@ -402,7 +402,8 @@ unsafe extern "win64" fn inet_addr(text: *const i8) -> u32 {
 }
 unsafe extern "win64" fn inet_ntoa(address: u32) -> *const u8 {
     let text = bytes(&Ipv4Addr::from(address.to_ne_bytes()).to_string());
-    TEXT.with_borrow_mut(|room| {
+    TEXT.with(|room| {
+        let mut room = room.borrow_mut();
         room[..text.len()].copy_from_slice(&text);
         room.as_ptr()
     })

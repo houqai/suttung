@@ -510,7 +510,7 @@ fn direct3d_10() {
     let libraries = ["-ld3d10", "-ldxgi", "-lgdi32", "-luser32", "-luuid"];
     let exe = build("d3d10.cpp", &[&["-static", "-std=c++17"][..], &libraries].concat());
     for exe in [exe, build_x86_cpp("d3d10", &libraries)] {
-        let out = suttung(&[exe.to_str().unwrap()]);
+        let out = suttung(&[exe.to_str().unwrap(), concat!(env!("CARGO_MANIFEST_DIR"), "/tests/exe")]);
         assert!(matches!(out.status.code(), Some(42 | 43)), "{out:?}");
     }
 }

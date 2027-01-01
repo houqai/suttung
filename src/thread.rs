@@ -655,6 +655,24 @@ pub fn registers(handle: Handle) -> Option<Registers> {
     None
 }
 
+/// The same for programs of 32 bits, in the order of `gate::resume`. For a thread in one of our functions, these are
+/// the registers that it continues with.
+pub fn narrow_registers(handle: Handle) -> Option<[u32; 10]> {
+    let found = registers(handle)?;
+    let r = found.regs.map(|r| r as u32); // RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI
+    if found.is_program {
+        return Some([r[0], r[3], r[1], r[2], r[7], r[6], r[5], r[4], found.rip as u32, found.eflags]);
+    }
+    let pthread = control(handle)?.state.lock().unwrap().pthread as *mut c_void;
+    let top = unsafe { sys::pthread_get_stackaddr_np(pthread) } as usize;
+    let size = unsafe { sys::pthread_get_stacksize_np(pthread) };
+    let sp = found.regs[RSP] as usize;
+    if sp > top || top - sp > size {
+        return None;
+    }
+    unsafe { narrow::gate::callers_registers(sp, top) }
+}
+
 fn control(handle: Handle) -> Option<Arc<Control>> {
     let object = objects().get(handle);
     let found = match object.as_ref().map(|o| o.kind()).as_deref() {

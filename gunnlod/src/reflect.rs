@@ -15,6 +15,9 @@ use std::sync::OnceLock;
 const REFLECTION: Guid = guid(0x8d53_6ca1, 0x0cca, 0x4956, 0xa837_7869_6375_5584);
 /// Those of older versions of the DLL have fewer methods at the end.
 const REFLECTION_43: Guid = guid(0x0a23_3719, 0x3960, 0x4578, 0x9d7c_203b_8b1d_9cc1);
+/// Of Direct3D 10 and 10.1, which tell less.
+const REFLECTION_10: Guid = guid(0xd40e_20b6, 0xf8f7, 0x42ad, 0xab20_4baf_8f15_dfaa);
+const REFLECTION_101: Guid = guid(0xc345_7783, 0xa846, 0x47ce, 0x9520_cea6_f66e_7447);
 const INVALID_DATA: Hresult = 0x887a_0001; // DXGI_ERROR_INVALID_CALL
 
 type Result<T> = std::result::Result<T, String>;
@@ -22,7 +25,7 @@ type Result<T> = std::result::Result<T, String>;
 // --- Containers ---
 
 /// A container with some of the parts. Nothing here looks at the checksum, which stays empty.
-fn container(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+pub fn container(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     const HEADER: usize = 32;
     let size = HEADER + parts.iter().map(|(_, body)| 4 + 8 + body.len()).sum::<usize>();
     let mut out = b"DXBC".to_vec();
@@ -75,7 +78,8 @@ pub unsafe extern "win64" fn D3DReflect(data: *const u8, len: usize, id: *const 
         return E_INVALIDARG;
     }
     *out = 0;
-    match Reflection::new(std::slice::from_raw_parts(data, len)) {
+    let is_ten = id.as_ref().is_some_and(|id| [REFLECTION_10, REFLECTION_101].contains(id));
+    match Reflection::new(std::slice::from_raw_parts(data, len), is_ten) {
         Ok(reflection) => {
             let object = Ref::new(reflection);
             query(from_address::<Reflection>(object.address()), id, out)
@@ -85,6 +89,9 @@ pub unsafe extern "win64" fn D3DReflect(data: *const u8, len: usize, id: *const 
             INVALID_DATA
         }
     }
+}
+pub unsafe extern "win64" fn D3D10ReflectShader(data: *const u8, len: usize, out: *mut usize) -> Hresult {
+    D3DReflect(data, len, &REFLECTION_10, out)
 }
 
 // --- Reading the tables ---
@@ -203,6 +210,49 @@ struct TypeDesc {
 narrow::shape!(TypeDesc { class: u32, kind: u32, rows: u32, columns: u32, elements: u32, members: u32,
     offset: u32, name: *const c_char });
 
+// The same of Direct3D 10. They end earlier, and programs have no room for the rest.
+/// D3D10_SHADER_DESC
+#[repr(C)]
+#[derive(Clone)]
+struct ShaderDesc10 {
+    version: u32,
+    creator: *const c_char,
+    /// The flags, and the counts of everything up to the temporaries.
+    counts: [u32; 7],
+    others: [u32; 19],
+}
+narrow::shape!(ShaderDesc10 { version: u32, creator: *const c_char, counts: [u32; 7], others: [u32; 19] });
+/// D3D10_SIGNATURE_PARAMETER_DESC
+#[repr(C)]
+#[derive(Clone)]
+pub struct Parameter10 {
+    name: *const c_char,
+    index: u32,
+    register: u32,
+    system: u32,
+    component: u32,
+    mask: u8,
+    used: u8,
+}
+narrow::shape!(Parameter10 { name: *const c_char, index: u32, register: u32, system: u32, component: u32, mask: u8, used: u8 });
+impl Parameter10 {
+    fn new(p: &Parameter) -> Parameter10 {
+        let Parameter { name, index, register, system, component, mask, used, .. } = *p;
+        Parameter10 { name, index, register, system, component, mask, used }
+    }
+}
+/// D3D10_SHADER_VARIABLE_DESC
+#[repr(C)]
+#[derive(Clone)]
+struct VariableDesc10 {
+    name: *const c_char,
+    start: u32,
+    size: u32,
+    flags: u32,
+    value: *const u8,
+}
+narrow::shape!(VariableDesc10 { name: *const c_char, start: u32, size: u32, flags: u32, value: *const u8 });
+
 // The first field of the next three is what programs expect at the address of an object.
 #[repr(C)]
 struct Buffer {
@@ -227,7 +277,7 @@ struct Type {
 }
 narrow::same!(Type);
 
-struct Reflection {
+pub struct Reflection {
     desc: ShaderDesc,
     buffers: Vec<Box<Buffer>>,
     /// Those of the variables, and of their members.
@@ -244,8 +294,24 @@ struct Reflection {
 unsafe impl Send for Reflection {}
 unsafe impl Sync for Reflection {}
 
+/// A buffer, a texture or a sampler that a shader needs, for effects.
+pub struct Need {
+    pub name: *const c_char,
+    /// D3D_SHADER_INPUT_TYPE
+    pub kind: u32,
+    pub register: u32,
+    pub count: u32,
+}
 impl Reflection {
-    fn new(data: &[u8]) -> Result<Reflection> {
+    pub fn needs(&self) -> Vec<Need> {
+        self.bindings.iter().map(|b| Need { name: b.name, kind: b.kind, register: b.register, count: b.count }).collect()
+    }
+    /// The inputs and the outputs.
+    pub fn signatures(&self) -> [Vec<Parameter10>; 2] {
+        [&self.inputs, &self.outputs].map(|list| list.iter().map(Parameter10::new).collect())
+    }
+    /// `is_ten` makes the objects for variables and types those of Direct3D 10.
+    pub fn new(data: &[u8], is_ten: bool) -> Result<Reflection> {
         dxbc::container_size(data)?;
         let own: Box<[u8]> = data.into();
         // It moves into the object, but the bytes stay where they are.
@@ -258,6 +324,10 @@ impl Reflection {
         let first = table.word(4)? as usize;
         for i in 0..table.count(0)? {
             buffers.push(buffer(table, first + i * 24, is_new, &mut types)?);
+        }
+        if is_ten {
+            types.iter_mut().for_each(|t| t.methods = type_methods_10());
+            buffers.iter_mut().flat_map(|b| &mut b.variables).for_each(|v| v.methods = variable_methods_10());
         }
         // Model 5.1 adds two numbers.
         let size = if target & 0xffff >= 0x501 { 40 } else { 32 };
@@ -436,8 +506,25 @@ impl Class for Reflection {
             "GetMovInstructionCount" "GetMovcInstructionCount" "GetConversionInstructionCount" "GetBitwiseInstructionCount"
             "GetGSInputPrimitive" "IsSampleFrequencyShader" GetNumInterfaceSlots "GetMinFeatureLevel" GetThreadGroupSize
             "GetRequiresFlags"
+        }
+        [REFLECTION_10, REFLECTION_101] {
+            GetDesc10 GetConstantBufferByIndex GetConstantBufferByName GetResourceBindingDesc GetInputParameterDesc10
+            GetOutputParameterDesc10 GetVariableByName GetResourceBindingDescByName "GetMovInstructionCount"
+            "GetMovcInstructionCount" "GetConversionInstructionCount" "GetBitwiseInstructionCount" "GetGSInputPrimitive"
+            "IsLevel9Shader" "IsSampleFrequencyShader"
         })
     }
+}
+unsafe extern "win64" fn GetDesc10(this: This<Reflection>, out: *mut ShaderDesc10) -> Hresult {
+    let d = &this.desc;
+    let counts = [d.flags, d.buffers, d.bindings, d.inputs, d.outputs, d.instructions, d.temporaries];
+    give(Some(&ShaderDesc10 { version: d.version, creator: d.creator, counts, others: [0; 19] }), out)
+}
+unsafe extern "win64" fn GetInputParameterDesc10(this: This<Reflection>, i: u32, out: *mut Parameter10) -> Hresult {
+    give(this.inputs.get(i as usize).map(Parameter10::new).as_ref(), out)
+}
+unsafe extern "win64" fn GetOutputParameterDesc10(this: This<Reflection>, i: u32, out: *mut Parameter10) -> Hresult {
+    give(this.outputs.get(i as usize).map(Parameter10::new).as_ref(), out)
 }
 unsafe extern "win64" fn GetDesc(this: This<Reflection>, out: *mut ShaderDesc) -> Hresult {
     give(Some(&this.desc), out)
@@ -481,6 +568,7 @@ unsafe extern "win64" fn GetThreadGroupSize(this: This<Reflection>, x: *mut u32,
 }
 
 /// A table of methods for objects without reference counts.
+#[macro_export]
 macro_rules! methods {
     ($name:literal; $($method:tt)*) => {{
         static LIST: OnceLock<Vec<usize>> = OnceLock::new();
@@ -496,6 +584,22 @@ fn variable_methods() -> *const usize {
 fn type_methods() -> *const usize {
     methods!("ID3D11ShaderReflectionType"; TypeGetDesc GetMemberTypeByIndex GetMemberTypeByName GetMemberTypeName IsEqual
         NoType NoType NoCount NoTypeAt "IsOfType" "ImplementsInterface")
+}
+fn variable_methods_10() -> *const usize {
+    methods!("ID3D10ShaderReflectionVariable"; VariableGetDesc10 GetType)
+}
+fn type_methods_10() -> *const usize {
+    methods!("ID3D10ShaderReflectionType"; TypeGetDesc10 GetMemberTypeByIndex GetMemberTypeByName GetMemberTypeName)
+}
+unsafe extern "win64" fn VariableGetDesc10(this: *const Variable, out: *mut VariableDesc10) -> Hresult {
+    let desc = (*this).desc.as_ref();
+    let desc = desc.map(|d| VariableDesc10 { name: d.name, start: d.start, size: d.size, flags: d.flags, value: d.value });
+    give(desc.as_ref(), out)
+}
+/// Like for Direct3D 11, but without a name.
+unsafe extern "win64" fn TypeGetDesc10(this: *const Type, out: *mut [u32; 7]) -> Hresult {
+    let desc = (*this).desc.as_ref();
+    give(desc.map(|d| [d.class, d.kind, d.rows, d.columns, d.elements, d.members, d.offset]).as_ref(), out)
 }
 fn variable(buffer: &Buffer, name: *const c_char) -> Option<*const Variable> {
     let found = buffer.variables.iter().find(|v| v.desc.as_ref().is_some_and(|d| unsafe { is(d.name, name) }));
@@ -620,9 +724,9 @@ mod tests {
         // Damaged files must not do harm.
         for len in (0..file.len()).step_by(3) {
             let mut cut = file[..len].to_vec();
-            let _ = Reflection::new(&cut);
+            let _ = Reflection::new(&cut, false);
             cut.resize(file.len(), 0xff);
-            let _ = Reflection::new(&cut);
+            let _ = Reflection::new(&cut, false);
         }
     }
     /// Describes the compiled shaders that GUNNLOD_SHADERS lists, separated by colons.
@@ -631,7 +735,7 @@ mod tests {
         for path in std::env::var("GUNNLOD_SHADERS").unwrap_or_default().split(':').filter(|p| !p.is_empty()) {
             let file = std::fs::read(path).unwrap();
             let start = file.windows(4).position(|w| w == b"DXBC").unwrap();
-            let r = Reflection::new(&file[start..]).unwrap();
+            let r = Reflection::new(&file[start..], false).unwrap();
             let shader = dxbc::parse(&file[start..]).unwrap();
             let count = shader.code.iter().filter(|i| i.op < op::DCL_RESOURCE).count();
             let text = |p: *const c_char| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();

@@ -259,8 +259,9 @@ unsafe extern "C" fn on_suspend(_signal: c_int, _info: *const c_void, user: *mut
         regs: ORDER.map(|from| machine.regs[from]),
         rip: machine.rip,
         eflags: machine.rflags as u32,
+        is_program: machine.is_narrow() || !narrow::is_on() && is_program_code(machine.rip as usize),
     };
-    if machine.is_narrow() || !narrow::is_on() && is_program_code(machine.rip as usize) {
+    if registers.is_program {
         thread::stop_here(registers);
     } else {
         thread::stop_on_return(registers);

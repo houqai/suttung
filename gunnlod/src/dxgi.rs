@@ -5,10 +5,10 @@ use crate::d3d12::{Device as Device12, Queue, Resource as Resource12, ID3D12_COM
 use crate::device::Device;
 use crate::format;
 use crate::metal::{self, Id, Pool};
-use crate::screen::Screen;
+use crate::screen::{self, Screen};
 use crate::resource::{bind, create, create_view, Desc, Dimension, Resource, View, ViewKind};
 use crate::HOST;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -263,7 +263,7 @@ impl Class for Output {
             IDXGI_OUTPUT5, IDXGI_OUTPUT6, IDXGI_OBJECT] {
             (set_private::<Output>) (set_private_interface::<Output>) (get_private::<Output>) GetOutputParent
             GetOutputDesc (GetDisplayModeList::<7>) (FindClosestMatchingMode::<7>) WaitForVBlank TakeOwnership ReleaseOwnership
-            "GetGammaControlCapabilities" SetGammaControl "GetGammaControl" "SetDisplaySurface" "GetDisplaySurfaceData"
+            GetGammaControlCapabilities SetGammaControl GetGammaControl "SetDisplaySurface" "GetDisplaySurfaceData"
             GetOutputStatistics (GetDisplayModeList::<8>) (FindClosestMatchingMode::<8>) "GetDisplaySurfaceData1"
             "DuplicateOutput" SupportsOverlays CheckOverlaySupport CheckOverlayColorSpaceSupport "DuplicateOutput1"
             GetOutputDesc1 CheckHardwareCompositionSupport
@@ -428,8 +428,54 @@ unsafe extern "win64" fn TakeOwnership(_this: This<Output>, _device: usize, _exc
     S_OK
 }
 unsafe extern "win64" fn ReleaseOwnership(_this: This<Output>) {}
-unsafe extern "win64" fn SetGammaControl(_this: This<Output>, _gamma: usize) -> Hresult {
+/// How many points the curves of DXGI_GAMMA_CONTROL have.
+const POINTS: usize = 1025;
+/// Three factors, three numbers to add, and red, green and blue for each point.
+type Gamma = [f32; 6 + POINTS * 3];
+static GAMMA: Mutex<Option<Box<Gamma>>> = Mutex::new(None);
+/// So that frames only look at the lock if a program uses this at all.
+static HAS_GAMMA: AtomicBool = AtomicBool::new(false);
+
+fn ramp_from(gamma: &Gamma) -> screen::Ramp {
+    std::array::from_fn(|c| std::array::from_fn(|i| {
+        let place = i as f32 / 255.0 * (POINTS - 1) as f32;
+        let (first, part) = (place as usize, place.fract());
+        let value = |n: usize| gamma[6 + n.min(POINTS - 1) * 3 + c];
+        let between = value(first) + (value(first + 1) - value(first)) * part;
+        ((between * gamma[c] + gamma[3 + c]).clamp(0.0, 1.0) * 65535.0).round() as u16
+    }))
+}
+/// DXGI_GAMMA_CONTROL_CAPABILITIES: whether factors work, the greatest and the least value, and where the points are.
+unsafe extern "win64" fn GetGammaControlCapabilities(_this: This<Output>, out: *mut [f32; 4 + POINTS]) -> Hresult {
+    let Some(out) = out.as_mut() else { return E_INVALIDARG };
+    out[..4].copy_from_slice(&[f32::from_bits(1), 1.0, 0.0, f32::from_bits(POINTS as u32)]);
+    out[4..].iter_mut().enumerate().for_each(|(i, to)| *to = i as f32 / (POINTS - 1) as f32);
     S_OK
+}
+unsafe extern "win64" fn SetGammaControl(_this: This<Output>, gamma: *const Gamma) -> Hresult {
+    let Some(gamma) = gamma.as_ref() else { return E_INVALIDARG };
+    *GAMMA.lock().unwrap() = Some(Box::new(*gamma));
+    HAS_GAMMA.store(true, Relaxed);
+    S_OK
+}
+unsafe extern "win64" fn GetGammaControl(_this: This<Output>, out: *mut Gamma) -> Hresult {
+    let Some(out) = out.as_mut() else { return E_INVALIDARG };
+    *out = match &*GAMMA.lock().unwrap() {
+        Some(gamma) => **gamma,
+        None => std::array::from_fn(|i| match i {
+            0..=2 => 1.0,
+            3..=5 => 0.0,
+            _ => ((i - 6) / 3) as f32 / (POINTS - 1) as f32,
+        }),
+    };
+    S_OK
+}
+/// Windows that fill the screen get the brightness that the program has set for it.
+fn use_gamma(window: usize, is_fullscreen: bool) {
+    if HAS_GAMMA.load(Relaxed) {
+        let ramp = GAMMA.lock().unwrap().as_ref().filter(|_| is_fullscreen).map(|g| ramp_from(g));
+        screen::set_ramp(window, ramp.as_ref());
+    }
 }
 unsafe extern "win64" fn GetOutputStatistics(_this: This<Output>, _out: usize) -> Hresult {
     DXGI_ERROR_FRAME_STATISTICS_DISJOINT
@@ -732,6 +778,7 @@ unsafe extern "win64" fn Present(this: This<Chain>, interval: u32, flags: u32) -
     let (buffers, current, latency, color_space) = {
         let mut state = this.state.lock().unwrap();
         state.presents += 1;
+        use_gamma(this.window, state.fullscreen);
         let current = state.current;
         state.current = (current + 1) % state.desc.count.max(1);
         (state.buffers.clone(), current as usize, state.latency as usize, state.color_space)

@@ -85,6 +85,8 @@ pub struct Registers {
     pub regs: [u64; 16],
     pub rip: u64,
     pub eflags: u32,
+    /// They are those of the program itself. Otherwise the thread was in one of our functions.
+    pub is_program: bool,
 }
 impl Registers {
     /// The registers here. Values of the program may be in them, or in the stack above, where
@@ -99,7 +101,7 @@ impl Registers {
 }
 impl From<&Context> for Registers {
     fn from(context: &Context) -> Registers {
-        Registers { regs: context.regs, rip: context.rip, eflags: context.eflags }
+        Registers { regs: context.regs, rip: context.rip, eflags: context.eflags, is_program: true }
     }
 }
 #[unsafe(naked)]

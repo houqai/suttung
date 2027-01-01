@@ -112,6 +112,7 @@ pub fn slot(name: &str) -> Option<Slot> {
         "RaiseException" => (raise, 4),
         "RtlUnwind" => (unwind, 4),
         "RtlCaptureContext" => (capture, 1),
+        "GetThreadContext" => (of_thread, 2),
         "SetUnhandledExceptionFilter" => (set_filter, 1),
         "UnhandledExceptionFilter" => (unhandled, 1),
         "AddVectoredExceptionHandler" | "RtlAddVectoredExceptionHandler" => (add_vectored, 2),
@@ -152,6 +153,62 @@ unsafe extern "sysv64" fn capture(_: usize, parameters: *const u32) -> u64 {
     }
     (*parameters as *mut Context).write_unaligned(context);
     0
+}
+/// `GetThreadContext`. Another thread must be suspended, and its floating-point registers are not known.
+unsafe extern "sysv64" fn of_thread(_: usize, parameters: *const u32) -> u64 {
+    const PARTS: u32 = 0xffff;
+    const SEGMENTS: u32 = 4;
+    const FLOATING_POINT: u32 = 8;
+    const DEBUG: u32 = 0x10;
+    const ERROR_NOT_SUPPORTED: u32 = 50;
+    // Handles of 32 bits have a sign, like that for the current thread.
+    let handle = *parameters as i32 as isize as usize;
+    let id = thread::GetThreadId(handle);
+    if id == 0 {
+        return 0;
+    }
+    let out = *parameters.add(1) as *mut Context;
+    let wanted = std::ptr::addr_of!((*out).flags).read_unaligned() & PARTS;
+    let has = |part: u32| wanted & part & PARTS != 0;
+    let now = if id == thread::current_id() {
+        Context::of_caller(parameters, 8)
+    } else {
+        let Some(registers) = thread::narrow_registers(handle) else {
+            gunnlod::once("GetThreadContext: the thread is not suspended, or has not started".into());
+            return crate::kernel32::fail(ERROR_NOT_SUPPORTED, 0);
+        };
+        if has(FLOATING_POINT | EXTENDED) {
+            gunnlod::once("GetThreadContext: the floating-point registers of another thread are missing".into());
+        }
+        // Empty registers, and the usual ways to round.
+        let mut extended = [0; 512];
+        extended[..2].copy_from_slice(&0x27f_u16.to_le_bytes());
+        extended[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
+        Context::new(&registers, extended)
+    };
+    // The structure is shorter for programs that do not ask for the last part.
+    macro_rules! give {
+        ($($field:ident)*) => { $( std::ptr::addr_of_mut!((*out).$field).write_unaligned(now.$field); )* };
+    }
+    if has(CONTROL) {
+        give!(ebp eip cs eflags esp ss);
+    }
+    if has(INTEGER) {
+        give!(edi esi ebx edx ecx eax);
+    }
+    if has(SEGMENTS) {
+        give!(segments);
+    }
+    if has(FLOATING_POINT) {
+        give!(float);
+    }
+    if has(DEBUG) {
+        give!(debug);
+    }
+    if has(EXTENDED) {
+        give!(extended);
+    }
+    1
 }
 /// Raises an exception that the program cannot continue after, in the caller of one of our functions.
 pub unsafe fn raise_from(parameters: *const u32, size: u32, code: u32, info: &[u32]) -> ! {

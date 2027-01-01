@@ -203,6 +203,49 @@ static void shaders(void) {
     IDirect3DSurface9_Release(s); IDirect3DTexture9_Release(t); IDirect3DSurface9_Release(back);
     IDirect3DVertexShader9_Release(a); IDirect3DPixelShader9_Release(b); IDirect3DPixelShader9_Release(e); IDirect3DVertexDeclaration9_Release(l);
 }
+// Vertices that are moved and lit, but not drawn
+static void processing(void) {
+    IDirect3DVertexBuffer9 *from, *to; void* p; struct { float x, y, z; DWORD color; float u, v; } v[3] = {{0, 0, 0.5f, 0xff112233, 3, 4}, {-1, 1, 0, 0xff445566, 5, 6}, {1, -1, 1, 0x80778899, 7, 8}};
+    struct Moved { float x, y, z, w; DWORD color; float u, v; }* m;
+    OK(IDirect3DDevice9_CreateVertexBuffer(d, sizeof v, 0, D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1, D3DPOOL_MANAGED, &from, 0)); OK(IDirect3DVertexBuffer9_Lock(from, 0, 0, &p, 0)); memcpy(p, v, sizeof v); OK(IDirect3DVertexBuffer9_Unlock(from));
+    OK(IDirect3DDevice9_CreateVertexBuffer(d, 4 * sizeof *m, 0, FLAT, D3DPOOL_SYSTEMMEM, &to, 0)); OK(IDirect3DVertexBuffer9_Lock(to, 0, 0, &p, 0)); memset(p, 0x11, 4 * sizeof *m); OK(IDirect3DVertexBuffer9_Unlock(to));
+    OK(IDirect3DDevice9_SetFVF(d, D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1)); OK(IDirect3DDevice9_SetStreamSource(d, 0, from, 0, sizeof *v)); state(D3DRS_LIGHTING, 0);
+    OK(IDirect3DDevice9_ProcessVertices(d, 1, 2, 2, to, 0, 0)); OK(IDirect3DVertexBuffer9_Lock(to, 0, 0, (void**)&m, D3DLOCK_READONLY));
+    CHECK(CLOSE_TO(m[2].x, 0) && CLOSE_TO(m[2].y, 0) && CLOSE_TO(m[2].z, 0) && CLOSE_TO(m[2].w, 1) && m[2].color == 0xff445566 && m[2].u == 5 && m[2].v == 6);
+    CHECK(CLOSE_TO(m[3].x, 64) && CLOSE_TO(m[3].y, 64) && CLOSE_TO(m[3].z, 1) && m[3].color == 0x80778899 && m[3].v == 8 && *(DWORD*)&m[1].x == 0x11111111); OK(IDirect3DVertexBuffer9_Unlock(to));
+    CHECK(IDirect3DDevice9_ProcessVertices(d, 0, 2, 3, to, 0, 0) == D3DERR_INVALIDCALL);
+    // vs_1_1: dcl_position v0; dcl_color v1; mul oPos, v0, c0; mov oD0, c1; add oT0, v0, c1
+    DWORD vs[] = {0xfffe0101, 0x1f, 0x80000000, 0x900f0000, 0x1f, 0x8000000a, 0x900f0001, 5, 0xc00f0000, 0x90e40000, 0xa0e40000, 1, 0xd00f0000, 0xa0e40001, 2, 0xe00f0000, 0x90e40000, 0xa0e40001, 0xffff};
+    float c[2][4] = {{0.5f, 0.5f, 1, 2}, {1, 0.2f, 0, 1}}; IDirect3DVertexShader9* s; OK(IDirect3DDevice9_CreateVertexShader(d, vs, &s)); OK(IDirect3DDevice9_SetVertexShader(d, s)); OK(IDirect3DDevice9_SetVertexShaderConstantF(d, 0, c[0], 2));
+    OK(IDirect3DDevice9_ProcessVertices(d, 1, 0, 1, to, 0, D3DPV_DONOTCOPYDATA)); OK(IDirect3DVertexBuffer9_Lock(to, 0, 0, (void**)&m, D3DLOCK_READONLY));
+    CHECK(CLOSE_TO(m[0].x, 24) && CLOSE_TO(m[0].y, 24) && CLOSE_TO(m[0].w, 0.5f) && m[0].color == 0xffff3300 && CLOSE_TO(m[0].u, 0) && CLOSE_TO(m[0].v, 1.2f)); OK(IDirect3DVertexBuffer9_Unlock(to));
+    OK(IDirect3DDevice9_SetVertexShader(d, 0)); IDirect3DVertexShader9_Release(s);
+    // Drawing goes on as before, here with what has been moved
+    clear(0); OK(IDirect3DVertexBuffer9_Lock(to, 0, 0, (void**)&m, 0)); for (int i = 0; i < 3; i++) { m[i].x = i == 1 ? 128 : 0; m[i].y = i == 2 ? 128 : 0; m[i].z = 0; m[i].w = 1; m[i].color = 0xff00ff00; } OK(IDirect3DVertexBuffer9_Unlock(to));
+    OK(IDirect3DDevice9_SetFVF(d, FLAT)); OK(IDirect3DDevice9_SetStreamSource(d, 0, to, 0, sizeof *m)); OK(IDirect3DDevice9_DrawPrimitive(d, D3DPT_TRIANGLELIST, 0, 1)); PIXEL(32, 32, 0x00ff00);
+    OK(IDirect3DDevice9_SetStreamSource(d, 0, 0, 0, 0)); IDirect3DVertexBuffer9_Release(from); IDirect3DVertexBuffer9_Release(to);
+}
+// Curved surfaces
+static void patches(void) {
+    IDirect3DVertexBuffer9* vb; IDirect3DVertexDeclaration9* l; struct { float x, y, z; DWORD color; } *v; D3DCAPS9 caps; OK(IDirect3DDevice9_GetDeviceCaps(d, &caps)); CHECK(caps.DevCaps & D3DDEVCAPS_RTPATCHES);
+    OK(IDirect3DDevice9_CreateVertexBuffer(d, 26 * sizeof *v, D3DUSAGE_RTPATCHES, 0, D3DPOOL_MANAGED, &vb, 0)); OK(IDirect3DVertexBuffer9_Lock(vb, 0, 0, (void**)&v, 0));
+    for (int i = 0; i < 16; i++) { v[i].x = (i % 4) / 3.f - 0.5f; v[i].y = 0.5f - (i / 4) / 3.f; v[i].z = 0.5f; v[i].color = i % 4 < 2 ? 0xffff0000 : 0xff0000ff; }
+    v[1].y = v[2].y = 0.9f; // pulls the upper edge to 0.8
+    for (int row = 0, i = 16; row < 4; row++) for (int c = 0; c <= row; c++, i++) { v[i].x = c / 3.f - 0.5f; v[i].y = 0.5f - row / 3.f; v[i].z = 0.5f; v[i].color = 0xff00ff00; }
+    OK(IDirect3DVertexBuffer9_Unlock(vb)); OK(IDirect3DDevice9_SetFVF(d, D3DFVF_XYZ | D3DFVF_DIFFUSE)); OK(IDirect3DDevice9_SetStreamSource(d, 0, vb, 0, sizeof *v)); state(D3DRS_LIGHTING, 0);
+    float few[4] = {1, 1, 1, 1}, many[4] = {16, 16, 16, 16}; D3DRECTPATCH_INFO r = {0, 0, 4, 4, 4, D3DBASIS_BEZIER, D3DDEGREE_CUBIC}; D3DTRIPATCH_INFO t = {16, 10, D3DBASIS_BEZIER, D3DDEGREE_CUBIC};
+    clear(0); OK(IDirect3DDevice9_DrawRectPatch(d, 0, few, &r)); PIXEL(32, 10, 0); CHECK((pixel(18, 30) & 0xff0000) > 0xc00000); PIXEL(50, 30, 0);
+    clear(0); OK(IDirect3DDevice9_DrawRectPatch(d, 7, many, &r)); CHECK(pixel(32, 10) & 0xff00ff); PIXEL(18, 10, 0); PIXEL(32, 4, 0); CHECK((pixel(46, 30) & 0xff) > 0xc0);
+    clear(0); OK(IDirect3DDevice9_DrawTriPatch(d, 0, many, &t)); PIXEL(20, 40, 0x00ff00); PIXEL(44, 20, 0);
+    OK(IDirect3DDevice9_DrawRectPatch(d, 7, 0, 0)); CHECK(pixel(32, 10) & 0xff00ff); OK(IDirect3DDevice9_DeletePatch(d, 7)); CHECK(IDirect3DDevice9_DrawRectPatch(d, 7, 0, 0) == D3DERR_INVALIDCALL && IDirect3DDevice9_DeletePatch(d, 7) == D3DERR_INVALIDCALL);
+    r.Width = 5; CHECK(IDirect3DDevice9_DrawRectPatch(d, 0, many, &r) == D3DERR_INVALIDCALL); r.Width = 4;
+    // A spline lies inside of its points, and only the inner ninth is a surface. The normal comes from the positions.
+    D3DVERTEXELEMENT9 list[] = {{0, 0, D3DDECLTYPE_FLOAT3, 0, D3DDECLUSAGE_POSITION, 0}, {0, 0, D3DDECLTYPE_FLOAT3, D3DDECLMETHOD_CROSSUV, D3DDECLUSAGE_NORMAL, 0}, D3DDECL_END()};
+    D3DLIGHT9 light; memset(&light, 0, sizeof light); light.Type = D3DLIGHT_DIRECTIONAL; light.Direction.z = 1; light.Diffuse.g = 1; D3DMATERIAL9 m; memset(&m, 0, sizeof m); m.Diffuse.g = 1;
+    OK(IDirect3DDevice9_CreateVertexDeclaration(d, list, &l)); OK(IDirect3DDevice9_SetVertexDeclaration(d, l)); OK(IDirect3DDevice9_SetLight(d, 0, &light)); OK(IDirect3DDevice9_LightEnable(d, 0, 1)); OK(IDirect3DDevice9_SetMaterial(d, &m)); state(D3DRS_LIGHTING, 1);
+    r.Basis = D3DBASIS_BSPLINE; clear(0); OK(IDirect3DDevice9_DrawRectPatch(d, 0, many, &r)); PIXEL(32, 32, 0x00ff00); PIXEL(22, 32, 0); PIXEL(42, 32, 0);
+    OK(IDirect3DDevice9_LightEnable(d, 0, 0)); state(D3DRS_LIGHTING, 0); OK(IDirect3DDevice9_SetFVF(d, FLAT)); OK(IDirect3DDevice9_SetStreamSource(d, 0, 0, 0, 0)); IDirect3DVertexDeclaration9_Release(l); CHECK(IDirect3DVertexBuffer9_Release(vb) == 0);
+}
 static void blocks(void) {
     IDirect3DStateBlock9* b; DWORD v;
     OK(IDirect3DDevice9_BeginStateBlock(d)); state(D3DRS_ALPHAREF, 77); OK(IDirect3DDevice9_EndStateBlock(d, &b));
@@ -240,9 +283,13 @@ static void run(void) {
     OK(IDirect3DDevice9_CreateOffscreenPlainSurface(d, 64, 64, D3DFMT_X8R8G8B8, D3DPOOL_SYSTEMMEM, &copy, 0));
     OK(IDirect3DDevice9_BeginScene(d));
     clear(0xff8000); PIXEL(0, 0, 0xff8000);
-    clearing(); textures(); blending(); transforms(); buffers(); shaders(); blocks(); gdi();
+    clearing(); textures(); blending(); transforms(); buffers(); shaders(); processing(); patches(); blocks(); gdi();
     OK(IDirect3DDevice9_EndScene(d));
     OK(IDirect3DDevice9_Present(d, 0, 0, 0, 0));
+    // To a part of the window, and to another one
+    RECT half = {0, 0, 32, 32}, corner = {32, 32, 64, 64}; HWND other = window(100, 50); OK(IDirect3DDevice9_Present(d, &half, &corner, 0, 0)); OK(IDirect3DDevice9_Present(d, 0, 0, other, 0));
+    CHECK(IDirect3DDevice9_Present(d, 0, 0, (HWND)0x1234, 0) != D3D_OK);
+    static D3DGAMMARAMP ramp, now; IDirect3DDevice9_GetGammaRamp(d, 0, &now); CHECK(now.red[255] == 0xffff && now.green[1] == 0x101); now.blue[3] = 7; IDirect3DDevice9_SetGammaRamp(d, 0, 0, &now); IDirect3DDevice9_GetGammaRamp(d, 0, &ramp); CHECK(ramp.blue[3] == 7 && ramp.red[3] == 0x303);
     IDirect3DSurface9_Release(copy);
     p.BackBufferWidth = 32; p.BackBufferHeight = 32;
     OK(IDirect3DDevice9_Reset(d, &p));

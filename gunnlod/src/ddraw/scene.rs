@@ -7,7 +7,7 @@ use super::older::{Commands, LightObject, MaterialObject, Viewport};
 use super::pixels::{self, *};
 use super::surface::{Surface, TEXTURE2};
 use super::{
-    caps, error, get, get_address, get_float, get_rect, has, put, Desc, INVALID_PARAMETERS, NOT_FOUND, UNSUPPORTED,
+    caps, error, get, get_address, get_float, get_rect, has, put, Desc, INVALID_PARAMETERS, NOT_FOUND,
 };
 use crate::com::*;
 use crate::d3d9::device::Device;
@@ -15,6 +15,7 @@ use crate::d3d9::draw::{dirty, multiply};
 use crate::d3d9::fixed::ColorKey;
 use crate::d3d9::formats::{code, A1R5G5B5, A8R8G8B8, INDEX16, P8, R5G6B5, X1R5G5B5, X8R8G8B8};
 use crate::d3d9::objects::elements_of;
+use crate::d3d9::process::{Place, Source};
 use crate::d3d9::settings::{self, rs, tss, Key, Light, Matrix, Settings, StateBlock, IDENTITY, PROJECTION, VIEW, WORLD};
 use crate::metal::Pool;
 use crate::once;
@@ -313,24 +314,24 @@ unsafe extern "win64" fn GetVertexBufferDesc(this: This<Vertices>, out: usize) -
 unsafe extern "win64" fn OptimizeVertices(_this: This<Vertices>, _device: usize, _flags: u32) -> Hresult {
     S_OK
 }
+/// A flag of the operation, D3DVOP.
+const WITH_LIGHTS: u32 = 0x400;
 #[allow(clippy::too_many_arguments)]
 unsafe extern "win64" fn ProcessVertices(
-    this: This<Vertices>, _operation: u32, to: u32, count: u32, from: This<Vertices>, first: u32, scene: This<Scene>, _flags: u32,
+    this: This<Vertices>, operation: u32, to: u32, count: u32, from: This<Vertices>, first: u32, scene: This<Scene>, _flags: u32,
 ) -> Hresult {
     let (Some(from), Some(scene)) = (from.get(), scene.get()) else { return INVALID_PARAMETERS };
     let (Some(source), Some(_)) = (from.bytes(first, count), this.bytes(to, count)) else { return INVALID_PARAMETERS };
     let target = this.address() + to as usize * this.stride as usize;
-    scene.process(source, from.fvf, target, this.fvf, count as usize);
-    S_OK
+    scene.process(source, from.fvf, target, this.fvf, count as usize, operation & WITH_LIGHTS != 0)
 }
 #[allow(clippy::too_many_arguments)]
 unsafe extern "win64" fn ProcessVerticesStrided(
-    this: This<Vertices>, _operation: u32, to: u32, count: u32, data: usize, fvf: u32, scene: This<Scene>, _flags: u32,
+    this: This<Vertices>, operation: u32, to: u32, count: u32, data: usize, fvf: u32, scene: This<Scene>, _flags: u32,
 ) -> Hresult {
     let Some(scene) = scene.get().filter(|_| data != 0 && this.bytes(to, count).is_some()) else { return INVALID_PARAMETERS };
     let target = this.address() + to as usize * this.stride as usize;
-    scene.process(&gathered(data, fvf, count as usize), fvf, target, this.fvf, count as usize);
-    S_OK
+    scene.process(&gathered(data, fvf, count as usize), fvf, target, this.fvf, count as usize, operation & WITH_LIGHTS != 0)
 }
 /// Vertices whose parts are in several places, D3DDRAWPRIMITIVESTRIDEDDATA, one after another.
 unsafe fn gathered(data: usize, fvf: u32, count: usize) -> Vec<u8> {
@@ -389,6 +390,8 @@ pub struct State {
     blend: Option<u32>,
     /// Between `Begin` and `End`.
     begun: Option<Begun>,
+    /// What `Pick` has found.
+    picked: Vec<[u32; 3]>,
 }
 struct Block {
     settings: Ref<StateBlock>,
@@ -491,8 +494,6 @@ impl Scene {
             return Err(NO_TARGET);
         }
         if !target.can_be_drawn() {
-            // Only the devices on the processor could draw with palettes.
-            once("Direct3D cannot draw to surfaces with a palette".into());
             return Err(error(145));
         }
         let engine = owner.engine().ok_or(NO_CARD)?;
@@ -509,6 +510,7 @@ impl Scene {
                 target: target.clone(), textures: Default::default(), blocks: Vec::new(), recording: None,
                 viewport: ([0, 0, target.width, target.height], [0.0, 1.0]), volume: IDENTITY, projection: IDENTITY,
                 viewports: Vec::new(), current: None, lights: [0; 9], blend: (version < 3).then_some(2), begun: None,
+                picked: Vec::new(),
             }),
         });
         if version < 7 {
@@ -762,6 +764,12 @@ impl Scene {
         self.drawn();
         result
     }
+    pub fn copy_background_depth(&self, from: &Ref<Surface>) {
+        let depth = self.state().target.depth();
+        if depth.is_some_and(|to| to.copy_depth(from).is_none()) {
+            once("a background depth must have the size and the format of the depth buffer".into());
+        }
+    }
     /// Draws vertices from the memory of the program. Without `indices` one after another.
     pub fn draw(&self, primitive: u32, fvf: u32, vertices: &[u8], indices: Option<&[u16]>, flags: u32) -> Hresult {
         const NOT_LIT: u32 = 0x10;
@@ -786,10 +794,7 @@ impl Scene {
                 self.refresh_lights();
             }
         }
-        if engine.now(|s| s.fvf != fvf || s.declaration.is_some()) {
-            let dirty = dirty::SHADERS | dirty::VERTICES | dirty::VERTEX_CONSTANTS | dirty::STATE;
-            engine.set(Key::Declaration, dirty, |s| (s.declaration, s.fvf) = (None, fvf));
-        }
+        self.set_contents(fvf);
         let vertex_count = (vertices.len() / stride as usize) as u32;
         let result = unsafe {
             match indices {
@@ -819,27 +824,36 @@ impl Scene {
         ];
         (screen, h)
     }
-    /// Writes vertices that are in their place on the target already. Other parts are copied.
-    unsafe fn process(&self, from: &[u8], fvf: u32, to: usize, to_fvf: u32, count: usize) {
-        use crate::d3d9::shader::usage;
-        let ((elements, stride), (to_elements, to_stride)) = (elements_of(fvf), elements_of(to_fvf));
-        if self.engine.now(|s| s.render[rs::LIGHTING]) != 0 && fvf & 0x10 != 0 {
-            once("ProcessVertices does not calculate lights".into());
+    /// Writes vertices that are in their place on the target already, and maybe lit. Other parts are copied.
+    pub unsafe fn process(&self, from: &[u8], fvf: u32, to: usize, to_fvf: u32, count: usize, is_lit: bool) -> Hresult {
+        const ON_SCREEN: u32 = 4;
+        const NORMAL: u32 = 0x10;
+        let (stride, (elements, to_stride)) = (elements_of(fvf).1, elements_of(to_fvf));
+        if fvf & 0x400e == ON_SCREEN || stride == 0 {
+            return INVALID_PARAMETERS;
         }
-        for n in 0..count {
-            let vertex = &from[n * stride as usize..][..stride as usize];
-            let target = to + n * to_stride as usize;
-            for e in &to_elements {
-                let at = target + usize::from(e.offset);
-                if u32::from(e.usage) == usage::POSITION_T {
-                    let f = |i: usize| f32::from_le_bytes(vertex[i * 4..][..4].try_into().unwrap());
-                    (at as *mut [f32; 4]).write_unaligned(self.place([f(0), f(1), f(2)]).0);
-                    continue;
-                }
-                let Some(source) = elements.iter().find(|s| (s.usage, s.index) == (e.usage, e.index)) else { continue };
-                let len = e.format().map_or(0, |f| f.1).min(source.format().map_or(0, |f| f.1)) as usize;
-                std::ptr::copy_nonoverlapping(vertex[usize::from(source.offset)..].as_ptr(), at as *mut u8, len);
-            }
+        if count == 0 {
+            return S_OK;
+        }
+        let engine = &self.engine;
+        let is_lit = is_lit && fvf & NORMAL != 0;
+        if is_lit && self.version < 7 {
+            self.refresh_lights();
+        }
+        self.give_viewport();
+        self.set_contents(fvf);
+        let was_lit = engine.now(|s| s.render[rs::LIGHTING]);
+        engine.set_render(rs::LIGHTING as u32, is_lit as u32);
+        let (source, place) = (Source { bytes: from, stride }, Place { at: to, elements: &elements, stride: to_stride });
+        let done = engine.lock().process(engine, 0, count as u32, Some(source), place, true);
+        engine.set_render(rs::LIGHTING as u32, was_lit);
+        if done.is_some() { S_OK } else { E_FAIL }
+    }
+    /// What the next vertices contain.
+    fn set_contents(&self, fvf: u32) {
+        if self.engine.now(|s| s.fvf != fvf || s.declaration.is_some()) {
+            let dirty = dirty::SHADERS | dirty::VERTICES | dirty::VERTEX_CONSTANTS | dirty::STATE;
+            self.engine.set(Key::Declaration, dirty, |s| (s.declaration, s.fvf) = (None, fvf));
         }
     }
     /// The lights and the part of the target of an old viewport.
@@ -1409,7 +1423,7 @@ unsafe extern "win64" fn CreateExecuteBuffer(_this: D, desc: usize, out: *mut us
     let memory = if get(desc, 4) & HAS_MEMORY != 0 { get_address(desc, 16) } else { 0 };
     hand_out(Commands::new(get(desc, 12), memory), out)
 }
-unsafe extern "win64" fn Execute(this: D, commands: This<Commands>, viewport: This<Viewport>, _flags: u32) -> Hresult {
+unsafe fn execute(this: D, commands: This<Commands>, viewport: This<Viewport>, picks: Option<[f32; 2]>) -> Hresult {
     let (Some(commands), Some(viewport)) = (commands.get(), viewport.get()) else { return INVALID_PARAMETERS };
     let this = this.object();
     if !this.state().viewports.contains(&viewport) {
@@ -1417,16 +1431,29 @@ unsafe extern "win64" fn Execute(this: D, commands: This<Commands>, viewport: Th
     }
     viewport.belongs_to(Some(&this));
     this.use_viewport(&viewport);
-    commands.run(&this);
+    let found = commands.run(&this, picks);
+    if picks.is_some() {
+        this.state().picked = found;
+    }
     S_OK
 }
-unsafe extern "win64" fn Pick(_this: D, _commands: usize, _viewport: usize, _flags: u32, _part: usize) -> Hresult {
-    once("IDirect3DDevice::Pick is not supported".into());
-    UNSUPPORTED
+unsafe extern "win64" fn Execute(this: D, commands: This<Commands>, viewport: This<Viewport>, _flags: u32) -> Hresult {
+    execute(this, commands, viewport, None)
 }
-unsafe extern "win64" fn GetPickRecords(_this: D, count: *mut u32, _out: usize) -> Hresult {
-    if !count.is_null() {
-        *count = 0;
+/// Looks for triangles at a place of the target, and draws nothing. Only the first corner of the rectangle counts.
+unsafe extern "win64" fn Pick(this: D, commands: This<Commands>, viewport: This<Viewport>, _flags: u32, part: usize) -> Hresult {
+    let Some([x, y, ..]) = get_rect(part) else { return INVALID_PARAMETERS };
+    execute(this, commands, viewport, Some([x as f32, y as f32]))
+}
+/// D3DPICKRECORD: the command, where its data is in the buffer, and the depth.
+unsafe extern "win64" fn GetPickRecords(this: D, count: *mut u32, out: usize) -> Hresult {
+    if count.is_null() {
+        return INVALID_PARAMETERS;
+    }
+    let found = this.state().picked.clone();
+    let room = std::mem::replace(&mut *count, found.len() as u32) as usize;
+    if out != 0 {
+        found.iter().take(room).enumerate().for_each(|(i, record)| write_all(out + i * 12, record));
     }
     S_OK
 }

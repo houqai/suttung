@@ -838,7 +838,7 @@ unsafe extern "win64" fn _wcserror(code: c_int) -> *const u16 {
 }
 unsafe extern "win64" fn _strerror(prefix: Str) -> *const u8 {
     thread_local! { static TEXT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
-    let message = str_a(strerror(ERRNO.get()));
+    let message = str_a(strerror(errno()));
     let text = if prefix.is_null() { format!("{message}\n\0") } else { format!("{}: {message}\n\0", str_a(prefix)) };
     TEXT.with_borrow_mut(|out| {
         *out = text.into_bytes();

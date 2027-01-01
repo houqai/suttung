@@ -7,7 +7,7 @@ use crate::device::{self, Device};
 use crate::dxgi::{self, Adapter};
 use crate::resource::{self, create, Data, Desc, Dimension, View, ViewKind};
 use crate::state::{self, StreamDecl};
-use std::ffi::c_char;
+use std::ffi::{c_char, CStr, CString};
 
 pub const ID3D10_DEVICE: Guid = guid(0x9b7e4c0f, 0x342c, 0x4106, 0xa19f_4f2704f689f0);
 pub const ID3D10_DEVICE1: Guid = guid(0x9b7e4c8f, 0x342c, 0x4106, 0xa19f_4f2704f689f0);
@@ -408,15 +408,17 @@ pub unsafe extern "win64" fn CreateBlendState101(this: D, desc: *const u32, out:
     make::<Blend>(out, |out| CreateBlendState(this, desc, out))
 }
 pub unsafe extern "win64" fn GetBlendDesc10(this: This<Blend>, out: *mut BlendDesc10) {
-    let d = &this.desc;
+    out.write(blend_desc_10(&this.desc));
+}
+pub fn blend_desc_10(d: &BlendDesc<TargetBlend>) -> BlendDesc10 {
     let first = d.target(0);
-    out.write(BlendDesc10 {
+    BlendDesc10 {
         alpha_to_coverage: d.alpha_to_coverage,
         enabled: std::array::from_fn(|i| d.target(i).enabled),
         color: first.color,
         alpha: first.alpha,
         masks: std::array::from_fn(|i| d.target(i).mask),
-    });
+    }
 }
 pub unsafe extern "win64" fn CreateDepthStencilState10(this: D, desc: *const DepthDesc, out: *mut usize) -> Hresult {
     make::<Depth>(out, |out| CreateDepthStencilState(this, desc, out))
@@ -429,6 +431,65 @@ pub unsafe extern "win64" fn CreateSamplerState10(this: D, desc: *const SamplerD
 }
 pub unsafe extern "win64" fn CreateQuery10(this: D, desc: *const [u32; 2], out: *mut usize) -> Hresult {
     make::<Query>(out, |out| CreateQuery(this, desc, out))
+}
+
+// --- The same for effects, which make their objects themselves ---
+
+/// `streams` lists what goes to buffers, like `SV_Position.xyzw; 1:TEXCOORD0.xy`, and is empty for usual shaders.
+pub unsafe fn new_shader(device: &Ref<Device>, stage: usize, code: &[u8], streams: &CStr) -> Option<Ref<Shader>> {
+    let this = from_address::<Device>(device.address());
+    let (code, len) = (code.as_ptr(), code.len());
+    if streams.is_empty() {
+        return made(|out| match stage {
+            VERTEX => CreateVertexShader(this, code, len, 0, out),
+            PIXEL => CreatePixelShader(this, code, len, 0, out),
+            _ => CreateGeometryShader(this, code, len, 0, out),
+        }).ok();
+    }
+    let streams = streams.to_string_lossy();
+    let parts: Vec<(CString, u32, u32, &str)> = streams.split(';').map(str::trim).filter(|p| !p.is_empty()).filter_map(stream_part).collect();
+    let mut strides = [0; 4];
+    let entries: Vec<StreamDecl> = parts.iter().map(|(name, index, buffer, mask)| {
+        let start = "xyzw".find(&mask[..1]).or("rgba".find(&mask[..1])).unwrap_or(0);
+        strides[*buffer as usize] += mask.len() as u32 * 4;
+        // A gap has no name.
+        let name = if name.as_bytes() == b"$SKIP" { std::ptr::null() } else { name.as_ptr() };
+        StreamDecl { stream: 0, name, index: *index, start: start as u8, count: mask.len() as u8, buffer: *buffer as u8 }
+    }).collect();
+    let buffers = strides.iter().rposition(|s| *s != 0).map_or(0, |last| last + 1);
+    made(|out| state::create_stream_output(device, code, len, &entries, &strides[..buffers], 0, out)).ok()
+}
+/// The name, its number, the buffer, and the parts of the vector.
+fn stream_part(text: &str) -> Option<(CString, u32, u32, &str)> {
+    let (buffer, rest) = match text.split_once(':') {
+        Some((buffer, rest)) => (buffer.trim().parse().ok().filter(|b| *b < 4)?, rest.trim()),
+        None => (0, text),
+    };
+    let (name, mask) = rest.split_once('.').unwrap_or((rest, "xyzw"));
+    let mask = mask.trim();
+    let letters = name.trim_end_matches(|c: char| c.is_ascii_digit());
+    let index = name[letters.len()..].parse().unwrap_or(0);
+    (1..=4).contains(&mask.len()).then(|| Some((CString::new(letters).ok()?, index, buffer, mask)))?
+}
+#[cfg(test)]
+#[test]
+fn reads_stream_outputs() {
+    let part = |text| stream_part(text).map(|(name, index, buffer, mask)| (name.into_string().unwrap(), index, buffer, mask));
+    assert_eq!(part("SV_Position.xyz"), Some(("SV_Position".into(), 0, 0, "xyz")));
+    assert_eq!(part("1: TEXCOORD12.y"), Some(("TEXCOORD".into(), 12, 1, "y")));
+    assert_eq!((part("COLOR"), part("9:A.x"), part("A.")), (Some(("COLOR".into(), 0, 0, "xyzw")), None, None));
+}
+pub unsafe fn new_blend(device: &Ref<Device>, desc: &BlendDesc<TargetBlend>) -> Result<Ref<Blend>, Hresult> {
+    made(|out| CreateBlendState1(from_address(device.address()), desc, out))
+}
+pub unsafe fn new_depth(device: &Ref<Device>, desc: &DepthDesc) -> Result<Ref<Depth>, Hresult> {
+    made(|out| CreateDepthStencilState(from_address(device.address()), desc, out))
+}
+pub unsafe fn new_raster(device: &Ref<Device>, desc: &RasterDesc) -> Result<Ref<Raster>, Hresult> {
+    made(|out| CreateRasterizerState1(from_address(device.address()), desc, out))
+}
+pub unsafe fn new_sampler(device: &Ref<Device>, desc: &SamplerDesc) -> Result<Ref<Sampler>, Hresult> {
+    made(|out| CreateSamplerState(from_address(device.address()), desc, out))
 }
 
 // --- Other methods of the device ---

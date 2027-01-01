@@ -291,7 +291,8 @@ pub fn capabilities(is_eight: bool) -> [u32; 76] {
     let mut c = [0; 76];
     c[..53].copy_from_slice(&[
         1, 0, // real hardware, the first one
-        0x2_0000, 0x7002_0000, 0x3a0, 0x8000_000f, 1, 0x1b_bff0, 0x1e_cff2,
+        // The highest bits of the device are for curved surfaces.
+        0x2_0000, 0x7002_0000, 0x3a0, 0x8000_000f, 1, 0xfb_bff0, 0x1e_cff2,
         if is_eight { 0x0073_6191 } else { 0x0f73_2191 },
         0xff, 0x3fff, 0x3fff, 0xff, 0x8_4208, 0x1_ecc5, FILTERS, FILTERS, FILTERS, 0x3f, 0x3f, 0x1f,
         SIZE, SIZE, 2048, 8192, SIZE, 16, f(1e10), f(-32768.0), f(-32768.0), f(32768.0), f(32768.0), 0, 0x1ff,

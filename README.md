@@ -169,10 +169,11 @@ neither do games that need protection against cheating.
 - DLLs of C++/CLI, as long as only their machine code is used. There is no .NET.
 - Programs of 32 bits, with the functions that exist for the others.
 - Direct3D 9, 9Ex and 8: the fixed pipeline with lights, fog and texture stages, shaders up to model 3, state
-  blocks, multisampling and queries.
-- DirectDraw and Direct3D 1 to 7: surfaces with palettes, colour keys and clippers, small modes of the screen, execute
-  buffers, and viewports, lights and materials as objects.
-- Direct3D 10 and 10.1, as further interfaces of the objects of Direct3D 11.
+  blocks, multisampling, queries, curved patches, `ProcessVertices`, gamma, and presenting to other windows.
+- DirectDraw and Direct3D 1 to 7: surfaces with palettes, colour keys and clippers, overlays, small modes of the screen,
+  execute buffers, picking, gamma, and viewports, lights and materials as objects.
+- Direct3D 10 and 10.1, as further interfaces of the objects of Direct3D 11, with state blocks, descriptions of shaders,
+  and compiled effects with pools. Functions that compile shaders and effects use the `d3dcompiler_*.dll` of the program.
 - Direct3D 11 with feature level 11.0: vertex, geometry, pixel and compute shaders of models 4 and 5, all
   usual textures and buffers, unordered access views, atomic functions on textures, reading depth
   and stencil buffers, multisampling, queries, swap chains with HDR10 and scRGB, deferred contexts
@@ -230,11 +231,12 @@ neither do games that need protection against cheating.
   texture transitions within a command list, and copies of resources in the wrong state. It does
   not check most other misuse of the API.
 - OpenGL.
-- In DirectDraw and Direct3D up to version 7: overlays, lists of surfaces, duplicates that share their memory, drawing to
-  surfaces with a palette, picking, and lights in `ProcessVertices`. Files of `mmio` have no procedures of the program.
-- In Direct3D 10: effects, compiling shaders, state blocks, descriptions of shaders through `D3D10ReflectShader`,
-  counters, shared resources, and queries of pipeline statistics.
-- In Direct3D 9 and 8: patches, `ProcessVertices`, gamma, and presenting to another window.
+- In DirectDraw and Direct3D up to version 7: turning by 90 degrees in `Blt`, copying parts of depth buffers, and what was
+  drawn to a surface with a palette does not follow later changes of the palette. Files of `mmio` have no procedures of
+  the program.
+- In Direct3D 10: a compiler of our own, counters, shared resources, and queries of pipeline statistics.
+- In Direct3D 9 and 8: N-patches (`SetNPatchMode`).
+- `SetThreadContext`.
 - In DirectWrite: drawing text, fonts that a program brings along, and different styles in one layout.
 - Performance counters, other than the numbers of processes. Lists of processes only have the program
   itself and the one that has started it. Memory dumps.

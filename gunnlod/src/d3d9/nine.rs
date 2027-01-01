@@ -4,11 +4,13 @@ use super::common::*;
 use super::device::{constants_of, Device};
 use super::draw::dirty;
 use super::objects::{Declaration, Program, Query, VertexElement};
+use super::patches::*;
+use super::process::process_to_buffer;
 use super::resource::{self, *};
 use super::settings::*;
 use super::swap::{self, samples, Parameters, SwapChain};
 use crate::com::*;
-use crate::once;
+use crate::screen::Ramp;
 
 const DEVICE9: Guid = guid(0xd0223b96, 0xbf7a, 0x43fd, 0x92bd_a43b0d82b9eb);
 const DEVICE9_EX: Guid = guid(0xb18b10ce, 0x2649, 0x405a, 0x870f_95f777d4313a);
@@ -102,9 +104,15 @@ unsafe extern "win64" fn GetRasterStatus(_this: D, _chain: u32, out: *mut [u32; 
 unsafe extern "win64" fn SetDialogBoxMode(_this: D, _on: i32) -> Hresult {
     S_OK
 }
-unsafe extern "win64" fn SetGammaRamp(_this: D, _chain: u32, _flags: u32, _ramp: usize) {}
-unsafe extern "win64" fn GetGammaRamp(_this: D, _chain: u32, out: *mut [[u16; 256]; 3]) {
-    usual_ramp(out);
+unsafe extern "win64" fn SetGammaRamp(this: D, chain: u32, _flags: u32, ramp: *const Ramp) {
+    if let (Some(chain), Some(ramp)) = (this.chain(chain), ramp.as_ref()) {
+        chain.set_ramp(ramp);
+    }
+}
+unsafe extern "win64" fn GetGammaRamp(this: D, chain: u32, out: *mut Ramp) {
+    if let (Some(chain), Some(out)) = (this.chain(chain), out.as_mut()) {
+        *out = chain.ramp();
+    }
 }
 
 // --- New objects ---
@@ -296,10 +304,10 @@ unsafe extern "win64" fn DrawIndexedPrimitive(
     this.object().draw_indexed(primitive, base, start, count)
 }
 unsafe extern "win64" fn ProcessVertices(
-    _this: D, _start: u32, _to: u32, _count: u32, _buffer: usize, _declaration: usize, _flags: u32,
+    this: D, start: u32, to: u32, count: u32, buffer: This<resource::Buffer>, declaration: This<Declaration>, flags: u32,
 ) -> Hresult {
-    once("ProcessVertices is not supported".into());
-    INVALID_CALL
+    let Some(buffer) = buffer.get() else { return INVALID_CALL };
+    process_to_buffer(&this.object(), start, to, count, &buffer, declaration.get(), flags)
 }
 unsafe extern "win64" fn CreateVertexDeclaration(this: D, elements: *const VertexElement, out: *mut usize) -> Hresult {
     let (Some(elements), false) = (Declaration::read(elements), out.is_null()) else { return INVALID_CALL };

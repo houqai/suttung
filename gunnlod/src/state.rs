@@ -385,6 +385,11 @@ impl Shader {
         });
         Ref::new(Shader { owner: Owner::new(device), id: new_id(), stage, code, streams: None, hull: None })
     }
+    /// A geometry shader that only writes vertices to buffers.
+    pub fn with_streams(device: &Ref<Device>, code: Arc<Code>, streams: StreamOutput) -> Ref<Shader> {
+        let owner = Owner::new(device);
+        Ref::new(Shader { owner, id: new_id(), stage: Stage::Geometry, code, streams: Some(Arc::new(streams)), hull: None })
+    }
 }
 unsafe fn create_shader(this: This<Device>, stage: Stage, p: *const u8, len: usize, out: *mut usize) -> Hresult {
     let Some(code) = code(p, len) else { return E_INVALIDARG };

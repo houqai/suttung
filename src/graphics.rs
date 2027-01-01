@@ -50,9 +50,23 @@ use gunnlod::{
 // parameters: 8 D3D10CreateDeviceAndSwapChain
 // parameters: 9 D3D10CreateDeviceAndSwapChain1
 // parameters: 2 D3D10CreateBlob
+use gunnlod::{
+    D3D10CreateEffectFromMemory, D3D10CreateEffectPoolFromMemory, D3D10CreateStateBlock, D3D10ReflectShader,
+    D3D10StateBlockMaskDifference, D3D10StateBlockMaskDisableAll, D3D10StateBlockMaskDisableCapture, D3D10StateBlockMaskEnableAll,
+    D3D10StateBlockMaskEnableCapture, D3D10StateBlockMaskGetSetting, D3D10StateBlockMaskIntersect, D3D10StateBlockMaskUnion,
+};
 // parameters: 3 D3D10GetInputAndOutputSignatureBlob D3D10GetInputSignatureBlob D3D10GetOutputSignatureBlob
+// parameters: 3 D3D10CreateStateBlock D3D10ReflectShader D3D10StateBlockMaskDifference D3D10StateBlockMaskGetSetting
+// parameters: 3 D3D10StateBlockMaskIntersect D3D10StateBlockMaskUnion
+// parameters: 1 D3D10StateBlockMaskDisableAll D3D10StateBlockMaskEnableAll
+// parameters: 4 D3D10StateBlockMaskDisableCapture D3D10StateBlockMaskEnableCapture
+// parameters: 5 D3D10CreateEffectPoolFromMemory
+// parameters: 6 D3D10CreateEffectFromMemory
 api! {
-    lookup_d3d10: D3D10CreateDevice D3D10CreateDevice1 D3D10CreateDeviceAndSwapChain D3D10CreateDeviceAndSwapChain1
+    lookup_d3d10: D3D10CreateEffectFromMemory D3D10CreateEffectPoolFromMemory D3D10CreateStateBlock D3D10ReflectShader
+    D3D10StateBlockMaskDifference D3D10StateBlockMaskDisableAll D3D10StateBlockMaskDisableCapture D3D10StateBlockMaskEnableAll
+    D3D10StateBlockMaskEnableCapture D3D10StateBlockMaskGetSetting D3D10StateBlockMaskIntersect D3D10StateBlockMaskUnion
+D3D10CreateDevice D3D10CreateDevice1 D3D10CreateDeviceAndSwapChain D3D10CreateDeviceAndSwapChain1
     D3D10CreateBlob D3D10GetInputAndOutputSignatureBlob D3D10GetInputSignatureBlob D3D10GetOutputSignatureBlob
     D3D10GetVertexShaderProfile D3D10GetGeometryShaderProfile D3D10GetPixelShaderProfile
 }

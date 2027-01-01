@@ -98,7 +98,7 @@ static BUILTINS: [Builtin; 64] = [
     dll(&["ddraw"], graphics::lookup_ddraw),
     dll(&["d3d8"], graphics::lookup_d3d8),
     dll(&["d3d9"], graphics::lookup_d3d9),
-    dll(&["d3d10", "d3d10core", "d3d10_1", "d3d10_1core"], graphics::lookup_d3d10),
+    dll(&["d3d10", "d3d10core", "d3d10_1", "d3d10_1core"], |name| graphics::lookup_d3d10(name).or_else(|| crate::hlsl::lookup(name))),
     dll(&["d3d11"], graphics::lookup_d3d11),
     Builtin { names: &["d3d12"], lookup: graphics::lookup_d3d12, ordinals: graphics::D3D12_ORDINALS },
     dll(&["dxgi"], graphics::lookup_dxgi),

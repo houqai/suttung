@@ -5,7 +5,7 @@ use super::formats;
 use super::resource::*;
 use super::settings::*;
 use crate::com::*;
-use crate::{once, HOST};
+use crate::HOST;
 
 pub type D = This<Device>;
 
@@ -287,27 +287,8 @@ pub unsafe extern "win64" fn DrawIndexedPrimitiveUP(
 ) -> Hresult {
     this.object().draw_given_indexed(primitive, first, vertices, count, indices, format, data, stride)
 }
-unsafe fn no_patches() -> Hresult {
-    once("curved surfaces are not supported".into());
-    INVALID_CALL
-}
-pub unsafe extern "win64" fn DrawRectPatch(_this: D, _handle: u32, _segments: usize, _info: usize) -> Hresult {
-    no_patches()
-}
-pub unsafe extern "win64" fn DrawTriPatch(_this: D, _handle: u32, _segments: usize, _info: usize) -> Hresult {
-    no_patches()
-}
-pub unsafe extern "win64" fn DeletePatch(_this: D, _handle: u32) -> Hresult {
-    INVALID_CALL
-}
 pub fn desc(
     kind: u32, [width, height, depth]: [u32; 3], levels: u32, usage: u32, format: u32, pool: u32, samples: u32,
 ) -> TextureDesc {
     TextureDesc { kind, width, height, depth, levels, usage, format, pool, samples }
-}
-/// Straight lines from dark to bright. The screen does not take others.
-pub unsafe fn usual_ramp(out: *mut [[u16; 256]; 3]) {
-    if let Some(out) = out.as_mut() {
-        *out = [std::array::from_fn(|i| i as u16 * 0x101); 3];
-    }
 }

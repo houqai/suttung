@@ -96,7 +96,9 @@ pub mod has {
     pub const STAGE: u32 = 0x10_0000;
 }
 /// Numbers of the keys: for overlays and copies, both for the target and for the source.
+pub const OVERLAY_TARGET_KEY: usize = 0;
 pub const TARGET_KEY: usize = 1;
+pub const OVERLAY_SOURCE_KEY: usize = 2;
 pub const SOURCE_KEY: usize = 3;
 
 /// DDSURFACEDESC, or the longer DDSURFACEDESC2 of version 4 and later.

@@ -22,6 +22,8 @@ const ID3D11_DEPTH_STENCIL_VIEW: Guid = guid(0x9fdac92a, 0x1876, 0x48c3, 0xafad_
 const ID3D11_UNORDERED_ACCESS_VIEW: Guid = guid(0x28acf509, 0x7f5c, 0x48f6, 0x8611_f316010a6380);
 
 pub mod bind {
+    pub const CONSTANT_BUFFER: u32 = 4;
+    pub const SHADER_RESOURCE: u32 = 8;
     pub const RENDER_TARGET: u32 = 0x20;
     pub const DEPTH_STENCIL: u32 = 0x40;
     pub const UNORDERED_ACCESS: u32 = 0x80;

@@ -8,6 +8,7 @@ use super::{caps, error, get, has, put, Desc, INVALID_PARAMETERS, NOT_FOUND, UNS
 use crate::com::*;
 use crate::d3d9::device::Device;
 use crate::d3d9::swap::raster_status;
+use crate::screen::{usual_ramp, Ramp};
 use crate::{dxgi, once, HOST};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -29,6 +30,10 @@ pub struct DirectDraw {
     engine: OnceLock<Option<Ref<Device>>>,
     /// What programs know by a number, which counts from 1.
     handles: Mutex<Vec<Option<Handle>>>,
+    /// Those that the program has.
+    surfaces: Mutex<Vec<Back<Surface>>>,
+    /// What the program has set with `SetGammaRamp`.
+    ramp: Mutex<Option<Ramp>>,
 }
 #[derive(Clone, Copy, Default)]
 struct State {
@@ -97,7 +102,17 @@ impl DirectDraw {
     fn new() -> Ref<DirectDraw> {
         Ref::new(DirectDraw {
             state: Mutex::default(), stage: Arc::default(), engine: OnceLock::new(), handles: Mutex::default(),
+            surfaces: Mutex::default(), ramp: Mutex::new(None),
         })
+    }
+    /// The program has got a surface, or has let go of it.
+    pub fn list(&self, surface: &Back<Surface>, is_new: bool) {
+        let surface = surface.get();
+        let mut all = self.surfaces.lock().unwrap();
+        all.retain(|s| s.get() != surface);
+        if is_new {
+            all.push(Back::new(&surface));
+        }
     }
     fn state(&self) -> State {
         *self.state.lock().unwrap()
@@ -119,12 +134,22 @@ impl DirectDraw {
     pub fn engine(&self) -> Option<Ref<Device>> {
         self.engine.get_or_init(|| Device::for_directdraw().ok()).clone()
     }
+    pub fn ramp(&self) -> Ramp {
+        self.ramp.lock().unwrap().unwrap_or_else(usual_ramp)
+    }
+    /// How bright colours are as long as the window fills the screen.
+    pub fn set_ramp(&self, ramp: &Ramp) {
+        *self.ramp.lock().unwrap() = Some(*ramp);
+        crate::screen::set_ramp(self.window(), Some(ramp));
+    }
     fn leave_fullscreen(&self) {
         let (window, was) = {
             let mut state = self.state.lock().unwrap();
             (state.window, std::mem::take(&mut state.is_fullscreen))
         };
         if was {
+            *self.ramp.lock().unwrap() = None;
+            crate::screen::set_ramp(window, None);
             (HOST.get().unwrap().set_fullscreen)(window, false);
         }
     }
@@ -277,19 +302,55 @@ unsafe extern "win64" fn DuplicateSurface<const NEW: bool>(this: D, from: This<S
     if from.caps[0] & (caps::PRIMARY | caps::DEPTH | caps::TEXTURE | caps::TARGET) != 0 {
         return CANNOT;
     }
-    // Both should share their memory. Programs do that to have another colour key or palette for the same picture.
-    once("a duplicate of a surface gets memory of its own".into());
-    match Surface::create(&this.object(), from.desc()) {
-        Ok(new) => {
-            new.copy_all(&from);
-            new.give_as(surface_id(NEW), out);
-            S_OK
-        }
-        Err(e) => e,
-    }
+    // Programs do that to have another colour key or palette for the same picture.
+    let _ = this;
+    Surface::duplicate(&from).give_as(surface_id(NEW), out);
+    S_OK
 }
-unsafe extern "win64" fn EnumSurfaces<const NEW: bool>(_this: D, _flags: u32, _desc: usize, _context: usize, _function: usize) -> Hresult {
-    once("lists of surfaces are always empty".into());
+/// Lists the surfaces that exist, or answers whether one could be made.
+unsafe extern "win64" fn EnumSurfaces<const NEW: bool>(this: D, flags: u32, desc: usize, context: usize, function: usize) -> Hresult {
+    const MATCHING: u32 = 2;
+    const OTHERS: u32 = 4;
+    const COULD_BE: u32 = 8;
+    const COMPARED: u32 = has::WIDTH | has::HEIGHT | has::FORMAT | has::CAPS;
+    if function == 0 || flags & (MATCHING | OTHERS) != 0 && desc == 0 {
+        return INVALID_PARAMETERS;
+    }
+    let f = narrow::function_at::<unsafe extern "win64" fn(usize, usize, usize) -> i32>(function);
+    let wanted = (desc != 0).then(|| Desc::read(desc, NEW));
+    if flags & COULD_BE != 0 {
+        let Some(wanted) = wanted else { return INVALID_PARAMETERS };
+        if let Ok(new) = Surface::create(&this.object(), wanted) {
+            new.desc().lend(NEW, |desc| f(0, desc, context));
+        }
+        return S_OK;
+    }
+    let mut all: Vec<Ref<Surface>> = this.surfaces.lock().unwrap().iter().map(Back::get).collect();
+    let mut next = 0;
+    while let Some(surface) = all.get(next).cloned() {
+        next += 1;
+        // Lower levels and back buffers come along with the one that has them.
+        for other in surface.attached() {
+            if !all.contains(&other) {
+                all.push(other);
+            }
+        }
+        let has = surface.desc();
+        let fits = wanted.is_none_or(|w| {
+            let same = |flag: u32, is: bool| w.has & flag == 0 || is;
+            w.has & COMPARED != 0 && same(has::WIDTH, w.width == has.width) && same(has::HEIGHT, w.height == has.height)
+                && same(has::FORMAT, pixels::from_description(w.format) == Some(surface.format))
+                && same(has::CAPS, w.caps[0] & has.caps[0] == w.caps[0])
+        });
+        if flags & MATCHING != 0 && !fits || flags & OTHERS != 0 && fits {
+            continue;
+        }
+        let mut address = 0;
+        surface.give_as(surface_id(NEW), &mut address);
+        if has.lend(NEW, |desc| f(address, desc, context)) == 0 {
+            break;
+        }
+    }
     S_OK
 }
 unsafe extern "win64" fn GetGDISurface<const NEW: bool>(this: D, out: *mut usize) -> Hresult {
@@ -500,24 +561,32 @@ unsafe extern "win64" fn GetFourCCCodes(_this: D, count: *mut u32, out: usize) -
     S_OK
 }
 /// DDCAPS as far as it is not zero: places and values.
-fn capabilities() -> [(usize, u32); 27] {
+fn capabilities() -> [(usize, u32); 30] {
+    // Overlays, also with the formats of films and in all sizes.
+    const OVERLAYS: u32 = 0x800 | 0x2000 | 0x4000;
+    const MOST_OVERLAYS: u32 = 16;
     const CAPS: u32 = 1 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x8000 | 0x1_0000 | 0x2_0000 | 0x40_0000 | 0x400_0000 | 0x1000_0000
-        | 0x2000_0000 | 0x4000_0000 | 0x8000_0000;
+        | 0x2000_0000 | 0x4000_0000 | 0x8000_0000 | OVERLAYS;
     // No lock for the system, wide surfaces, in windows, frames without waiting, and textures that we look after.
-    const CAPS_2: u32 = 0x800 | 0x1000 | 0x8000 | 0x8_0000 | 0x40_0000 | 0x80_0000;
-    const KEYS: u32 = 1 | 0x200;
-    // Sizes of all kinds, and mirrors.
-    const EFFECTS: u32 = 0x3_fcf0;
+    // The brightness of the screen can change.
+    const CAPS_2: u32 = 0x800 | 0x1000 | 0x8000 | 0x2_0000 | 0x8_0000 | 0x40_0000 | 0x80_0000;
+    // For copies and for overlays, for the target and for the source.
+    const KEYS: u32 = 1 | 0x10 | 0x200 | 0x2000;
+    // Sizes of all kinds, and mirrors. The high ones are for overlays.
+    const EFFECTS: u32 = 0x3_fcf0 | 0x1ff8_0000;
     const PALETTES: u32 = 4 | 0x40;
     const SURFACES: u32 = caps::BACK_BUFFER | caps::COMPLEX | caps::FLIP | caps::FRONT_BUFFER | caps::PLAIN | caps::PRIMARY
-        | caps::SYSTEM_MEMORY | caps::TEXTURE | caps::TARGET | caps::VIDEO_MEMORY | caps::DEPTH | caps::MIPS | caps::LOCAL_MEMORY;
+        | caps::SYSTEM_MEMORY | caps::TEXTURE | caps::TARGET | caps::VIDEO_MEMORY | caps::DEPTH | caps::MIPS | caps::LOCAL_MEMORY
+        | caps::OVERLAY;
     // Of the 256 operations: black, a copy, and white.
     const COPY: (usize, u32) = (6, 1 << 12);
     const WHITE: (usize, u32) = (7, 1 << 31);
     let operations = |at: usize| [(at, 1), (at + COPY.0 * 4, COPY.1), (at + WHITE.0 * 4, WHITE.1)];
     let [a, b, c] = operations(100);
-    let between = CAPS & !(1 | 0x400 | 0x1_0000 | 0x2_0000);
+    let between = CAPS & !(1 | 0x400 | 0x1_0000 | 0x2_0000 | OVERLAYS);
     [
+        // The sizes of overlays count in thousandths.
+        (68, MOST_OVERLAYS), (136, 1), (140, 32000),
         (4, CAPS), (8, CAPS_2), (12, KEYS), (16, EFFECTS), (24, PALETTES), (56, 0x400 | 0x200 | 0x100), (60, video_memory()),
         (64, video_memory()), (76, pixels::codes().len() as u32), a, b, c, (132, SURFACES),
         // From memory to the graphics card, back, and inside of memory.

@@ -6,7 +6,8 @@ use super::resource::{kind, owned, usage, GetDevice, Owned, Texture, TextureDesc
 use crate::com::*;
 use crate::context::Region;
 use crate::dxgi::{self, Chain};
-use crate::{once, HOST};
+use crate::screen::{self, usual_ramp, Ramp};
+use crate::HOST;
 use std::sync::Mutex;
 
 const SWAP_CHAIN9: Guid = guid(0x794950f2, 0xadfc, 0x458a, 0x905e_10a10b0b503b);
@@ -94,6 +95,11 @@ struct State {
     chain: Ref<Chain>,
     is_fullscreen: bool,
     presents: u32,
+    ramp: Ramp,
+    /// For `Present` with the handle of another window.
+    others: Vec<(usize, Ref<Chain>)>,
+    /// What a window shows if the program has chosen a part of it, with the handle of the window.
+    canvas: Option<(usize, Ref<Texture>)>,
 }
 owned!(SwapChain);
 impl Class for SwapChain {
@@ -126,6 +132,7 @@ impl Drop for SwapChain {
 }
 fn leave_fullscreen(window: usize) {
     let host = HOST.get().unwrap();
+    screen::set_ramp(window, None);
     (host.set_mode)(None);
     (host.set_fullscreen)(window, false);
 }
@@ -172,7 +179,9 @@ impl SwapChain {
         complete(p)?;
         let buffer = new_buffer(device, p)?;
         let chain = dxgi::new_plain_chain(&device.eleven, p.window)?;
-        let state = State { parameters: *p, buffer, chain, is_fullscreen: false, presents: 0 };
+        let state = State {
+            parameters: *p, buffer, chain, is_fullscreen: false, presents: 0, ramp: usual_ramp(), others: Vec::new(), canvas: None,
+        };
         let chain = Ref::new(SwapChain {
             owner: Back::new(device), is_eight: device.is_eight, is_ex: device.is_ex, state: Mutex::new(state),
         });
@@ -192,6 +201,19 @@ impl SwapChain {
         } else if was {
             leave_fullscreen(p.window);
         }
+        self.use_ramp();
+    }
+    pub fn ramp(&self) -> Ramp {
+        self.state.lock().unwrap().ramp
+    }
+    pub fn set_ramp(&self, ramp: &Ramp) {
+        self.state.lock().unwrap().ramp = *ramp;
+        self.use_ramp();
+    }
+    /// Windows that do not fill the screen show their colours as they are.
+    fn use_ramp(&self) {
+        let state = self.state.lock().unwrap();
+        screen::set_ramp(state.parameters.window, Some(&state.ramp).filter(|_| state.is_fullscreen));
     }
     pub fn reset(&self, device: &Ref<Device>, p: &mut Parameters) -> Result<(), Hresult> {
         let window = self.state.lock().unwrap().parameters.window;
@@ -205,6 +227,7 @@ impl SwapChain {
         {
             let mut state = self.state.lock().unwrap();
             (state.parameters, state.buffer) = (*p, buffer);
+            (state.others, state.canvas) = (Vec::new(), None);
             if let Some(chain) = chain {
                 state.chain = chain;
             }
@@ -218,6 +241,37 @@ impl SwapChain {
     pub fn buffer(&self) -> Ref<Texture> {
         self.state.lock().unwrap().buffer.clone()
     }
+    /// The connection to another window than that of the device. Programs with several views have one of each.
+    fn chain_for(&self, window: usize) -> Result<Ref<Chain>, Hresult> {
+        if let Some((_, chain)) = self.state.lock().unwrap().others.iter().find(|(w, _)| *w == window) {
+            return Ok(chain.clone());
+        }
+        if (HOST.get().unwrap().client_size)(window) == (0, 0) {
+            return Err(INVALID_CALL);
+        }
+        let chain = dxgi::new_plain_chain(&self.owner.get().eleven, window).map_err(|_| INVALID_CALL)?;
+        self.state.lock().unwrap().others.push((window, chain.clone()));
+        Ok(chain)
+    }
+    /// Draws a frame to a part of a window. The rest keeps what it has.
+    fn draw_part(
+        &self, device: &Ref<Device>, window: usize, [width, height]: [u32; 2], frame: &Ref<Texture>, source: Option<Region>,
+        target: Region,
+    ) -> Option<Ref<crate::resource::Resource>> {
+        let known = self.state.lock().unwrap().canvas.take();
+        let canvas = match known.filter(|(w, t)| *w == window && t.size(0)[..2] == [width, height]) {
+            Some((_, canvas)) => canvas,
+            None => {
+                let p = Parameters { width, height, samples: 0, quality: 0, ..self.parameters() };
+                new_buffer(device, &p).ok()?
+            }
+        };
+        let target = Region { right: target.right.min(width), bottom: target.bottom.min(height), ..target };
+        blit::stretch(device, frame, 0, source, &canvas, 0, Some(target), false);
+        let resource = canvas.ready(None);
+        self.state.lock().unwrap().canvas = Some((window, canvas));
+        resource
+    }
     pub fn present(&self, source: Option<Region>, target: Option<Region>, window: usize) -> Hresult {
         const IMMEDIATE: u32 = 0x8000_0000;
         let (buffer, chain, p) = {
@@ -225,9 +279,12 @@ impl SwapChain {
             state.presents += 1;
             (state.buffer.clone(), state.chain.clone(), state.parameters)
         };
-        if window != 0 && window != p.window {
-            once("frames for other windows than that of the device go to the window of the device".into());
-        }
+        let (window, chain) = if window == 0 || window == p.window { (p.window, chain) } else {
+            match self.chain_for(window) {
+                Ok(chain) => (window, chain),
+                Err(e) => return e,
+            }
+        };
         let interval = match p.interval {
             IMMEDIATE => 0,
             n => n.clamp(1, 4),
@@ -236,8 +293,14 @@ impl SwapChain {
         let whole = Region { left: 0, top: 0, front: 0, right: p.width, bottom: p.height, back: 1 };
         let is_part = |r: &Region| (r.left, r.top, r.right, r.bottom) != (0, 0, p.width, p.height);
         let source = source.filter(is_part);
-        if target.is_some_and(|t| (t.left, t.top) != (0, 0)) {
-            once("frames always fill all of the window".into());
+        if let Some(target) = target {
+            let (width, height) = (HOST.get().unwrap().client_size)(window);
+            if (target.left, target.top, target.right, target.bottom) != (0, 0, width, height) && width > 0 && height > 0 {
+                if let Some(resource) = self.draw_part(&device, window, [width, height], &buffer, source, target) {
+                    chain.show(&resource, interval);
+                }
+                return S_OK;
+            }
         }
         let shown = match source {
             Some(part) if part.right <= whole.right && part.bottom <= whole.bottom && part.left < part.right && part.top < part.bottom => {

@@ -18,8 +18,30 @@ static int __cdecl handler(EXCEPTION_RECORD*r,void*f,CONTEXT*c,void*d){
  __asm__ volatile("movl %0,%%fs:0"::"r"(g.next):"memory");}while(0)
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){ if(m==WM_CREATE){CREATESTRUCTA*c=(void*)l; CHECK(c->cx==200&&c->lpCreateParams==(void*)0x1234);order+=100;} if(m==WM_USER) return w+l; return DefWindowProcA(h,m,w,l);}
 #include "menus.h"
+// A garbage collector wants to see the registers of a thread that stands still, in the program and in our functions.
+#define MARK 0x12345678
+static volatile int stop, turns; static HANDLE gate;
+static void spin(void){while(!stop)turns++;}
+static void allocate(void){while(!stop){HeapFree(GetProcessHeap(),0,HeapAlloc(GetProcessHeap(),0,100));turns++;}}
+static void sleeps(void){WaitForSingleObject(gate,INFINITE);}
+static DWORD WINAPI marked(void*f){__asm__ volatile("movl %1,%%ebx\n notl %%ebx\n call *%0\n xorl %%ebx,%%ebx"::"S"(f),"D"(~MARK):"eax","ebx","ecx","edx","memory");return 5;}
+static void test_contexts(void){
+ void(*all[])(void)={spin,allocate,sleeps}; gate=CreateEventA(0,TRUE,FALSE,0); CONTEXT c; MEMORY_BASIC_INFORMATION m;
+ for(int k=0;k<3;k++){ stop=turns=0; ResetEvent(gate); HANDLE h=CreateThread(0,0,marked,all[k],0,0); while(k<2&&!turns)Sleep(1); Sleep(5);
+  for(int i=0;i<50;i++){ c.ContextFlags=CONTEXT_CONTROL|CONTEXT_INTEGER; c.Dr7=77; CHECK(SuspendThread(h)==0); BOOL ok=GetThreadContext(h,&c); CHECK(ok&&c.Dr7==77);
+   CHECK(c.Eip>=0x10000&&VirtualQuery((void*)c.Esp,&m,sizeof m)&&m.State==MEM_COMMIT); int found=c.Ebx==MARK||c.Esi==MARK||c.Edi==MARK||c.Ebp==MARK;
+   if(ok)for(DWORD*p=(DWORD*)c.Esp,*end=(DWORD*)((char*)m.BaseAddress+m.RegionSize);p<end&&!found;p++)found=*p==MARK; CHECK(found); CHECK(ResumeThread(h)==1); Sleep(0);}
+  stop=1; SetEvent(gate); CHECK(WaitForSingleObject(h,5000)==0); CloseHandle(h);}
+ c.ContextFlags=CONTEXT_FULL; CHECK(GetThreadContext(GetCurrentThread(),&c)&&(DWORD)&c-c.Esp<0x10000&&c.SegCs&&c.SegDs);}
+// What belongs to a thread, and what comes from macOS, must lie where the program can reach it.
+static void test_addresses(void){
+ HMODULE c=LoadLibraryA("msvcrt.dll"); int*(__cdecl*err)(void)=(void*)GetProcAddress(c,"_errno"); char*(__cdecl*text)(int)=(void*)GetProcAddress(c,"strerror");
+ int*(__cdecl*local)(long*)=(void*)GetProcAddress(c,"localtime"); char*(__cdecl*as)(int*)=(void*)GetProcAddress(c,"asctime"); unsigned long*(__cdecl*dos)(void)=(void*)GetProcAddress(c,"__doserrno");
+ *err()=2; CHECK(*err()==2&&!lstrcmpA(text(2),"No such file or directory")); *dos()=3; CHECK(*dos()==3);
+ long noon=43200+86400*200; int*t=local(&noon); CHECK(t[5]==70&&t[4]==6); CHECK(as(t)[24]=='\n');
+ char*(WINAPI*ip)(DWORD)=(void*)GetProcAddress(LoadLibraryA("ws2_32.dll"),"inet_ntoa"); CHECK(!lstrcmpA(ip(0x0100007f),"127.0.0.1"));}
 void start(void){
- test_menus(); test_ole_arrays();
+ test_addresses(); test_menus(); test_ole_arrays(); test_contexts();
  tls=TlsAlloc(); HANDLE t[4]; for(int i=0;i<4;i++)t[i]=CreateThread(0,0,work,(void*)(i+1),0,0);
  CHECK(WaitForMultipleObjects(4,t,TRUE,5000)==0); CHECK(order==4); DWORD c; CHECK(GetExitCodeThread(t[2],&c)&&c==6);
  char*p=VirtualAlloc(0,100000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE); CHECK(p&&(DWORD)p<0x80000000); p[99999]=1;

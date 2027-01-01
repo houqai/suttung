@@ -1,10 +1,12 @@
 //! Surfaces: pictures in memory, with a texture on the graphics card if Direct3D needs one.
 use super::object::{depth_from, surface_id, DirectDraw};
-use super::pixels::{self, cut, Copy, Palette, Picture};
+use super::pixels::{self, cut, Copy, Layer, Palette, Picture};
 use super::scene::{self, Handle};
 use super::small::{usual, Clipper, Colors};
+use super::stage::{Order, Overlay};
 use super::{
-    caps, error, get, get_rect, has, put, Desc, INVALID_PARAMETERS, INVALID_RECT, NOT_FOUND, SOURCE_KEY, TARGET_KEY, UNSUPPORTED,
+    caps, error, get, get_rect, has, put, Desc, INVALID_PARAMETERS, INVALID_RECT, NOT_FOUND, OVERLAY_SOURCE_KEY, OVERLAY_TARGET_KEY,
+    SOURCE_KEY, TARGET_KEY, UNSUPPORTED,
 };
 use crate::com::*;
 use crate::context::Region;
@@ -13,9 +15,10 @@ use crate::d3d9::draw::Target;
 use crate::d3d9::formats::{self, A8R8G8B8, P8, R5G6B5, X1R5G5B5};
 use crate::d3d9::resource::{kind, lock, usage, Texture, TextureDesc, DEFAULT, MANAGED};
 use crate::metal::Pool;
+use crate::screen::Ramp;
 use crate::{once, HOST};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub const SURFACE1: Guid = guid(0x6c14db81, 0xa733, 0x11ce, 0xa521_0020af0be560);
 const SURFACE2: Guid = guid(0x57805885, 0x6eec, 0x11cf, 0x9441_a82303c10e27);
@@ -48,6 +51,10 @@ pub struct Surface {
     /// The number for Direct3D up to version 6.
     handle: AtomicU32,
     pub lod: AtomicU32,
+    /// A duplicate has a key and a palette of its own, but the pixels of another surface.
+    shares: Option<Ref<Surface>>,
+    /// For the list of all surfaces.
+    itself: OnceLock<Back<Surface>>,
     inner: Mutex<Inner>,
 }
 #[derive(Default)]
@@ -94,14 +101,14 @@ impl Class for Surface {
         interfaces!(Surface, "IDirectDrawSurface";
             [SURFACE1, SURFACE2, SURFACE3] {
                 AddAttachedSurface AddOverlayDirtyRect Blt BltBatch BltFast DeleteAttachedSurface (EnumAttachedSurfaces::<false>)
-                EnumOverlayZOrders Flip (GetAttachedSurface::<false>) GetBltStatus (GetCaps::<false>) GetClipper GetColorKey GetDC
+                (EnumOverlayZOrders::<false>) Flip (GetAttachedSurface::<false>) GetBltStatus (GetCaps::<false>) GetClipper GetColorKey GetDC
                 GetFlipStatus GetOverlayPosition GetPalette GetPixelFormat (GetSurfaceDesc::<false>) Initialize IsLost
                 (Lock::<false>) ReleaseDC Restore SetClipper SetColorKey SetOverlayPosition SetPalette Unlock UpdateOverlay
                 UpdateOverlayDisplay UpdateOverlayZOrder GetDDInterface PageLock PageUnlock (SetSurfaceDesc::<false>)
             }
             [SURFACE4, SURFACE7] {
                 AddAttachedSurface AddOverlayDirtyRect Blt BltBatch BltFast DeleteAttachedSurface (EnumAttachedSurfaces::<true>)
-                EnumOverlayZOrders Flip (GetAttachedSurface::<true>) GetBltStatus (GetCaps::<true>) GetClipper GetColorKey GetDC
+                (EnumOverlayZOrders::<true>) Flip (GetAttachedSurface::<true>) GetBltStatus (GetCaps::<true>) GetClipper GetColorKey GetDC
                 GetFlipStatus GetOverlayPosition GetPalette GetPixelFormat (GetSurfaceDesc::<true>) Initialize IsLost
                 (Lock::<true>) ReleaseDC Restore SetClipper SetColorKey SetOverlayPosition SetPalette Unlock UpdateOverlay
                 UpdateOverlayDisplay UpdateOverlayZOrder GetDDInterface PageLock PageUnlock (SetSurfaceDesc::<true>)
@@ -117,11 +124,17 @@ impl Class for Surface {
         if let Some(root) = &self.root {
             root.used(yes);
         }
+        if let Some(itself) = self.itself.get() {
+            self.owner.list(itself, yes);
+        }
         if yes {
             return;
         }
         if self.caps[0] & caps::PRIMARY != 0 {
             self.owner.stage.remove_primary();
+        }
+        if let Some(itself) = self.itself.get().filter(|_| self.caps[0] & caps::OVERLAY != 0) {
+            self.owner.stage.remove_overlay(&itself.get());
         }
         drop(self.owner.change_handle(self.handle.swap(0, SeqCst), None));
     }
@@ -137,24 +150,41 @@ impl Surface {
     fn new(
         owner: &Ref<DirectDraw>, size: [u32; 2], format: u32, caps: [u32; 4], place: Option<(&Ref<Surface>, u32)>,
     ) -> Ref<Surface> {
-        Ref::new(Surface {
+        Surface {
             owner: owner.clone(), width: size[0], height: size[1], format, caps, root: place.map(|(root, _)| Back::new(root)),
-            sub: place.map_or(0, |p| p.1), handle: AtomicU32::new(0), lod: AtomicU32::new(0), inner: Mutex::default(),
-        })
+            sub: place.map_or(0, |p| p.1), handle: AtomicU32::new(0), lod: AtomicU32::new(0), shares: None, itself: OnceLock::new(),
+            inner: Mutex::default(),
+        }.finish()
+    }
+    fn finish(self) -> Ref<Surface> {
+        let new = Ref::new(self);
+        _ = new.itself.set(Back::new(&new));
+        new
+    }
+    /// Another surface with the same pixels, for `DuplicateSurface`.
+    pub fn duplicate(from: &Ref<Surface>) -> Ref<Surface> {
+        let (keys, palette) = {
+            let inner = from.lock();
+            (inner.keys, inner.palette.clone())
+        };
+        Surface {
+            owner: from.owner.clone(), width: from.width, height: from.height, format: from.format, caps: from.caps, root: None, sub: 0,
+            handle: AtomicU32::new(0), lod: AtomicU32::new(0), shares: Some(from.shares.as_ref().unwrap_or(from).clone()),
+            itself: OnceLock::new(), inner: Mutex::new(Inner { keys, palette, ..Inner::default() }),
+        }.finish()
     }
     pub fn create(owner: &Ref<DirectDraw>, desc: Desc) -> Result<Ref<Surface>, Hresult> {
         const PRIMARY_EXISTS: Hresult = error(564);
         const INVALID_CAPS: Hresult = error(100);
         const INVALID_FORMAT: Hresult = error(145);
-        const NO_OVERLAYS: Hresult = error(260);
         const MOST: u32 = 16384;
         let mut c = desc.caps;
         let is_primary = c[0] & caps::PRIMARY != 0;
         if desc.has & has::CAPS == 0 {
             c[0] = caps::PLAIN;
         }
-        if c[0] & caps::OVERLAY != 0 {
-            return Err(NO_OVERLAYS);
+        if c[0] & caps::OVERLAY != 0 && c[0] & (caps::PRIMARY | caps::DEPTH | caps::TEXTURE | caps::SYSTEM_MEMORY) != 0 {
+            return Err(INVALID_CAPS);
         }
         let (screen_width, screen_height, bits) = owner.screen();
         let (mut width, mut height) = (desc.width, desc.height);
@@ -178,7 +208,7 @@ impl Surface {
         if c[0] & caps::FLIP != 0 && (c[0] & caps::COMPLEX == 0 || buffers == 0) {
             return Err(INVALID_CAPS);
         }
-        const KINDS: u32 = caps::PRIMARY | caps::TEXTURE | caps::DEPTH | caps::TARGET | caps::FLIP;
+        const KINDS: u32 = caps::PRIMARY | caps::TEXTURE | caps::DEPTH | caps::TARGET | caps::FLIP | caps::OVERLAY;
         if c[0] & KINDS == 0 {
             c[0] |= caps::PLAIN;
         }
@@ -255,6 +285,17 @@ impl Surface {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap()
     }
+    /// The same for the surface that has the pixels. Nobody may hold another lock of it.
+    fn pixels(&self) -> MutexGuard<'_, Inner> {
+        self.shares.as_ref().map_or(self, |s| s).lock()
+    }
+    /// The format of the texture that the graphics card draws to. It cannot draw numbers of a palette.
+    fn drawn_format(&self) -> u32 {
+        if self.format == P8 { formats::X8R8G8B8 } else { self.format }
+    }
+    pub fn attached(&self) -> Vec<Ref<Surface>> {
+        self.lock().attached.clone()
+    }
 }
 impl Ref<Surface> {
     /// All levels of the texture, in the order of Direct3D. Call this for the first one.
@@ -280,7 +321,7 @@ impl Surface {
         self.lock().palette.clone()
     }
     /// The colours for the numbers of its pixels. Surfaces without a palette use that of the screen.
-    fn colors(&self) -> Palette {
+    pub fn colors(&self) -> Palette {
         if self.format != P8 {
             return usual();
         }
@@ -294,9 +335,10 @@ impl Surface {
         pixels::is_depth(self.format)
     }
     pub fn desc(&self) -> Desc {
+        let known = self.pixels().content.row;
         let inner = self.lock();
         let is_packed = formats::of(self.format).is_some_and(|f| f.block > 1);
-        let row = if inner.content.row != 0 { inner.content.row } else { pixels::row(self.format, self.width) };
+        let row = if known != 0 { known } else { pixels::row(self.format, self.width) };
         let pitch = if is_packed { row * pixels::rows(self.format, self.height) } else { row };
         let mut desc = Desc {
             has: has::CAPS | has::HEIGHT | has::WIDTH | has::FORMAT | if is_packed { has::LINEAR_SIZE } else { has::PITCH },
@@ -333,14 +375,14 @@ impl Surface {
 
 impl Surface {
     pub fn newest(&self) -> Newest {
-        self.lock().content.newest
+        self.pixels().content.newest
     }
 }
 impl Ref<Surface> {
     /// The pixels in memory. Without `reads`, they will all be written, so nobody needs the old ones.
     pub fn in_memory(&self, reads: bool) -> Picture {
         let (is_outdated, at, row) = {
-            let mut inner = self.lock();
+            let mut inner = self.pixels();
             let content = &mut inner.content;
             if content.at == 0 {
                 content.row = pixels::row(self.format, self.width);
@@ -353,23 +395,34 @@ impl Ref<Surface> {
         };
         let picture = Picture { at, row, width: self.width, height: self.height, format: self.format };
         if is_outdated {
-            let target = self.root().lock().content.target.clone();
+            let target = self.root().pixels().content.target.clone();
             if let Some(target) = target.filter(|_| reads) {
+                let colors = (self.format == P8).then(|| self.colors());
                 target.read(self.sub, |from, from_row, _| {
+                    if let Some(colors) = &colors {
+                        let near = pixels::Nearest::new(colors);
+                        for (y, line) in from.chunks(from_row).take(self.height as usize).enumerate() {
+                            let to = unsafe { std::slice::from_raw_parts_mut((at + y * row) as *mut u8, self.width as usize) };
+                            for (to, color) in to.iter_mut().zip(line.chunks_exact(4)) {
+                                *to = near.of(u32::from_le_bytes(color.try_into().unwrap()));
+                            }
+                        }
+                        return;
+                    }
                     let len = from_row.min(row);
                     for (y, line) in from.chunks(from_row).take(pixels::rows(self.format, self.height)).enumerate() {
                         unsafe { std::ptr::copy_nonoverlapping(line.as_ptr(), (at + y * row) as *mut u8, len.min(line.len())) };
                     }
                 });
             }
-            self.lock().content.newest = Newest::Both;
+            self.pixels().content.newest = Newest::Both;
         }
         picture
     }
     /// The program or a copy has written to the memory.
     fn written(&self, part: [i32; 4]) {
         {
-            let mut inner = self.lock();
+            let mut inner = self.pixels();
             (inner.content.newest, inner.content.version) = (Newest::Memory, next_version());
         }
         self.changed(part);
@@ -377,7 +430,7 @@ impl Ref<Surface> {
     /// The graphics card has drawn to it.
     pub fn drawn(&self, part: [i32; 4]) {
         {
-            let mut inner = self.lock();
+            let mut inner = self.pixels();
             (inner.content.newest, inner.content.version) = (Newest::Texture, next_version());
         }
         self.changed(part);
@@ -387,6 +440,8 @@ impl Surface {
     fn changed(&self, part: [i32; 4]) {
         if self.caps[0] & caps::PRIMARY != 0 {
             self.owner.stage.changed(part);
+        } else if self.caps[0] & caps::OVERLAY != 0 {
+            self.owner.stage.overlay_changed();
         }
     }
     fn whole(&self) -> [i32; 4] {
@@ -394,7 +449,7 @@ impl Surface {
     }
     /// Whether the graphics card can draw to this format.
     pub fn can_be_drawn(&self) -> bool {
-        formats::of(self.format).is_some_and(|f| f.is_target() || f.is_depth())
+        formats::of(self.drawn_format()).is_some_and(|f| f.is_target() || f.is_depth())
     }
     fn texture_desc(&self, format: u32, levels: u32, usage: u32, pool: u32) -> TextureDesc {
         let kind = match self.caps {
@@ -409,7 +464,7 @@ impl Ref<Surface> {
     /// The texture that the graphics card draws to, with all that the program has written.
     pub fn for_drawing(&self) -> Option<Target> {
         let root = self.root();
-        let known = root.lock().content.target.clone();
+        let known = root.pixels().content.target.clone();
         let texture = match known {
             Some(t) => t,
             None => {
@@ -418,9 +473,9 @@ impl Ref<Surface> {
                 }
                 let usage = if self.is_depth() { usage::DEPTH_STENCIL } else { usage::RENDER_TARGET };
                 let sides = if root.caps[1] & caps::CUBE != 0 { 6 } else { 1 };
-                let desc = root.texture_desc(root.format, root.levels().len() as u32 / sides, usage, DEFAULT);
+                let desc = root.texture_desc(root.drawn_format(), root.levels().len() as u32 / sides, usage, DEFAULT);
                 let new = Texture::new(&root.owner.engine()?, desc).ok()?;
-                root.lock().content.target = Some(new.clone());
+                root.pixels().content.target = Some(new.clone());
                 new
             }
         };
@@ -435,22 +490,29 @@ impl Ref<Surface> {
         let from = self.in_memory(true);
         if let Ok(to) = texture.lock(self.sub, None, lock::DISCARD) {
             let len = from.row.min(to.row as usize);
+            let colors = (self.format == P8).then(|| self.colors());
             for y in 0..pixels::rows(self.format, self.height) {
-                unsafe { std::ptr::copy_nonoverlapping((from.at + y * from.row) as *const u8, (to.at + y * to.row as usize) as *mut u8, len) };
+                let line = to.at + y * to.row as usize;
+                unsafe {
+                    match &colors {
+                        Some(colors) => from.colors(0, y, colors, std::slice::from_raw_parts_mut(line as *mut u32, self.width as usize)),
+                        None => std::ptr::copy_nonoverlapping((from.at + y * from.row) as *const u8, line as *mut u8, len),
+                    }
+                }
             }
             texture.unlock(self.sub);
         }
-        self.lock().content.newest = Newest::Both;
+        self.pixels().content.newest = Newest::Both;
     }
     /// The texture for shaders. Texels with the colour of the key get an alpha of 0. Call this for the first level.
     pub fn for_reading(&self, key: Option<u32>) -> Option<Ref<Texture>> {
-        let has_target = self.lock().content.target.is_some();
+        let has_target = self.pixels().content.target.is_some();
         let levels = self.levels();
         if has_target && key.is_none() {
             levels.iter().for_each(|l| _ = l.for_drawing());
-            return self.lock().content.target.clone();
+            return self.pixels().content.target.clone();
         }
-        let changes = key.is_some() || self.format == P8;
+        let changes = key.is_some() || self.format == P8 || pixels::is_video(self.format);
         let palette = if self.format != P8 {
             0
         } else {
@@ -474,7 +536,7 @@ impl Ref<Surface> {
         }
         let colors = if changes { Some(self.colors()) } else { None };
         for (level, known) in levels.iter().zip(&mut copied.versions) {
-            let version = level.lock().content.version;
+            let version = level.pixels().content.version;
             if *known == Some(version) {
                 continue;
             }
@@ -609,7 +671,7 @@ impl Ref<Surface> {
             self.written(part);
         }
     }
-    fn copy_depth(&self, from: &Ref<Surface>) -> Option<()> {
+    pub fn copy_depth(&self, from: &Ref<Surface>) -> Option<()> {
         if (self.format, self.width, self.height) != (from.format, from.width, from.height) {
             return None;
         }
@@ -783,6 +845,11 @@ unsafe extern "win64" fn Flip(this: S, wanted: S, flags: u32) -> Hresult {
     if this.caps[0] & caps::PRIMARY != 0 {
         let wait = if flags & WITHOUT_WAITING != 0 { 0 } else { (flags >> 24 & 7).clamp(1, 4) };
         this.owner.stage.show(wait);
+    } else if this.caps[0] & caps::OVERLAY != 0 {
+        this.owner.stage.overlay_changed();
+        if flags & WITHOUT_WAITING == 0 {
+            super::stage::wait_for_screen();
+        }
     }
     S_OK
 }
@@ -803,7 +870,7 @@ unsafe extern "win64" fn Lock<const NEW: bool>(this: S, part: usize, out: usize,
     let picture = this.in_memory(flags & DISCARD == 0 || part.is_some());
     if flags & READ_ONLY == 0 {
         // Some programs go on writing after `Unlock`, and threads may look at the surface before it.
-        this.lock().content.newest = Newest::Memory;
+        this.pixels().content.newest = Newest::Memory;
     }
     let f = formats::of(this.format);
     let (block, bytes) = f.map_or((1, 4), |f| (f.block as usize, f.bytes as usize));
@@ -907,7 +974,7 @@ unsafe extern "win64" fn SetSurfaceDesc<const NEW: bool>(this: S, desc: usize, _
         return INVALID_PARAMETERS;
     }
     {
-        let mut inner = this.lock();
+        let mut inner = this.pixels();
         inner.content.at = desc.memory;
         inner.content.row = if desc.has & has::PITCH != 0 { desc.pitch as usize } else { pixels::row(this.format, this.width) };
     }
@@ -1084,36 +1151,161 @@ unsafe extern "win64" fn EnumAttachedSurfaces<const NEW: bool>(this: S, context:
     S_OK
 }
 
-// --- What is never there ---
+// --- Overlays ---
 
 const NOT_AN_OVERLAY: Hresult = error(580);
-unsafe extern "win64" fn AddOverlayDirtyRect(_this: S, _part: usize) -> Hresult {
-    UNSUPPORTED
+const NOT_VISIBLE: Hresult = error(577);
+const NO_TARGET: Hresult = error(578);
+impl Surface {
+    fn is_overlay(&self) -> bool {
+        self.caps[0] & caps::OVERLAY != 0
+    }
 }
-unsafe extern "win64" fn EnumOverlayZOrders(_this: S, _flags: u32, _context: usize, _function: usize) -> Hresult {
+/// An overlay that the program sees at the moment.
+fn visible(this: S) -> Result<Overlay, Hresult> {
+    if !this.is_overlay() {
+        return Err(NOT_AN_OVERLAY);
+    }
+    this.owner.stage.overlay(&this.object()).filter(|o| o.is_visible).ok_or(NOT_VISIBLE)
+}
+unsafe extern "win64" fn AddOverlayDirtyRect(this: S, _part: usize) -> Hresult {
+    if !this.is_overlay() {
+        return NOT_AN_OVERLAY;
+    }
+    this.owner.stage.overlay_changed();
     S_OK
 }
-unsafe extern "win64" fn GetOverlayPosition(_this: S, _x: usize, _y: usize) -> Hresult {
-    NOT_AN_OVERLAY
+unsafe extern "win64" fn UpdateOverlayDisplay(this: S, _flags: u32) -> Hresult {
+    AddOverlayDirtyRect(this, 0)
 }
-unsafe extern "win64" fn SetOverlayPosition(_this: S, _x: i32, _y: i32) -> Hresult {
-    NOT_AN_OVERLAY
-}
-unsafe extern "win64" fn UpdateOverlay(_this: S, _from: usize, _target: usize, _to: usize, _flags: u32, _effects: usize) -> Hresult {
-    NOT_AN_OVERLAY
-}
-unsafe extern "win64" fn UpdateOverlayDisplay(_this: S, _flags: u32) -> Hresult {
-    UNSUPPORTED
-}
-unsafe extern "win64" fn UpdateOverlayZOrder(_this: S, _flags: u32, _other: usize) -> Hresult {
-    NOT_AN_OVERLAY
-}
-unsafe extern "win64" fn GetGammaRamp(_this: S, _flags: u32, out: *mut [[u16; 256]; 3]) -> Hresult {
-    crate::d3d9::common::usual_ramp(out);
+/// Lists them from the back to the front, or the other way round.
+unsafe extern "win64" fn EnumOverlayZOrders<const NEW: bool>(this: S, flags: u32, context: usize, function: usize) -> Hresult {
+    const FROM_FRONT: u32 = 1;
+    if function == 0 || flags > FROM_FRONT {
+        return INVALID_PARAMETERS;
+    }
+    let f = narrow::function_at::<unsafe extern "win64" fn(usize, usize, usize) -> i32>(function);
+    let mut all = this.owner.stage.overlays();
+    if flags == FROM_FRONT {
+        all.reverse();
+    }
+    for overlay in all {
+        let mut address = 0;
+        overlay.surface.give_as(surface_id(NEW), &mut address);
+        if overlay.surface.desc().lend(NEW, |desc| f(address, desc, context)) == 0 {
+            break;
+        }
+    }
     S_OK
 }
-unsafe extern "win64" fn SetGammaRamp(_this: S, _flags: u32, _ramp: usize) -> Hresult {
-    once("the brightness of the screen cannot be changed".into());
+unsafe extern "win64" fn GetOverlayPosition(this: S, x: *mut i32, y: *mut i32) -> Hresult {
+    if x.is_null() || y.is_null() {
+        return INVALID_PARAMETERS;
+    }
+    match visible(this) {
+        Ok(overlay) => {
+            (*x, *y) = (overlay.layer.target[0], overlay.layer.target[1]);
+            S_OK
+        }
+        Err(e) => e,
+    }
+}
+unsafe extern "win64" fn SetOverlayPosition(this: S, x: i32, y: i32) -> Hresult {
+    const INVALID_POSITION: Hresult = error(579);
+    let mut overlay = match visible(this) {
+        Ok(overlay) => overlay,
+        Err(e) => return e,
+    };
+    let Some(primary) = this.owner.stage.primary() else { return NO_TARGET };
+    let [left, top, right, bottom] = overlay.layer.target;
+    let moved = [x, y, x.saturating_add(right - left), y.saturating_add(bottom - top)];
+    if !is_inside(moved, &primary) {
+        return INVALID_POSITION;
+    }
+    overlay.layer.target = moved;
+    this.owner.stage.set_overlay(overlay);
+    S_OK
+}
+unsafe extern "win64" fn UpdateOverlay(this: S, from: usize, target: S, to: usize, flags: u32, effects: usize) -> Hresult {
+    const HIDE: u32 = 0x200;
+    const TARGET_KEY: u32 = 0x400;
+    const OTHER_TARGET_KEY: u32 = 0x800;
+    const SOURCE_KEY: u32 = 0x1000;
+    const OTHER_SOURCE_KEY: u32 = 0x2000;
+    const SHOW: u32 = 0x4000;
+    const EFFECTS: u32 = 0x8_0000;
+    const KEY_MISSING: Hresult = error(215);
+    if !this.is_overlay() {
+        return NOT_AN_OVERLAY;
+    }
+    let this = this.object();
+    let stage = &this.owner.stage;
+    let known = stage.overlay(&this);
+    if flags & HIDE != 0 {
+        if let Some(known) = known {
+            stage.set_overlay(Overlay { is_visible: false, ..known });
+        }
+        return S_OK;
+    }
+    if flags & (EFFECTS | OTHER_TARGET_KEY | OTHER_SOURCE_KEY) != 0 && effects == 0 {
+        return INVALID_PARAMETERS;
+    }
+    let Some(target) = target.get().filter(|t| t.caps[0] & caps::PRIMARY != 0) else { return NO_TARGET };
+    let (source, place) = (get_rect(from).unwrap_or(this.whole()), get_rect(to).unwrap_or(target.whole()));
+    // Programs cut it themselves where it reaches past the screen.
+    if !is_inside(source, &this) || !is_inside(place, &target) {
+        return INVALID_RECT;
+    }
+    // Two addresses lie in front of the keys.
+    let key_at = if narrow::is_on() { 32 } else { 48 };
+    let key = |own: u32, other: u32, surface: &Surface, number: usize, offset: usize| match flags {
+        f if f & other != 0 => Ok(Some([get(effects, offset), get(effects, offset + 4)])),
+        f if f & own != 0 => surface.lock().keys[number].map(Some).ok_or(KEY_MISSING),
+        _ => Ok(None),
+    };
+    let target_key = key(TARGET_KEY, OTHER_TARGET_KEY, &target, OVERLAY_TARGET_KEY, key_at);
+    let source_key = key(SOURCE_KEY, OTHER_SOURCE_KEY, &this, OVERLAY_SOURCE_KEY, key_at + 8);
+    let (target_key, source_key) = match (target_key, source_key) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    const LEFT_TO_RIGHT: u32 = 2;
+    const UPSIDE_DOWN: u32 = 4;
+    let effects = if flags & EFFECTS != 0 { get(effects, key_at + 16) } else { 0 };
+    let mirrored = [effects & LEFT_TO_RIGHT != 0, effects & UPSIDE_DOWN != 0];
+    let is_visible = flags & SHOW != 0 || known.is_some_and(|k| k.is_visible);
+    let layer = Layer { source, target: place, source_key, target_key, mirrored };
+    stage.set_overlay(Overlay { surface: this.clone(), layer, is_visible });
+    S_OK
+}
+unsafe extern "win64" fn UpdateOverlayZOrder(this: S, flags: u32, other: S) -> Hresult {
+    if !this.is_overlay() {
+        return NOT_AN_OVERLAY;
+    }
+    let order = match (flags, other.get()) {
+        (0, _) => Order::Front,
+        (1, _) => Order::Back,
+        (2, _) => Order::Forward,
+        (3, _) => Order::Backward,
+        (4, Some(other)) => Order::Above(other),
+        (5, Some(other)) => Order::Below(other),
+        _ => return INVALID_PARAMETERS,
+    };
+    if this.owner.stage.order_overlay(&this.object(), order) { S_OK } else { NOT_VISIBLE }
+}
+unsafe extern "win64" fn GetGammaRamp(this: S, _flags: u32, out: *mut Ramp) -> Hresult {
+    let Some(out) = out.as_mut() else { return INVALID_PARAMETERS };
+    *out = this.owner.ramp();
+    S_OK
+}
+unsafe extern "win64" fn SetGammaRamp(this: S, _flags: u32, ramp: *const Ramp) -> Hresult {
+    const NOT_EXCLUSIVE: Hresult = error(581);
+    let Some(ramp) = ramp.as_ref() else { return INVALID_PARAMETERS };
+    if !this.owner.is_fullscreen() {
+        return NOT_EXCLUSIVE;
+    }
+    this.owner.set_ramp(ramp);
+    this.owner.stage.overlay_changed();
     S_OK
 }
 
@@ -1149,11 +1341,11 @@ unsafe extern "win64" fn GetUniquenessValue(this: S, out: *mut u32) -> Hresult {
     if out.is_null() {
         return INVALID_PARAMETERS;
     }
-    *out = this.lock().content.version;
+    *out = this.pixels().content.version;
     S_OK
 }
 unsafe extern "win64" fn ChangeUniquenessValue(this: S) -> Hresult {
-    this.lock().content.version = next_version();
+    this.pixels().content.version = next_version();
     S_OK
 }
 unsafe extern "win64" fn SetPriority(_this: S, _priority: u32) -> Hresult {

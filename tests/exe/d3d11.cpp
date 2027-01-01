@@ -1332,6 +1332,14 @@ static void swap_chain() {
         widest = std::max(widest, sizes[i].Width);
     }
     CHECK(widest >= UINT(GetSystemMetrics(SM_CXSCREEN)));
+    static DXGI_GAMMA_CONTROL_CAPABILITIES curves;
+    static DXGI_GAMMA_CONTROL gamma;
+    CHECK(output->GetGammaControlCapabilities(&curves) == S_OK && curves.NumGammaControlPoints == 1025 && curves.ControlPointPositions[1024] == 1);
+    CHECK(output->GetGammaControl(&gamma) == S_OK && gamma.Scale.Green == 1 && gamma.GammaCurve[512].Blue == 0.5f);
+    gamma.Offset.Red = 0.25f;
+    CHECK(output->SetGammaControl(&gamma) == S_OK);
+    gamma = {};
+    CHECK(output->GetGammaControl(&gamma) == S_OK && gamma.Offset.Red == 0.25f && gamma.GammaCurve[1024].Red == 1);
     Ptr<IDXGIOutput6> newest;
     DXGI_OUTPUT_DESC old_desc;
     DXGI_OUTPUT_DESC1 desc1;

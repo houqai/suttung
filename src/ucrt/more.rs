@@ -653,7 +653,8 @@ pub unsafe extern "win64" fn __sys_errlist() -> *mut *mut c_char {
     static TABLE: LazyLock<[usize; 43]> = LazyLock::new(|| unsafe {
         let mut table = [0usize; 43];
         for (code, entry) in table.iter_mut().enumerate() {
-            *entry = strerror(code as c_int) as usize;
+            // The next call overwrites the text.
+            *entry = CStr::from_ptr(strerror(code as c_int)).to_owned().into_raw() as usize;
         }
         table
     });
@@ -661,7 +662,7 @@ pub unsafe extern "win64" fn __sys_errlist() -> *mut *mut c_char {
 }
 pub unsafe extern "win64" fn __doserrno() -> *mut u32 {
     thread_local! {
-        static CODE: Cell<u32> = const { Cell::new(0) };
+        static CODE: &'static Cell<u32> = super::lasting(Cell::new(0));
     }
     CODE.with(|c| c.as_ptr())
 }
@@ -1204,9 +1205,10 @@ pub unsafe extern "win64" fn _localtime64_s(out: *mut [c_int; 9], t: *const i64)
 /// Such as "Wed Jan 02 02:03:55 1980\n".
 pub unsafe extern "win64" fn asctime(t: *const [c_int; 9]) -> *const c_char {
     thread_local! {
-        static TEXT: RefCell<[c_char; 32]> = const { RefCell::new([0; 32]) };
+        static TEXT: &'static RefCell<[c_char; 32]> = super::lasting(RefCell::new([0; 32]));
     }
-    TEXT.with_borrow_mut(|text| {
+    TEXT.with(|text| {
+        let mut text = text.borrow_mut();
         c::strftime(text.as_mut_ptr(), text.len(), c"%a %b %d %H:%M:%S %Y\n".as_ptr(), &full_tm(t));
         text.as_ptr()
     })
