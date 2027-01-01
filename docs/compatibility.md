@@ -42,7 +42,8 @@ What Suttung can do, and what it cannot do yet. It changes quickly.
   full-screen window gets native full screen, and Control+Command+F changes the full-screen mode.
 - The main screen and its current resolution, refresh rate and SDR color format through `QueryDisplayConfig`
   and `DisplayConfigGetDeviceInfo`. Programs can choose another resolution: the Mac keeps its own one, and the
-  windows of the program are stretched.
+  windows of the program are stretched. A borderless game window in the corner of the screen, as large as one of its
+  resolutions, is stretched over the whole screen too.
 - Drawing with GDI: shapes, bitmaps, text, regions.
 - Sound output through `waveOut`, WASAPI, DirectSound with places in space, sounds of DirectMusic, files of `mmio`, and texts on the clipboard, shared with macOS.
 - Resources of programs, asynchronous file access, completion ports, timers.

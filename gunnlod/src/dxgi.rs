@@ -286,13 +286,31 @@ type Mode<const N: usize> = [u32; N];
 /// Width, height and refresh rate. Unity asks several times for each frame, and macOS asks another
 /// process each time, so an answer is good for a moment.
 fn screen() -> (u32, u32, u32) {
-    static LAST: Mutex<Option<(Instant, (u32, u32, u32))>> = Mutex::new(None);
     const MOMENT: Duration = Duration::from_millis(250);
-    let mut last = LAST.lock().unwrap();
+    let mut last = LAST_SCREEN.lock().unwrap();
     match *last {
         Some((time, screen)) if time.elapsed() < MOMENT => screen,
         _ => last.insert((Instant::now(), (HOST.get().unwrap().screen)())).1,
     }
+}
+static LAST_SCREEN: Mutex<Option<(Instant, (u32, u32, u32))>> = Mutex::new(None);
+
+/// In full screen, the screen takes the size of the buffers, or the nearest one that it has. Programs count on that:
+/// they take the place of the cursor on the screen for a place in their picture. None gives the usual size back.
+fn set_mode(size: Option<(u32, u32)>) {
+    let size = size.map(|size| nearest_mode(size, &modes()));
+    (HOST.get().unwrap().set_mode)(size);
+    *LAST_SCREEN.lock().unwrap() = None;
+}
+fn nearest_mode(size: (u32, u32), all: &[(u32, u32)]) -> (u32, u32) {
+    all.iter().copied().min_by_key(|m| m.0.abs_diff(size.0) + m.1.abs_diff(size.1)).unwrap_or(size)
+}
+#[test]
+fn modes_for_buffers() {
+    let all = [(640, 480), (1280, 720), (1344, 840), (2600, 1626)];
+    assert_eq!(nearest_mode((1344, 840), &all), (1344, 840));
+    assert_eq!(nearest_mode((100, 50), &all), (640, 480));
+    assert_eq!(nearest_mode((3840, 2160), &all), (2600, 1626));
 }
 /// All sizes that the screen can have, and common ones that fit. A smaller size that the program has chosen must not
 /// take the larger ones from this list, or it could never go back.
@@ -548,6 +566,10 @@ impl Drop for Chain {
     fn drop(&mut self) {
         if let Some(screen) = self.screen.take() {
             (HOST.get().unwrap().remove_layer)(screen.layer.clone());
+        }
+        // Programs should leave full screen before this, but the screen must not stay small if they forget it.
+        if self.state.get_mut().unwrap().fullscreen {
+            set_mode(None);
         }
     }
 }
@@ -867,8 +889,16 @@ unsafe extern "win64" fn ResizeTarget(this: This<Chain>, mode: *const Mode<7>) -
         return DXGI_ERROR_INVALID_CALL;
     }
     let [width, height, ..] = *mode;
-    // The screen always keeps its mode, and frames are stretched to it.
-    if width != 0 && height != 0 && !this.state.lock().unwrap().fullscreen {
+    if width != 0 && height != 0 {
+        // The program gets messages about it, so the lock must be free.
+        let is_fullscreen = this.state.lock().unwrap().fullscreen;
+        let (width, height) = if is_fullscreen {
+            set_mode(Some((width, height)));
+            let now = screen();
+            (now.0, now.1)
+        } else {
+            (width, height)
+        };
         (HOST.get().unwrap().resize)(this.window, width, height);
     }
     S_OK
@@ -879,7 +909,12 @@ unsafe extern "win64" fn SetFullscreenState(this: This<Chain>, on: i32, target: 
         return DXGI_ERROR_INVALID_CALL;
     }
     // The program gets messages about it, so the lock must be free.
-    if std::mem::replace(&mut this.state.lock().unwrap().fullscreen, on) != on {
+    let (was, size) = {
+        let mut state = this.state.lock().unwrap();
+        (std::mem::replace(&mut state.fullscreen, on), (state.desc.width, state.desc.height))
+    };
+    if was != on {
+        set_mode(on.then_some(size));
         (HOST.get().unwrap().set_fullscreen)(this.window, on);
     }
     S_OK

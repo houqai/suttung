@@ -938,8 +938,12 @@ fn set_position(hwnd: Hwnd, after: Hwnd, r: Rect, flags: u32, by_user: bool) -> 
     if let Some(native) = native {
         let minimized = state().windows.get(&hwnd).is_some_and(|w| w.style & WS_MINIMIZE != 0);
         let raised = flags & SWP_NOZORDER == 0 && matches!(after, HWND_TOPMOST | HWND_NOTOPMOST);
-        if !by_user && !minimized && (moved || sized || raised || flags & SWP_FRAMECHANGED != 0) {
+        let stretched = !by_user && !minimized && graphics::stretch(hwnd);
+        if !by_user && !minimized && (moved || sized || raised || stretched || flags & SWP_FRAMECHANGED != 0) {
             cocoa::place(native, client, frame);
+        }
+        if stretched {
+            input::find_cursor();
         }
         if !minimized {
             paint::fit_surface(hwnd);

@@ -225,7 +225,7 @@ impl Frame {
 }
 /// Native full screen needs a resizable window, even when Windows made it a borderless popup.
 fn style_for(frame: Frame, client: Rect, current: usize) -> usize {
-    style_for_screen(frame, client, current, screen())
+    style_for_screen(frame, client, current, shown())
 }
 fn style_for_screen(frame: Frame, client: Rect, current: usize, screen: Rect) -> usize {
     let mut mask = frame.mask() | current & STYLE_RESIZABLE;
@@ -322,15 +322,28 @@ pub fn screen() -> Rect {
     let (width, height) = MODE.lock().unwrap().unwrap_or_else(usual_size);
     Rect::new(0, 0, width, height)
 }
+/// The size of a borderless window that is stretched over the whole screen, although the program has not changed the size
+/// of the screen. It must not notice, so `screen` still tells the old size.
+static STRETCHED: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+/// Returns whether this is new. The windows have to be placed again then.
+pub fn stretch(size: Option<(i32, i32)>) -> bool {
+    std::mem::replace(&mut *STRETCHED.lock().unwrap(), size) != size
+}
+/// The pixels of the program that the screen really shows.
+pub fn shown() -> Rect {
+    let stretched = *STRETCHED.lock().unwrap();
+    stretched.map_or_else(screen, |(width, height)| Rect::new(0, 0, width, height))
+}
 /// How many pixels of the program are in one point of macOS.
 pub fn scale() -> (f64, f64) {
-    match *MODE.lock().unwrap() {
-        Some((width, height)) => {
-            let r = desktop();
-            (f64::from(width) / r.width, f64::from(height) / r.height)
-        }
-        None => (density().into(), density().into()),
+    scale_of(shown())
+}
+fn scale_of(shown: Rect) -> (f64, f64) {
+    if (shown.width(), shown.height()) == usual_size() {
+        return (density().into(), density().into());
     }
+    let r = desktop();
+    (f64::from(shown.width()) / r.width, f64::from(shown.height()) / r.height)
 }
 /// Points can be too coarse to give back the place that a program has set.
 pub fn is_same_place(a: Rect, b: Rect) -> bool {
@@ -372,7 +385,9 @@ fn to_cocoa(r: Rect) -> CgRect {
     CgRect { x: f64::from(r.left) / x, y: bottom, width: f64::from(r.width()) / x, height: f64::from(r.height()) / y }
 }
 fn from_cocoa(r: CgRect) -> Rect {
-    let (x, y) = scale();
+    from_cocoa_at(r, scale())
+}
+fn from_cocoa_at(r: CgRect, (x, y): (f64, f64)) -> Rect {
     let top = desktop().height - r.y - r.height;
     let round = |v: f64| v.round() as i32;
     Rect::new(round(r.x * x), round(top * y), round((r.x + r.width) * x), round((top + r.height) * y))
@@ -391,7 +406,7 @@ pub fn work_area() -> Rect {
         if send!(screens, "count"; usize) == 0 {
             return screen();
         }
-        from_cocoa(f(send!(screens, "objectAtIndex:", 0 => usize), selector("visibleFrame\0")))
+        from_cocoa_at(f(send!(screens, "objectAtIndex:", 0 => usize), selector("visibleFrame\0")), scale_of(screen()))
     })
 }
 /// The greatest multiple of SDR brightness that the screen can show.
@@ -421,7 +436,7 @@ pub fn refresh_rate() -> u32 {
     if rate > 0.0 { rate.round() as u32 } else { 60 }
 }
 fn is_whole_screen(r: Rect) -> bool {
-    covers(r, screen())
+    covers(r, shown())
 }
 fn covers(r: Rect, s: Rect) -> bool {
     r.left <= s.left && r.top <= s.top && r.right >= s.right && r.bottom >= s.bottom
@@ -577,7 +592,7 @@ pub fn minimize(native: Native, on: bool) {
 }
 /// How far in front a window is. Whole-screen games use a native full-screen space instead.
 fn level(client: Rect, frame: Frame) -> isize {
-    level_for(client, frame, screen())
+    level_for(client, frame, shown())
 }
 fn level_for(client: Rect, frame: Frame, screen: Rect) -> isize {
     const FLOATING: isize = 3;
@@ -866,7 +881,7 @@ pub fn confine_cursor(native: Native, area: Option<Rect>) {
         }
         // Programs ask for the same area again and again.
         let client = client_of(window);
-        let wanted = Some((native, area, client, screen()));
+        let wanted = Some((native, area, client, shown()));
         if std::mem::replace(&mut *LAST.lock().unwrap(), wanted) == wanted {
             return;
         }

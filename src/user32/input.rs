@@ -313,7 +313,7 @@ pub fn deliver(root: Hwnd, event: Event) {
             let (x, y) = if !held || injected {
                 (x, y)
             } else if state.input.software.is_some() || state.input.turns() {
-                pointer_move(old, (dx, dy), cocoa::scale(), cocoa::screen())
+                pointer_move(old, (dx, dy), cocoa::scale(), cocoa::shown())
             } else {
                 (old.0 + dx.round() as i32, old.1 + dy.round() as i32)
             };
@@ -1045,9 +1045,13 @@ fn nearest(r: Rect, x: i32, y: i32) -> Point {
 }
 /// The cursor is at the same point of macOS, which is another pixel now, and an area for it counted in the old ones.
 pub fn screen_changed() {
+    state().input.clip = None;
+    find_cursor();
+}
+/// The same when the program has not changed the screen, and its area for the cursor is still right.
+pub fn find_cursor() {
     let at = if cocoa::hidden() { None } else { Some(cocoa::cursor_position()) };
     let mut state = state();
-    state.input.clip = None;
     if let Some(at) = at {
         state.input.cursor = at;
     }
@@ -1231,7 +1235,7 @@ pub fn release_cursor(layer: usize) {
 /// Only a full screen window can keep the real pointer still without trapping it in a window.
 pub fn frame_cursor(hwnd: Hwnd, layer: usize, can_draw: bool) -> Option<gunnlod::Cursor> {
     let mut state = state();
-    let screen = cocoa::screen();
+    let screen = cocoa::shown();
     let full = state.foreground == hwnd && state.client_on_screen(hwnd) == screen;
     let input = &mut state.input;
     if std::mem::replace(&mut input.full, full) != full {

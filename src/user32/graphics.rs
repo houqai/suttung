@@ -15,7 +15,61 @@ fn place(hwnd: Hwnd) -> Option<(Native, Rect)> {
 
 pub fn add_layer(hwnd: Hwnd) -> Option<Obj> {
     let (native, client) = place(hwnd)?;
-    cocoa::add_layer(native, client)
+    DRAWN.store(hwnd as usize, SeqCst);
+    let layer = cocoa::add_layer(native, client);
+    // A window that already has its place may fill the screen now. This can be another thread than that of the window,
+    // which may wait for this one, so the window gets no messages.
+    if stretch(hwnd) {
+        let now = state().windows.get(&hwnd).map(|w| (w.client(), w.frame()));
+        if let Some((client, frame)) = now {
+            cocoa::place(native, client, frame);
+        }
+        input::find_cursor();
+    }
+    layer
+}
+
+/// The last window that Direct3D has drawn in.
+static DRAWN: AtomicUsize = AtomicUsize::new(0);
+
+/// Games without exclusive full screen open a borderless window in the corner of the screen, as large as the resolution
+/// that the player has chosen. Windows would show a small picture there. Here it fills the screen.
+/// Returns whether that has changed for the window.
+pub(super) fn stretch(hwnd: Hwnd) -> bool {
+    if DRAWN.load(SeqCst) != hwnd as usize {
+        return false;
+    }
+    let size = state().windows.get(&hwnd).filter(|w| w.parent == 0 && w.native.is_some()).and_then(|w| {
+        // A minimized window comes back to the same place.
+        fills(w.rect, w.style, cocoa::screen())
+    });
+    let size = size.filter(|s| cocoa::screen_sizes().contains(s));
+    let has_changed = cocoa::stretch(size);
+    if has_changed {
+        layout_changed();
+        if let Some(w) = state().windows.get_mut(&hwnd) {
+            // What macOS has told before was in the old pixels.
+            w.reported = None;
+        }
+    }
+    has_changed
+}
+/// The size of a window that is meant to fill the screen, but is smaller.
+fn fills(r: Rect, style: u32, screen: Rect) -> Option<(i32, i32)> {
+    let is_plain = style & WS_VISIBLE != 0 && style & (WS_THICKFRAME | WS_CHILD) == 0 && !has_caption(style);
+    let is_smaller = r.width() < screen.width() && r.height() < screen.height();
+    (is_plain && is_smaller && (r.left, r.top) == (screen.left, screen.top)).then(|| (r.width(), r.height()))
+}
+#[cfg(test)]
+#[test]
+fn borderless_windows_fill_the_screen() {
+    let screen = Rect::new(0, 0, 2600, 1626);
+    let small = Rect::new(0, 0, 1344, 840);
+    assert_eq!(fills(small, WS_VISIBLE, screen), Some((1344, 840)));
+    assert_eq!(fills(screen, WS_VISIBLE, screen), None);
+    assert_eq!(fills(small, 0, screen), None);
+    assert_eq!(fills(small, WS_VISIBLE | WS_CAPTION, screen), None);
+    assert_eq!(fills(Rect::new(10, 0, 1354, 840), WS_VISIBLE, screen), None);
 }
 /// Moves the layer after its window. `seen` is for remembering the last layout.
 pub fn place_layer(hwnd: Hwnd, layer: &Obj, seen: &AtomicUsize) {

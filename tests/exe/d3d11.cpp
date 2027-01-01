@@ -1465,6 +1465,18 @@ static void swap_chain() {
     RECT r;
     CHECK(chain->SetFullscreenState(TRUE, nullptr) == S_OK && GetClientRect(window, &r) && r.right == GetSystemMetrics(SM_CXSCREEN));
     CHECK(chain->SetFullscreenState(FALSE, nullptr) == S_OK && GetClientRect(window, &r) && r.right == 100);
+    // The screen takes the size of the buffers, so that the cursor is in the same pixels as the picture.
+    int usual = GetSystemMetrics(SM_CXSCREEN);
+    POINT corner = {0, 0};
+    DXGI_MODE_DESC other = {};
+    other.Width = 1024, other.Height = 768;
+    CHECK(chain->ResizeBuffers(0, 800, 600, DXGI_FORMAT_UNKNOWN, 0) == S_OK && chain->SetFullscreenState(TRUE, nullptr) == S_OK);
+    CHECK(GetSystemMetrics(SM_CXSCREEN) == 800 && GetSystemMetrics(SM_CYSCREEN) == 600);
+    CHECK(GetClientRect(window, &r) && r.right == 800 && r.bottom == 600 && ClientToScreen(window, &corner) && !corner.x && !corner.y);
+    CHECK(output->GetDesc(&old_desc) == S_OK && old_desc.DesktopCoordinates.right == 800);
+    CHECK(chain->ResizeTarget(&other) == S_OK && GetSystemMetrics(SM_CXSCREEN) == 1024 && GetClientRect(window, &r) && r.bottom == 768);
+    CHECK(chain->SetFullscreenState(FALSE, nullptr) == S_OK && GetClientRect(window, &r) && r.right == 100);
+    CHECK(GetSystemMetrics(SM_CXSCREEN) == usual);
     DestroyWindow(window);
 }
 
