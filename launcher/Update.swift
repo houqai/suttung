@@ -63,22 +63,26 @@ struct Update: Codable {
         return Update(version: name, id: asset.id, size: asset.size, digest: digest)
     }
 
-    // gh keeps its own credentials. Neither tokens nor signed redirect URLs enter logs or preferences.
+    // Anybody can read the releases of a public repository. Only forks that are private need gh, which keeps its own
+    // credentials. Neither tokens nor signed redirect URLs enter logs or preferences.
     static func request(asset: Int? = nil) async throws -> Data {
         let endpoint = "repos/\(repository)/releases/" + (asset.map { "assets/\($0)" } ?? "latest")
         let accept = asset == nil ? "application/vnd.github+json" : "application/octet-stream"
+        var request = URLRequest(url: URL(string: "https://api.github.com/" + endpoint)!)
+        request.setValue(accept, forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 60
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let (data, response) = try? await URLSession.shared.data(for: request),
+           (response as? HTTPURLResponse)?.statusCode == 200 { return data }
         let paths = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh",
                      files.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/gh").path]
         if let gh = paths.first(where: files.isExecutableFile(atPath:)) {
             let args = ["api", "--hostname", "github.com", "-H", "Accept: " + accept, endpoint]
-            if let data = try? run(URL(fileURLWithPath: gh), args, output: true) { return data }
+            if let data = try? await Task.detached(operation: { try run(URL(fileURLWithPath: gh), args, output: true) }).value {
+                return data
+            }
         }
-        var request = URLRequest(url: URL(string: "https://api.github.com/" + endpoint)!)
-        request.setValue(accept, forHTTPHeaderField: "Accept")
-        request.timeoutInterval = 60
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Failure.unavailable }
-        return data
+        throw Failure.unavailable
     }
 
     func matches(_ data: Data) -> Bool {

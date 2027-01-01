@@ -248,6 +248,13 @@ struct Choice {
         }
     }
 
+    /// Looks for a new version once at the start, without a word if there is none or no network.
+    func checkQuietly() async {
+        guard update == nil, let data = try? await Update.request(),
+              let found = try? Update.parse(data, current: engine.version) else { return }
+        update = found
+    }
+
     func install(_ release: Update) {
         perform { [self] in
             notice = tr("Downloading and verifying…")

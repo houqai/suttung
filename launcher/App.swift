@@ -86,6 +86,9 @@ struct Panel: View {
                     .foregroundStyle(page == item ? .primary : .secondary)
             }
             Spacer()
+            if let release = model.update, page != .settings {
+                Button(tr("Install") + " \(release.version)") { model.install(release) }.buttonStyle(.bordered).disabled(model.busy)
+            }
         }.padding(.horizontal, 28).padding(.top, 34).padding(.bottom, 18)
     }
 
@@ -310,7 +313,7 @@ struct Chooser: View {
     @StateObject private var model = Model()
     var body: some Scene {
         Window("Suttung", id: "main") {
-            Panel(model: model).tint(.primary)
+            Panel(model: model).tint(.primary).task { await model.checkQuietly() }
         }.defaultSize(width: 760, height: 540).windowStyle(.hiddenTitleBar)
     }
 }
