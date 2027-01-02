@@ -11,6 +11,7 @@ use crate::memory::{Gpu, Memory};
 use crate::metal::{self, ClearColor, Id, Obj, Origin, Pool, Range, Size};
 use crate::msl::{Kind, Memory as Shared, Role};
 use crate::once;
+use crate::quick::Map;
 use crate::resource::*;
 use crate::screen::Screen;
 use crate::state::{query_kind, *};
@@ -425,7 +426,7 @@ pub struct State {
     /// For `bind_code`, which needs such a list for each draw.
     sizes: Vec<u32>,
     told: Told,
-    pipelines: HashMap<PipelineKey, work::Later<Option<Obj>>>,
+    pipelines: Map<PipelineKey, work::Later<Option<Obj>>>,
     /// Compute pipelines for vertex capture, by shader, layout, strides and index kind.
     capture_states: HashMap<(u64, u64, [u32; VERTEX_BUFFERS], Option<usize>), Option<Obj>>,
     /// Render pipelines that capture tessellated points, by domain and hull shader.
@@ -540,7 +541,7 @@ impl Context {
             open_targets: Vec::new(),
             sizes: Vec::new(),
             told: Told::default(),
-            pipelines: HashMap::new(),
+            pipelines: Map::default(),
             capture_states: HashMap::new(),
             patch_capture_states: HashMap::new(),
             capture_target: None,

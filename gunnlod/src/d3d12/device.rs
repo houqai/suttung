@@ -30,7 +30,6 @@ const LEVEL_12_0: u32 = 0xc000;
 pub struct Device {
     /// The length and two different hashes of the bytes. Programs use a shader in many pipelines.
     codes: Mutex<HashMap<(usize, u64, u64), Arc<Code>>>,
-    samplers: Mutex<HashMap<[u32; 13], Obj>>,
     /// What descriptors of samplers refer to, since they have no resource.
     pub nothing: Arc<Body>,
     pub(crate) debug: Mutex<DebugState>,
@@ -105,17 +104,7 @@ impl Device {
         Ok(self.codes.lock().unwrap().entry(key).or_insert(code).clone())
     }
     pub fn sampler(&self, desc: &SamplerDesc) -> Option<Obj> {
-        if !desc.is_valid() {
-            return None;
-        }
-        let key = unsafe { std::mem::transmute::<SamplerDesc, [u32; 13]>(*desc) };
-        let mut samplers = self.samplers.lock().unwrap();
-        if let Some(sampler) = samplers.get(&key) {
-            return Some(sampler.clone());
-        }
-        let sampler = desc.object(metal::device()?)?;
-        samplers.insert(key, sampler.clone());
-        Some(sampler)
+        if desc.is_valid() { desc.object(metal::device()?) } else { None }
     }
 }
 
@@ -284,7 +273,6 @@ pub unsafe extern "win64" fn D3D12CreateDevice(
     let Some(nothing) = Block::new(256).map(|block| Body::hidden(block, 256)) else { return E_OUTOFMEMORY };
     let device = Device {
         codes: Mutex::default(),
-        samplers: Mutex::default(),
         nothing,
         debug: Mutex::new(DebugState::default()),
         is_removed: AtomicBool::new(false),

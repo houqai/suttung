@@ -30,6 +30,7 @@ mod hud;
 mod memory;
 mod msl;
 mod op;
+mod quick;
 mod reflect;
 mod resource;
 mod screen;

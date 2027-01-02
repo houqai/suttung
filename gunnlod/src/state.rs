@@ -9,10 +9,12 @@ use crate::memory::Memory;
 use crate::metal::{self, Id, Obj, Pool};
 use crate::msl::Role;
 use crate::msl::{self, Binding, Translated};
+use crate::quick::Map;
 use crate::resource::{get_device, HasOwner, ID3D11_DEVICE_CHILD};
 use crate::{once, statistics, work};
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -828,7 +830,7 @@ impl BlendDesc<TargetBlend> {
     /// Equal states have equal numbers. Some programs (those with OGRE, for example) make the same state
     /// again for nearly every drawing, and each new number would mean a new pipeline to wait for.
     fn id(&self) -> u64 {
-        static KNOWN: OnceLock<Mutex<HashMap<BlendDesc<TargetBlend>, u64>>> = OnceLock::new();
+        static KNOWN: OnceLock<Mutex<Map<BlendDesc<TargetBlend>, u64>>> = OnceLock::new();
         let mut same = *self;
         same.independent = (self.independent != 0) as i32;
         same.alpha_to_coverage = (self.alpha_to_coverage != 0) as i32;
@@ -893,6 +895,18 @@ pub unsafe extern "win64" fn CreateBlendState(this: This<Device>, desc: *const u
     });
     let all = BlendDesc { alpha_to_coverage: d.alpha_to_coverage, independent: d.independent, targets };
     CreateBlendState1(this, &all, out)
+}
+
+/// The objects of Metal for states that programs have asked for. There is only one graphics card.
+type Known<K> = OnceLock<Mutex<Map<K, Obj>>>;
+fn known<K: Eq + Hash>(known: &Known<K>, key: K, make: impl FnOnce() -> Option<Obj>) -> Option<Obj> {
+    let mut known = known.get_or_init(Default::default).lock().unwrap();
+    if let Some(object) = known.get(&key) {
+        return Some(object.clone());
+    }
+    let object = make()?;
+    known.insert(key, object.clone());
+    Some(object)
 }
 
 // --- Depth and stencil ---
@@ -965,8 +979,22 @@ impl DepthDesc {
         let ok = |n: u32| (1..=8).contains(&n);
         (self.enabled == 0 || ok(self.compare)) && (self.stencil == 0 || self.faces.as_flattened().iter().all(|n| ok(*n)))
     }
-    /// The numbers of Metal are the same, but start from 0.
+    /// Equal states share an object, see `BlendDesc::id`.
     pub fn object(&self, device: Id) -> Option<Obj> {
+        static KNOWN: Known<DepthDesc> = OnceLock::new();
+        let mut same = *self;
+        // What is not used may be uninitialized.
+        (same.enabled, same.stencil) = ((self.enabled != 0) as i32, (self.stencil != 0) as i32);
+        if same.enabled == 0 {
+            (same.writes, same.compare) = (1, 1);
+        }
+        if same.stencil == 0 {
+            (same.read_mask, same.write_mask, same.faces) = (255, 255, DepthDesc::DEFAULT.faces);
+        }
+        known(&KNOWN, same, || same.new_object(device))
+    }
+    /// The numbers of Metal are the same, but start from 0.
+    fn new_object(&self, device: Id) -> Option<Obj> {
         let _pool = Pool::new();
         let d = metal::new(c"MTLDepthStencilDescriptor");
         if self.enabled != 0 {
@@ -1128,7 +1156,16 @@ impl SamplerDesc {
         filter: 0x15, address: [3; 3], bias: 0.0, anisotropy: 1, compare: 1, border: [1.0; 4],
         min_lod: -f32::MAX, max_lod: f32::MAX,
     };
+    /// Equal states share an object, see `BlendDesc::id`.
     pub fn object(&self, device: Id) -> Option<Obj> {
+        static KNOWN: Known<[u32; 13]> = OnceLock::new();
+        let [x, y, z] = self.address;
+        let [r, g, b, a] = self.border.map(f32::to_bits);
+        let (low, high) = (self.min_lod.to_bits(), self.max_lod.to_bits());
+        let key = [self.filter, x, y, z, self.bias.to_bits(), self.anisotropy, self.compare, r, g, b, a, low, high];
+        known(&KNOWN, key, || self.new_object(device))
+    }
+    fn new_object(&self, device: Id) -> Option<Obj> {
         let _pool = Pool::new();
         const ANISOTROPIC: u32 = 0x40;
         const COMPARES: u32 = 0x80;
@@ -1292,6 +1329,22 @@ pub unsafe extern "win64" fn CreateQuery(this: This<Device>, desc: *const [u32; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Programs make the same states again in each frame, and a new object of Metal takes long.
+    #[test]
+    fn equal_states_share_an_object() {
+        let Some(device) = metal::device() else { return };
+        let sampler = |desc: SamplerDesc| desc.object(device).unwrap().0;
+        let linear = SamplerDesc::DEFAULT;
+        assert_eq!(sampler(linear), sampler(linear));
+        assert_ne!(sampler(linear), sampler(SamplerDesc { address: [1; 3], ..linear }));
+        let depth = |desc: DepthDesc| desc.object(device).unwrap().0;
+        let unused = DepthDesc { faces: [[77; 4]; 2], read_mask: 3, ..DepthDesc::DEFAULT };
+        assert_eq!(depth(DepthDesc::DEFAULT), depth(unused));
+        assert_ne!(depth(DepthDesc::DEFAULT), depth(DepthDesc { compare: 4, ..DepthDesc::DEFAULT }));
+        let replaces = DepthDesc { stencil: 1, faces: [[1, 1, 3, 8]; 2], ..DepthDesc::DEFAULT };
+        assert_ne!(depth(DepthDesc::DEFAULT), depth(replaces));
+    }
 
     /// What a blend state does not use makes no difference, and everything else does.
     #[test]
