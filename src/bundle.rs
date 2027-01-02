@@ -35,7 +35,27 @@ pub fn enter(program: &str) -> Result<(), String> {
     fill(&folder, &inner, &own, &name, program.icon()).map_err(|e| format!("{}: {e}", folder.display()))?;
     let mut args = std::env::args_os();
     let first = args.next().unwrap_or_default();
-    Err(std::process::Command::new(&inner).arg0(first).args(args).exec().to_string())
+    let mut command = std::process::Command::new(&inner);
+    if let Some(libraries) = steam_overlay(|name| std::env::var(name).ok()) {
+        command.env(INSERTED, libraries);
+    }
+    Err(command.arg0(first).args(args).exec().to_string())
+}
+
+const INSERTED: &str = "DYLD_INSERT_LIBRARIES";
+/// The libraries to load first, if Steam wants its overlay in this game. Steam asks for that as in any game for macOS,
+/// with a variable that macOS takes away when a script starts. There is a copy of it under another name.
+/// The overlay only works if it is there before everything else, so it cannot be loaded later.
+fn steam_overlay(variable: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if variable("SUTTUNG_STEAM_OVERLAY").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let wanted = variable("STEAM_DYLD_INSERT_LIBRARIES")?;
+    let old = variable(INSERTED).unwrap_or_default();
+    // macOS does not start a program if one of the libraries is missing.
+    let new = wanted.split(':').filter(|l| !l.is_empty() && old.split(':').all(|o| o != *l) && Path::new(l).is_file());
+    let all: Vec<&str> = old.split(':').filter(|l| !l.is_empty()).chain(new).collect();
+    (!all.is_empty()).then(|| all.join(":"))
 }
 
 fn fill(folder: &Path, inner: &Path, own: &Path, name: &str, icon: Option<Vec<u8>>) -> std::io::Result<()> {
@@ -105,6 +125,25 @@ fn info(name: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn overlay_of_steam() {
+        let own = std::env::current_exe().unwrap().to_str().unwrap().to_owned();
+        let with = |steam: &str, old: &str, switch: &str| {
+            steam_overlay(|name| {
+                let value = match name {
+                    "STEAM_DYLD_INSERT_LIBRARIES" => steam,
+                    INSERTED => old,
+                    _ => switch,
+                };
+                (!value.is_empty()).then(|| value.to_owned())
+            })
+        };
+        assert_eq!(with("", "", ""), None);
+        assert_eq!(with(&format!(":{own}:/no/such.dylib"), "", ""), Some(own.clone()));
+        assert_eq!(with(&own, &format!("/a:{own}"), "1"), Some(format!("/a:{own}")));
+        assert_eq!(with(&own, "", "0"), None);
+        assert_eq!(with("/no/such.dylib", "", ""), None);
+    }
     #[test]
     fn bundles() {
         assert_eq!(file_name("..A/B: C "), "A-B- C");

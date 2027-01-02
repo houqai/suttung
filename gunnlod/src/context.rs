@@ -260,6 +260,8 @@ pub struct Told {
     buffers: [[(usize, usize); 31]; 4],
     textures: [[usize; 128]; 4],
     samplers: [[usize; 16]; 4],
+    /// The last numbers for each stage, and where they went.
+    numbers: [(usize, Vec<u32>); 4],
 }
 impl Default for Told {
     fn default() -> Told {
@@ -274,6 +276,7 @@ impl Default for Told {
             buffers: [[(0, 0); 31]; 4],
             textures: [[0; 128]; 4],
             samplers: [[0; 16]; 4],
+            numbers: Default::default(),
         }
     }
 }
@@ -361,7 +364,16 @@ impl Told {
     }
     /// Copies a few numbers into the commands.
     pub fn numbers(&mut self, e: Id, stage: usize, index: usize, numbers: &[u32]) {
-        self.buffers[stage & 3][index] = (0, 0);
+        // No buffer has this address.
+        const NUMBERS: (usize, usize) = (1, 0);
+        let (last_index, last) = &mut self.numbers[stage & 3];
+        if self.buffers[stage & 3][index] == NUMBERS && *last_index == index && last == numbers {
+            return;
+        }
+        *last_index = index;
+        last.clear();
+        last.extend_from_slice(numbers);
+        self.buffers[stage & 3][index] = NUMBERS;
         let (p, len) = (numbers.as_ptr(), numbers.len() * 4);
         match stage {
             MESH => msg!(e, "setMeshBytes:length:atIndex:", p => *const u32, len => usize, index => usize; ()),
@@ -408,6 +420,10 @@ pub struct State {
     /// See `changed`.
     pub changed: u32,
     targets_changed: bool,
+    /// What the open pass draws to. The pass keeps these textures alive, so no other one gets their addresses.
+    open_targets: Vec<OpenTarget>,
+    /// For `bind_code`, which needs such a list for each draw.
+    sizes: Vec<u32>,
     told: Told,
     pipelines: HashMap<PipelineKey, work::Later<Option<Obj>>>,
     /// Compute pipelines for vertex capture, by shader, layout, strides and index kind.
@@ -521,6 +537,8 @@ impl Context {
             clears: Vec::new(),
             changed: changed::ALL,
             targets_changed: true,
+            open_targets: Vec::new(),
+            sizes: Vec::new(),
             told: Told::default(),
             pipelines: HashMap::new(),
             capture_states: HashMap::new(),
@@ -990,6 +1008,7 @@ impl State {
         self.current_pipeline = None;
         self.changed = changed::ALL;
         self.targets_changed = true;
+        self.open_targets.clear();
         self.pass_counts = false;
     }
     /// Sends off everything so far.
@@ -1030,6 +1049,7 @@ impl State {
         let commands = self.commands();
         let e = Obj::retain(msg!(commands, "blitCommandEncoder"; Id)).expect("Metal makes no encoder");
         let id = e.0;
+        name_pass(id, || "copies".to_owned());
         self.encoder = Encoder::Blit(e);
         id
     }
@@ -1046,6 +1066,12 @@ impl State {
         let id = e.0;
         self.encoder = Encoder::Compute(e);
         id
+    }
+    /// For shaders of our own, which get their buffers directly. So nothing in `told` is true after them.
+    fn compute_for_us(&mut self) -> Id {
+        let e = self.compute();
+        self.told = Told::default();
+        e
     }
     /// Starts a pass whose vertex function writes memory and draws nothing.
     fn capture_encoder(&mut self) -> Option<Id> {
@@ -1131,7 +1157,7 @@ kernel void copy(device uchar* to [[buffer(0)]], const device uchar* from [[buff
 }";
             let Some(shader) = COPY.get_or_init(|| compute_pipeline(SOURCE, "copy")) else { return };
             let at = [(to_at + whole) as u64, (from_at + whole) as u64];
-            let e = self.compute();
+            let e = self.compute_for_us();
             msg!(e, "setComputePipelineState:", shader.0 => Id; ());
             msg!(e, "setBuffer:offset:atIndex:", to.buffer() => Id, 0 => usize, 0 => usize; ());
             msg!(e, "setBuffer:offset:atIndex:", from.buffer() => Id, 0 => usize, 1 => usize; ());
@@ -1236,7 +1262,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             PACK.get_or_init(|| compute_pipeline(PACK_32, "pack"))
         };
         let Some(pipeline) = pipeline else { return };
-        let e = self.compute();
+        let e = self.compute_for_us();
         msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
         msg!(e, "setBuffer:offset:atIndex:", memory.buffer() => Id,
             memory.offset + place.offset => usize, 0 => usize; ());
@@ -1490,9 +1516,8 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if is_float && f.kind != Numbers::Float {
             values = values.map(|v| f32::from_bits(v) as i32 as u32);
         }
-        let e = self.compute();
+        let e = self.compute_for_us();
         clear_texture(e, &pipeline, texture, view.lead(), values);
-        self.told = Told::default();
         self.changed = changed::ALL;
         view.resource.note_use(serial, true);
     }
@@ -1582,6 +1607,12 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
 
     // --- Drawing ---
 
+    /// The bound targets with their places.
+    fn bound_targets(&self) -> impl Iterator<Item = OpenTarget> + '_ {
+        let all = self.bound.targets.iter().chain([&self.bound.depth_target]).enumerate();
+        // Shaders can read depth that is only tested, but not what was written before in the same pass.
+        all.filter_map(|(i, v)| v.as_ref().map(|v| (i, Attachment::of(v), v.slices, v.read_only)))
+    }
     fn begin_pass(&mut self) -> Option<Id> {
         self.end_encoder();
         // Clears of other targets cannot be a part of this pass.
@@ -1659,6 +1690,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         self.told = Told::default();
         self.target_size = (width, height);
         self.targets_changed = false;
+        self.open_targets = self.bound_targets().collect();
         self.count_samples();
         Some(id)
     }
@@ -1703,10 +1735,15 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         if self.counts_pipeline() && self.counts_pixels != self.bound.stages[PIXEL].shader.is_some() {
             self.count_samples();
         }
+        // Programs also set other targets and then these again, without drawing in between. A new pass for that would
+        // make the graphics card write the whole picture to the memory and read it again.
+        let is_same = |s: &State| !s.open_targets.is_empty() && s.bound_targets().eq(s.open_targets.iter().copied());
+        let goes_on = !self.targets_changed || self.clears.is_empty() && is_same(self);
         let e = match &self.encoder {
-            Encoder::Render(e) if !self.targets_changed => e.0,
+            Encoder::Render(e) if goes_on => e.0,
             _ => self.begin_pass()?,
         };
+        self.targets_changed = false;
         crate::hud::count_draw();
         let changed = self.changed;
         if changed == 0 {
@@ -2182,7 +2219,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let Some((to, start)) = target.buffer.place_in_metal() else { continue };
             let Some(table) = self.gpu.allocate_short(words[i].len() * 4) else { continue };
             unsafe { std::ptr::copy_nonoverlapping(words[i].as_ptr(), table.contents() as *mut u32, words[i].len()) };
-            let e = self.compute();
+            let e = self.compute_for_us();
             msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
             msg!(e, "setBuffer:offset:atIndex:", to => Id, start + target.offset as usize => usize, 0 => usize; ());
             msg!(e, "setBuffer:offset:atIndex:", captured.buffer() => Id, captured.offset => usize, 1 => usize; ());
@@ -2225,11 +2262,17 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
 
     /// Hands a shader everything that it uses.
     fn bind(&mut self, e: Id, stage: usize) {
-        let Some(shader) = self.bound.stages[stage].shader.clone() else { return };
+        // Taken out meanwhile, because counting another reference for each draw costs more.
+        let Some(shader) = self.bound.stages[stage].shader.take() else { return };
         let dual_source = stage == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
         let role = if dual_source { Role::DualSource } else { Role::Usual };
-        let code = if stage == PIXEL { shader.code.without_samples(self.bound.hidden()) } else { shader.code.clone() };
-        self.bind_code(e, stage, stage, &code, role);
+        let hidden = if stage == PIXEL { self.bound.hidden() } else { shader.code.packed };
+        if hidden == shader.code.packed {
+            self.bind_code(e, stage, stage, &shader.code, role);
+        } else {
+            self.bind_code(e, stage, stage, &shader.code.without_samples(hidden), role);
+        }
+        self.bound.stages[stage].shader = Some(shader);
     }
     /// Binds the resources of a shader of one Direct3D stage to an encoder of another.
     fn bind_code(&mut self, e: Id, source: usize, target: usize, code: &Arc<Code>, role: Role) {
@@ -2238,7 +2281,8 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         let tess = self.tess.clone();
         let gs = self.gs.clone();
         // In units of 4 bytes, as the shader wants them.
-        let mut sizes: Vec<u32> = Vec::new();
+        let mut sizes = std::mem::take(&mut self.sizes);
+        sizes.clear();
         for b in &compiled.bindings {
             let (slot, index) = (b.slot as usize, b.index as usize);
             let uav = || match source {
@@ -2367,6 +2411,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 Kind::Table(_) | Kind::Heap(_) | Kind::Scene => {}
             }
         }
+        self.sizes = sizes;
     }
 
     /// Draws control point patches through a hull and domain shader.
@@ -3129,7 +3174,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             let Some((to, start)) = target.buffer.place_in_metal() else { continue };
             let Some(table) = self.gpu.allocate_short(words[i].len() * 4) else { continue };
             unsafe { std::ptr::copy_nonoverlapping(words[i].as_ptr(), table.contents() as *mut u32, words[i].len()) };
-            let e = self.compute();
+            let e = self.compute_for_us();
             msg!(e, "setComputePipelineState:", pipeline.0 => Id; ());
             msg!(e, "setBuffer:offset:atIndex:", to => Id, start + target.offset as usize => usize, 0 => usize; ());
             msg!(e, "setBuffer:offset:atIndex:", state.vertices.buffer() => Id, state.vertices.offset => usize,
@@ -3658,8 +3703,10 @@ fn spare_texture(device: Id, (width, height, pixel): (u32, u32, u32)) -> Option<
 }
 /// For looking into problems: Instruments shows how long each pass takes, under this name.
 fn name_pass(e: Id, name: impl FnOnce() -> String) {
-    if crate::reports_times() {
-        msg!(e, "setLabel:", metal::string(&name()) => Id; ());
+    if crate::reports_times() || crate::watch::lists_passes() {
+        let name = name();
+        crate::watch::pass(&name, crate::hud::draws());
+        msg!(e, "setLabel:", metal::string(&name) => Id; ());
     }
 }
 fn describe(view: &Ref<View>) -> String {
@@ -3673,6 +3720,8 @@ const CLEAR: usize = 2;
 const STORE: usize = 1;
 const STORE_AND_RESOLVE: usize = 3;
 
+/// The index, the place, the number of slices, and whether it is only tested.
+type OpenTarget = (usize, Attachment, u32, bool);
 /// What is drawn to: a texture with a level, and a slice or a layer of a 3D texture.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Attachment {

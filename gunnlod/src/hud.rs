@@ -86,6 +86,9 @@ pub fn toggle_hud() -> bool {
 pub fn count_draw() {
     DRAWS.fetch_add(1, Relaxed);
 }
+pub fn draws() -> u32 {
+    DRAWS.load(Relaxed) as u32
+}
 /// With the size of what it draws to, except for shadows and the like.
 pub fn count_pass(size: Option<(u32, u32)>) {
     PASSES.fetch_add(1, Relaxed);

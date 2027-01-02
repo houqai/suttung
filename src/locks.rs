@@ -115,15 +115,18 @@ impl CriticalSection {
     fn owner(&self) -> &Word {
         unsafe { &*((self.address() + 8) as *const Word) }
     }
+    /// Games enter and leave thousands of times in a frame. Only the state needs atomic changes, which are slow:
+    /// the count and the owner belong to the thread that is inside, and others only see that they are not the owner.
     fn try_enter(&self) -> bool {
         let me = thread::current_id() as usize;
         if self.owner().load() != me {
-            if !self.state().replace(FREE, LOCKED) {
+            // Only looking first keeps the memory shared while many threads wait.
+            if self.state().get() != FREE || !self.state().replace(FREE, LOCKED) {
                 return false;
             }
-            self.owner().store(me);
+            self.owner().set(me);
         }
-        self.recursion().fetch_add(1);
+        self.recursion().set(self.recursion().get().wrapping_add(1));
         true
     }
     fn enter(&self) {
@@ -137,14 +140,16 @@ impl CriticalSection {
         while self.state().swap(CONTENDED) != FREE {
             park(self.address(), None, || self.state().fetch_add(0) == CONTENDED);
         }
-        self.owner().store(thread::current_id() as usize);
-        self.recursion().swap(1);
+        self.owner().set(thread::current_id() as usize);
+        self.recursion().set(1);
     }
     fn leave(&self) {
-        if self.recursion().fetch_add(-1) != 1 {
+        let left = self.recursion().get().wrapping_sub(1);
+        self.recursion().set(left);
+        if left != 0 {
             return;
         }
-        self.owner().store(0);
+        self.owner().set(0);
         if self.state().swap(FREE) == CONTENDED {
             unpark_one(self.address());
         }
@@ -190,6 +195,12 @@ unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
 struct Word32(UnsafeCell<[u8; 4]>);
 
 impl Word32 {
+    fn get(&self) -> i32 {
+        unsafe { (self as *const Word32).cast::<i32>().read_unaligned() }
+    }
+    fn set(&self, v: i32) {
+        unsafe { self.0.get().cast::<i32>().write_unaligned(v) }
+    }
     fn fetch_add(&self, mut v: i32) -> i32 {
         unsafe { asm!("lock xadd [{}], {:e}", in(reg) self, inout(reg) v, options(nostack)) };
         v
@@ -221,8 +232,37 @@ impl Word {
             }
         }
     }
+    /// Whether the processor reads and writes it in one piece without a locked instruction.
+    fn is_aligned(&self) -> bool {
+        self as *const Word as usize % if narrow::is_on() { 4 } else { 8 } == 0
+    }
     fn load(&self) -> usize {
-        self.fetch_add(0)
+        if !self.is_aligned() {
+            return self.fetch_add(0);
+        }
+        let v: usize;
+        unsafe {
+            if narrow::is_on() {
+                asm!("mov {:e}, [{}]", out(reg) v, in(reg) self, options(nostack, preserves_flags, readonly));
+            } else {
+                asm!("mov {}, [{}]", out(reg) v, in(reg) self, options(nostack, preserves_flags, readonly));
+            }
+        }
+        v
+    }
+    /// Stores without waiting until other threads can see it. What follows has to be a locked instruction, or
+    /// nobody else may depend on the value.
+    fn set(&self, v: usize) {
+        if !self.is_aligned() {
+            return self.store(v);
+        }
+        unsafe {
+            if narrow::is_on() {
+                asm!("mov [{}], {:e}", in(reg) self, in(reg) v, options(nostack, preserves_flags));
+            } else {
+                asm!("mov [{}], {}", in(reg) self, in(reg) v, options(nostack, preserves_flags));
+            }
+        }
     }
     /// Returns the previous value.
     fn fetch_add(&self, mut v: usize) -> usize {

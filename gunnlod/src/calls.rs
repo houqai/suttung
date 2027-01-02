@@ -73,13 +73,49 @@ impl Class for Context {
 }
 type C = This<Context>;
 
-/// Replaces a part of a list. Too many are ignored. The old ones are let go without the lock.
-unsafe fn replace<T: Class>(slots: &mut [Option<Ref<T>>], start: u32, count: u32, new: narrow::List<This<T>>) -> Vec<Option<Ref<T>>> {
-    let mut objects = list(new, count);
-    for (slot, object) in slots.iter_mut().skip(start as usize).zip(&mut objects) {
-        std::mem::swap(slot, object);
+/// Objects that were bound before. They are let go without the lock. Games bind thousands of things in each frame,
+/// mostly one or two at once, so the first ones need no memory of their own.
+struct Old<T: Class> {
+    first: [Option<Ref<T>>; 4],
+    more: Vec<Ref<T>>,
+    len: usize,
+}
+impl<T: Class> Old<T> {
+    fn add(&mut self, object: Option<Ref<T>>) {
+        match self.first.get_mut(self.len) {
+            Some(place) => *place = object,
+            None => self.more.extend(object),
+        }
+        self.len += 1;
     }
-    objects
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+/// Replaces a part of a list. Too many are ignored. Returns those that were replaced by something else: programs
+/// often bind what is already there.
+unsafe fn replace<T: Class>(slots: &mut [Option<Ref<T>>], start: u32, count: u32, new: narrow::List<This<T>>) -> Old<T> {
+    let mut old = Old { first: [const { None }; 4], more: Vec::new(), len: 0 };
+    for (i, slot) in slots.iter_mut().skip(start as usize).take(count as usize).enumerate() {
+        let new = if new.is_null() { None } else { Some(new.get(i)) };
+        if slot.as_ref().is_some_and(|s| new.is_some_and(|n| n.is(s))) {
+            continue;
+        }
+        let new = new.and_then(This::get);
+        if slot.is_some() || new.is_some() {
+            old.add(std::mem::replace(slot, new));
+        }
+    }
+    old
+}
+/// Replaces one object. Returns the old one, and whether there was another one.
+fn replace_one<T: Class>(slot: &mut Option<Ref<T>>, new: This<T>) -> (Option<Ref<T>>, bool) {
+    if slot.as_ref().is_some_and(|s| new.is(s)) {
+        return (None, false);
+    }
+    let old = std::mem::replace(slot, new.get());
+    let is_new = old.is_some() || slot.is_some();
+    (old, is_new)
 }
 /// Hands out references to a part of a list.
 unsafe fn give_all<T: Class>(slots: &[Option<Ref<T>>], start: u32, count: u32, out: List<usize>) {
@@ -99,8 +135,11 @@ unsafe fn give_one<T: Class>(slot: &Option<Ref<T>>, out: *mut usize) {
 // --- What all kinds of shaders have ---
 
 unsafe extern "win64" fn SetShader<const S: usize>(this: C, shader: This<Shader>, _instances: usize, _count: u32) {
-    let mut state = this.change_only(changed::PIPELINE | changed::stage(S));
-    let old = std::mem::replace(&mut state.bound.stages[S].shader, shader.get());
+    let mut state = this.lock();
+    let (old, is_new) = replace_one(&mut state.bound.stages[S].shader, shader);
+    if is_new {
+        state.changed |= changed::PIPELINE | changed::stage(S);
+    }
     if state.is_deferred() {
         let shader = state.bound.stages[S].shader.clone();
         state.record(Command::Shader(S, shader));
@@ -115,8 +154,11 @@ unsafe extern "win64" fn GetShader<const S: usize>(this: C, out: *mut usize, _in
     give_one(&this.lock().bound.stages[S].shader, out);
 }
 unsafe extern "win64" fn SetShaderResources<const S: usize>(this: C, start: u32, count: u32, views: narrow::List<This<View>>) {
-    let mut state = this.change_only(changed::stage(S));
+    let mut state = this.lock();
     let old = replace(&mut state.bound.stages[S].views, start, count, views);
+    if !old.is_empty() {
+        state.changed |= changed::stage(S);
+    }
     if state.is_deferred() {
         let views = state.bound.stages[S].views.iter().skip(start as usize).take(count as usize).cloned().collect();
         state.record(Command::Views(S, start, views));
@@ -128,8 +170,11 @@ unsafe extern "win64" fn GetShaderResources<const S: usize>(this: C, start: u32,
     give_all(&this.lock().bound.stages[S].views, start, count, out);
 }
 unsafe extern "win64" fn SetSamplers<const S: usize>(this: C, start: u32, count: u32, samplers: narrow::List<This<Sampler>>) {
-    let mut state = this.change_only(changed::stage(S));
+    let mut state = this.lock();
     let old = replace(&mut state.bound.stages[S].samplers, start, count, samplers);
+    if !old.is_empty() {
+        state.changed |= changed::stage(S);
+    }
     if state.is_deferred() {
         let samplers = state.bound.stages[S].samplers.iter().skip(start as usize).take(count as usize).cloned().collect();
         state.record(Command::Samplers(S, start, samplers));
@@ -201,8 +246,11 @@ unsafe extern "win64" fn GetConstantBuffers1<const S: usize>(
 // --- Vertices ---
 
 unsafe extern "win64" fn IASetInputLayout(this: C, layout: This<InputLayout>) {
-    let mut state = this.change_only(changed::PIPELINE | changed::VERTICES);
-    let old = std::mem::replace(&mut state.bound.layout, layout.get());
+    let mut state = this.lock();
+    let (old, is_new) = replace_one(&mut state.bound.layout, layout);
+    if is_new {
+        state.changed |= changed::PIPELINE | changed::VERTICES;
+    }
     if state.is_deferred() {
         let layout = state.bound.layout.clone();
         state.record(Command::Layout(layout));
@@ -408,8 +456,23 @@ unsafe fn start_counters(context: &Context, views: &[Option<Ref<View>>], counts:
     }
 }
 unsafe extern "win64" fn OMSetRenderTargets(this: C, count: u32, targets: narrow::List<This<View>>, depth: This<View>) {
-    let targets = list(targets, count.min(8));
-    let mut state = this.change();
+    let mut state = this.lock();
+    let is_bound = |slot: &Option<Ref<View>>, new: This<View>| match slot {
+        Some(slot) => new.is(slot),
+        None => new.get().is_none(),
+    };
+    let count = count.min(8);
+    let is_same = !state.is_deferred()
+        && state.bound.uavs[0].iter().all(Option::is_none)
+        && is_bound(&state.bound.depth_target, depth)
+        && state.bound.targets.iter().enumerate().all(|(i, slot)| {
+            if i < count as usize && !targets.is_null() { is_bound(slot, targets.get(i)) } else { slot.is_none() }
+        });
+    if is_same {
+        return;
+    }
+    state.changed = changed::ALL;
+    let targets = list(targets, count);
     let old = state.set_targets(targets, depth.get());
     let old_uavs = std::mem::take(&mut state.bound.uavs[0]);
     if state.is_deferred() {
@@ -469,7 +532,8 @@ unsafe extern "win64" fn OMGetRenderTargetsAndUnorderedAccessViews(
 }
 unsafe extern "win64" fn CSSetUnorderedAccessViews(this: C, start: u32, count: u32, uavs: narrow::List<This<View>>, counts: *const u32) {
     let values = list(uavs, count.min(8));
-    let mut state = this.change();
+    // These are not for drawing, and a dispatch looks at everything anyway.
+    let mut state = this.lock();
     if state.is_deferred() {
         if !counts.is_null() {
             let initial: Vec<u32> = (0..values.len()).map(|i| *counts.add(i)).collect();
@@ -490,11 +554,23 @@ unsafe extern "win64" fn CSGetUnorderedAccessViews(this: C, start: u32, count: u
     give_all(&this.lock().bound.uavs[1], start, count, out);
 }
 unsafe extern "win64" fn OMSetBlendState(this: C, blend: This<Blend>, factor: *const [f32; 4], mask: u32) {
-    let mut state = this.change_only(changed::PIPELINE | changed::FIXED | changed::stage(PIXEL));
+    let mut state = this.lock();
     let factor = if factor.is_null() { [1.0; 4] } else { *factor };
-    state.bound.blend_factor = factor;
-    state.bound.sample_mask = mask;
-    let old = std::mem::replace(&mut state.bound.blend, blend.get());
+    if state.bound.blend_factor != factor {
+        state.bound.blend_factor = factor;
+        state.changed |= changed::FIXED;
+    }
+    let is_dual = |s: &State| s.bound.blend.as_ref().is_some_and(|b| b.dual_source);
+    let was_dual = is_dual(&state);
+    let (old, is_new) = replace_one(&mut state.bound.blend, blend);
+    if is_new {
+        state.changed |= changed::PIPELINE;
+    }
+    // Only these make another variant of the pixel shader.
+    if state.bound.sample_mask != mask || was_dual != is_dual(&state) {
+        state.bound.sample_mask = mask;
+        state.changed |= changed::PIPELINE | changed::stage(PIXEL);
+    }
     if state.is_deferred() {
         let blend = state.bound.blend.clone();
         state.record(Command::Blend(blend, factor, mask));
@@ -513,9 +589,12 @@ unsafe extern "win64" fn OMGetBlendState(this: C, out: *mut usize, factor: *mut 
     }
 }
 unsafe extern "win64" fn OMSetDepthStencilState(this: C, depth: This<Depth>, reference: u32) {
-    let mut state = this.change_only(changed::FIXED);
-    state.bound.stencil_reference = reference & 255;
-    let old = std::mem::replace(&mut state.bound.depth, depth.get());
+    let mut state = this.lock();
+    let (old, is_new) = replace_one(&mut state.bound.depth, depth);
+    if is_new || state.bound.stencil_reference != reference & 255 {
+        state.bound.stencil_reference = reference & 255;
+        state.changed |= changed::FIXED;
+    }
     if state.is_deferred() {
         let depth = state.bound.depth.clone();
         state.record(Command::DepthState(depth, reference & 255));
@@ -534,8 +613,11 @@ unsafe extern "win64" fn OMGetDepthStencilState(this: C, out: *mut usize, refere
 // --- Rasterizer ---
 
 unsafe extern "win64" fn RSSetState(this: C, raster: This<Raster>) {
-    let mut state = this.change_only(changed::FIXED);
-    let old = std::mem::replace(&mut state.bound.raster, raster.get());
+    let mut state = this.lock();
+    let (old, is_new) = replace_one(&mut state.bound.raster, raster);
+    if is_new {
+        state.changed |= changed::FIXED;
+    }
     if state.is_deferred() {
         let raster = state.bound.raster.clone();
         state.record(Command::Raster(raster));
@@ -546,9 +628,15 @@ unsafe extern "win64" fn RSSetState(this: C, raster: This<Raster>) {
 unsafe extern "win64" fn RSGetState(this: C, out: *mut usize) {
     give_one(&this.lock().bound.raster, out);
 }
-/// Metal has no more viewports than Direct3D.
-unsafe fn copy_in<T: Copy>(p: *const T, count: u32) -> Vec<T> {
-    if p.is_null() { Vec::new() } else { std::slice::from_raw_parts(p, count.min(16) as usize).to_vec() }
+/// Metal has no more viewports than Direct3D. Returns whether they are others than before.
+unsafe fn copy_in<T: Copy + PartialEq>(to: &mut Vec<T>, p: *const T, count: u32) -> bool {
+    let new = if p.is_null() { &[] } else { std::slice::from_raw_parts(p, count.min(16) as usize) };
+    if to == new {
+        return false;
+    }
+    to.clear();
+    to.extend_from_slice(new);
+    true
 }
 unsafe fn copy_out<T: Copy>(from: &[T], count: *mut u32, out: *mut T, empty: T) {
     if out.is_null() {
@@ -561,8 +649,10 @@ unsafe fn copy_out<T: Copy>(from: &[T], count: *mut u32, out: *mut T, empty: T) 
     *count = (*count).min(from.len() as u32);
 }
 unsafe extern "win64" fn RSSetViewports(this: C, count: u32, viewports: *const [f32; 6]) {
-    let mut state = this.change_only(changed::FIXED);
-    state.bound.viewports = copy_in(viewports, count);
+    let mut state = this.lock();
+    if copy_in(&mut state.bound.viewports, viewports, count) {
+        state.changed |= changed::FIXED;
+    }
     if state.is_deferred() {
         let viewports = state.bound.viewports.clone();
         state.record(Command::Viewports(viewports));
@@ -572,8 +662,10 @@ unsafe extern "win64" fn RSGetViewports(this: C, count: *mut u32, out: *mut [f32
     copy_out(&this.lock().bound.viewports, count, out, [0.0; 6]);
 }
 unsafe extern "win64" fn RSSetScissorRects(this: C, count: u32, rects: *const [i32; 4]) {
-    let mut state = this.change_only(changed::FIXED);
-    state.bound.scissors = copy_in(rects, count);
+    let mut state = this.lock();
+    if copy_in(&mut state.bound.scissors, rects, count) {
+        state.changed |= changed::FIXED;
+    }
     if state.is_deferred() {
         let scissors = state.bound.scissors.clone();
         state.record(Command::Scissors(scissors));

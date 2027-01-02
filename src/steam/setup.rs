@@ -26,7 +26,7 @@ type Result<T> = std::result::Result<T, String>;
 fn setting(line: &str) -> Option<(&str, &str)> {
     let (key, value) = line.split_once('=')?;
     let valid = match key {
-        "GUNNLOD_RAYS" | "SUTTUNG_RETINA" | "SUTTUNG_SOFTWARE_CURSOR" => value == "0",
+        "GUNNLOD_RAYS" | "SUTTUNG_RETINA" | "SUTTUNG_SOFTWARE_CURSOR" | "SUTTUNG_STEAM_OVERLAY" => value == "0",
         "GUNNLOD_HUD" | "GUNNLOD_TIMES" | "GUNNLOD_KEEP_RAYS" | "SUTTUNG_MISSING" | "SUTTUNG_TLS" | "SUTTUNG_SOUND" |
         "SUTTUNG_WATCH" | "SUTTUNG_FIELDS" | "GUNNLOD_DUMP" | "GUNNLOD_FRAMES" | "MTL_DEBUG_LAYER" => value == "1",
         "SUTTUNG_TRACE" => !value.is_empty() && value.len() <= 512 &&

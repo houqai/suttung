@@ -192,7 +192,7 @@ pub struct Code {
     facts: Facts,
     /// The registers of a vertex shader whose vertices have `PACKED_UINT`, as bits. For a pixel shader these are the
     /// samples that it must not draw.
-    packed: u32,
+    pub packed: u32,
     /// The same shader for other vertices or samples, by those bits.
     others: Mutex<HashMap<u32, Arc<Code>>>,
     /// None if it cannot be used. There is one for each `Role`.

@@ -67,7 +67,8 @@ If a game exists for both systems and you want its Windows version, add its stor
 > Always start Steam from Suttung while Windows games are installed. Started normally, Steam may delete their files.
 
 While Steam runs this way, it cannot install or start games for macOS. To get them back, quit Steam and choose
-**Turn off Steam support** under **Settings**. The Steam overlay does not work yet.
+**Turn off Steam support** under **Settings**. The Steam overlay works in games that
+use Direct3D: press Shift+Tab.
 
 ### Updates
 

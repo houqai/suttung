@@ -162,6 +162,7 @@ fn restart_frame_time() {
 }
 /// Called for each frame. Reports those that come late.
 fn time_frame() {
+    watch::frame(hud::draws());
     hud::frame();
     if !reports_times() {
         return;

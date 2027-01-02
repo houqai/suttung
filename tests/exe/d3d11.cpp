@@ -1266,6 +1266,77 @@ static void order_of_commands() {
     context->ClearState();
 }
 
+/// Other targets that are set for a moment, and the same depth for reading. Both must not go on in the same pass
+/// if that would lose something.
+static void targets_and_back() {
+    Texture first = texture(4, 1, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_RENDER_TARGET);
+    Texture second = texture(4, 1, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_RENDER_TARGET);
+    Texture depth = texture(4, 1, DXGI_FORMAT_R32_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+    Ptr<ID3D11RenderTargetView> a, b;
+    CHECK(device->CreateRenderTargetView(first, nullptr, &a) == S_OK && device->CreateRenderTargetView(second, nullptr, &b) == S_OK);
+    D3D11_DEPTH_STENCIL_VIEW_DESC dd = {DXGI_FORMAT_D32_FLOAT, D3D11_DSV_DIMENSION_TEXTURE2D};
+    Ptr<ID3D11DepthStencilView> writes, reads;
+    CHECK(device->CreateDepthStencilView(depth, &dd, &writes) == S_OK);
+    dd.Flags = D3D11_DSV_READ_ONLY_DEPTH;
+    CHECK(device->CreateDepthStencilView(depth, &dd, &reads) == S_OK);
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {DXGI_FORMAT_R32_FLOAT, D3D11_SRV_DIMENSION_TEXTURE2D};
+    sd.Texture2D.MipLevels = 1;
+    Ptr<ID3D11ShaderResourceView> srv;
+    CHECK(device->CreateShaderResourceView(depth, &sd, &srv) == S_OK);
+    D3D11_DEPTH_STENCIL_DESC state = {TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_ALWAYS};
+    Ptr<ID3D11DepthStencilState> always, never_writes;
+    CHECK(device->CreateDepthStencilState(&state, &always) == S_OK);
+    state.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    CHECK(device->CreateDepthStencilState(&state, &never_writes) == S_OK);
+
+    auto vs = vertex_shader(cover());
+    auto ps = pixel_shader(plain());
+    Buffer place = buffer(16, D3D11_BIND_CONSTANT_BUFFER), color = buffer(16, D3D11_BIND_CONSTANT_BUFFER);
+    auto at = [](float x, float w) {
+        D3D11_VIEWPORT v = {x, 0, w, 1, 0, 1};
+        context->RSSetViewports(1, &v);
+    };
+    context->VSSetShader(vs, nullptr, 0), context->PSSetShader(ps, nullptr, 0);
+    context->VSSetConstantBuffers(0, 1, &place.p), context->PSSetConstantBuffers(0, 1, &color.p);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->OMSetDepthStencilState(always, 0);
+    float zero[4] = {}, half[4] = {0.5f};
+    context->ClearRenderTargetView(a, zero), context->ClearRenderTargetView(b, zero);
+    context->ClearDepthStencilView(writes, D3D11_CLEAR_DEPTH, 1, 0);
+    set_color(place, 0.25f, 0, 0, 0), set_color(color, 1, 0, 0, 1);
+    context->OMSetRenderTargets(1, &a.p, writes);
+    at(0, 1), context->Draw(3, 0);
+    // Nothing is drawn to the second one.
+    context->OMSetRenderTargets(1, &b.p, writes), context->OMSetRenderTargets(1, &a.p, writes);
+    at(1, 1), context->Draw(3, 0);
+    // The second one is cleared only, and the first one only in between.
+    context->OMSetRenderTargets(1, &b.p, writes), context->ClearRenderTargetView(b, half);
+    context->OMSetRenderTargets(1, &a.p, writes);
+    at(2, 1), context->Draw(3, 0);
+    auto out = read(first), other = read(second);
+    CHECK(out[0] == bits(1) && out[1] == bits(1) && out[2] == bits(1) && out[3] == 0);
+    CHECK(other[0] == bits(0.5) && other[3] == bits(0.5));
+    at(3, 1), context->Draw(3, 0);
+    context->OMSetRenderTargets(1, &b.p, writes), context->OMSetRenderTargets(1, &a.p, writes);
+    context->ClearRenderTargetView(a, half);
+    at(0, 1), context->Draw(3, 0);
+    out = read(first);
+    CHECK(out[0] == bits(1) && out[1] == bits(0.5) && out[3] == bits(0.5));
+
+    // New depth is written, and read right after that with a view that allows both.
+    Shader look{PIXEL, {{"SV_Position", 0, 1, 3, 0, 0x30f}}, {{"SV_Target", 0, 64, 3, 0, 15}}};
+    look.texture(0, 3).op(101, {to(OUTPUT, 0)}).temps(1);
+    look.op(LD, {rw(0), imm(1, 0, 0, 0), from(TEXTURE, 0)}).op(MOV, {to(OUTPUT, 0), r(0)}).op(RET);
+    auto looks = pixel_shader(look);
+    set_color(place, 0.75f, 0, 0, 0);
+    at(0, 4), context->Draw(3, 0);
+    context->OMSetRenderTargets(1, &a.p, reads), context->OMSetDepthStencilState(never_writes, 0);
+    context->PSSetShader(looks, nullptr, 0), context->PSSetShaderResources(0, 1, &srv.p);
+    context->Draw(3, 0);
+    CHECK(read(first)[2] == bits(0.75));
+    context->ClearState();
+}
+
 // --- Objects and windows ---
 
 static void objects() {
@@ -3424,6 +3495,7 @@ int main(int argc, char **argv) {
     blending_and_samples();
     levels_and_slices();
     order_of_commands();
+    targets_and_back();
     objects();
     deferred();
     predicates();

@@ -28,6 +28,13 @@ Suttung connects it with the Steam of this Mac, which answers its questions, als
 Both must have the same version. Without the two files, its functions lead to the bridge below.
 
 Games talk to the running Steam through a bridge in Suttung: the user, ownership, achievements
-and the rest of the Steam API. Their messages go to `~/Library/Logs/Suttung`. The overlay, Steam
-Cloud, lists of game servers and the newer functions for network messages do not work yet, and
-neither do games that need protection against cheating.
+and the rest of the Steam API. Their messages go to `~/Library/Logs/Suttung`. Lists of game servers and
+the newer functions for network messages do not work yet, and neither do games that need protection
+against cheating.
+
+The overlay is the one of Steam for macOS. It works in games that use Direct3D, if it is on in the
+settings of Steam: Shift+Tab opens it. If a game has trouble with it, `SUTTUNG_STEAM_OVERLAY=0`
+leaves it out.
+
+Steam warns that macOS cannot run 32-bit games if the version for macOS of a game is that old. This is
+only about that version. The one for Windows starts anyway.

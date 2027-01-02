@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,35 @@ fn folder() -> Option<&'static PathBuf> {
 }
 pub fn is_on() -> bool {
     folder().is_some()
+}
+/// `GUNNLOD_PASSES=1` prints what the passes of one frame out of 300 do, and how much each draws.
+pub fn lists_passes() -> bool {
+    static IS_ON: OnceLock<bool> = OnceLock::new();
+    *IS_ON.get_or_init(|| std::env::var_os("GUNNLOD_PASSES").is_some())
+}
+static FRAME: AtomicU32 = AtomicU32::new(0);
+static PASS: Mutex<Option<(String, u32)>> = Mutex::new(None);
+fn finish_pass(draws: u32) {
+    if let Some((name, before)) = PASS.lock().unwrap().take() {
+        eprintln!("gunnlod: pass with {} draws: {name}", draws.wrapping_sub(before));
+    }
+}
+/// A pass begins. `draws` counts all drawing so far.
+pub fn pass(name: &str, draws: u32) {
+    const EVERY: u32 = 300;
+    if lists_passes() && FRAME.load(Relaxed) % EVERY == 0 {
+        finish_pass(draws);
+        *PASS.lock().unwrap() = Some((name.to_owned(), draws));
+    }
+}
+pub fn frame(draws: u32) {
+    if lists_passes() {
+        finish_pass(draws);
+        let frame = FRAME.fetch_add(1, Relaxed);
+        if frame % 300 == 299 {
+            eprintln!("gunnlod: the passes of a frame:");
+        }
+    }
 }
 /// Keeps the source of a shader, under the name that `note` uses.
 pub fn keep(function: Id, source: &str) {

@@ -214,7 +214,7 @@ pub unsafe extern "win64" fn GetRasterizer10(this: D, out: *mut usize) {
 }
 /// D3D10_VIEWPORT, whose place and size are whole numbers.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Viewport {
     place: [i32; 2],
     size: [u32; 2],
@@ -222,7 +222,9 @@ pub struct Viewport {
 }
 narrow::same!(Viewport);
 pub unsafe extern "win64" fn SetViewports10(this: D, count: u32, viewports: *const Viewport) {
-    let all: Vec<[f32; 6]> = copy_in(viewports, count).iter()
+    let mut given = Vec::new();
+    copy_in(&mut given, viewports, count);
+    let all: Vec<[f32; 6]> = given.iter()
         .map(|v| [v.place[0] as f32, v.place[1] as f32, v.size[0] as f32, v.size[1] as f32, v.depth[0], v.depth[1]])
         .collect();
     RSSetViewports(context(this), all.len() as u32, all.as_ptr());

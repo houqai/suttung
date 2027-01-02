@@ -29,6 +29,7 @@ about that before it builds them. `GUNNLOD_KEEP_RAYS=1` makes that work for all 
 `GUNNLOD_DUMP=1` prints every shader after its translation. `GUNNLOD_FRAMES=folder` saves one
 picture of each second there. `GUNNLOD_TIMES=1` reports what frames cost, once a second,
 and late frames with what they waited for. It also names the passes for Instruments.
+`GUNNLOD_PASSES=1` lists what each pass of one frame out of 300 draws to, and how much.
 `GUNNLOD_MEMORY=1` reports every ten seconds which textures, buffers and heaps fill the memory, with the size that
 the program asked for and the one that Metal takes. `GUNNLOD_VIDEO_MB` is how much memory programs are told of.
 `SUTTUNG_SOUND=1` reports gaps in the sound, and how much of it was not silent. `MTL_DEBUG_LAYER=1` turns on the checks of Metal itself.
