@@ -118,11 +118,76 @@ pub fn map_anon(hint: usize, len: usize, prot: c_int) -> Option<usize> {
     (p as isize != -1).then_some(p as usize)
 }
 
+/// The contents of a file. Unlike those from `std::fs::read`, they need no memory of their own, and macOS can drop them
+/// whenever it wants to. Programs can be 100 MB large, and malloc would not give that back.
+pub struct Contents {
+    at: usize,
+    len: usize,
+}
+impl Contents {
+    pub fn of(path: &std::path::Path) -> std::io::Result<Contents> {
+        use std::os::fd::AsRawFd;
+        const MAP_FAILED: usize = usize::MAX;
+        let file = std::fs::File::open(path)?;
+        let about = file.metadata()?;
+        if !about.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let len = about.len() as usize;
+        if len == 0 {
+            return Ok(Contents { at: 0, len });
+        }
+        let at = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) } as usize;
+        if at == MAP_FAILED { Err(std::io::Error::last_os_error()) } else { Ok(Contents { at, len }) }
+    }
+}
+impl std::ops::Deref for Contents {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        if self.len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.at as *const u8, self.len) } }
+    }
+}
+impl Drop for Contents {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            unsafe { munmap(self.at as *mut c_void, self.len) };
+        }
+    }
+}
+
+/// Puts finished pages into a file without a name, and the file in their place. They look the same, can be read, and can
+/// get another protection. But macOS can drop them when memory is short, and does not have to compress them.
+/// The file of a DLL itself does not work for that: its sections do not start at whole pages.
+pub fn move_to_file(at: usize, len: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    const MAP_FIXED: c_int = 0x0010;
+    // The pages of the processor, which are larger than those that programs for Intel see.
+    const REAL_PAGE: usize = 0x4000;
+    let write = || -> std::io::Result<std::fs::File> {
+        let name = format!("suttung-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
+        let path = std::env::temp_dir().join(name);
+        let file = std::fs::File::options().read(true).write(true).create_new(true).open(&path)?;
+        std::fs::remove_file(&path)?;
+        file.write_all_at(unsafe { std::slice::from_raw_parts(at as *const u8, len) }, (at % REAL_PAGE) as u64)?;
+        Ok(file)
+    };
+    // Without room on the disk, everything stays as it is.
+    let Ok(file) = write() else { return false };
+    let offset = (at % REAL_PAGE) as i64;
+    unsafe { mmap(at as *mut c_void, len, PROT_READ, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), offset) as usize == at }
+}
+
 /// Replaces pages by new ones that cannot be used yet.
 pub fn replace_with_empty(at: usize, len: usize) -> bool {
+    replace_with_new(at, len, PROT_NONE)
+}
+pub fn replace_with_new(at: usize, len: usize, prot: c_int) -> bool {
     const MAP_FIXED: c_int = 0x0010;
     let flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
-    unsafe { mmap(at as *mut c_void, len, PROT_NONE, flags, -1, 0) as usize == at }
+    unsafe { mmap(at as *mut c_void, len, prot, flags, -1, 0) as usize == at }
 }
 
 pub struct Region {
@@ -208,4 +273,25 @@ fn mapped_region(addr: usize) -> Option<Region> {
         )
     };
     (status == 0).then_some(Region { start: start as usize, size: size as usize, prot: info[0] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_in_a_file_stay_the_same() {
+        const LEN: usize = 0x9000;
+        // The start is no multiple of the real pages.
+        let at = map_anon(0, LEN + 0x1000, PROT_READ | PROT_WRITE).unwrap() + 0x1000;
+        let pages = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, LEN) };
+        pages.iter_mut().enumerate().for_each(|(i, b)| *b = (i % 251) as u8);
+        assert!(move_to_file(at, LEN));
+        let is_right = |pages: &[u8]| pages.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8);
+        assert!(is_right(pages));
+        // Programs may still change their code.
+        assert_eq!(unsafe { mprotect(at as *mut c_void, LEN, PROT_READ | PROT_WRITE) }, 0);
+        pages[0x5000] = 255;
+        assert!(pages[0x5000] == 255 && is_right(&pages[..0x5000]));
+    }
 }

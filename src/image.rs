@@ -214,6 +214,11 @@ impl Image {
                     prot |= p;
                 }
             }
+            // The DLLs of a big game have 300 MB of code, and much of it never runs.
+            const WORTH_IT: usize = 0x4_0000;
+            if prot & sys::PROT_WRITE == 0 && len >= WORTH_IT && !narrow::is_on() {
+                sys::move_to_file(self.base + s.rva, len);
+            }
             set_protection(self.base + s.rva, len, prot)?;
         }
         Ok(())

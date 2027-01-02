@@ -39,6 +39,13 @@ pub fn enter(program: &str) -> Result<(), String> {
     if let Some(libraries) = steam_overlay(|name| std::env::var(name).ok()) {
         command.env(INSERTED, libraries);
     }
+    // For blocks between 32 KB and 8 MB, malloc tells macOS which pages are free and keeps them. With the small pages of
+    // programs for Intel this does nothing, so what games free would stay in memory for good, which are hundreds of MB.
+    // Without this part of malloc, such blocks get pages of their own, and give them back.
+    const MEDIUM: &str = "MallocMediumZone";
+    if std::env::var_os(MEDIUM).is_none() {
+        command.env(MEDIUM, "0");
+    }
     Err(command.arg0(first).args(args).exec().to_string())
 }
 

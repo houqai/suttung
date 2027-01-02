@@ -161,7 +161,7 @@ pub fn unlock() -> bool {
 /// Loads the program and all DLLs that it needs. Returns the address of its entry point.
 pub fn load_program(path: &str, relocate: bool) -> Result<(usize, usize), String> {
     RELOCATE.store(relocate, SeqCst);
-    let file = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let file = crate::sys::Contents::of(path.as_ref()).map_err(|e| format!("{path}: {e}"))?;
     let pe = pe::parse(&file)?;
     if pe.is_dll {
         return Err("this is a DLL, not an executable".into());
@@ -321,7 +321,7 @@ fn open(name: &str) -> Result<&'static Library, Failure> {
     if let Some(library) = loaded(&|l| l.path == path) {
         return Ok(library);
     }
-    let file = std::fs::read(&path).map_err(|_| Failure::Missing)?;
+    let file = crate::sys::Contents::of(&path).map_err(|_| Failure::Missing)?;
     let pe = pe::parse(&file).map_err(Failure::Broken)?;
     load(&file, &pe, path).map_err(Failure::Broken)
 }

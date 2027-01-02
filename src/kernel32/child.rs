@@ -33,7 +33,7 @@ pub fn start(file: &Path, args: &[String], directory: &Path, given: Given) -> Re
     if !file.is_file() {
         return Err(ERROR_ACCESS_DENIED);
     }
-    let bytes = std::fs::read(&file).map_err(|_| ERROR_ACCESS_DENIED)?;
+    let bytes = crate::sys::Contents::of(&file).map_err(|_| ERROR_ACCESS_DENIED)?;
     let pe = crate::pe::parse(&bytes).map_err(|_| ERROR_BAD_EXE_FORMAT)?;
     if pe.is_dll || pe.entry_rva == 0 || pe.entry_rva >= pe.image_size {
         return Err(ERROR_BAD_EXE_FORMAT);

@@ -68,7 +68,7 @@ api! { lookup_here:
     ExitProcess GetLastError SetLastError GetCommandLineA GetCommandLineW
     GetStdHandle CreateFileA CreateFileW ReadFile WriteFile CloseHandle
     DeleteFileA DeleteFileW WriteConsoleA WriteConsoleW
-    GetProcessHeap HeapAlloc HeapFree RtlAllocateHeap RtlFreeHeap VirtualAlloc VirtualFree VirtualProtect
+    GetProcessHeap HeapAlloc HeapFree RtlAllocateHeap RtlFreeHeap VirtualAlloc VirtualFree VirtualProtect DiscardVirtualMemory
     GetModuleHandleA GetModuleHandleW GetModuleHandleExA GetModuleHandleExW GetProcAddress FreeLibrary
     LoadLibraryA LoadLibraryW LoadLibraryExA LoadLibraryExW GetModuleFileNameA GetModuleFileNameW
     DisableThreadLibraryCalls
@@ -484,6 +484,33 @@ fn page_span(addr: usize, size: usize) -> (usize, usize) {
     (start, ((addr + size + 0xfff) & !0xfff) - start)
 }
 
+/// The program does not need the contents any more, but goes on using the memory. So it gets new pages in the same place,
+/// since `madvise` does nothing for programs for Intel.
+unsafe fn reset(addr: usize, size: usize) -> bool {
+    const PAGE: usize = 0x1000;
+    // What is only partly inside must stay.
+    let (start, end) = ((addr + PAGE - 1) & !(PAGE - 1), (addr + size) & !(PAGE - 1));
+    let regions = REGIONS.lock().unwrap();
+    if !regions.range(..=addr).next_back().is_some_and(|(b, n)| addr + size <= b + n) {
+        return false;
+    }
+    let mut at = start;
+    while at < end {
+        // Parts can have different protections, and those without any are not in use.
+        let Some(region) = sys::region(at).filter(|r| r.start <= at) else { return false };
+        let len = (region.start + region.size).min(end) - at;
+        if region.prot != sys::PROT_NONE && !sys::replace_with_new(at, len, region.prot) {
+            return false;
+        }
+        at += len;
+    }
+    true
+}
+/// The newer way to say the same as with MEM_RESET.
+unsafe extern "win64" fn DiscardVirtualMemory(addr: usize, size: usize) -> u32 {
+    if addr & 0xfff != 0 || size & 0xfff != 0 || size == 0 || !reset(addr, size) { ERROR_INVALID_PARAMETER } else { 0 }
+}
+
 unsafe extern "win64" fn VirtualAlloc(addr: usize, size: usize, kind: u32, protect: u32) -> usize {
     const MEM_COMMIT: u32 = 0x1000;
     const MEM_RESERVE: u32 = 0x2000;
@@ -491,9 +518,12 @@ unsafe extern "win64" fn VirtualAlloc(addr: usize, size: usize, kind: u32, prote
     const MEM_RESET_UNDO: u32 = 0x100_0000;
     const GRANULARITY: usize = 0x1_0000;
     let Some(prot) = unix_protection(protect) else { return fail(ERROR_INVALID_PARAMETER, 0) };
-    // The program does not need the contents any more, but may go on using the memory.
-    if kind & (MEM_RESET | MEM_RESET_UNDO) != 0 {
-        return addr;
+    if kind == MEM_RESET {
+        return if reset(addr, size) { addr } else { fail(ERROR_INVALID_ADDRESS, 0) };
+    }
+    // The contents are gone, and this is how Windows says so.
+    if kind == MEM_RESET_UNDO {
+        return fail(ERROR_INVALID_ADDRESS, 0);
     }
     if size == 0 || size > 1 << 46 || kind & (MEM_COMMIT | MEM_RESERVE) == 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);

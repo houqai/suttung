@@ -47,6 +47,13 @@ void start(void) {
     check(mem && ((ULONG_PTR)mem & 0xffff) == 0, "reserve");
     check(VirtualAlloc(mem + 0x1000, 0x1000, MEM_COMMIT, PAGE_READWRITE) == mem + 0x1000, "commit");
     mem[0x1000] = 7;
+    // Reset memory can be used again at once. Pages that are only partly inside keep what they have.
+    check(VirtualAlloc(mem + 0x4000, 0x3000, MEM_COMMIT, PAGE_READWRITE) == mem + 0x4000, "commit more");
+    for (volatile char *p = mem + 0x4000; p < mem + 0x7000; p++) *p = 5;
+    check(VirtualAlloc(mem + 0x4800, 0x2000, MEM_RESET, PAGE_NOACCESS) == mem + 0x4800, "reset");
+    check(mem[0x47ff] == 5 && mem[0x4800] == 5 && mem[0x6800] == 5 && mem[0x5000] != 5, "what reset leaves");
+    mem[0x5000] = 9;
+    check(mem[0x5000] == 9 && !VirtualAlloc(mem + 0x40000, 0x1000, MEM_RESET, PAGE_NOACCESS), "after reset");
     check(mem[0x1000] == 7 && VirtualFree(mem, 0, MEM_RELEASE), "release");
 
     // Generated code: mov eax, 42; ret

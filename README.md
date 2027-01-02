@@ -89,6 +89,7 @@ These are results of a few tests on one Mac, not promises.
 | Severed Steel | Direct3D 11 and 12 | Gets into its first level |
 | Satisfactory | Direct3D 12 | Main menu |
 | Counter-Strike 2 | Direct3D 11 | Main menu, no online games |
+| Deadlock | Direct3D 11 | Walks around in the hideout, no matches tried. Needs low settings with 8 GB of memory |
 
 Games with protection against cheating do not work online. Suttung does not go around copy protection.
 
