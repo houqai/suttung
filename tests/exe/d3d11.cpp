@@ -1303,6 +1303,40 @@ static void order_of_commands() {
     }
 }
 
+/// Views with and without sRGB of textures that have no such format themselves, for drawing and for reading.
+static void views_with_srgb() {
+    const DXGI_FORMAT all[][3] = {
+        {DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB},
+        {DXGI_FORMAT_B8G8R8X8_TYPELESS, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM_SRGB},
+        {DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB},
+    };
+    Shader look{COMPUTE};
+    look.texture(0, 3).raw_uav(0).temps(1).threads(1, 1, 1);
+    look.op(LD, {rw(0), imm(40, 40, 0, 0), from(TEXTURE, 0)}).op(STORE_RAW, {to(UAV, 0), imm(0), r(0)}).op(RET);
+    for (auto &formats : all) {
+        Texture target = texture(64, 64, formats[0], D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        for (int drawn = 1; drawn < 3; drawn++) {
+            D3D11_RENDER_TARGET_VIEW_DESC rd = {formats[drawn], D3D11_RTV_DIMENSION_TEXTURE2D};
+            Ptr<ID3D11RenderTargetView> rtv;
+            CHECK(device->CreateRenderTargetView(target, &rd, &rtv) == S_OK);
+            float half[4] = {0.5f, 0, 0, 1};
+            context->ClearRenderTargetView(rtv, half);
+            for (int seen = 1; seen < 3; seen++) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd = {formats[seen], D3D11_SRV_DIMENSION_TEXTURE2D};
+                sd.Texture2D.MipLevels = 1;
+                Ptr<ID3D11ShaderResourceView> srv;
+                CHECK(device->CreateShaderResourceView(target, &sd, &srv) == S_OK);
+                context->CSSetShaderResources(0, 1, &srv.p);
+                auto out = run(look, 16);
+                float red, expected = drawn == seen ? 0.5f : drawn == 2 ? 0.735f : 0.214f;
+                memcpy(&red, &out[0], 4);
+                CHECK(red > expected - 0.01f && red < expected + 0.01f && out[1] == 0 && out[3] == bits(1));
+            }
+        }
+    }
+    context->ClearState();
+}
+
 /// Other targets that are set for a moment, and the same depth for reading. Both must not go on in the same pass
 /// if that would lose something.
 static void targets_and_back() {
@@ -3532,6 +3566,7 @@ int main(int argc, char **argv) {
     blending_and_samples();
     levels_and_slices();
     order_of_commands();
+    views_with_srgb();
     targets_and_back();
     objects();
     deferred();

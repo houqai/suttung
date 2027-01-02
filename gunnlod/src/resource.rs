@@ -437,7 +437,13 @@ fn descriptors(desc: &Desc, is_sparse: bool, is_shared: bool) -> Option<Vec<Obj>
         if desc.bind & (bind::RENDER_TARGET | bind::DEPTH_STENCIL) != 0 {
             usage |= TARGET;
         }
-        if format::is_typeless(desc.format) || format::is_depth(pixel) {
+        // The graphics card compresses textures worse if they can have views of other formats. Metal does not need to
+        // be told about those that only differ in sRGB. These two have no other views, except for writing numbers.
+        const B8G8R8A8_TYPELESS: u32 = 90;
+        const B8G8R8X8_TYPELESS: u32 = 92;
+        let differs_in_srgb = matches!(desc.format, B8G8R8A8_TYPELESS | B8G8R8X8_TYPELESS)
+            && desc.bind & bind::UNORDERED_ACCESS == 0;
+        if format::is_typeless(desc.format) && !differs_in_srgb || format::is_depth(pixel) {
             usage |= VIEWS;
         }
         const SHARED: usize = 0;
