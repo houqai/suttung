@@ -5,7 +5,7 @@ use super::process::environment;
 use super::{fail, str_a, str_w, to_fd, unix_path, Bool, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
 use crate::modules::Handle;
 use crate::shell::{split, ERROR_BAD_EXE_FORMAT, ERROR_DIRECTORY};
-use crate::sync::{objects, Kind, Object};
+use crate::sync::{self, objects, Kind, Object};
 use std::collections::HashMap;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::process::CommandExt;
@@ -65,7 +65,7 @@ pub fn start(file: &Path, args: &[String], directory: &Path, given: Given) -> Re
         if let Kind::Child { exit_code, .. } = &mut *object.kind() {
             *exit_code = Some(code);
         }
-        objects.wake(&object);
+        sync::wake(objects, &object);
     });
     Ok(kept)
 }

@@ -7,7 +7,7 @@ use crate::metal::{self, Id, Obj, Pool};
 use crate::{once, HOST};
 use super::tiles::TILE;
 use crate::resource::{bind, new_texture, new_texture_in_heap, new_texture_of, Desc, Dimension};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use super::rays::forget_structures;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
@@ -219,7 +219,7 @@ pub struct Body {
     /// `find` knows it.
     is_listed: bool,
     /// Views belong to the resource, since programs leave old descriptors behind.
-    views: Mutex<HashMap<[usize; 8], Obj>>,
+    views: Mutex<crate::quick::Map<[usize; 8], Obj>>,
     drawn: Mutex<(u64, u32)>,
 }
 

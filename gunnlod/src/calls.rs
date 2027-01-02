@@ -214,7 +214,7 @@ unsafe extern "win64" fn SetConstantBuffers1<const S: usize>(
         }
     }
     if is_new {
-        state.changed |= changed::stage(S);
+        state.changed |= changed::constants(S);
     }
     if state.is_deferred() {
         let values = state.bound.stages[S].constants.iter().skip(start as usize).take(count as usize).cloned().collect();
@@ -271,6 +271,16 @@ unsafe extern "win64" fn IASetVertexBuffers(
     for (i, (slot, old)) in slots.zip(&mut old).enumerate() {
         let new = if buffers.is_null() { None } else { buffers.get(i).get() };
         let new = new.map(|buffer| VertexBuffer { buffer, stride: *strides.add(i), offset: *offsets.add(i) });
+        let is_same = match (&*slot, &new) {
+            (Some(a), Some(b)) => a.buffer == b.buffer && (a.stride, a.offset) == (b.stride, b.offset),
+            (None, None) => true,
+            _ => false,
+        };
+        // Some programs set everything for each draw.
+        if is_same {
+            *old = new;
+            continue;
+        }
         if slot.as_ref().map(|v| v.stride) != new.as_ref().map(|v| v.stride) {
             what |= changed::PIPELINE;
         }
@@ -323,8 +333,11 @@ unsafe extern "win64" fn IAGetIndexBuffer(this: C, out: *mut usize, format: *mut
     }
 }
 unsafe extern "win64" fn IASetPrimitiveTopology(this: C, topology: u32) {
-    let mut state = this.change_only(changed::PIPELINE);
-    state.bound.topology = topology;
+    let mut state = this.lock();
+    if state.bound.topology != topology {
+        state.changed |= changed::PIPELINE;
+        state.bound.topology = topology;
+    }
     if state.is_deferred() {
         state.record(Command::Topology(topology));
     }
@@ -680,7 +693,7 @@ unsafe extern "win64" fn RSGetScissorRects(this: C, count: *mut u32, out: *mut [
 unsafe extern "win64" fn Map(this: C, resource: This<Resource>, sub: u32, how: u32, flags: u32, out: *mut Mapped) -> Hresult {
     let Some(resource) = resource.get() else { return E_INVALIDARG };
     let mut mapped = Mapped::default();
-    let result = if this.lock().is_deferred() {
+    let result = if this.is_deferred {
         map_deferred(&this, &resource, sub, how, &mut mapped)
     } else {
         this.map(&resource, sub, how, flags, &mut mapped)
@@ -721,7 +734,7 @@ fn map_deferred(this: &Context, r: &Ref<Resource>, sub: u32, how: u32, out: &mut
 }
 unsafe extern "win64" fn Unmap(this: C, resource: This<Resource>, sub: u32) {
     let Some(resource) = resource.get() else { return };
-    if this.lock().is_deferred() {
+    if this.is_deferred {
         // What the program wrote is copied now: it may change the memory right away.
         let memory = {
             let mut mapped = resource.mapped.lock().unwrap();
@@ -748,7 +761,7 @@ unsafe extern "win64" fn UpdateSubresource(
     this: C, resource: This<Resource>, sub: u32, region: *const Region, data: *const u8, row: u32, slice: u32,
 ) {
     if let Some(resource) = resource.get() {
-        if this.lock().is_deferred() {
+        if this.is_deferred {
             let region = region.as_ref().copied();
             if let Some(bytes) = recorded_data(&resource.desc, sub, region, data, row, slice) {
                 this.lock().record(Command::Update { resource, sub, region, data: bytes, row, slice });
@@ -881,7 +894,7 @@ unsafe extern "win64" fn End(this: C, query: This<Query>) {
 unsafe extern "win64" fn GetData(this: C, query: This<Query>, out: *mut u8, len: u32, flags: u32) -> Hresult {
     const DO_NOT_FLUSH: u32 = 1;
     let Some(query) = query.get() else { return E_INVALIDARG };
-    if this.lock().is_deferred() {
+    if this.is_deferred {
         // Only the context that does the work has answers.
         return E_FAIL;
     }
@@ -917,13 +930,16 @@ unsafe extern "win64" fn GetPredication(this: C, out: *mut usize, value: *mut i3
 
 unsafe extern "win64" fn ClearState(this: C) {
     let mut state = this.change();
-    let old = std::mem::take(&mut state.bound);
+    let empty = state.empty.take().unwrap_or_default();
+    let mut old = std::mem::replace(&mut state.bound, empty);
     state.targets_change();
     if state.is_deferred() {
         state.record(Command::ClearState);
     }
     drop(state);
-    drop(old);
+    // Without the lock, since objects are freed here.
+    old.clear();
+    this.lock().empty = Some(old);
 }
 unsafe extern "win64" fn Flush(this: C) {
     let _pool = Pool::new();
@@ -946,7 +962,7 @@ unsafe extern "win64" fn FinishCommandList(this: C, restore: i32, out: *mut usiz
     }
     let commands = std::mem::take(state.log.as_mut().unwrap());
     if restore == 0 {
-        state.bound = Bound::default();
+        state.bound = Box::default();
         state.changed = changed::ALL;
     }
     let device = this.owner.device();
@@ -961,7 +977,7 @@ unsafe extern "win64" fn ExecuteCommandList(this: C, list: This<CommandList>, re
         if state.is_deferred() {
             state.record(Command::Nested(list, restore != 0));
             if restore == 0 {
-                state.bound = Bound::default();
+                state.bound = Box::default();
                 state.changed = changed::ALL;
             }
             return;
@@ -989,7 +1005,7 @@ fn play(list: &Ref<CommandList>, context: &Ref<Context>, restore: bool) {
     let old = {
         let mut state = context.change();
         state.targets_change();
-        std::mem::replace(&mut state.bound, if restore { previous } else { Bound::default() })
+        std::mem::replace(&mut state.bound, if restore { previous } else { Box::default() })
     };
     drop(old);
 }

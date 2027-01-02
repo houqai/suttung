@@ -130,7 +130,7 @@ fn set_event(event: &Arc<Object>, value: bool) {
         *set = value;
     }
     if value {
-        objects.wake(event);
+        sync::wake(objects, event);
     }
 }
 fn signal(event: &Arc<Object>) {

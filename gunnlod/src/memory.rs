@@ -174,7 +174,11 @@ impl Drop for Chunk {
             }
             Source::Slot(slot, size) => {
                 let old = self.gpu.slots.lock().unwrap().put(serial, size, slot);
-                drop(old);
+                // The next slab, maybe for another size, can use the same buffer. Making one takes long.
+                if let Some(slab) = old.into_iter().filter_map(|(_, slot)| Arc::into_inner(slot.slab)).last() {
+                    let evicted = self.gpu.spare.lock().unwrap().put(serial, slab.buffer);
+                    drop(evicted);
+                }
             }
         }
     }

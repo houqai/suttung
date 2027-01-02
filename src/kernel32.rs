@@ -798,6 +798,11 @@ unsafe extern "win64" fn MulDiv(a: i32, b: i32, c: i32) -> i32 {
 // --- Time ---
 
 unsafe extern "win64" fn Sleep(ms: u32) {
+    if ms == 0 {
+        // Programs do this while they wait for another thread, which may need this very processor.
+        std::thread::yield_now();
+        return;
+    }
     let _blocking = thread::Blocking::enter();
     std::thread::sleep(std::time::Duration::from_millis(ms.into()))
 }

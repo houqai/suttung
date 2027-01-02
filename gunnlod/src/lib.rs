@@ -2,7 +2,7 @@
 #![allow(clippy::missing_safety_doc, non_snake_case)]
 use std::any::Any;
 use std::collections::HashSet;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[macro_use]
@@ -30,7 +30,7 @@ mod hud;
 mod memory;
 mod msl;
 mod op;
-mod quick;
+pub mod quick;
 mod reflect;
 mod resource;
 mod screen;
@@ -139,7 +139,13 @@ impl Drop for HostQos {
         }
     }
 }
+/// Set before the first thread becomes a fiber. Until then nothing has to be restored, and each call of Metal asks.
+pub static HAS_FIBERS: AtomicBool = AtomicBool::new(false);
+#[inline]
 pub fn host_qos() -> HostQos {
+    if !HAS_FIBERS.load(Relaxed) {
+        return HostQos(0);
+    }
     HostQos(HOST.get().map_or(0, |host| (host.enter_host)()))
 }
 

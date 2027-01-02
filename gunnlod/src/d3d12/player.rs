@@ -1200,11 +1200,22 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
             return copy_buffer(blit, (block.buffer.0, 0), (buffer, at), len);
         }
         let blit = self.blit();
-        for (i, result) in results.iter().enumerate() {
-            match result.counts.first() {
-                Some((block, offset)) => copy_buffer(blit, (block.buffer.0, *offset), (buffer, at + i * 8), 8),
+        let mut i = 0;
+        while i < results.len() {
+            let mut number = 1;
+            match results[i].counts.first() {
+                Some((block, offset)) => {
+                    // Queries that were made one after the other have their numbers side by side.
+                    let follows = |n: usize| results.get(i + n).and_then(|r| r.counts.first())
+                        .is_some_and(|(b, o)| b.buffer.0 == block.buffer.0 && *o == offset + n * 8);
+                    while follows(number) {
+                        number += 1;
+                    }
+                    copy_buffer(blit, (block.buffer.0, *offset), (buffer, at + i * 8), number * 8);
+                }
                 None => msg!(blit, "fillBuffer:range:value:", buffer => Id, Range { start: at + i * 8, len: 8 } => Range, 0 => u8; ()),
             }
+            i += number;
         }
         // Queries over several passes have a number for each.
         for (i, result) in results.iter().enumerate() {
@@ -1650,6 +1661,8 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
         let body = &arguments.0;
         let stride = signature.stride as usize;
         let mut total = most as usize;
+        // Waiting once is enough: while a buffer has the state for arguments, nothing can write to it, so the commands
+        // cannot change those that follow.
         let mut synced = false;
         if let Some(counter) = count {
             self.wait_for_indirect();
@@ -1727,6 +1740,7 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                         if self.captures() && matches!(step.kind, Indirect::Draw | Indirect::DrawIndexed) {
                             if !synced {
                                 self.wait_for_indirect();
+                                synced = true;
                             }
                             let Some(cpu_at) = record.checked_add(step.offset as usize) else {
                                 failed = true;
@@ -1747,7 +1761,6 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                                     base: words[3] as i32, first_instance: words[4],
                                 });
                             }
-                            synced = false;
                             continue;
                         }
                         let Some(at) = start.checked_add(record).and_then(|n| n.checked_add(step.offset as usize)) else {
@@ -1782,8 +1795,6 @@ kernel void advance(device uint& used [[buffer(0)]], constant uint3& s [[buffer(
                             }
                             _ => {}
                         }
-                        // What was just given to the card may write the arguments for the next command.
-                        synced = false;
                     }
                 }
             }

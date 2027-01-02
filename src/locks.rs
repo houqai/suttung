@@ -293,7 +293,9 @@ impl Word {
 
 /// One word, zero when free: a writer bit, a "somebody waits" bit, and a count of readers.
 /// The waiting bit is set as long as the line for this lock is not empty.
-/// Threads get the lock in order of arrival, and readers that are next to each other share it.
+/// Waiting threads get the lock in order of arrival, and readers that are next to each other share it. Writers that
+/// have just come may be faster, as in Windows: otherwise each change of the owner would need a sleep and a wake-up
+/// as soon as one thread waits, and threads that take the lock often would do little else.
 #[repr(transparent)]
 struct SrwLock(Word);
 narrow::same!(SrwLock);
@@ -302,9 +304,13 @@ const WAITING: usize = 2;
 const READER: usize = 4;
 
 impl SrwLock {
-    /// Takes a free lock. Newcomers never overtake waiting threads.
+    /// Takes a free lock. Readers that have just come never overtake waiting threads, since together they could keep
+    /// a writer out forever.
     fn try_acquire(&self, take: usize) -> bool {
-        let blockers = if take == WRITER { !0 } else { WRITER | WAITING };
+        self.take_unless(if take == WRITER { !WAITING } else { WRITER | WAITING }, take)
+    }
+    /// Takes the lock if none of these bits is set.
+    fn take_unless(&self, blockers: usize, take: usize) -> bool {
         let mut v = self.0.load();
         while v & blockers == 0 {
             match self.0.compare_exchange(v, v + take) {
@@ -315,8 +321,12 @@ impl SrwLock {
         false
     }
     fn acquire(&self, take: usize) {
-        if self.try_acquire(take) {
-            return;
+        // Most owners are done long before a thread could fall asleep.
+        for _ in 0..100 {
+            if self.try_acquire(take) {
+                return;
+            }
+            std::hint::spin_loop();
         }
         /// The highest bit of a ticket marks a writer.
         const WRITER_TICKET: u64 = 1 << 63;
@@ -334,15 +344,14 @@ impl SrwLock {
                 WRITER => (ahead.next().is_none(), !WAITING),
                 _ => (ahead.all(|s| s.ticket & WRITER_TICKET == 0), WRITER),
             };
-            // With the waiting bit set, nobody else can take the lock now, only release it.
-            if my_turn && self.0.load() & holders == 0 {
+            // A writer that was faster wakes the first in line when it releases the lock.
+            if my_turn && self.take_unless(holders, take) {
                 break;
             }
             drop(line);
             std::thread::park();
             line = queue(address).lock().unwrap();
         }
-        self.0.fetch_add(take);
         line.retain(|s| s.ticket != ticket);
         match line.iter().find(|s| s.address == address) {
             None => {

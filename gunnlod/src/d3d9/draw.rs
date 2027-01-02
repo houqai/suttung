@@ -369,7 +369,8 @@ impl Inner {
         if dirty & dirty::TARGETS != 0 {
             self.set_targets(device);
         }
-        if dirty & (dirty::TARGETS | dirty::SHADERS | dirty::TEXTURES) != 0 {
+        // Textures that need other shaders set that bit too.
+        if dirty & (dirty::TARGETS | dirty::SHADERS) != 0 {
             self.set_shaders(device, is_points);
         }
         if self.vertex.is_none() || self.pixel.is_none() {
@@ -710,7 +711,7 @@ impl Inner {
     fn give_constants(&mut self, device: &Device, stage: usize, slot: u32, bytes: &[u8]) {
         let Some((buffer, at)) = self.constants.put(device, bytes) else { return };
         let constants = BoundConstants { buffer, first: at as u32 / 16, count: (bytes.len() as u32).div_ceil(16) };
-        device.eleven.context().change_only(changed::stage(stage)).bound.stages[stage].constants[slot as usize] = Some(constants);
+        device.eleven.context().change_only(changed::constants(stage)).bound.stages[stage].constants[slot as usize] = Some(constants);
     }
     /// The constants of a shader of the program.
     fn give_program_constants(&mut self, device: &Device, program: &Program, stage: usize) {

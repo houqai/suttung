@@ -115,6 +115,56 @@ static void NTAPI before_entry(PVOID module, DWORD reason, PVOID reserved) {
 __attribute__((section(".CRT$XLY"), used)) static PIMAGE_TLS_CALLBACK early = before_entry;
 static DWORD WINAPI sleeper(void *arg) { return SleepEx(INFINITE, TRUE); }
 
+// Waiting threads get what they wait for at the moment when somebody signals it.
+static DWORD WINAPI waits(void *arg) { return WaitForSingleObject(arg, 5000); }
+static DWORD WINAPI waits_for_two(void *arg) { return WaitForMultipleObjects(2, arg, TRUE, 5000); }
+static void handing_out(void) {
+    HANDLE h[4], pair[2] = {CreateEventA(NULL, FALSE, FALSE, NULL), CreateSemaphoreA(NULL, 0, 9, NULL)};
+    for (int i = 0; i < 4; i++) h[i] = thread(waits, pair[0]);
+    Sleep(100);
+    for (int i = 0; i < 4; i++) SetEvent(pair[0]); // one thread each, even if none of them runs in between
+    for (int i = 0; i < 4; i++) CHECK(join(h[i]) == 0);
+    CHECK(WaitForSingleObject(pair[0], 0) == WAIT_TIMEOUT);
+
+    // The thread that needs both takes nothing until both are there, and does not stop the others.
+    h[0] = thread(waits_for_two, pair);
+    Sleep(50);
+    for (int i = 1; i < 4; i++) h[i] = thread(waits, pair[1]);
+    Sleep(50);
+    CHECK(ReleaseSemaphore(pair[1], 3, NULL));
+    for (int i = 1; i < 4; i++) CHECK(join(h[i]) == 0);
+    CHECK(ReleaseSemaphore(pair[1], 1, NULL) && WaitForSingleObject(h[0], 30) == WAIT_TIMEOUT && SetEvent(pair[0]));
+    CHECK(join(h[0]) == 0 && WaitForSingleObject(pair[0], 0) == WAIT_TIMEOUT && WaitForSingleObject(pair[1], 0) == WAIT_TIMEOUT);
+
+    // A timer that gets an earlier time while somebody waits for it.
+    LARGE_INTEGER late = {.QuadPart = -600000000LL}, soon = {.QuadPart = -100000LL};
+    HANDLE timer = CreateWaitableTimerA(NULL, FALSE, NULL);
+    CHECK(SetWaitableTimer(timer, &late, 0, NULL, NULL, FALSE));
+    h[0] = thread(waits, timer);
+    Sleep(50);
+    CHECK(SetWaitableTimer(timer, &soon, 0, NULL, NULL, FALSE) && join(h[0]) == 0);
+    CloseHandle(timer), CloseHandle(pair[0]), CloseHandle(pair[1]);
+}
+
+// Writers may overtake those that wait, but never come in beside anybody.
+static volatile int one, two;
+static DWORD WINAPI reads_or_writes(void *arg) {
+    for (int i = 0; i < 20000; i++) {
+        if ((i + (int)(INT_PTR)arg) % 4) {
+            AcquireSRWLockShared(&srw);
+            CHECK(one == two);
+            ReleaseSRWLockShared(&srw);
+        } else {
+            AcquireSRWLockExclusive(&srw);
+            one++;
+            if (i % 1000 == 0) Sleep(1); // the others fall asleep
+            two++;
+            ReleaseSRWLockExclusive(&srw);
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     // Some games put a critical section after a two-byte field in a packed structure.
     unsigned char storage[sizeof(CRITICAL_SECTION) + 8] __attribute__((aligned(8)));
@@ -207,6 +257,11 @@ int main(void) {
     HANDLE self;
     CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &self, 0, FALSE, DUPLICATE_SAME_ACCESS));
     CHECK(GetThreadId(self) == GetCurrentThreadId());
+
+    handing_out();
+    for (int i = 0; i < THREADS; i++) h[i] = thread(reads_or_writes, (void *)(INT_PTR)i);
+    for (int i = 0; i < THREADS; i++) join(h[i]);
+    CHECK(one == THREADS * 5000 && two == one);
 
     // Condition variables and one-time initialization.
     HANDLE p = thread(producer, NULL);

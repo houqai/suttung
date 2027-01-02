@@ -50,6 +50,8 @@ impl<T> Lock<T> {
     }
 }
 
+/// Critical sections ask this many times, and games enter them thousands of times in a frame.
+#[inline(always)]
 pub fn is_on() -> bool {
     IS_ON.load(Relaxed)
 }
@@ -294,7 +296,8 @@ pub mod c {
         }
         let Some(len) = n.checked_mul(size) else { return std::ptr::null_mut() };
         let p = malloc(len);
-        if !p.is_null() {
+        // Large blocks are new pages, which are empty.
+        if !p.is_null() && len <= LARGEST {
             p.write_bytes(0, len);
         }
         p

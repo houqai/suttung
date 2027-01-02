@@ -777,6 +777,9 @@ impl View {
     }
     /// How many texels of the texture for a buffer come before the view, with `format::TRIPLE`.
     pub fn lead(&self) -> u32 {
+        if self.bytes.is_none() {
+            return 0; // as for nearly all views, and quicker than what follows
+        }
         match (self.bytes, format(self.format).and_then(Format::in_buffer), self.resource.memory()) {
             (Some(bytes), Some((f, triple)), Some(memory)) if !bytes.is_raw => {
                 texels_before(f, memory.offset + bytes.start) | triple

@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 use std::sync::Mutex;
 
+#[inline(always)]
 pub fn is_on() -> bool {
     low::is_on()
 }

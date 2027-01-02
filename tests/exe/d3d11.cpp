@@ -1254,6 +1254,24 @@ static void order_of_commands() {
     context->DrawInstancedIndirect(indirect, 4);
     CHECK(read(target)[2] == 0xff0000ff);
 
+    // Nothing but the constants changes between drawings: another buffer, and then new memory for the one before.
+    float shades[2][4] = {{0.2f, 0, 0, 1}, {0.4f, 0, 0, 1}};
+    Buffer two[2] = {buffer(16, D3D11_BIND_CONSTANT_BUFFER, shades[0]), buffer(16, D3D11_BIND_CONSTANT_BUFFER, shades[1])};
+    D3D11_RASTERIZER_DESC cut = {D3D11_FILL_SOLID, D3D11_CULL_NONE};
+    cut.DepthClipEnable = cut.ScissorEnable = TRUE;
+    Ptr<ID3D11RasterizerState> scissors;
+    CHECK(device->CreateRasterizerState(&cut, &scissors) == S_OK);
+    context->RSSetState(scissors);
+    for (int i = 0; i < 4; i++) {
+        D3D11_RECT place = {i, 0, i + 1, 1};
+        context->RSSetScissorRects(1, &place);
+        if (i == 2) set_color(two[0], 0.6f, 0, 0, 1);
+        context->PSSetConstantBuffers(0, 1, &two[i % 2].p);
+        context->Draw(3, 0);
+    }
+    out = read(target);
+    CHECK(out[0] == 0xff000033 && out[1] == 0xff000066 && out[2] == 0xff000099 && out[3] == 0xff000066);
+
     // Clears between copies stay between them.
     Texture copies = texture(4, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
     for (UINT i = 0; i < 4; i++) {
@@ -1263,7 +1281,26 @@ static void order_of_commands() {
     }
     out = read(copies);
     for (UINT i = 0; i < 4; i++) CHECK(out[i] == (0xff000000 | (i + 1) * 51));
-    context->ClearState();
+
+    // Twice, since the second time uses what the first one has emptied.
+    for (int i = 0; i < 2; i++) {
+        float factor[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+        context->OMSetBlendState(nullptr, factor, 1);
+        context->PSSetShader(ps, nullptr, 0), context->PSSetConstantBuffers(3, 1, &color.p);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+        set_viewport(2, 1);
+        context->ClearState();
+        Ptr<ID3D11PixelShader> shader;
+        Ptr<ID3D11BlendState> blend;
+        Buffer constants;
+        UINT mask = 0, viewports = 1;
+        D3D11_VIEWPORT viewport;
+        D3D11_PRIMITIVE_TOPOLOGY topology;
+        context->PSGetShader(&shader, nullptr, nullptr), context->PSGetConstantBuffers(3, 1, &constants);
+        context->OMGetBlendState(&blend, factor, &mask), context->IAGetPrimitiveTopology(&topology);
+        context->RSGetViewports(&viewports, &viewport);
+        CHECK(!shader.p && !blend.p && !constants.p && mask == ~0u && factor[0] == 1 && !topology && !viewports);
+    }
 }
 
 /// Other targets that are set for a moment, and the same depth for reading. Both must not go on in the same pass

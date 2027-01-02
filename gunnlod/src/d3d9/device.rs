@@ -144,7 +144,9 @@ impl Device {
             }
         }
         // Another texture of the same kind does not lead to other shaders.
-        let looks = |t: &Option<Ref<Texture>>| t.as_ref().map(|t| (t.desc.kind, t.f.is_depth()));
+        let looks = |t: &Option<Ref<Texture>>| {
+            t.as_ref().map(|t| (t.desc.kind, t.f.is_depth() && t.desc.format != formats::INTZ))
+        };
         let old = self.now(|s| s.textures[i].clone());
         if old == texture && self.lock().recording.is_none() {
             return;

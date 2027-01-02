@@ -411,17 +411,7 @@ pub fn exit(code: u32) -> ! {
     if let Some(control) = CONTROL.take() {
         control.end();
     }
-    {
-        let mut objects = objects();
-        objects.abandon_mutexes(current_id());
-        objects.forget_calls(current_id());
-        if let Some(object) = OBJECT.take() {
-            if let Kind::Thread { exit_code, .. } = &mut *object.kind() {
-                *exit_code = Some(code);
-            }
-            objects.wake(&object);
-        }
-    }
+    sync::thread_ended(current_id(), OBJECT.take(), code);
     TLS.lock().unwrap().threads.retain(|t| t.id != current_id());
     BLOCKS.lock().unwrap().remove(&current_id());
     if narrow::is_on() {

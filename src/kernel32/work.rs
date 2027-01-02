@@ -86,7 +86,7 @@ impl Task {
         if let Kind::Event { set, .. } = &mut *self.changed.kind() {
             *set = value;
         }
-        objects.wake(&self.changed);
+        sync::wake(objects, &self.changed);
     }
     fn schedule(self: &Arc<Task>, due: Option<Instant>, period: Duration, object: Option<Arc<Object>>) {
         let mut state = self.state.lock().unwrap();

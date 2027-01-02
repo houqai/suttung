@@ -164,7 +164,7 @@ fn signal(object: &Arc<Object>, value: bool) {
     if let Kind::Event { set, .. } = &mut *object.kind() {
         *set = value;
     }
-    objects.wake(object);
+    sync::wake(objects, object);
 }
 impl Task {
     fn new(schedule: (u32, u32)) -> Arc<Task> {

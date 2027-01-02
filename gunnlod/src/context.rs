@@ -40,6 +40,8 @@ pub const VERTEX_BUFFERS: usize = 32;
 pub struct Context {
     pub owner: Owner,
     pub gpu: Arc<Gpu>,
+    /// The same as in the state, but without the lock.
+    pub is_deferred: bool,
     state: Mutex<State>,
 }
 
@@ -139,6 +141,32 @@ impl Bound {
     /// The samples that the sample mask leaves out, as bits.
     fn hidden(&self) -> u32 {
         hidden_samples(self.sample_mask, self.samples())
+    }
+    /// Makes it like a new one. Nearly all places are empty already, and only looking at them is much quicker than
+    /// writing all of them.
+    pub fn clear(&mut self) {
+        fn all<T>(slots: &mut [Option<T>]) {
+            slots.iter_mut().filter(|s| s.is_some()).for_each(|s| *s = None);
+        }
+        let Bound {
+            stages, layout, vertices, indices, stream_targets, stream_vertices, topology, targets, depth_target, uavs, blend,
+            blend_factor, sample_mask, depth, stencil_reference, raster, viewports, scissors, predicate, predicate_value,
+        } = self;
+        for StageState { shader, constants, views, samplers } in stages {
+            *shader = None;
+            all(constants);
+            all(views);
+            all(samplers);
+        }
+        all(vertices);
+        all(stream_targets);
+        all(targets);
+        uavs.iter_mut().for_each(|u| all(u));
+        (*layout, *indices, *depth_target, *blend, *depth, *raster, *predicate) = (None, None, None, None, None, None, None);
+        (*stream_vertices, *topology, *stencil_reference, *predicate_value) = (0, 0, 0, 0);
+        (*blend_factor, *sample_mask) = ([1.0; 4], u32::MAX);
+        viewports.clear();
+        scissors.clear();
     }
 }
 impl Default for Bound {
@@ -242,6 +270,10 @@ pub mod changed {
     /// The resources of one kind of shader.
     pub const fn stage(stage: usize) -> u32 {
         8 << stage
+    }
+    /// Only constants of it, which change more often than anything else.
+    pub const fn constants(stage: usize) -> u32 {
+        1 << 16 << stage
     }
     /// Everything that finds memory of buffers.
     pub const MEMORY: u32 = !(PIPELINE | FIXED);
@@ -414,7 +446,10 @@ impl Told {
 
 pub struct State {
     gpu: Arc<Gpu>,
-    pub bound: Bound,
+    /// It has several kilobytes, so it is exchanged and not copied.
+    pub bound: Box<Bound>,
+    /// An empty one for the next ClearState, which some programs call for each draw.
+    pub empty: Option<Box<Bound>>,
     commands: Option<Obj>,
     encoder: Encoder,
     clears: Vec<Clear>,
@@ -532,7 +567,8 @@ impl Context {
         let zeros = gpu.allocate(ZEROS)?;
         unsafe { zeros.contents().write_bytes(0, ZEROS) };
         let state = State {
-            bound: Bound::default(),
+            bound: Box::default(),
+            empty: None,
             commands: None,
             encoder: Encoder::None,
             clears: Vec::new(),
@@ -569,7 +605,7 @@ impl Context {
             log: deferred.then(Vec::new),
             gpu: gpu.clone(),
         };
-        Some(Context { owner, gpu, state: Mutex::new(state) })
+        Some(Context { owner, gpu, is_deferred: deferred, state: Mutex::new(state) })
     }
     /// For changing what is bound.
     pub fn change(&self) -> MutexGuard<'_, State> {
@@ -583,6 +619,20 @@ impl Context {
     }
     pub fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap()
+    }
+    /// A buffer has other memory now.
+    fn memory_changed(&self, r: &Ref<Resource>) {
+        let mut state = self.lock();
+        if r.desc.bind != bind::CONSTANT_BUFFER {
+            state.changed |= changed::MEMORY;
+            return;
+        }
+        // Such a buffer cannot be anything else, and many programs write one for each draw.
+        for stage in 0..state.bound.stages.len() {
+            if state.bound.stages[stage].constants.iter().flatten().any(|c| c.buffer == *r) {
+                state.changed |= changed::constants(stage);
+            }
+        }
     }
 
     /// Waits until commands that use a resource are done. The lock must be free.
@@ -628,7 +678,7 @@ impl Context {
                     let Some(new) = desc.memory(&self.gpu) else { return E_OUTOFMEMORY };
                     *memory.lock().unwrap() = new;
                     r.last_use.store(0, SeqCst);
-                    drop(self.change_only(changed::MEMORY));
+                    self.memory_changed(r);
                 }
                 let memory = memory.lock().unwrap().contents();
                 *out = Mapped { memory, row: desc.width, slice: desc.width };
@@ -689,7 +739,7 @@ impl Context {
                     std::ptr::copy_nonoverlapping(data, new.contents(), len);
                     *memory.lock().unwrap() = new;
                     r.last_use.store(0, SeqCst);
-                    drop(self.change_only(changed::MEMORY));
+                    self.memory_changed(r);
                     return;
                 }
                 if (start | end) % 4 == 0 {
@@ -1758,7 +1808,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
         }
         if tess {
             for (source, target) in [(DOMAIN, VERTEX), (PIXEL, PIXEL)] {
-                if changed & (changed::stage(source) | changed::PIPELINE) != 0 {
+                if changed & (changed::stage(source) | changed::constants(source) | changed::PIPELINE) != 0 {
                     let dual = source == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
                     let role = if dual { Role::DualSource } else { Role::Usual };
                     if let Some(shader) = self.bound.stages[source].shader.clone() {
@@ -1768,13 +1818,15 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 }
             }
         } else if gs.is_some() {
-            if changed & (changed::stage(PIXEL) | changed::PIPELINE) != 0 {
+            if changed & (changed::stage(PIXEL) | changed::constants(PIXEL) | changed::PIPELINE) != 0 {
                 self.bind(e, PIXEL);
             }
         } else {
             for stage in [VERTEX, PIXEL] {
                 if changed & changed::stage(stage) != 0 {
                     self.bind(e, stage);
+                } else if changed & changed::constants(stage) != 0 {
+                    self.bind_constants(e, stage);
                 }
             }
         }
@@ -2263,15 +2315,39 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
 
     /// Hands a shader everything that it uses.
     fn bind(&mut self, e: Id, stage: usize) {
+        self.with_code(stage, |state, code, role| state.bind_code(e, stage, stage, code, role));
+    }
+    /// The same if nothing but constants has changed.
+    fn bind_constants(&mut self, e: Id, stage: usize) {
+        self.with_code(stage, |state, code, role| {
+            let Some(compiled) = code.compiled(role) else { return };
+            let serial = state.gpu.open.load(SeqCst);
+            for b in compiled.bindings.iter().filter(|b| b.kind == Kind::Constants) {
+                state.bind_constant(e, stage, stage, b.slot as usize, b.index as usize, serial);
+            }
+        });
+    }
+    fn bind_constant(&mut self, e: Id, source: usize, target: usize, slot: usize, index: usize, serial: u64) {
+        let constants = self.bound.stages[source].constants.get(slot).and_then(Option::as_ref);
+        let place = constants.and_then(|c| {
+            c.buffer.note_use(serial, false);
+            let (buffer, start) = c.buffer.place_in_metal()?;
+            Some((buffer, start + c.first as usize * 16))
+        });
+        let (buffer, offset) = place.unwrap_or((self.zeros.buffer(), self.zeros.offset));
+        self.told.buffer(e, target, index, buffer, offset);
+    }
+    /// Calls a function with the code for the shader of a stage, as the current targets need it.
+    fn with_code(&mut self, stage: usize, f: impl FnOnce(&mut State, &Arc<Code>, Role)) {
         // Taken out meanwhile, because counting another reference for each draw costs more.
         let Some(shader) = self.bound.stages[stage].shader.take() else { return };
         let dual_source = stage == PIXEL && self.bound.blend.as_ref().is_some_and(|b| b.dual_source);
         let role = if dual_source { Role::DualSource } else { Role::Usual };
         let hidden = if stage == PIXEL { self.bound.hidden() } else { shader.code.packed };
         if hidden == shader.code.packed {
-            self.bind_code(e, stage, stage, &shader.code, role);
+            f(self, &shader.code, role);
         } else {
-            self.bind_code(e, stage, stage, &shader.code.without_samples(hidden), role);
+            f(self, &shader.code.without_samples(hidden), role);
         }
         self.bound.stages[stage].shader = Some(shader);
     }
@@ -2292,16 +2368,7 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
                 _ => None,
             };
             match b.kind {
-                Kind::Constants => {
-                    let constants = self.bound.stages[source].constants.get(slot).and_then(Option::as_ref);
-                    let place = constants.and_then(|c| {
-                        c.buffer.note_use(serial, false);
-                        let (buffer, start) = c.buffer.place_in_metal()?;
-                        Some((buffer, start + c.first as usize * 16))
-                    });
-                    let (buffer, offset) = place.unwrap_or((self.zeros.buffer(), self.zeros.offset));
-                    self.told.buffer(e, target, index, buffer, offset);
-                }
+                Kind::Constants => self.bind_constant(e, source, target, slot, index, serial),
                 Kind::Texture => {
                     let mut texture = std::ptr::null_mut();
                     let mut lead = 0;

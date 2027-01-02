@@ -1,15 +1,18 @@
 //! Kernel objects (events, mutexes, semaphores, threads) and waiting for them.
 //!
 //! One lock guards all objects. This makes waiting for several objects at once
-//! atomic, as Windows requires. Each waiting thread has its own condition variable,
-//! so a signal wakes only the threads that wait for that object.
+//! atomic, as Windows requires. Whoever makes an object ready also gives it to the threads that wait for it,
+//! in order of arrival, and takes them out of the list. So a thread that wakes up has its result
+//! already, and does not need the lock again that all the others want too.
 #![allow(non_snake_case)]
 use crate::kernel32::{fail, file_time, str_a, str_w, Bool};
 use crate::modules::{api, Handle};
 use crate::thread::{self, Control};
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -101,21 +104,69 @@ impl Object {
     }
 }
 
+/// How a thread learns what it has got. Each thread has one of these.
+struct Sleeper {
+    thread: Thread,
+    /// What the wait returns, or NOTHING.
+    result: AtomicU64,
+}
+const NOTHING: u64 = u64::MAX;
+impl Sleeper {
+    fn own() -> Arc<Sleeper> {
+        fn new() -> Arc<Sleeper> {
+            Arc::new(Sleeper { thread: std::thread::current(), result: AtomicU64::new(NOTHING) })
+        }
+        thread_local! {
+            static OWN: Arc<Sleeper> = new();
+        }
+        // Threads that end may still wait for something, when their own variables are gone.
+        OWN.try_with(Clone::clone).unwrap_or_else(|_| new())
+    }
+    fn result(&self) -> Option<u32> {
+        Some(self.result.load(SeqCst)).filter(|r| *r != NOTHING).map(|r| r as u32)
+    }
+}
+
 struct Waiter {
     objects: Vec<Arc<Object>>,
-    /// The thread that waits, if calls from `call_in` may interrupt it.
-    alertable: Option<u32>,
-    wake: Arc<Condvar>,
-    /// Set to the place of an event that was ready for a moment only. See `pulse_event`.
-    pulsed: Option<usize>,
+    thread: u32,
+    /// Calls from `call_in` may interrupt it.
+    is_alertable: bool,
     needs_all: bool,
+    sleeper: Arc<Sleeper>,
+}
+impl Waiter {
+    /// Takes what the thread waits for, if that is ready, and returns the result of the wait.
+    fn take(&self) -> Option<u32> {
+        take(&self.objects, self.needs_all, self.thread)
+    }
+}
+fn take(list: &[Arc<Object>], needs_all: bool, thread: u32) -> Option<u32> {
+    if needs_all {
+        list.iter().all(|o| o.is_ready(thread)).then(|| {
+            let abandoned = list.iter().fold(false, |any, o| o.acquire(thread) | any);
+            if abandoned { WAIT_ABANDONED } else { 0 }
+        })
+    } else {
+        let i = list.iter().position(|o| o.is_ready(thread))?;
+        Some(i as u32 + if list[i].acquire(thread) { WAIT_ABANDONED } else { 0 })
+    }
+}
+/// Threads that have got what they waited for. They wake up when this is dropped. That is better done without the
+/// lock, and so is freeing the objects.
+#[must_use]
+pub struct Served(Vec<Waiter>);
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|w| w.sleeper.thread.unpark());
+    }
 }
 /// A function of the program and its argument.
 type Call = (unsafe extern "win64" fn(usize), usize);
 
 #[derive(Default)]
 pub struct Objects {
-    handles: HashMap<Handle, Arc<Object>>,
+    handles: gunnlod::quick::Map<Handle, Arc<Object>>,
     names: HashMap<String, Weak<Object>>,
     created: usize,
     waiters: Vec<Waiter>,
@@ -144,40 +195,38 @@ impl Objects {
             _ => self.handles.get(&(handle & !3)).cloned(),
         }
     }
-    /// For a thread that ends.
-    pub fn forget_calls(&mut self, thread: u32) {
-        self.calls.remove(&thread);
-    }
     pub fn count(&self) -> usize {
         self.handles.len()
     }
-    /// Call after an object may have become ready.
-    pub fn wake(&self, object: &Arc<Object>) {
-        self.sleepers(object).iter().for_each(|s| s.notify_one());
-    }
-    /// The threads to wake. That is better done without the lock, since they need it as soon as they are awake.
-    fn sleepers(&self, object: &Arc<Object>) -> Vec<Arc<Condvar>> {
-        let mut sleepers = Vec::new();
-        // How many threads can take it.
-        let mut left = match &*object.kind() {
-            Kind::Event { manual: false, .. } | Kind::Mutex { .. } => 1,
-            Kind::Semaphore { count, .. } => *count as usize,
-            _ => usize::MAX,
-        };
-        for waiter in &self.waiters {
-            if left == 0 {
-                break;
-            }
+    /// Gives an object that may have become ready to those that wait for it, until it is not ready any more.
+    fn hand_out(&mut self, object: &Arc<Object>, served: &mut Served) {
+        let mut i = 0;
+        while let Some(waiter) = self.waiters.get(i) {
             if waiter.objects.iter().any(|o| Arc::ptr_eq(o, object)) {
-                sleepers.push(waiter.wake.clone());
-                // A thread that waits for others too may not take this one.
-                left -= (waiter.objects.len() == 1) as usize;
+                if !object.is_ready(waiter.thread) {
+                    // They sleep as long as the time that a timer had before.
+                    if object.due().is_some() {
+                        let waiters = self.waiters.iter().filter(|w| w.objects.iter().any(|o| Arc::ptr_eq(o, object)));
+                        waiters.for_each(|w| w.sleeper.thread.unpark());
+                    }
+                    return;
+                }
+                if let Some(result) = waiter.take() {
+                    served.0.push(self.finish(i, result));
+                    continue;
+                }
             }
+            i += 1;
         }
-        sleepers
+    }
+    /// Ends the wait of a thread. It may go on at once, even before it is woken.
+    fn finish(&mut self, i: usize, result: u32) -> Waiter {
+        let waiter = self.waiters.remove(i);
+        waiter.sleeper.result.store(result.into(), SeqCst);
+        waiter
     }
     /// Frees the mutexes of a thread that has ended.
-    pub fn abandon_mutexes(&mut self, thread: u32) {
+    fn abandon_mutexes(&mut self, thread: u32, served: &mut Served) {
         let held: Vec<_> = self.handles.values().cloned().collect();
         for object in held {
             let released = match &mut *object.kind() {
@@ -188,10 +237,31 @@ impl Objects {
                 _ => false,
             };
             if released {
-                self.wake(&object);
+                self.hand_out(&object, served);
             }
         }
     }
+}
+
+/// Call after an object may have become ready, with the lock that was held for the change.
+pub fn wake(mut objects: MutexGuard<Objects>, object: &Arc<Object>) {
+    let mut served = Served(Vec::new());
+    objects.hand_out(object, &mut served);
+    drop(objects);
+}
+/// For a thread that ends: its mutexes are free, it gets no more calls, and those that wait for it go on.
+pub fn thread_ended(id: u32, object: Option<Arc<Object>>, code: u32) {
+    let mut served = Served(Vec::new());
+    let mut objects = objects();
+    objects.abandon_mutexes(id, &mut served);
+    objects.calls.remove(&id);
+    if let Some(object) = &object {
+        if let Kind::Thread { exit_code, .. } = &mut *object.kind() {
+            *exit_code = Some(code);
+        }
+        objects.hand_out(object, &mut served);
+    }
+    drop(objects);
 }
 
 /// Closes a handle. Returns false if it is not an object of this module.
@@ -228,63 +298,67 @@ pub fn make_calls() {
 }
 /// Lets another thread call a function as soon as it waits for that.
 pub fn call_in(thread: u32, call: Call) {
+    let mut served = Served(Vec::new());
     let mut objects = objects();
     objects.calls.entry(thread).or_default().push_back(call);
-    objects.waiters.iter().filter(|w| w.alertable == Some(thread)).for_each(|w| w.wake.notify_all());
+    if let Some(i) = objects.waiters.iter().position(|w| w.is_alertable && w.thread == thread) {
+        served.0.push(objects.finish(i, WAIT_IO_COMPLETION));
+    }
+    drop(objects);
 }
 fn wait_for(objects_to_wait: Vec<Arc<Object>>, all: bool, ms: u32, alertable: bool) -> u32 {
-    wait_for_found(|_| Some(objects_to_wait), all, ms, alertable).unwrap()
+    wait_with(objects(), objects_to_wait, all, ms, alertable)
 }
-/// Looks for the objects and waits for them, with the lock taken only once. None if they are not found.
-fn wait_for_found(
-    find: impl FnOnce(&Objects) -> Option<Vec<Arc<Object>>>, all: bool, ms: u32, alertable: bool,
-) -> Option<u32> {
+/// Waits with the lock that the caller has needed to find the objects.
+fn wait_with(mut objects: MutexGuard<Objects>, list: Vec<Arc<Object>>, needs_all: bool, ms: u32, is_alertable: bool) -> u32 {
     let thread = thread::current_id();
-    let deadline = deadline(ms);
-    // Both are declared before the lock: it is not held while the thread is suspended, or while an object is freed.
-    let _blocking = thread::Blocking::enter();
-    let list;
-    let mut objects = objects();
-    list = find(&objects)?;
-    let mut wake: Option<Arc<Condvar>> = None;
-    let result = loop {
-        if all {
-            if list.iter().all(|o| o.is_ready(thread)) {
-                let abandoned = list.iter().fold(false, |any, o| o.acquire(thread) | any);
-                break if abandoned { WAIT_ABANDONED } else { 0 };
-            }
-        } else if let Some(i) = list.iter().position(|o| o.is_ready(thread)) {
-            break i as u32 + if list[i].acquire(thread) { WAIT_ABANDONED } else { 0 };
-        }
-        if alertable && objects.calls.get(&thread).is_some_and(|c| !c.is_empty()) {
-            break WAIT_IO_COMPLETION;
-        }
-
-        let now = Instant::now();
-        if deadline.is_some_and(|d| d <= now) {
-            break WAIT_TIMEOUT;
-        }
-        // Wakes up for timers too. One that is due already waits for the others.
-        let next = list.iter().filter_map(|o| o.due()).filter(|d| *d > now).chain(deadline).min();
-        let left = next.map(|d| d - now);
-        let wake = wake.get_or_insert_with(|| {
-            let wake = Arc::new(Condvar::new());
-            let alertable = alertable.then_some(thread);
-            objects.waiters.push(Waiter { objects: list.clone(), alertable, wake: wake.clone(), pulsed: None, needs_all: all });
-            wake
-        });
-        objects = match left {
-            Some(left) => wake.wait_timeout(objects, left).unwrap().0,
-            None => wake.wait(objects).unwrap(),
-        };
-        if let Some(i) = objects.waiters.iter().find(|w| Arc::ptr_eq(&w.wake, wake)).and_then(|w| w.pulsed) {
-            break i as u32;
-        }
-    };
-    if let Some(wake) = wake {
-        objects.waiters.retain(|w| !Arc::ptr_eq(&w.wake, &wake));
+    let result = take(&list, needs_all, thread).or_else(|| {
+        let is_called = is_alertable && objects.calls.get(&thread).is_some_and(|c| !c.is_empty());
+        if is_called { Some(WAIT_IO_COMPLETION) } else { (ms == 0).then_some(WAIT_TIMEOUT) }
+    });
+    if let Some(result) = result {
+        // Before an object is freed, which may need the lock.
+        drop(objects);
+        return result;
     }
-    Some(result)
+    let sleeper = Sleeper::own();
+    sleeper.result.store(NOTHING, SeqCst);
+    objects.waiters.push(Waiter { objects: list.clone(), thread, is_alertable, needs_all, sleeper: sleeper.clone() });
+    drop(objects);
+
+    // Without the lock, as the thread may be suspended here for long.
+    let _blocking = thread::Blocking::enter();
+    let deadline = deadline(ms);
+    // Timers that were due before this have been seen, and wait for the other objects.
+    let mut checked: Option<Instant> = None;
+    loop {
+        let due = list.iter().filter_map(|o| o.due()).filter(|d| checked.is_none_or(|c| *d > c));
+        let next = due.chain(deadline).min();
+        match next {
+            Some(next) => std::thread::park_timeout(next.saturating_duration_since(Instant::now())),
+            None => std::thread::park(),
+        }
+        if let Some(result) = sleeper.result() {
+            return result;
+        }
+        // Somebody has changed a timer, or this was meant for another wait.
+        let now = Instant::now();
+        if next.is_none_or(|next| next > now) {
+            continue;
+        }
+        checked = Some(now);
+        let mut objects = self::objects();
+        if let Some(result) = sleeper.result() {
+            return result;
+        }
+        let i = objects.waiters.iter().position(|w| Arc::ptr_eq(&w.sleeper, &sleeper)).unwrap();
+        let result = objects.waiters[i].take().or(deadline.is_some_and(|d| d <= now).then_some(WAIT_TIMEOUT));
+        if let Some(result) = result {
+            let _done = objects.waiters.remove(i);
+            drop(objects);
+            return result;
+        }
+    }
 }
 
 /// Creates an object, or opens the existing one with that name.
@@ -392,9 +466,7 @@ fn change(handle: Handle, f: impl FnOnce(&mut Kind) -> Option<Result<(), u32>>) 
     let result = f(&mut object.kind());
     match result {
         Some(Ok(())) => {
-            let sleepers = objects.sleepers(&object);
-            drop(objects);
-            sleepers.iter().for_each(|s| s.notify_one());
+            wake(objects, &object);
             1
         }
         Some(Err(code)) => fail(code, 0),
@@ -433,15 +505,18 @@ pub fn pulse_event(handle: Handle) -> Bool {
         }
         _ => return fail(ERROR_INVALID_HANDLE, 0),
     };
-    for waiter in &mut objects.waiters {
-        let place = waiter.objects.iter().position(|o| Arc::ptr_eq(o, &object));
-        if left == 0 || waiter.needs_all || waiter.pulsed.is_some() || place.is_none() {
-            continue;
+    let mut served = Served(Vec::new());
+    let mut i = 0;
+    while let Some(waiter) = objects.waiters.get(i).filter(|_| left > 0) {
+        match waiter.objects.iter().position(|o| Arc::ptr_eq(o, &object)).filter(|_| !waiter.needs_all) {
+            Some(place) => {
+                served.0.push(objects.finish(i, place as u32));
+                left -= 1;
+            }
+            None => i += 1,
         }
-        waiter.pulsed = place;
-        waiter.wake.notify_one();
-        left -= 1;
     }
+    drop(objects);
     1
 }
 unsafe extern "win64" fn PulseEvent(handle: Handle) -> Bool {
@@ -589,22 +664,29 @@ pub unsafe extern "win64" fn WaitForMultipleObjectsEx(
         return fail(ERROR_INVALID_PARAMETER, WAIT_FAILED);
     }
     let handles = handles.to_vec(n as usize);
-    let list: Option<Vec<_>> = {
-        let objects = objects();
-        handles.iter().map(|h| objects.get(*h)).collect()
-    };
-    match list {
-        Some(list) if alertable != 0 => wait_alertable(list, all != 0, ms),
-        Some(list) => wait(list, all != 0, ms),
-        None => fail(ERROR_INVALID_HANDLE, WAIT_FAILED),
-    }
-}
-unsafe fn wait_for_one(handle: Handle, ms: u32, alertable: Bool) -> u32 {
-    let result = wait_for_found(|objects| Some(vec![objects.get(handle)?]), false, ms, alertable != 0);
-    if result == Some(WAIT_IO_COMPLETION) {
+    let objects = objects();
+    let list: Option<Vec<_>> = handles.iter().map(|h| objects.get(*h)).collect();
+    let Some(list) = list else { return fail(ERROR_INVALID_HANDLE, WAIT_FAILED) };
+    let result = wait_with(objects, list, all != 0, ms, alertable != 0);
+    if result == WAIT_IO_COMPLETION {
         make_calls();
     }
-    result.unwrap_or_else(|| fail(ERROR_INVALID_HANDLE, WAIT_FAILED))
+    result
+}
+unsafe fn wait_for_one(handle: Handle, ms: u32, alertable: Bool) -> u32 {
+    let objects = objects();
+    // Often the object is ready already, or the program only wants to know whether it is.
+    if let Some(object) = objects.handles.get(&(handle & !3)) {
+        if let Some(result) = take(std::slice::from_ref(object), false, thread::current_id()) {
+            return result;
+        }
+    }
+    let Some(object) = objects.get(handle) else { return fail(ERROR_INVALID_HANDLE, WAIT_FAILED) };
+    let result = wait_with(objects, vec![object], false, ms, alertable != 0);
+    if result == WAIT_IO_COMPLETION {
+        make_calls();
+    }
+    result
 }
 unsafe extern "win64" fn WaitForSingleObject(handle: Handle, ms: u32) -> u32 {
     wait_for_one(handle, ms, 0)

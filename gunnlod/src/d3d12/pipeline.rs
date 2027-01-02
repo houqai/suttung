@@ -241,7 +241,7 @@ pub struct Graphics {
     /// MTLPrimitiveTopologyClass
     pub topology: usize,
     /// One for each combination of targets and vertex sizes. There is hardly ever more than one.
-    made: Mutex<HashMap<PipelineKey, Arc<Later<Option<Obj>>>>>,
+    made: Mutex<crate::quick::Map<PipelineKey, Arc<Later<Option<Obj>>>>>,
 }
 pub enum Work {
     Graphics(Box<Graphics>),

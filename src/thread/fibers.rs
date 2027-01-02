@@ -10,6 +10,7 @@ use crate::sys;
 use std::arch::{asm, naked_asm};
 use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::Ordering::SeqCst;
 
 api! {
     ConvertThreadToFiber ConvertThreadToFiberEx ConvertFiberToThread CreateFiber CreateFiberEx SwitchToFiber DeleteFiber
@@ -112,6 +113,7 @@ unsafe extern "win64" fn ConvertThreadToFiberEx(argument: usize, _flags: u32) ->
     let mut old_qos: usize;
     asm!("mov {}, gs:[0x20]", out(reg) old_qos, options(nostack, preserves_flags));
     SAVED_QOS.set(Some(old_qos));
+    gunnlod::HAS_FIBERS.store(true, SeqCst);
     *slot(TEB_FIBER) = fiber as usize;
     set_gs_fiber(fiber as usize);
     fiber
