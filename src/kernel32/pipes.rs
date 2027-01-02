@@ -25,7 +25,7 @@ api! {
 const ERROR_PIPE_BUSY: u32 = 231;
 const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
 const ERROR_PIPE_CONNECTED: u32 = 535;
-const ERROR_BROKEN_PIPE: u32 = 109;
+pub const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_MORE_DATA: u32 = 234;
 const READ_MESSAGES: u32 = 2;
 const FOR_MESSAGES: u32 = 4;
@@ -386,6 +386,16 @@ unsafe extern "win64" fn PeekNamedPipe(
     };
     let mut n = 0u32;
     if ioctl(fd, FIONREAD, &mut n) != 0 { return fail(ERROR_INVALID_HANDLE, 0) }
+    if n == 0 && rest.is_none() {
+        const POLLIN: i16 = 1;
+        const POLLHUP: i16 = 0x10;
+        #[repr(C)]
+        struct Poll { fd: i32, events: i16, ready: i16 }
+        extern "C" { fn poll(list: *mut Poll, count: u32, ms: i32) -> i32; }
+        // Without an event to wait for, macOS does not tell that the other end is closed.
+        let mut end = Poll { fd, events: POLLIN, ready: 0 };
+        if poll(&mut end, 1, 0) > 0 && end.ready & POLLHUP != 0 { return fail(ERROR_BROKEN_PIPE, 0) }
+    }
     let mut count = 0;
     let mut remains = 0;
     if let Some(mut len) = rest {

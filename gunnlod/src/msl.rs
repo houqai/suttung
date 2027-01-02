@@ -109,6 +109,8 @@ pub struct Translated {
 }
 /// The name of the translated function.
 pub const ENTRY: &str = "translated";
+/// In the first token of an instruction: its result is moved into the range from 0 to 1.
+const SATURATE: u32 = 1 << 13;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Type {
@@ -357,6 +359,20 @@ impl Writer {
         }
         Ok(text)
     }
+    /// What an instruction moves. It may be a whole number, and as a float that is so small that Metal may make it 0.
+    fn bits(&self, o: &Operand, wanted: &[usize]) -> Result<String> {
+        if o.negate || o.absolute {
+            return Ok(format!("as_type<{}>({})", U.name(wanted.len()), self.source(o, F, wanted)?));
+        }
+        self.source(o, U, wanted)
+    }
+    fn moved(&mut self, i: &Instruction, dest: &Operand, bits: &str) -> Result {
+        if i.token & SATURATE != 0 {
+            let n = components(dest.mask).len();
+            return self.result(i, dest, F, &format!("as_type<{}>({bits})", F.name(n)));
+        }
+        self.store(dest, U, bits)
+    }
     /// Writes a value that has as many components as the mask of the destination.
     fn store(&mut self, o: &Operand, ty: Type, value: &str) -> Result {
         if o.file == File::Null {
@@ -408,7 +424,6 @@ impl Writer {
     }
     /// Stores the result of an arithmetic instruction, which may ask for the range from 0 to 1.
     fn result(&mut self, i: &Instruction, o: &Operand, ty: Type, value: &str) -> Result {
-        const SATURATE: u32 = 1 << 13;
         if ty == F && i.token & SATURATE != 0 {
             return self.store(o, F, &format!("saturate({value})"));
         }
@@ -429,7 +444,6 @@ impl Writer {
     }
     /// Instructions for numbers of type double, see doubles.rs.
     fn doubles(&mut self, i: &Instruction) -> Result {
-        const SATURATE: u32 = 1 << 13;
         let (dest, sources) = i.operands.split_first().ok_or("an instruction without operands")?;
         if dest.file == File::Null {
             return Ok(());
@@ -953,16 +967,20 @@ impl Writer {
             EMIT | EMIT_STREAM | CUT | CUT_STREAM | EMITTHENCUT | EMITTHENCUT_STREAM
                 if self.stage == Stage::Geometry => self.geometry_emit(i),
 
-            MOV => self.compute(i, F, F, |s, _| s[0].clone()).and(Ok(())),
+            MOV => {
+                let [dest, from] = &i.operands[..] else { return Err("wrong number of operands".into()) };
+                let value = self.bits(from, &components(dest.mask))?;
+                self.moved(i, dest, &value)
+            }
             MOVC => {
                 let [dest, test, yes, no] = &i.operands[..] else { return Err("wrong number of operands".into()) };
                 let wanted = components(dest.mask);
                 let n = wanted.len();
                 let value = format!(
                     "select({}, {}, {} != {}(0u))",
-                    self.source(no, F, &wanted)?, self.source(yes, F, &wanted)?, self.source(test, U, &wanted)?, U.name(n)
+                    self.bits(no, &wanted)?, self.bits(yes, &wanted)?, self.source(test, U, &wanted)?, U.name(n)
                 );
-                self.result(i, dest, F, &value)
+                self.moved(i, dest, &value)
             }
             SWAPC => {
                 let [first, second, test, a, b] = &i.operands[..] else { return Err("wrong number of operands".into()) };

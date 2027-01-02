@@ -39,6 +39,8 @@ type Result<T> = std::result::Result<T, Error>;
 const ROWS_FIRST: u32 = 1 << 3;
 /// D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY
 const COMPATIBLE: u32 = 1 << 12;
+/// D3DCOMPILE_IEEE_STRICTNESS
+const EXACT: u32 = 1 << 13;
 
 /// What a program wants to have compiled.
 pub struct Request<'a> {
@@ -169,7 +171,10 @@ pub fn strip(file: &[u8], flags: u32) -> Option<Vec<u8>> {
 }
 
 fn compile_words(words: Vec<Word>, entry: &str, name: &str, flags: u32, effect_flags: u32) -> Result<Vec<u8>> {
-    let program = parse::parse(words, flags & ROWS_FIRST != 0)?;
+    // The original marks single instructions. Here one `precise` makes all of the shader exact, which is never wrong.
+    let is_exact = flags & EXACT != 0 || words.iter().any(|w| w.name() == Some("precise"));
+    let mut program = parse::parse(words, flags & ROWS_FIRST != 0)?;
+    program.is_exact = is_exact;
     match name {
         "fx_4_0" | "fx_4_1" => return effect::write(&program, name == "fx_4_1", flags, effect_flags),
         _ if name.starts_with("fx_") => {
@@ -201,7 +206,10 @@ fn shader(mut program: Program, entry: &str, target: Target, given: Option<&[Exp
         let values = first_values(&mut l, &program)?;
         match l.compile(entry, given) {
             Ok(compiled) if target.major < 4 => return old::write(compiled, &program, &values),
-            Ok(mut compiled) => return Ok(tables::file(&mut compiled, &program, &values, flags)),
+            Ok(mut compiled) => {
+                compiled.settings.is_exact = program.is_exact;
+                return Ok(tables::file(&mut compiled, &program, &values, flags));
+            }
             Err(_) if copied.borrow().len() > known => {}
             Err(e) => return Err(e),
         }
@@ -285,6 +293,12 @@ mod tests {
         assert_eq!(count(&s, DP4), 4);
         let s = code("float4x4 m; float4 main(float4 p : P) : SV_Position { return mul(m, p); }", "vs_4_0");
         assert_eq!((count(&s, MUL), count(&s, MAD)), (1, 3));
+    }
+    #[test]
+    fn exact_shaders_say_so() {
+        let usual = code("float4 main(float4 p : P) : SV_Target { float4 a = p * 2; return a; }", "ps_5_0");
+        let exact = code("float4 main(float4 p : P) : SV_Target { precise float4 a = p * 2; return a; }", "ps_5_0");
+        assert_eq!((usual.is_exact(), exact.is_exact()), (false, true));
     }
     #[test]
     fn loops() {

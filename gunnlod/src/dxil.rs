@@ -791,6 +791,10 @@ fn with_calls(module: &Arc<Module>, main: usize) -> Result<Arc<Module>> {
 }
 
 impl Shader {
+    /// Whether something must be calculated exactly as written.
+    pub fn is_exact(&self) -> bool {
+        self.module.functions.iter().any(|f| f.is_exact)
+    }
     /// Where an output is when the shader writes to memory, and how many numbers it has.
     pub fn place(&self, name: &str, index: u32) -> Option<(u32, u32)> {
         self.signature[1].iter().filter(|p| p.name.eq_ignore_ascii_case(name)).find_map(|p| {

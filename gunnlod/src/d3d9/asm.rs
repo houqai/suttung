@@ -144,6 +144,9 @@ impl Assembler {
         if std::env::var_os("GUNNLOD_DUMP").is_some() {
             eprintln!("{:?} shader\n{:?}\n{:?}\n{}", self.stage, self.inputs, self.outputs, self.text);
         }
+        // Direct3D 9 never promised exact results.
+        const MAY_REORDER: u32 = 1 << 11;
+        self.declare(DCL_GLOBAL_FLAGS, MAY_REORDER, None, Vec::new());
         self.declare(DCL_TEMPS, 0, None, vec![self.temporaries]);
         let mut code = self.declarations;
         code.extend(self.code);

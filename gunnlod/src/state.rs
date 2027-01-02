@@ -130,6 +130,12 @@ impl Program {
             Program::Bitcode(shader) => shader.patch.as_ref(),
         }
     }
+    fn is_exact(&self) -> bool {
+        match self {
+            Program::Tokens(shader) => shader.is_exact(),
+            Program::Bitcode(shader) => shader.is_exact(),
+        }
+    }
     fn translate(&self, role: Role, packed: u32) -> Result<Translated, String> {
         match self {
             Program::Tokens(shader) => msl::translate(shader, role, packed),
@@ -394,7 +400,10 @@ impl Code {
                 if std::env::var_os("GUNNLOD_DUMP").is_some() {
                     eprintln!("{source}");
                 }
-                let function = metal::compile(&source, msl::ENTRY)?;
+                // Positions must be the same in all shaders that draw the same triangles, so what makes them stays exact.
+                let may_reorder = matches!(self.stage, Stage::Pixel | Stage::Compute) && !parsed.is_exact();
+                let math = if may_reorder { metal::Math::Reordered } else { metal::Math::Exact };
+                let function = metal::compile_with(&source, msl::ENTRY, math)?;
                 crate::watch::keep(function.0, &source);
                 let mut pipeline = None;
                 if matches!(self.stage, Stage::Compute | Stage::Hull | Stage::Geometry)

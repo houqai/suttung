@@ -114,7 +114,12 @@ int main(int argc, char **argv) {
     DWORD waiting = 9;
     CHECK(CreatePipe(&from, &to, NULL, 0) && PeekNamedPipe(from, NULL, 0, NULL, &waiting, NULL) && !waiting);
     CHECK(WriteFile(to, "hello", 5, &n, NULL) && PeekNamedPipe(from, NULL, 0, NULL, &waiting, NULL) && waiting == 5);
-    CHECK(ReadFile(from, data, 5, &n, NULL) && n == 5 && CloseHandle(from) && CloseHandle(to));
+    CHECK(ReadFile(from, data, 5, &n, NULL) && n == 5 && WriteFile(to, "last", 4, &n, NULL) && CloseHandle(to));
+    // What is left can be read. After that the reader learns that nobody writes any more.
+    CHECK(ReadFile(from, data, 5, &n, NULL) && n == 4);
+    CHECK(!PeekNamedPipe(from, NULL, 0, NULL, &waiting, NULL) && GetLastError() == ERROR_BROKEN_PIPE);
+    SetLastError(0);
+    CHECK(!ReadFile(from, data, 5, &n, NULL) && GetLastError() == ERROR_BROKEN_PIPE && !n && CloseHandle(from));
     WCHAR name[128], path[MAX_PATH];
     swprintf(name, 128, L"\\\\.\\pipe\\test-%lu", GetCurrentProcessId());
     HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE,

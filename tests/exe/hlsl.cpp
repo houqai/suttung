@@ -75,6 +75,9 @@ static const Case CASES[] = {
         bool4 c = F > 1; is(0, c ? F : G, float4(1.5, 2, 3, 0.25)); is(1, (float4)c, float4(1, 0, 1, 0)); same(2, uint4(any(c), all(c), c.x && !c.y, c.y || c.w), uint4(1, 0, 1, 0)); same(3, int4(c == bool4(1, 1, 1, 0)), int4(1, 0, 1, 1)); is(4, -c * 2.0, float4(-2, 0, -2, 0));
         float r = 0; if (I.x > 5) { r = 1; if (I.y > 0) r = 2; else r += 5; } else r = 9; is(5, r, 6);
         switch (U.x) { case 1: r = 1; break; case 4: case 5: r = F.x; r += 5; break; default: r = -1; break; } is(6, r, 6.5); is(7, isnan(sqrt(F.y)) ? 1 : 0, 1); is(8, isinf(F / 0) ? 1 : 0, 1); })"},
+    // Near 30 million a float only has even numbers. Without `precise` the compiler may see that nothing is added in the end.
+    {"precise", R"([numthreads(1, 1, 1)] void main() {
+        float big = F.w * 6e7; precise float r = (F.x + big) - big; is(0, r, 2); })"},
     {"loops", R"(
         float early(float x) { for (int i = 0; i < I.z; i++) { x += i; if (x > 20) return x; if (i == 3) continue; x += 0.5; } return -1; }
         [numthreads(1, 1, 1)] void main() {

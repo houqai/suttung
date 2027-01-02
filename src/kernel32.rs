@@ -350,6 +350,11 @@ unsafe extern "win64" fn ReadFile(h: Handle, buf: *mut c_void, n: u32, done: *mu
     if got < 0 {
         return fail_errno(0);
     }
+    // A file just gives nothing at its end, but a pipe without a writer is an error. The crash handler of Unity
+    // reads from its parent until then, and would go on forever after the game has ended.
+    if got == 0 && n != 0 && system::GetFileType(h) == system::FILE_TYPE_PIPE {
+        return fail(pipes::ERROR_BROKEN_PIPE, 0);
+    }
     if !done.is_null() {
         *done = got as u32;
     }

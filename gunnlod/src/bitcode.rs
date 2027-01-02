@@ -372,6 +372,8 @@ pub struct Function {
     pub values: Vec<Value>,
     /// Empty for functions from outside.
     pub blocks: Vec<Vec<Instruction>>,
+    /// Whether it has a calculation that must be done as written. HLSL calls that `precise`.
+    pub is_exact: bool,
 }
 #[derive(Clone, Debug)]
 pub enum Metadata {
@@ -491,7 +493,7 @@ impl Module {
         for (function, body) in with_body.into_iter().zip(bodies) {
             let read = Body::new(self, function)?.read(body)?;
             let function = &mut self.functions[function];
-            (function.parameters, function.values, function.blocks) = read;
+            (function.parameters, function.values, function.blocks, function.is_exact) = read;
         }
         Ok(())
     }
@@ -641,6 +643,7 @@ struct Body<'a> {
     parameters: ValueId,
     values: Vec<Value>,
     blocks: Vec<Vec<Instruction>>,
+    is_exact: bool,
 }
 /// Takes the values of a record one after the other.
 struct Operands<'a> {
@@ -663,7 +666,7 @@ impl Body<'_> {
             return Err("a function without a type in bitcode".into());
         };
         let values = parameters.iter().map(|ty| Value::Local(*ty)).collect();
-        Ok(Body { parameters: module.values.len(), values, blocks: Vec::new(), module })
+        Ok(Body { parameters: module.values.len(), values, blocks: Vec::new(), is_exact: false, module })
     }
     fn count(&self) -> usize {
         self.module.values.len() + self.values.len()
@@ -699,7 +702,7 @@ impl Body<'_> {
             _ => Err("a number has no parts".into()),
         }
     }
-    fn read(mut self, block: &Block) -> Result<(ValueId, Vec<Value>, Vec<Vec<Instruction>>)> {
+    fn read(mut self, block: &Block) -> Result<(ValueId, Vec<Value>, Vec<Vec<Instruction>>, bool)> {
         const DECLARE_BLOCKS: u32 = 1;
         let mut current = 0;
         for item in &block.items {
@@ -740,7 +743,7 @@ impl Body<'_> {
         if current != self.blocks.len() || current == 0 {
             return Err("a function without an end in bitcode".into());
         }
-        Ok((self.parameters, self.values, self.blocks))
+        Ok((self.parameters, self.values, self.blocks, self.is_exact))
     }
     /// An instruction and the type of its result.
     fn operation(&mut self, r: &Record) -> Result<(Operation, TypeId)> {
@@ -758,6 +761,9 @@ impl Body<'_> {
                 ];
                 let n = o.next()?;
                 let kind = *ALL.get(n as usize).ok_or_else(|| format!("unknown calculation {n} in bitcode"))?;
+                const MAY_REORDER: u64 = 1;
+                let flags = if o.left() > 0 { o.next()? } else { 0 };
+                self.is_exact |= matches!(self.module.types[ty], Type::Float(_)) && flags & MAY_REORDER == 0;
                 (Operation::Binary(kind, a, b), ty)
             }
             3 => {
@@ -950,6 +956,7 @@ mod tests {
 
         let main = module.functions.iter().find(|f| f.name == "cs_arithmetic").unwrap();
         assert_eq!(main.blocks.len(), 1);
+        assert!(!main.is_exact); // the compiler marked each calculation
         let calls = calls(&module, main);
         assert_eq!(calls[..3], ["dx.op.createHandle", "dx.op.createHandle", "dx.op.threadId.i32"]);
         // The factor of a 64-bit multiplication.

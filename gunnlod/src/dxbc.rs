@@ -68,6 +68,17 @@ pub struct Shader {
     pub code: Vec<Instruction>,
     pub registers: Registers,
 }
+impl Shader {
+    /// Whether something must be calculated exactly as written: an instruction is `precise`, or the whole shader is strict.
+    pub fn is_exact(&self) -> bool {
+        use crate::op::*;
+        const PRECISE: u32 = 0xf << 19;
+        const MAY_REORDER: u32 = 1 << 11;
+        let calculates = |op| matches!(op, ADD | DIV | DP2 | DP3 | DP4 | EXP | FRC | LOG | MAD | MIN | MAX | MUL | SQRT | RSQ | SINCOS | RCP);
+        !self.code.iter().any(|i| i.op == DCL_GLOBAL_FLAGS && i.token & MAY_REORDER != 0)
+            || self.code.iter().any(|i| calculates(i.op) && i.token & PRECISE != 0)
+    }
+}
 /// The tessellation that a hull or domain shader uses.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tess {

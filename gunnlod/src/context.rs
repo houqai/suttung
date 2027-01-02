@@ -3427,6 +3427,10 @@ kernel void pack(device uint* out [[buffer(0)]], const device float* depth [[buf
             return;
         }
         let Some((e, threads)) = self.prepare_compute() else { return };
+        if crate::watch::lists_passes() {
+            let shader = self.bound.stages[COMPUTE].shader.as_ref().map_or(0, |s| s.id);
+            name_pass(e, || format!("compute shader {shader}, {x}x{y}x{z} groups of {threads:?}"));
+        }
         let all = [x as usize, y as usize, z as usize, threads.width, threads.height, threads.depth];
         self.note_work(|answer| answer.numbers[statistics::COMPUTE_RUNS] += all.iter().map(|n| *n as u64).product::<u64>());
         msg!(e, "dispatchThreadgroups:threadsPerThreadgroup:",

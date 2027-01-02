@@ -66,6 +66,7 @@ pub struct Settings {
     pub output_points: u32,
     pub most_factor: Option<f32>,
     pub early_depth: bool,
+    pub is_exact: bool,
 }
 pub struct Compiled {
     pub target: Target,

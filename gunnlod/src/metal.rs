@@ -255,10 +255,21 @@ pub struct ScissorRect {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ClearColor(pub [f64; 4]);
 
+/// How exact the calculations of a shader are. In both cases infinities and NaN are what Direct3D says.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Math {
+    /// Exactly as written.
+    Exact,
+    /// The compiler may do them in another order, which big shaders gain a lot from.
+    Reordered,
+}
 /// Compiles a function of a shader.
 pub fn compile(source: &str, name: &str) -> Result<Obj, String> {
+    compile_with(source, name, Math::Exact)
+}
+pub fn compile_with(source: &str, name: &str, math: Math) -> Result<Obj, String> {
     let _pool = Pool::new();
-    let library = compile_library(source)?;
+    let library = compile_library(source, math)?;
     Obj::owned(msg!(library.0, "newFunctionWithName:", string(name) => Id; Id)).ok_or_else(|| "no such function".into())
 }
 /// Compiles a function that others call, down to the code of the graphics card. Pipelines then
@@ -266,19 +277,28 @@ pub fn compile(source: &str, name: &str) -> Result<Obj, String> {
 pub fn compile_visible(source: &str, name: &str) -> Result<Obj, String> {
     const TO_BINARY: usize = 1;
     let _pool = Pool::new();
-    let library = compile_library(source)?;
+    let library = compile_library(source, Math::Exact)?;
     let d = new(c"MTLFunctionDescriptor");
     msg!(d.0, "setName:", string(name) => Id; ());
     msg!(d.0, "setOptions:", TO_BINARY => usize; ());
     let mut problem: Id = std::ptr::null_mut();
     Obj::owned(msg!(library.0, "newFunctionWithDescriptor:error:", d.0 => Id, &mut problem => *mut Id; Id)).ok_or_else(|| error(problem))
 }
-fn compile_library(source: &str) -> Result<Obj, String> {
+fn compile_library(source: &str, math: Math) -> Result<Obj, String> {
     let _pool = Pool::new();
     let device = device().ok_or("no graphics card")?;
     let options = new(c"MTLCompileOptions");
     // Direct3D has exact rules for infinities and NaN.
     msg!(options.0, "setFastMathEnabled:", false => bool; ());
+    // Older versions of macOS only know all or nothing.
+    let selector = unsafe { sel_registerName(c"setMathMode:".as_ptr()) };
+    if math == Math::Reordered && msg!(options.0, "respondsToSelector:", selector => *const c_void; bool) {
+        const KEEPS_INFINITIES: isize = 1;
+        const EXACT_FUNCTIONS: isize = 1;
+        msg!(options.0, "setMathMode:", KEEPS_INFINITIES => isize; ());
+        // The fast functions may return anything for 0, infinities and NaN.
+        msg!(options.0, "setMathFloatingPointFunctions:", EXACT_FUNCTIONS => isize; ());
+    }
     // The same calculation must give the same position in different shaders.
     msg!(options.0, "setPreserveInvariance:", true => bool; ());
     let mut problem: Id = std::ptr::null_mut();

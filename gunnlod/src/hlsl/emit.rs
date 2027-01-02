@@ -750,7 +750,7 @@ pub fn write(c: &mut Compiled, binds: &Binds) -> (Vec<u32>, u32, u32) {
     const EARLY_DEPTH: u32 = 1 << 13;
     const RAW_BUFFERS: u32 = 1 << 14;
     let has_raw = t.major == 4 && binds.resources.keys().any(|r| matches!(c.resources[*r as usize].ty, Object::Bytes { .. } | Object::Structured { .. }));
-    let flags = MAY_REORDER | if s.early_depth { EARLY_DEPTH } else { 0 } | if has_raw { RAW_BUFFERS } else { 0 };
+    let flags = if s.is_exact { 0 } else { MAY_REORDER } | if s.early_depth { EARLY_DEPTH } else { 0 } | if has_raw { RAW_BUFFERS } else { 0 };
     w.declare(DCL_GLOBAL_FLAGS | flags, None, &[]);
     if !c.code.constants.is_empty() {
         const TABLE: u32 = 3 << 11;

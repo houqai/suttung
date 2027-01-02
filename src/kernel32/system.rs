@@ -116,10 +116,10 @@ unsafe extern "win64" fn GetFileTime(h: Handle, created: *mut u64, used: *mut u6
     }
     1
 }
+pub const FILE_TYPE_PIPE: u32 = 3;
 pub unsafe extern "win64" fn GetFileType(h: Handle) -> u32 {
     const FILE_TYPE_DISK: u32 = 1;
     const FILE_TYPE_CHAR: u32 = 2;
-    const FILE_TYPE_PIPE: u32 = 3;
     if crate::sync::other::<super::pipes::Pipe>(h).is_some() { return FILE_TYPE_PIPE }
     let Some(data) = metadata(h) else { return 0 };
     match data.mode() & 0o170000 {

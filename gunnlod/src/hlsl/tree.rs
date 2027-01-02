@@ -442,4 +442,6 @@ pub struct Program {
     pub techniques: Vec<Technique>,
     /// Variables for the uniform parameters of the function that the shader begins with. Only that function sees them.
     pub parameters: Vec<usize>,
+    /// Whether something must be calculated exactly as written.
+    pub is_exact: bool,
 }
